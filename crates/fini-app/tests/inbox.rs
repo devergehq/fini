@@ -2122,3 +2122,204 @@ fn cmp_30_send_and_done_archives_the_thread_in_gmail() {
     assert!(world.gmail("dev").label_names("a").contains("INBOX"), "back in Gmail's inbox");
     integration::runtime::uninstall();
 }
+
+// ───────────────────────── the Screener's quarantine and unblock (D171) ─────────────────────────
+
+/// The five mail lists a first-time sender must stay out of until decided.
+const MAIL_LISTS: [View; 5] = [View::Inbox, View::Important, View::Other, View::Notifications, View::Marketing];
+
+/// Where `thread` is listed in a fresh window over the hub, Critical band
+/// included, and whether triage's own views agree.
+fn listed_in(hub: &Arc<Hub>, thread: &str) -> Vec<View> {
+    use fini_triage::{AccountFilter, View as TView};
+    let mut w = viewer(hub);
+    let mut out = vec![];
+    for v in MAIL_LISTS.into_iter().chain([View::Screener, View::ScreenedOut]) {
+        w.go(v.clone());
+        if row_ids(&w).iter().any(|t| t == thread) {
+            out.push(v);
+        }
+    }
+    let t = hub.triage.lock().unwrap();
+    let k = t.inbox.thread_keys().find(|k| k.thread.as_str() == thread).cloned();
+    if let Some(k) = k {
+        for v in [TView::Important, TView::Other, TView::OtherNotifications, TView::OtherMarketing] {
+            assert_eq!(
+                t.inbox.view_threads(&v, &AccountFilter::All).contains(&k),
+                out.iter().any(|o| matches!((o, &v), (View::Important, TView::Important) | (View::Other, TView::Other) | (View::Notifications, TView::OtherNotifications) | (View::Marketing, TView::OtherMarketing))),
+                "triage's {v:?} and the window disagree on {thread}"
+            );
+        }
+    }
+    out
+}
+
+/// Gmail's history drops `label` (by name) from message `id`, as a sync
+/// lagging Fini's own write, or another client, would.
+fn echo_label_removed(g: &FakeGmail, id: &str, label: &str) {
+    let mut s = g.s.lock().unwrap();
+    let lid = s.labels.iter().find(|(_, n)| n.eq_ignore_ascii_case(label)).map(|(i, _)| i.clone()).unwrap_or_else(|| label.to_string());
+    s.hid += 1;
+    let h = s.hid;
+    s.messages.get_mut(id).unwrap().labels.remove(&lid);
+    s.history.push((h, Change::LabelsRemoved { provider_message_id: id.into(), mailbox_ids: vec![lid] }));
+}
+
+/// Quarantine (REQ-TRI-16, D171): on a Screener-on account, mail from a
+/// sender not yet screened, which no stage from 1 to 5 recognised, appears
+/// only in the Screener. Never in Inbox, Important, Other, Notifications or
+/// Marketing: after sync, after Gmail echoes a stale label set, after a
+/// relaunch over the same store, and read or unread. Out of scope by
+/// design: Critical mail (REQ-TRI-18, the band with "New sender") and
+/// machine mail a pack recognises (REQ-TRI-35).
+#[test]
+fn tri_16_unscreened_sender_stays_out_of_every_mail_list_on_the_live_hub() {
+    let _shared = timing_shared();
+    let mut world = World::with(&[("me", "ME")], |i| i.account.screener_on = true);
+    // The first sync imports what is already there, which is never screened
+    // (REQ-TRI-37); what arrives after it is.
+    world.tick();
+    // A known sender beside it, so the lists are not trivially empty.
+    world.deliver("me", "known", MailClass::Important);
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("q1", ("Olivia Park", "olivia@northwind.example"), "Intro: design partnership", "", None, d);
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("q2", ("Olivia Park", "olivia@northwind.example"), "Following up", "", None, d);
+    world.tick();
+    world.integ.flush(world.clock_ms());
+    world.tick();
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-known"), vec![View::Inbox, View::Important], "the known sender is in the Inbox");
+    for th in ["th-q1", "th-q2"] {
+        assert_eq!(listed_in(&hub, th), vec![View::Screener], "{th}: only the Screener after sync");
+    }
+    assert!(world.gmail("me").label_names("q1").contains("Fini/Screener"), "{:?}", world.gmail("me").label_names("q1"));
+
+    // Read: still waiting.
+    let mut w = viewer(&hub);
+    w.go(View::Screener);
+    put_cursor_on(&mut w, "th-q1");
+    w.run("fini.toggle_read");
+    assert_eq!(listed_in(&hub, "th-q1"), vec![View::Screener], "reading is not a decision");
+
+    // Gmail reports the message without Fini/Screener (a lagging history, or
+    // another client): it does not leak into the Inbox.
+    echo_label_removed(world.gmail("me"), "q2", "Fini/Screener");
+    world.tick();
+    assert!(!world.gmail("me").label_names("q2").contains("Fini/Screener"), "the echo took the label off on Gmail");
+    assert_eq!(listed_in(&hub, "th-q2"), vec![View::Screener], "a stale echo does not let it out of the Screener");
+
+    // Relaunch over the same store: still quarantined.
+    world.relaunch();
+    world.tick();
+    let hub = world.hub();
+    for th in ["th-q1", "th-q2"] {
+        assert_eq!(listed_in(&hub, th), vec![View::Screener], "{th} after relaunch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Unblock on the live hub (D171): Block from the Screener, then on the
+/// Blocked tab's cursor row Allow → Notifications. The block goes on Gmail,
+/// the mail returns to Notifications, the sender's next mail goes there,
+/// the toast names it, and Undo restores the block on Gmail too.
+#[test]
+fn tri_48_unblock_from_the_blocked_tab_reaches_gmail_and_undoes() {
+    let _shared = timing_shared();
+    let mut world = World::with(&[("me", "ME")], |i| i.account.screener_on = true);
+    // The first sync imports what is already there, which is never screened
+    // (REQ-TRI-37); what arrives after it is.
+    world.tick();
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("k1", ("Kate", "kate@friend.example"), "Dinner on Friday?", "", None, d);
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Screener);
+    put_cursor_on(&mut w, "th-k1");
+    keys(&mut w, "n");
+    world.integ.flush(world.clock_ms());
+    world.tick();
+    assert_eq!(listed_in(&hub, "th-k1"), vec![View::ScreenedOut]);
+    assert!(!world.gmail("me").label_names("k1").contains("INBOX"));
+
+    // The Blocked tab: Y / P / M unblock; the palette has Unblock Sender.
+    w.go(View::ScreenedOut);
+    put_cursor_on(&mut w, "th-k1");
+    assert_eq!(w.context(), "Screener");
+    assert!(w.palette_entries().iter().any(|e| e.title == "Unblock Sender" && e.unavailable.is_none()));
+    let menu: Vec<String> = w.context_click_row(w.cursor).into_iter().flatten().flat_map(|i| i.submenu.into_iter().map(|s| s.title).chain([i.title])).collect();
+    assert!(menu.iter().any(|t| t == "Unblock Sender"), "{menu:?}");
+    keys(&mut w, "p");
+    assert_eq!(w.toast.as_deref(), Some("Unblocked kate@friend.example → Notifications · U to undo"));
+    assert_eq!(listed_in(&hub, "th-k1"), vec![View::Other, View::Notifications], "back, in its lane");
+    world.integ.flush(world.clock_ms());
+    world.tick();
+    let labels = world.gmail("me").label_names("k1");
+    assert!(labels.contains("INBOX") && !labels.contains("Fini/Screened Out") && labels.contains("Fini/Notification"), "{labels:?}");
+    // Their next mail goes straight to Notifications.
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("k2", ("Kate", "kate@friend.example"), "Running late", "", None, d);
+    world.tick();
+    assert_eq!(listed_in(&hub, "th-k2"), vec![View::Other, View::Notifications]);
+
+    // Undo puts the block back, on Gmail too.
+    let mut w = viewer(&hub);
+    w.go(View::Notifications);
+    w.run("fini.undo");
+    world.integ.flush(world.clock_ms());
+    world.tick();
+    assert_eq!(listed_in(&hub, "th-k1"), vec![View::ScreenedOut]);
+    let labels = world.gmail("me").label_names("k1");
+    assert!(!labels.contains("INBOX") && labels.contains("Fini/Screened Out"), "{labels:?}");
+    integration::runtime::uninstall();
+}
+
+/// The Allowed tab on the live hub (D171): every allowed sender with their
+/// lane; Y / P / M move a sender and their inbox mail, N blocks them.
+#[test]
+fn tri_49_allowed_tab_lists_senders_and_moves_or_blocks_them_on_the_live_hub() {
+    let _shared = timing_shared();
+    let mut world = World::with(&[("me", "ME")], |i| i.account.screener_on = true);
+    // The first sync imports what is already there, which is never screened
+    // (REQ-TRI-37); what arrives after it is.
+    world.tick();
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("a1", ("Ana Ruiz", "ana@studio.example"), "Draft contract", "", None, d);
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Screener);
+    put_cursor_on(&mut w, "th-a1");
+    keys(&mut w, "y");
+    assert_eq!(listed_in(&hub, "th-a1"), vec![View::Inbox, View::Important]);
+
+    w.go(View::Allowed);
+    assert_eq!(w.context(), "Screener");
+    let rows = w.rows();
+    assert_eq!(rows.len(), 1);
+    {
+        let s = w.shared.borrow();
+        let a = s.mailbox.allowed_sender(&rows[0]).unwrap();
+        assert_eq!((a.name.as_deref(), a.address().as_str(), a.lane), (Some("Ana Ruiz"), "ana@studio.example", Some(MailClass::Important)));
+    }
+    // M: Move → Marketing, her mail too.
+    keys(&mut w, "m");
+    assert_eq!(w.toast.as_deref(), Some("Moved ana@studio.example → Marketing · U to undo"));
+    assert_eq!(listed_in(&hub, "th-a1"), vec![View::Other, View::Marketing]);
+    assert_eq!(w.shared.borrow().mailbox.allowed[0].lane, Some(MailClass::Marketing));
+    // N: Block. Gone from Allowed and the lists; Blocked has her.
+    w.go(View::Allowed);
+    keys(&mut w, "n");
+    assert!(w.rows().is_empty(), "no longer allowed");
+    assert_eq!(listed_in(&hub, "th-a1"), vec![View::ScreenedOut]);
+    world.integ.flush(world.clock_ms());
+    world.tick();
+    assert!(!world.gmail("me").label_names("a1").contains("INBOX"));
+    integration::runtime::uninstall();
+}

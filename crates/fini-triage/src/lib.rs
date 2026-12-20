@@ -21,7 +21,7 @@ pub mod state;
 pub mod view;
 
 pub use counts::{BadgeSource, SidebarCounts};
-pub use engine::{IngestOutcome, MarkAllConfirm, Toast, Triage, TriageSettings, UiState};
+pub use engine::{lane_name, AllowedSender, IngestOutcome, MarkAllConfirm, Toast, Triage, TriageSettings, UiState};
 pub use model::{AccountHealth, AccountInfo, Inbox, MessageKey, ThreadKey};
 pub use nav::GoTo;
 pub use notify::{Alert, NotificationRequest, NotifyPolicy};

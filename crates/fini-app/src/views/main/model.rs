@@ -488,6 +488,12 @@ impl WindowModel {
         rows.get(self.cursor_in(&rows)).map(|r| r.thread.clone())
     }
 
+    /// The cursor's row in [`list`](Self::list): on the Allowed tab, a sender (D171).
+    pub fn focused_row(&self) -> Option<Row> {
+        let rows = self.list();
+        rows.get(self.cursor_in(&rows)).cloned()
+    }
+
     /// The threads an action applies to: the selection, else the focused row.
     pub fn targets(&self) -> Vec<ThreadId> {
         if !self.selection.is_empty() {
@@ -627,6 +633,16 @@ impl WindowModel {
             }
             "SearchText" => &["fini.search.run", "fini.search.recent_next", "fini.search.close", "fini.palette"],
             "Banner" => &["fini.reauth_account", "fini.focus_next_pane", "fini.palette", "fini.shortcuts"],
+            // A blocked row has no Block (D171).
+            "Screener" if self.view == View::ScreenedOut => &[
+                "fini.screener.allow",
+                "fini.screener.allow_notifications",
+                "fini.screener.allow_marketing",
+                "fini.open",
+                "fini.next",
+                "fini.search",
+                "fini.palette",
+            ],
             // REQ-USR-07: the Screener shows its own decision keys.
             "Screener" => &[
                 "fini.screener.allow",
@@ -650,7 +666,9 @@ impl WindowModel {
                 // The binding the key press would reach: the most specific
                 // context in the chain ("a" in Mail before ⇧⌘R in Global).
                 let b = s.keymap.bindings_for(c).into_iter().filter_map(|b| chain.iter().position(|x| x == &b.context).map(|i| (i, b))).min_by_key(|(i, _)| *i)?.1;
-                Some((b.keys.display(s.keymap.platform), hint_label(c)))
+                // On the Allowed tab Y is a move, not an allow (D171).
+                let label = if self.view == View::Allowed && *c == "fini.screener.allow" { "To Inbox".to_string() } else { hint_label(c) };
+                Some((b.keys.display(s.keymap.platform), label))
             })
             .take(9)
             .collect()
@@ -1838,7 +1856,11 @@ impl WindowModel {
         self.put_cursor(i);
         let count = self.selection.len().max(1);
         let screener = self.menu_state().screener_sender;
-        crate::menus::message_row_menu(&self.shared.borrow().keymap, count, screener)
+        let blocked = {
+            let s = self.shared.borrow();
+            self.targets().iter().any(|t| s.mailbox.belongs(&View::ScreenedOut, t))
+        };
+        crate::menus::message_row_menu(&self.shared.borrow().keymap, count, screener, blocked)
     }
 
     pub fn click_filter_clear(&mut self) {
@@ -1863,6 +1885,8 @@ impl WindowModel {
     pub fn sidebar_lit(&self, view: Option<&View>) -> bool {
         match view {
             Some(v) if self.view == View::Critical => *v == View::Inbox,
+            // New senders, Allowed and Blocked are the Screener's tabs (D171).
+            Some(v) if self.view.is_screener_tab() => *v == View::Screener,
             Some(v) => *v == self.view,
             None => false,
         }
@@ -1932,7 +1956,8 @@ impl WindowModel {
                     Some(View::Other) => Some(c.view(&TView::Other)),
                     Some(View::Notifications) => Some(c.view(&TView::OtherNotifications)),
                     Some(View::Marketing) => Some(c.view(&TView::OtherMarketing)),
-                    Some(View::Screener) => Some(c.view(&TView::Screener)),
+                    // Senders waiting for a decision, read or unread (D171).
+                    Some(View::Screener) => Some(c.screener_senders),
                     Some(View::Starred) => Some(c.view(&TView::Starred)),
                     Some(View::Snoozed) => Some(c.view(&TView::Snoozed)),
                     Some(View::Muted) => Some(c.view(&TView::Muted)),

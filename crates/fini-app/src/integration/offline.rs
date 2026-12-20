@@ -269,6 +269,9 @@ impl Letter {
 pub struct OfflineMail {
     pub letters: Vec<Letter>,
     pub memory: Vec<(String, String, MailClass)>,
+    /// Mail that arrives after each account's first sync: new mail, which
+    /// the Screener sees (existing mail never is, REQ-TRI-37).
+    pub later: Vec<Letter>,
 }
 
 /// Each configured account's in-memory Gmail, filled from `mail`.
@@ -277,31 +280,36 @@ pub fn providers(settings: &crate::settings::Settings, mail: &OfflineMail) -> BT
     for a in &settings.accounts {
         let g = Arc::new(OfflineGmail::new(&a.address));
         for l in mail.letters.iter().filter(|l| l.account == a.id) {
-            let mut labels: BTreeSet<String> = BTreeSet::new();
-            for (on, id) in [(l.inbox, "INBOX"), (l.unread, "UNREAD"), (l.starred, "STARRED"), (l.important, "IMPORTANT")] {
-                if on {
-                    labels.insert(id.into());
-                }
-            }
-            for name in &l.labels {
-                labels.insert(g.add_label(name));
-            }
-            let snippet = l.snippet.clone().unwrap_or_else(|| l.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect());
-            g.deliver(OfflineMessage {
-                id: l.id.clone(),
-                thread: l.thread.clone(),
-                labels,
-                raw: l.source(&a.address),
-                date_ms: l.date_ms,
-                from: Address { name: Some(l.from_name.clone()), email: l.from_email.clone() },
-                to: vec![],
-                subject: l.subject.clone(),
-                snippet,
-            });
+            deliver_letter(&g, l);
         }
         out.insert(AccountId::new(a.id.as_str()), g);
     }
     out
+}
+
+/// Put `l` in `g`'s mailbox, as Gmail would hold it.
+pub fn deliver_letter(g: &OfflineGmail, l: &Letter) {
+    let mut labels: BTreeSet<String> = BTreeSet::new();
+    for (on, id) in [(l.inbox, "INBOX"), (l.unread, "UNREAD"), (l.starred, "STARRED"), (l.important, "IMPORTANT")] {
+        if on {
+            labels.insert(id.into());
+        }
+    }
+    for name in &l.labels {
+        labels.insert(g.add_label(name));
+    }
+    let snippet = l.snippet.clone().unwrap_or_else(|| l.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect());
+    g.deliver(OfflineMessage {
+        id: l.id.clone(),
+        thread: l.thread.clone(),
+        labels,
+        raw: l.source(&g.address),
+        date_ms: l.date_ms,
+        from: Address { name: Some(l.from_name.clone()), email: l.from_email.clone() },
+        to: vec![],
+        subject: l.subject.clone(),
+        snippet,
+    });
 }
 
 /// Offline sends never leave: the token source refuses, so fini-send's
@@ -378,15 +386,19 @@ pub fn open_store(dir: &std::path::Path) -> Result<Arc<fini_store::Store>, Strin
 /// Connect every account in Settings to its offline Gmail through the same
 /// path a signed-in account takes (`accounts::connect`), and give sender
 /// memory what `mail` says it already holds. The next `tick` syncs them.
-pub fn connect(settings: &crate::settings::Settings, mail: &OfflineMail, hub: &super::Hub, compose: &crate::compose::EngineRef, store: Arc<fini_store::Store>) {
+/// Returns each account's mailbox, for mail delivered later.
+pub fn connect(settings: &crate::settings::Settings, mail: &OfflineMail, hub: &super::Hub, compose: &crate::compose::EngineRef, store: Arc<fini_store::Store>) -> BTreeMap<AccountId, Arc<OfflineGmail>> {
     let clock: Arc<dyn fini_sync::auth::Clock> = Arc::new(fini_sync::SystemClock);
-    for (id, gmail) in providers(settings, mail) {
+    let gmails = providers(settings, mail);
+    for (id, gmail) in &gmails {
+        let (id, gmail) = (id.clone(), gmail.clone());
         let linked = crate::accounts::Linked { provider: gmail, auth: Arc::new(OfflineAuth), store: store.clone(), clock: clock.clone(), send: send_provider() };
         if let Err(e) = crate::accounts::connect(&id, settings, hub, compose, linked) {
             eprintln!("fini: offline account {id}: {e}");
         }
     }
     remember(hub, mail);
+    gmails
 }
 
 /// Sender memory from `mail`: each sender's class, as the person set it.

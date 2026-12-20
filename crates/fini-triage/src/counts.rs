@@ -25,6 +25,9 @@ pub struct SidebarCounts {
     pub views: BTreeMap<View, usize>,
     /// Unread inbox threads per account.
     pub accounts: BTreeMap<AccountId, usize>,
+    /// Senders waiting in the Screener for a decision, read or unread: the
+    /// Screener's own count (D171), not an unread count.
+    pub screener_senders: usize,
 }
 
 impl SidebarCounts {
@@ -45,8 +48,23 @@ impl Inbox {
         keys.iter().filter(|k| self.is_unread(k)).count()
     }
 
+    /// Senders waiting in the Screener on the accounts `filter` allows, read
+    /// or unread: one per account and sender (address or List-Id), however
+    /// many threads they sent (D171).
+    pub fn screener_senders(&self, filter: &AccountFilter) -> usize {
+        let mut senders = std::collections::BTreeSet::new();
+        for k in self.view_threads(&View::Screener, filter) {
+            for (m, meta) in self.meta_for_thread(&k) {
+                if m.in_inbox() && m.labels.contains(&fini_core::Label::Screener) {
+                    senders.insert((k.account.clone(), meta.sender_key.clone()));
+                }
+            }
+        }
+        senders.len()
+    }
+
     pub fn sidebar_counts(&self, filter: &AccountFilter) -> SidebarCounts {
-        let mut c = SidebarCounts { critical: self.unread_in(&self.critical_threads(filter)), ..Default::default() };
+        let mut c = SidebarCounts { critical: self.unread_in(&self.critical_threads(filter)), screener_senders: self.screener_senders(filter), ..Default::default() };
         for v in SIDEBAR_VIEWS {
             let n = self.unread_in(&self.view_threads(&v, filter));
             c.views.insert(v, n);

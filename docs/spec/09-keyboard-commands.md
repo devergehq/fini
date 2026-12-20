@@ -363,6 +363,7 @@ Under D29 every command id lives in this file. The commands below have **no defa
 | `fini.report_issue` | Report an Issue… | 11 › Help | |
 | `fini.rule_from_message` | Create Rule from Message… | 11 › Message | |
 | `fini.rules` | Rules… | 11 › Mailbox | |
+| `fini.screener.unblock` | Unblock Sender | 11 › Message row (list); palette (D171) | |
 | `fini.search.edit_saved` | Edit Saved Searches… | 11 › Mailbox | |
 | `fini.search.save` | New Saved Search… | 11 › Mailbox | |
 | `fini.settings.accounts` | Accounts… | 11 › App menu | |

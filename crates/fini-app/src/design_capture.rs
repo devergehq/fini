@@ -233,7 +233,8 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             }
         }
         "screener" => {
-            // First-time senders: no sender memory, so the Screener holds them.
+            // First-time senders: no sender memory, and they arrive after the
+            // first sync (new mail), so the Screener holds them.
             let rows: &[(&str, &str, &str, &str, &str, &str, i64)] = &[
                 ("deverge", "t-olivia", "Olivia Park", "olivia@northwind.example", "Intro: design partnership for Q1?", "Hi Patrick — I run a small product studio in Melbourne and saw your work on Allele.", -21),
                 ("personal", "t-deals", "deals@shopmail.example", "deals@shopmail.example", "48 hours only: 40% off everything", "List-Unsubscribe present · bulk sender", 26),
@@ -242,7 +243,7 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             for (acct, th, name, email, subject, body, mins) in rows {
                 let mut l = Letter::new(acct, th, &format!("{th}-m1"), (name, email), subject, t(*mins));
                 plain(&mut l, body);
-                v.push(l);
+                m.later.push(l);
             }
         }
         "search" => {
@@ -290,14 +291,26 @@ pub fn sync_offline(shared: &SharedRef, mail: &OfflineMail) -> std::sync::Arc<cr
     crate::storage::Storage::new(store.clone(), desktop, dir.join("Downloads")).install(Some(&hub));
     let settings = shared.borrow().settings.clone();
     crate::integration::runtime::apply_settings(&hub, &settings);
-    crate::integration::offline::connect(&settings, mail, &hub, &crate::compose::engine(shared), store);
-    let want = mail.letters.len();
-    for _ in 0..20 {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        rt.block_on(integ.tick(now));
-        if hub.triage.lock().unwrap().inbox.message_count() >= want {
-            break;
+    let gmails = crate::integration::offline::connect(&settings, mail, &hub, &crate::compose::engine(shared), store);
+    let mut sync_to = |want: usize| {
+        for _ in 0..20 {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            rt.block_on(integ.tick(now));
+            if hub.triage.lock().unwrap().inbox.message_count() >= want {
+                break;
+            }
         }
+    };
+    sync_to(mail.letters.len());
+    // New mail, after the first sync: the Screener's first-time senders.
+    if !mail.later.is_empty() {
+        for l in &mail.later {
+            if let Some(g) = gmails.get(&fini_core::ids::AccountId::new(l.account.as_str())) {
+                crate::integration::offline::deliver_letter(g, l);
+            }
+        }
+        hub.cmds.lock().unwrap().push(crate::integration::Cmd::PollNow);
+        sync_to(mail.letters.len() + mail.later.len());
     }
     crate::integration::install(hub.clone());
     crate::integration::runtime::mirror_if_changed(&hub, shared, 0);

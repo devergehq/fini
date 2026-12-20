@@ -346,7 +346,7 @@ The order follows the design frame Context Menus — Message Row (D150): open fi
 | Reply / Reply All / Forward | `fini.reply` / `reply_all` / `forward` | `R` / `A` / `F` | *single* only |
 | — | | | |
 | Classify ▸ Critical / Important / Notifications / Marketing | `fini.classify.*` | `⇧C 1` … `⇧C 4` | |
-| From *sender* ▸ Show All from Sender, Allow Sender…, Screen Out Sender, Create Rule… | `fini.search` (prefilled), `fini.screener.allow`, `fini.screener.block`, `fini.rule_from_message` † | —, `Y`, `N`, — | Allow and Screen Out only when the sender waits in the Screener |
+| From *sender* ▸ Show All from Sender, Allow Sender…, Screen Out Sender, Unblock Sender, Create Rule… | `fini.search` (prefilled), `fini.screener.allow`, `fini.screener.block`, `fini.screener.unblock`, `fini.rule_from_message` † | —, `Y`, `N`, —, — | Allow and Screen Out only when the sender waits in the Screener; Unblock only when the sender is blocked (Screened Out, D171) |
 | Show Metadata | `fini.view.metadata` | `H` | *single* |
 | Copy Message Link | `fini.copy_gmail_link` | `⌥⌘L` | *single* |
 | Copy Message-ID | `fini.copy_message_id` | | *single* |

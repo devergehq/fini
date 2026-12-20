@@ -358,7 +358,14 @@ fn screener_frame_tabs_lane_chips_and_decisions(cx: &mut TestAppContext) {
         .thread("me", "t-out", "promo", "Won", MailClass::Marketing, &[Label::ScreenedOut])
         .without("t-out", &[Label::Inbox])
         .build();
-    mb.screener_allowed.insert(AccountId::new("me"), 7);
+    mb.allowed = vec![fini_triage::AllowedSender {
+        account: AccountId::new("me"),
+        key: fini_rules::SenderKey::Address("ana@studio.example".into()),
+        name: Some("Ana Ruiz".into()),
+        lane: Some(MailClass::Notification),
+        decided: true,
+    }];
+    mb.screener_waiting.insert(AccountId::new("me"), 2);
     let (view, vcx, shared) = open(cx, mb);
     view.update(vcx, |v, cx| {
         v.model.go(View::Screener);
@@ -376,10 +383,9 @@ fn screener_frame_tabs_lane_chips_and_decisions(cx: &mut TestAppContext) {
     let chips = vcx.debug_bounds("screener-action-0").unwrap();
     let row0 = vcx.debug_bounds("row-0").unwrap();
     assert!(row0.contains(&chips.origin));
-    // Allowed has no list of its own yet: clicking it stays put.
-    let at = vcx.debug_bounds("list-tab-1").unwrap().center();
-    vcx.simulate_click(at, Modifiers::default());
-    view.read_with(vcx, |v, _| assert_eq!(v.model.view, View::Screener));
+    // New senders counts the senders waiting; Allowed carries no count (D171).
+    assert!(vcx.debug_bounds("list-tab-count-0").is_some());
+    assert!(vcx.debug_bounds("list-tab-count-1").is_none(), "Allowed has no count");
     // Allow → Notifications screens the sender into Notifications.
     let at = vcx.debug_bounds("screener-action-1").unwrap().center();
     vcx.simulate_click(at, Modifiers::default());
@@ -390,8 +396,22 @@ fn screener_frame_tabs_lane_chips_and_decisions(cx: &mut TestAppContext) {
         let id = ThreadId::new("t-new");
         assert!(!s.mailbox.belongs(&View::Screener, &id), "left the Screener");
         assert!(s.mailbox.belongs(&View::Notifications, &id), "landed in Notifications");
-        assert_eq!(s.mailbox.allowed_senders(&[]), 7);
+        assert_eq!(s.mailbox.allowed_senders(&[]), 1);
     }
+    // Allowed opens its own list (D171): one row per sender, its lane, and on
+    // the cursor row the moves and Block. The Screener row stays lit.
+    let at = vcx.debug_bounds("list-tab-1").unwrap().center();
+    vcx.simulate_click(at, Modifiers::default());
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.model.view, View::Allowed);
+        assert!(v.model.sidebar_lit(Some(&View::Screener)));
+    });
+    assert!(vcx.debug_bounds("allowed-sender-0").is_some() && vcx.debug_bounds("allowed-lane-0").is_some());
+    for k in ["allowed-action-0", "allowed-action-1", "allowed-action-2"] {
+        assert!(vcx.debug_bounds(k).is_some(), "{k}: Inbox, Marketing, Block (not the lane it is in)");
+    }
+    assert!(vcx.debug_bounds("allowed-action-3").is_none());
     // Blocked opens Screened Out.
     let at = vcx.debug_bounds("list-tab-2").unwrap().center();
     vcx.simulate_click(at, Modifiers::default());

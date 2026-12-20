@@ -10,6 +10,8 @@ Every frame below must exist in `~/Documents/email-client.pen`, with exactly thi
 - Window — Critical Lane
 - Window — Notifications Lane
 - Window — Screener
+- Window — Screener — Allowed
+- Window — Screener — Blocked
 - Window — Search Results
 - Window — Empty, Loading, Offline States
 - Compose — New Message (L+D)
