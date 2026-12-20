@@ -275,16 +275,42 @@ fn set_07_send_as_orchid_and_imap_alias() {
 }
 
 #[test]
-fn set_13_gmail_signature_refreshes_on_sync() {
+fn set_13_gmail_signature_seeds_once_then_the_row_is_finis() {
     let mut s = Settings::default();
     s.add_account("g", ProviderKind::Gmail, "pat@example.com", "Pat", Ownership::Mine);
-    s.apply_send_as("g", &gmail_send_as(None));
-    let rows: Vec<(&str, &str)> = s.compose.signatures.iter().map(|r| (r.address.as_str(), r.source.as_str())).collect();
-    assert_eq!(rows, [("pat@example.com", "gmail"), ("alias@example.com", "gmail")], "one row per send-as address, Gmail by default");
-    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some("<div>Pat \u{2014} alias desk</div>"));
-    // The signature changed in Gmail web; the next sync's sendAs carries it.
-    assert!(s.apply_send_as("g", &gmail_send_as(Some("<div>New desk</div>"))));
-    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some("<div>New desk</div>"), "row preview and new compose");
+    s.apply_send_as("g", &gmail_send_as(Some("<div><b>Pat</b> \u{2014} <i>alias</i> desk</div>")));
+    let rows: Vec<(&str, &str)> = s.compose.signatures.iter().map(|r| (r.account.as_str(), r.address.as_str())).collect();
+    assert_eq!(rows, [("g", "pat@example.com"), ("g", "alias@example.com")], "one row per send-as address");
+    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some("**Pat** \u{2014} *alias* desk"), "seeded from Gmail, as Markdown");
+    assert_eq!(s.signature_for("pat@example.com").as_deref(), Some("Pat"));
+    // Edited in Settings, then a later sync carries a changed Gmail signature.
+    s.set_signature("g", "alias@example.com", "**Desk** · [site](https://example.com)").unwrap();
+    s.apply_send_as("g", &gmail_send_as(Some("<div>New desk</div>")));
+    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some("**Desk** · [site](https://example.com)"), "the row stays as edited");
+    // Saved with the other settings, not with the provider's copy.
+    let json: Value = serde_json::from_str(&s.to_json()).unwrap();
+    assert_eq!(json["compose"]["signatures"][1], serde_json::json!({"account": "g", "address": "alias@example.com", "text": "**Desk** · [site](https://example.com)"}));
+    // The table lists every From address of every account, empty ones too.
+    s.add_account("i", ProviderKind::Imap, "pat@imap.example", "IMAP", Ownership::Mine);
+    let table: Vec<(String, String)> = s.signature_table().into_iter().map(|(a, _, addr, _)| (a, addr)).collect();
+    assert_eq!(table, [("g".into(), "pat@example.com".into()), ("g".into(), "alias@example.com".into()), ("i".into(), "pat@imap.example".into())]);
+    assert!(s.set_signature("g", "stranger@example.com", "x").is_err(), "only the account's own From addresses");
+}
+
+#[test]
+fn set_13_rows_saved_by_0_1_17_migrate_once() {
+    let old = r#"{"compose":{"signatures":[
+        {"address":"a@example.com","source":"gmail","fini":"","gmail":"<div><b>A</b><br><a href=\"https://a.example\">site</a></div>"},
+        {"address":"b@example.com","source":"fini","fini":"**B** by hand","gmail":"<div>ignored</div>"},
+        {"address":"c@example.com","source":"none","fini":"x","gmail":"<div>y</div>"}]}}"#;
+    let s = Settings::parse(old).unwrap();
+    assert_eq!(s.signature_for("a@example.com").as_deref(), Some("**A**\n[site](https://a.example)"));
+    assert_eq!(s.signature_for("b@example.com").as_deref(), Some("**B** by hand"));
+    assert_eq!(s.signature_for("c@example.com"), None);
+    // Written back without the old fields, and reading it again changes nothing.
+    let json = s.to_json();
+    assert!(!json.contains("\"source\"") && !json.contains("\"gmail\""), "{json}");
+    assert_eq!(Settings::parse(&json).unwrap().compose.signatures, s.compose.signatures);
 }
 
 // ---------------------------------------------------------------- SET-09

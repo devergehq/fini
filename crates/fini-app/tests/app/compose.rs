@@ -3,6 +3,7 @@
 //! sends, both on 127.0.0.1:0. No network, no real account, no real send.
 
 use fini_app::compose::composer::{Field, SigState};
+use fini_app::compose::signature;
 use fini_app::compose::original::Attachment;
 use fini_app::compose::store::{MemoryStore, SendState};
 use fini_app::compose::{self, engine::Backend, EngineRef};
@@ -79,6 +80,13 @@ fn mailbox() -> Mailbox {
 }
 
 fn env() -> Env {
+    env_with(false)
+}
+
+/// `launch_order`: the send-as lists arrive before compose knows the
+/// accounts, as at a real launch (the account list reaches compose only when
+/// a window first links it). The other order is how the tests always ran.
+fn env_with(launch_order: bool) -> Env {
     let _ = HumanCaller::for_tests();
     compose::install_human(HumanCaller::for_tests());
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -99,11 +107,21 @@ fn env() -> Env {
             let send = Arc::new(GmailSendProvider::with_base_url(a.send.url.clone(), Arc::new(StaticTokens("ya29.test"))));
             e.register(AccountId::new(id), Backend { drafts: a.provider.clone(), send });
         }
-        e.sync_accounts(&shared.borrow().mailbox.accounts);
+        if !launch_order {
+            e.sync_accounts(&shared.borrow().mailbox.accounts);
+        }
     }
     let env = Env { rt, shared, eng, me, dev, store };
     env.pump();
+    if launch_order {
+        env.eng.borrow_mut().sync_accounts(&env.shared.borrow().mailbox.accounts);
+    }
     env
+}
+
+/// The HTML a Gmail signature becomes once it has seeded Fini's copy (D174).
+fn seeded(html: &str) -> String {
+    signature::markdown_html(&signature::html_to_markdown(html))
 }
 
 impl Env {
@@ -677,21 +695,93 @@ fn cmp_13_cross_account_from_moves_draft_and_warns() {
 }
 
 #[test]
-fn cmp_14_refresh_signatures_picks_up_gmail_change() {
+fn cmp_14_aliases_fetched_before_compose_knows_the_account_still_sign() {
+    // Patrick's 0.1.17 bug (D174): at launch the sendAs list reached the
+    // engine before the account did and was dropped, so no signature.
+    let env = env_with(true);
+    let mut w = env.window();
+    w.run("fini.compose");
+    let cw = env.compose_window(&mut w);
+    let id = env.active(&cw);
+    assert_eq!(env.eng.borrow().get(id).unwrap().signature_html.as_deref(), Some(seeded(ME_SIG).as_str()), "the new message is signed");
+    // Settings holds the seeded row, as Markdown.
+    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some("**Pat Example**\n[pat.example.com](https://pat.example.com)"));
+    // The aliases are kept too, so the From picker offers them (0.1.17 had none).
+    let aliases: Vec<String> = env.eng.borrow().identities.account(&AccountId::new("me")).unwrap().aliases.iter().map(|a| a.email.clone()).collect();
+    assert_eq!(aliases, ["pat@example.com", "alias@example.com"]);
+}
+
+#[test]
+fn cmp_14_fini_signature_seeded_once_and_kept_over_gmail_changes() {
     let env = env();
     let mut w = env.window();
     w.run("fini.compose");
     let cw = env.compose_window(&mut w);
     let id = env.active(&cw);
-    assert_eq!(env.eng.borrow().get(id).unwrap().signature_html.as_deref(), Some(ME_SIG));
-    // Changed in Gmail web.
+    let first = env.eng.borrow().get(id).unwrap().signature_html.clone().unwrap();
+    assert!(first.contains("<strong>Pat Example</strong>") && first.contains("<a href=\"https://pat.example.com\">"), "seeded from Gmail: {first}");
+    // Edited in Settings (D174: Fini owns it from here).
+    {
+        let mut sh = env.shared.borrow_mut();
+        let r = sh.settings.compose.signatures.iter_mut().find(|r| r.address == "pat@example.com").unwrap();
+        r.text = "**Pat** in Fini · [site](https://example.com)".into();
+    }
+    // Changed in Gmail web, then refreshed: the Fini text stays.
     env.me.gmail.with(|s| s.send_as[0].signature = Some("<div>New sig v2</div>".into()));
     w.run("fini.signatures.refresh");
     env.pump();
     w.run("fini.compose");
     let cw2 = env.compose_window(&mut w);
     let id2 = env.active(&cw2);
-    assert_eq!(env.eng.borrow().get(id2).unwrap().signature_html.as_deref(), Some("<div>New sig v2</div>"));
+    let sig = env.eng.borrow().get(id2).unwrap().signature_html.clone().unwrap();
+    assert!(sig.contains("<strong>Pat</strong> in Fini") && sig.contains("<a href=\"https://example.com\">site</a>"), "{sig}");
+    assert!(!sig.contains("New sig v2"));
+    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some("**Pat** in Fini · [site](https://example.com)"));
+    // Never written back: every sendAs request was a read.
+    let writes: Vec<String> = env.me.gmail.with(|s| s.requests.iter().filter(|r| r.path.contains("settings")).filter(|r| r.method != "GET").map(|r| format!("{} {}", r.method, r.path)).collect());
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
+#[test]
+fn cmp_14_failed_alias_fetch_warns_and_logs_no_content() {
+    let env = env();
+    env.me.gmail.script(Some("GET"), "settings/sendAs", 403, r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes."}}"#, None, 1);
+    let mut w = env.window();
+    w.run("fini.signatures.refresh");
+    env.pump();
+    // Deverge's fetch succeeds in the same refresh; Pat's warning stays.
+    let notice = env.eng.borrow().signature_notice().expect("a visible warning");
+    assert!(notice.contains("Signatures not loaded") && notice.contains("permission refused"), "{notice}");
+    assert!(!notice.contains("insufficient"), "no response body in the warning: {notice}");
+    // The window shows it as a banner.
+    assert!(w.banners().iter().any(|b| b.text == notice), "banner shown");
+    // The next good fetch clears it.
+    w.run("fini.signatures.refresh");
+    env.pump();
+    assert!(env.eng.borrow().signature_notice().is_none());
+}
+
+#[test]
+fn cmp_14_cmp_41_markdown_signature_sent_bold_and_linked() {
+    let env = env();
+    env.shared.borrow_mut().settings.compose.signatures.push(fini_app::settings::model::SignatureRow {
+        account: "me".into(),
+        address: "pat@example.com".into(),
+        text: "**Pat** · *desk*\n[site](https://example.com)".into(),
+        ..Default::default()
+    });
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_field(&mut cw, "kate@client.example");
+    env.type_body(&mut cw, "Hello");
+    send_and_release(&env, &mut cw);
+    let raw = sent_one(&env, &env.me);
+    let html = html_part(&raw).unwrap();
+    assert!(html.contains("gmail_signature") && html.contains("<strong>Pat</strong>") && html.contains("<em>desk</em>") && html.contains("href=\"https://example.com\""), "{html}");
+    let text = text_part(&raw);
+    assert!(text.contains("-- \r\nPat · desk") || text.contains("-- \nPat · desk"), "{text}");
+    assert!(text.contains("site <https://example.com>"), "{text}");
 }
 
 #[test]
@@ -703,11 +793,11 @@ fn cmp_15_from_switch_swaps_signature_keeps_body() {
     let mut cw = env.compose_window(&mut w);
     env.type_body(&mut cw, "Body stays *exactly*");
     let id = env.active(&cw);
-    assert_eq!(env.eng.borrow().get(id).unwrap().signature_html.as_deref(), Some(DEV_SIG));
+    assert_eq!(env.eng.borrow().get(id).unwrap().signature_html.as_deref(), Some(seeded(DEV_SIG).as_str()));
     cw.run_arg("fini.compose.from.choose", Some("billing@deverge.example"));
     let e = env.eng.borrow();
     let c = e.get(id).unwrap();
-    assert_eq!(c.signature_html.as_deref(), Some(BILLING_SIG));
+    assert_eq!(c.signature_html.as_deref(), Some(seeded(BILLING_SIG).as_str()));
     assert_eq!(c.body, "Body stays *exactly*");
     assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Body stays *exactly*");
 }
@@ -1455,12 +1545,12 @@ fn cmp_42_remove_or_convert_signature_per_message() {
     let cw2 = env.compose_window(&mut w);
     let id2 = env.active(&cw2);
     assert_eq!(env.eng.borrow().get(id2).unwrap().sig, SigState::Block);
-    assert_eq!(env.eng.borrow().get(id2).unwrap().signature_html.as_deref(), Some(ME_SIG));
+    assert_eq!(env.eng.borrow().get(id2).unwrap().signature_html.as_deref(), Some(seeded(ME_SIG).as_str()));
     // Convert to text: editable in the body; the stored signature is unchanged.
     let mut cw2 = cw2;
     cw2.run("fini.signature.to_text");
     assert!(cw2.compose.as_ref().unwrap().draft.body.text.contains("Pat Example"));
-    assert_eq!(env.eng.borrow().identities.account(&AccountId::new("me")).unwrap().aliases[0].signature_html.as_deref(), Some(ME_SIG));
+    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some("**Pat Example**\n[pat.example.com](https://pat.example.com)"));
     // An alias with an empty signature adds nothing.
     let mut w3 = env.window();
     w3.run("fini.compose");

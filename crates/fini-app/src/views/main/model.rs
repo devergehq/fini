@@ -541,6 +541,10 @@ impl WindowModel {
         if let Some(text) = s.update.banner() {
             out.push(Banner { account: None, text, critical: false });
         }
+        // An alias fetch failed: the signatures may be stale or missing (D174).
+        if let Some(n) = crate::compose::engine(&self.shared).borrow().signature_notice() {
+            out.push(Banner { account: None, text: n, critical: false });
+        }
         // A change the provider refused was reverted: say so (REQ-TRI-24).
         if let Some(n) = s.mailbox.notices.last() {
             out.push(Banner { account: None, text: n.clone(), critical: false });
@@ -1869,6 +1873,7 @@ impl WindowModel {
 
     pub fn click_banner(&mut self) {
         self.focus = Pane::Banner;
+        crate::compose::engine(&self.shared).borrow_mut().signature_failures.clear();
         // Clicking dismisses the refused-change notices; they have been read.
         if !self.shared.borrow().mailbox.notices.is_empty() {
             if let Some(hub) = crate::inbox::live_hub() {

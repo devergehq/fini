@@ -187,3 +187,74 @@ fn pixels_every_threshold_has_a_test() {
         assert!(src.contains(&test), "thresholds.json has {frame} but tests/app/pixels.rs has no `{test}`");
     }
 }
+
+/// A named offscreen render for the PR's screenshots (fixture data only),
+/// saved at 2x to target/design-diff/shots/<name>.png.
+pub fn shot(name: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32) -> std::path::PathBuf {
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let img = render(name, scene, dark, window, w, h);
+    let out = root().join("target/design-diff/shots");
+    std::fs::create_dir_all(&out).unwrap();
+    let p = out.join(format!("{name}.png"));
+    img.save(&p).unwrap();
+    p
+}
+
+/// The Signatures & Compose pane offscreen, with `prep` run on the view
+/// first (an Edit opened), for the PR's screenshots (fixture data only).
+fn settings_shot(name: &str, dark: bool, w: f32, h: f32, prep: impl FnOnce(&mut fini_app::views::settings::SettingsView)) -> std::path::PathBuf {
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = fini_app::design_capture::shared("settings-compose", dark);
+    let s2 = shared.clone();
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    let dir = std::env::temp_dir().join(format!("fini-shots-{name}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    shared.borrow().settings.save(&dir).unwrap();
+    cx.update(|cx| fini_app::views::settings::init_in(cx, dir.clone(), dir.join("keymap.json")));
+    let handle = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| fini_app::views::settings::SettingsView::new(window, cx))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |root, _, cx| {
+        let view = root.downcast::<fini_app::views::settings::SettingsView>().unwrap();
+        view.update(cx, |v, cx| {
+            prep(v);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle.into()).expect("headless render");
+    cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    fini_app::integration::runtime::uninstall();
+    let out = root().join("target/design-diff/shots");
+    std::fs::create_dir_all(&out).unwrap();
+    let p = out.join(format!("{name}.png"));
+    img.save(&p).unwrap();
+    p
+}
+
+/// The Signatures pane (D174) rendered offscreen in light and dark, and with
+/// a signature open in the editor: every From address of the design's
+/// accounts, Deverge's seeded from Gmail.
+#[test]
+fn shots_signatures_pane() {
+    use fini_app::state::text::TextBuffer;
+    use fini_app::views::settings::EditTarget;
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        assert!(settings_shot(&format!("signatures-pane-{mode}"), dark, 900., 760., |_| {}).exists());
+        let p = settings_shot(&format!("signatures-editor-{mode}"), dark, 900., 900., |v| {
+            let md = "**Deverge Accounts**\nAccounts · [deverge.example](https://deverge.example)";
+            let mut b = TextBuffer::new(md);
+            b.set_cursor(md.chars().count());
+            v.editing = Some((EditTarget::Signature("deverge".into(), "accounts@deverge.example".into()), b));
+        });
+        assert!(p.exists());
+    }
+}

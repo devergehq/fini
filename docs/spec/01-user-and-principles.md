@@ -137,7 +137,7 @@ Each principle below is restated as a testable requirement in the Requirements s
   Acceptance: The command palette has no chat, calendar or assignment commands, and the Help menu contains a "Use Fini with your phone" item explaining the Gmail app pairing.
 - **REQ-USR-21** Fini is a complete mail client: it can view any message and thread, including HTML mail, in every connected account.
   Acceptance: `04-reading-rendering.md` contains at least one REQ-RDR requirement for viewing threads and HTML mail, and every function listed in the GOAL-BRIEF must-haves has at least one REQ in its owning file (checked across 02, 04, 05, 06 and 13).
-- **REQ-USR-22** Fini composes new mail, replies, replies to all, forwards, keeps drafts synced with the provider, appends the account's own Gmail signature per send-as alias, and sends with an undo-send delay.
+- **REQ-USR-22** Fini composes new mail, replies, replies to all, forwards, keeps drafts synced with the provider, appends each send-as alias's signature, held by Fini and seeded from the account's Gmail signature (D174), and sends with an undo-send delay.
   Acceptance: `05-compose.md` contains at least one REQ-CMP requirement each for compose, reply, reply-all, forward, drafts, signatures taken from Gmail's `users.settings.sendAs`, send, and undo-send.
 - **REQ-USR-23** Fini offers light and dark mode, following the macOS appearance by default.
   Acceptance: `13-appearance.md` contains REQ-APP requirements defining both themes as tokens with contrast checks, and the design manifest lists light and dark frames of the main window.

@@ -442,14 +442,66 @@ fn settings_window_follows_the_compose_frame(cx: &mut TestAppContext) {
         let icon = vcx.debug_bounds(sel(format!("pane-icon-{}", p.id()))).expect("tab icon");
         assert!(tab.contains(&icon.origin), "{p:?} icon inside its tab: {tab:?} {icon:?}");
     }
-    // The Compose pane: segmented format, pop-up undo delay, summary signatures.
+    // The Compose pane: segmented format, pop-up undo delay, and every
+    // account's From addresses with their signatures (D174).
     assert!(has(&mut vcx, "opt-compose.format-0") && has(&mut vcx, "ctl-compose.undo_send_secs"));
-    assert!(has(&mut vcx, "signatures-summary"), "one line for uniform signatures");
-    assert!(!has(&mut vcx, "sig-0-gmail"));
-    click(&mut vcx, "signatures-summary");
-    assert!(has(&mut vcx, "sig-0-gmail") && has(&mut vcx, "sig-1-fini"), "per-alias choices open");
+    assert!(has(&mut vcx, "signatures") && has(&mut vcx, "signatures-note"));
+    assert!(has(&mut vcx, "signature-account-deverge") && has(&mut vcx, "signature-account-personal"));
+    assert!(has(&mut vcx, "signature-preview-1") && has(&mut vcx, "signature-bold-0-0"), "Deverge's seeded signature previewed, its name bold");
+    assert!(has(&mut vcx, "sig-edit-0") && !has(&mut vcx, "signature-editor"));
     // Restore Defaults is still at the foot (REQ-SET-06).
     assert!(has(&mut vcx, "restore-defaults"));
+}
+
+// ---- Signatures: one editable signature per From address (D174) -------------
+
+fn type_text(vcx: &mut VisualTestContext, s: &str) {
+    for ch in s.chars() {
+        let key = if ch == ' ' { "space".to_string() } else { ch.to_string() };
+        vcx.simulate_keystrokes(&key);
+    }
+}
+
+#[gpui::test]
+fn cmp_16_set_13_signature_editor_writes_markdown_and_previews_it(cx: &mut TestAppContext) {
+    // Rows: a's two Gmail aliases, b's address, IMAP's address and its hand-added alias.
+    let h = setup(cx, "sig-editor", |s| {
+        accounts(s);
+        s.add_alias("i", "billing@imap.example", "Billing").unwrap();
+    });
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::SignaturesCompose);
+    assert!(has(&mut vcx, "sig-edit-4"), "the IMAP alias has a row");
+    click(&mut vcx, "sig-edit-4");
+    assert!(has(&mut vcx, "signature-editor") && has(&mut vcx, "signature-source"));
+    type_text(&mut vcx, "Pat");
+    vcx.simulate_keystrokes("shift-left shift-left shift-left");
+    click(&mut vcx, "sig-bold");
+    vcx.simulate_keystrokes("enter");
+    type_text(&mut vcx, "Billing");
+    vcx.simulate_keystrokes("shift-left shift-left shift-left shift-left shift-left shift-left shift-left");
+    click(&mut vcx, "sig-italic");
+    // Shown as it will be sent while typing.
+    assert!(has(&mut vcx, "signature-editor-preview") && has(&mut vcx, "signature-bold-0-0"));
+    click(&mut vcx, "sig-save");
+    assert!(!has(&mut vcx, "signature-editor"));
+    assert_eq!(h.shared.borrow().settings.signature_for("billing@imap.example").as_deref(), Some("**Pat**\n*Billing*"));
+    assert_eq!(file(&h)["compose"]["signatures"].as_array().unwrap().iter().find(|r| r["address"] == "billing@imap.example").unwrap()["text"], json!("**Pat**\n*Billing*"));
+    // Cancel leaves the stored text alone; a link wraps the selection.
+    click(&mut vcx, "sig-edit-0");
+    type_text(&mut vcx, "site");
+    vcx.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    click(&mut vcx, "sig-link");
+    click(&mut vcx, "sig-cancel");
+    assert_eq!(h.shared.borrow().settings.signature_for("pat@example.com"), None);
+    // The Google half: the same editor changes a Gmail alias's signature.
+    click(&mut vcx, "sig-edit-1");
+    type_text(&mut vcx, "Desk");
+    vcx.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    click(&mut vcx, "sig-bold");
+    click(&mut vcx, "sig-save");
+    assert_eq!(h.shared.borrow().settings.signature_for("alias@example.com").as_deref(), Some("**Desk**"));
+    assert!(has(&mut vcx, "signature-preview-1") && has(&mut vcx, "signature-bold-0-0"), "previewed bold in its row");
 }
 
 // ---- Every pane renders from the capture scene's settings (D147) -------------

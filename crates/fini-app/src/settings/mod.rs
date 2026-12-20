@@ -121,7 +121,29 @@ impl Settings {
     }
 
     pub fn parse(src: &str) -> Result<Settings, serde_json::Error> {
-        serde_json::from_str(src)
+        serde_json::from_str::<Settings>(src).map(Settings::migrated)
+    }
+
+    /// Signature rows saved by 0.1.17 or earlier become Fini's own (D174):
+    /// a `fini` source keeps its text, a `gmail` source converts its last
+    /// Gmail signature to Markdown, `none` is empty. Runs once per row.
+    pub fn migrated(mut self) -> Settings {
+        for r in &mut self.compose.signatures {
+            if r.source.is_empty() && r.fini.is_empty() && r.gmail.is_empty() {
+                continue;
+            }
+            if r.text.is_empty() {
+                r.text = match r.source.as_str() {
+                    "fini" => r.fini.clone(),
+                    "none" => String::new(),
+                    _ => crate::compose::signature::html_to_markdown(&r.gmail),
+                };
+            }
+            r.source.clear();
+            r.fini.clear();
+            r.gmail.clear();
+        }
+        self
     }
 
     pub fn to_json(&self) -> String {
@@ -171,7 +193,13 @@ impl Settings {
     }
 
     /// Rules that tie controls together, applied after every change.
-    pub fn normalised(mut self) -> Settings {
+    pub fn normalised(self) -> Settings {
+        let mut self_ = self.migrated();
+        self_.normalise_rest();
+        self_
+    }
+
+    fn normalise_rest(&mut self) {
         // Undo history and toast never go below 03's minimums.
         self.inbox.undo_depth = self.inbox.undo_depth.clamp(UNDO_DEPTH_RANGE.0 as u32, UNDO_DEPTH_RANGE.1 as u32);
         self.inbox.undo_toast_secs = self.inbox.undo_toast_secs.max(5);
@@ -197,7 +225,6 @@ impl Settings {
         if self.advanced.log_level != "debug" {
             self.advanced.log_level_debug_since_ms = None;
         }
-        self
     }
 
     /// Debug logging reverts to Info 24 hours after it was chosen (REQ-SET-18).

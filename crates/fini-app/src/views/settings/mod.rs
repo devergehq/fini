@@ -391,6 +391,9 @@ pub enum EditTarget {
     AddClientId,
     AddClientSecret,
     AddName,
+    /// Signatures & Compose: one From address's signature, Markdown (D174):
+    /// `(account id, address)`.
+    Signature(String, String),
 }
 
 pub struct SettingsView {
@@ -648,7 +651,24 @@ impl SettingsView {
                     f.name = buf;
                 }
             }
+            EditTarget::Signature(account, address) => {
+                self.edit(cx, move |s| s.set_signature(&account, &address, &buf));
+                // New composers take it at once (D174).
+                crate::compose::sync_signatures(&self.shared, &crate::compose::engine(&self.shared));
+            }
         }
+        cx.notify();
+    }
+
+    /// Wrap the signature editor's selection (or insert at its cursor) in
+    /// the composer's Markdown bold, italic or link syntax (REQ-CMP-19, D174).
+    fn signature_format(&mut self, how: crate::compose::markdown::Wrap, cx: &mut Context<Self>) {
+        let Some((EditTarget::Signature(..), b)) = self.editing.as_mut() else { return };
+        let sel = b.selection().unwrap_or(b.cursor..b.cursor);
+        let (text, cursor) = crate::compose::markdown::wrap(&b.text, sel, how);
+        let mut nb = TextBuffer::new(&text);
+        nb.set_cursor(cursor);
+        *b = nb;
         cx.notify();
     }
 
@@ -733,6 +753,14 @@ impl SettingsView {
             }
         }
         let typed = (!k.modifiers.platform && !k.modifiers.control).then(|| k.key_char.clone()).flatten();
+        // A signature is lines: Return is a line break, Save commits (D174).
+        if k.key == "enter" && matches!(self.editing, Some((EditTarget::Signature(..), _))) && !k.modifiers.platform {
+            if let Some((_, b)) = self.editing.as_mut() {
+                b.insert("\n");
+            }
+            cx.notify();
+            return;
+        }
         if k.key == "enter" && self.editing.is_some() {
             return self.commit_edit(cx);
         }
@@ -1007,6 +1035,13 @@ impl SettingsView {
         // under its label rather than squeezing into the control column.
         if c.pane == Pane::Keyboard && c.label == "Shortcuts" {
             col = col.gap(px(6.)).child(label).child(div().w_full().child(control));
+        } else if c.pane == Pane::SignaturesCompose && c.label == "Signatures" {
+            // The signature table takes the row's width under its label (D174).
+            let note = text(t, "Added to new mail, replies and forwards", "text.secondary", "font.footer").debug_selector(|| "signatures-note".into());
+            col = col
+                .gap(px(4.))
+                .child(div().flex().flex_row().items_center().justify_between().gap(px(SPACING[3])).min_h(px(ROW_H - 12.)).child(div().flex_1().child(label)).child(note))
+                .child(div().w_full().child(control));
         } else {
             col = col.child(div().flex().flex_row().items_center().justify_between().gap(px(SPACING[3])).min_h(px(ROW_H - 12.)).child(div().flex_1().child(label)).child(control));
         }
@@ -1364,64 +1399,126 @@ impl SettingsView {
         col.into_any_element()
     }
 
+    /// Signatures (D174, REQ-SET-13): every account's From addresses, each
+    /// with its signature previewed as sent and an Edit button; the row being
+    /// edited opens the editor in place.
     fn signatures(&self, t: &Theme, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
-        if s.compose.signatures.is_empty() {
-            return text(t, "Signatures load from Gmail on the next sync", "text.tertiary", "font.ui").into_any_element();
+        let table = s.signature_table();
+        if table.is_empty() {
+            return text(t, "Add an account to write its signatures", "text.tertiary", "font.ui").into_any_element();
         }
-        // One line while every alias uses the same source (settings frame);
-        // the per-alias choices open from it.
-        let first = s.compose.signatures[0].source.clone();
-        let uniform = s.compose.signatures.iter().all(|r| r.source == first);
-        let open = self.open_popup.as_deref() == Some("signatures");
-        let toggle = cx.listener(|this, _, _, cx| {
-            this.open_popup = if this.open_popup.as_deref() == Some("signatures") { None } else { Some("signatures".into()) };
-            cx.notify();
-        });
-        if uniform && !open {
-            let what = match first.as_str() {
-                "gmail" => "Gmail signature for every alias",
-                "fini" => "Fini signature for every alias",
-                _ => "No signature on any alias",
-            };
-            return div()
-                .id("signatures-summary")
-                .debug_selector(|| "signatures-summary".into())
-                .role(Role::Button)
-                .aria_label(what)
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .text_color(t.hsla("text.secondary"))
-                .child(what)
-                .on_click(toggle)
-                .into_any_element();
-        }
-        let mut col = div().flex().flex_col().items_end().gap(px(SPACING[1]));
-        if uniform {
-            col = col.child(div().id("signatures-collapse").debug_selector(|| "signatures-collapse".into()).cursor_pointer().text_size(px(12.)).text_color(t.hsla("text.tertiary")).child("Done").on_click(toggle));
-        }
-        for (i, r) in s.compose.signatures.iter().enumerate() {
-            let mut seg = div().flex().flex_row().gap(px(SPACING[1]));
-            for (src, title) in [("gmail", "Gmail signature"), ("fini", "Fini signature"), ("none", "None")] {
-                seg = seg.child(chip(t, format!("sig-{i}-{src}"), title, r.source == src).role(Role::RadioButton).on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit(cx, move |s| {
-                        s.compose.signatures[i].source = src.into();
-                        Ok(())
-                    })
-                })));
+        let mut col = div().id("signatures").debug_selector(|| "signatures".into()).role(Role::Table).aria_label("Signatures").w_full().flex().flex_col().gap(px(2.));
+        let mut last: Option<String> = None;
+        for (i, (account, name, address, md)) in table.into_iter().enumerate() {
+            if last.as_deref() != Some(account.as_str()) {
+                let sel = format!("signature-account-{account}");
+                col = col.child(text(t, name, "text.secondary", "font.footer").font_weight(gpui::FontWeight(600.)).pt(px(6.)).debug_selector(move || sel.clone()));
+                last = Some(account.clone());
             }
-            let preview: String = s.signature_for(&r.address).unwrap_or_default().chars().take(60).collect();
+            let target = EditTarget::Signature(account.clone(), address.clone());
+            if let Some((_, buf)) = self.editing.as_ref().filter(|(e, _)| *e == target) {
+                col = col.child(self.signature_editor(t, i, &address, buf, cx));
+                continue;
+            }
+            let shown: AnyElement = if md.trim().is_empty() {
+                text(t, "No signature", "text.tertiary", "font.ui").into_any_element()
+            } else {
+                signature_preview(t, &md, format!("signature-preview-{i}")).into_any_element()
+            };
+            let init = md.clone();
             col = col.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_end()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SPACING[3]))
+                    .py(px(4.))
                     .debug_selector(move || format!("signature-{i}"))
-                    .child(text(t, r.address.clone(), "text.primary", "font.ui"))
-                    .child(seg)
-                    .child(text(t, preview, "text.secondary", "font.footer")),
+                    .child(text(t, address.clone(), "text.primary", "font.ui").w(px(220.)).flex_none().truncate())
+                    .child(div().flex_1().min_w_0().child(shown))
+                    .child(chip(t, format!("sig-edit-{i}"), "Edit", false).on_click(cx.listener(move |this, _, _, cx| {
+                        let mut b = TextBuffer::new(&init);
+                        b.set_cursor(init.chars().count());
+                        this.editing = Some((target.clone(), b));
+                        cx.notify();
+                    }))),
             );
         }
         col.into_any_element()
+    }
+
+    /// The signature editor (D174): Markdown source over several lines with
+    /// Bold, Italic and Link buttons, the signature as it will be sent, and
+    /// Cancel and Save.
+    fn signature_editor(&self, t: &Theme, i: usize, address: &str, buf: &TextBuffer, cx: &mut Context<Self>) -> AnyElement {
+        use crate::compose::markdown::Wrap;
+        let f = t.font("font.mono");
+        let colour = t.hsla("text.primary");
+        let sel_bg = t.accent_hsla(AccentRole::Selection).opacity(0.35);
+        // One drawn line per source line; the caret and selection on the
+        // cursor's line (D164's field drawing).
+        let mut source = div().id("signature-source").debug_selector(|| "signature-source".into()).role(Role::MultilineTextInput).aria_label("Signature").flex().flex_col().px(px(SPACING[2])).py(px(6.)).min_h(px(52.)).rounded(px(RADIUS_INPUT)).bg(t.hsla("bg.raised")).border_1().border_color(t.accent_hsla(AccentRole::FocusRing)).cursor_text();
+        let mut start = 0usize;
+        for line in buf.text.split('\n') {
+            let n = line.chars().count();
+            let piece = |s: String| div().font_family(f.family).text_size(px(f.size)).line_height(px(f.line)).text_color(colour).child(s);
+            let here = buf.cursor >= start && buf.cursor <= start + n;
+            let row = if here {
+                let anchor = buf.anchor.map(|a| a.clamp(start, start + n) - start);
+                crate::views::textline::line(line, buf.cursor - start, anchor, Some(colour), f.line as f32 - 2., "settings-caret", sel_bg, piece)
+            } else {
+                div().flex().flex_row().min_h(px(f.line)).child(piece(line.to_string()))
+            };
+            source = source.child(row);
+            start += n + 1;
+        }
+        let fmt = |id: &'static str, label: &'static str, how: Wrap| {
+            chip(t, id, label, false).on_click(cx.listener(move |this, _, _, cx| this.signature_format(how, cx)))
+        };
+        let preview: AnyElement = if buf.text.trim().is_empty() {
+            text(t, "No signature: nothing is added", "text.tertiary", "font.ui").into_any_element()
+        } else {
+            signature_preview(t, &buf.text, "signature-editor-preview".into()).into_any_element()
+        };
+        div()
+            .id(SharedString::from(format!("signature-editor-{i}")))
+            .debug_selector(|| "signature-editor".into())
+            .flex()
+            .flex_col()
+            .gap(px(SPACING[2]))
+            .my(px(4.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(t.hsla("bg.sidebar"))
+            .border_1()
+            .border_color(t.hsla("border.subtle"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SPACING[1]))
+                    .child(text(t, address.to_string(), "text.primary", "font.ui").flex_1().min_w_0().truncate())
+                    .child(fmt("sig-bold", "B", Wrap::Bold).font_weight(gpui::FontWeight(700.)))
+                    .child(fmt("sig-italic", "I", Wrap::Italic).italic())
+                    .child(fmt("sig-link", "Link", Wrap::Link)),
+            )
+            .child(source)
+            .child(text(t, "As sent", "text.secondary", "font.footer"))
+            .child(preview)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(SPACING[1]))
+                    .child(chip(t, "sig-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.editing = None;
+                        cx.notify();
+                    })))
+                    .child(chip(t, "sig-save", "Save", true).on_click(cx.listener(|this, _, _, cx| this.commit_edit(cx)))),
+            )
+            .into_any_element()
     }
 
     fn shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2271,4 +2368,38 @@ fn provider_copy(kind: fini_core::ProviderKind) -> (&'static str, &'static str, 
 /// Pixels helper for tests: the 900 pt width as GPUI pixels.
 pub fn width_px() -> Pixels {
     px(WIDTH)
+}
+
+/// A signature drawn as it will look when sent (D174): one row per line,
+/// bold, italic and links styled from the Markdown.
+fn signature_preview(t: &Theme, md: &str, id: String) -> gpui::Div {
+    let f = t.font("font.ui");
+    let mut col = div().flex().flex_col().debug_selector(move || id.clone());
+    for (li, line) in crate::compose::signature::runs(md).into_iter().enumerate() {
+        let mut row = div().flex().flex_row().flex_wrap().min_h(px(f.line));
+        for (ri, r) in line.into_iter().enumerate() {
+            let token = if r.link.is_some() { None } else { Some("text.primary") };
+            let mut piece = div()
+                .font_family(f.family)
+                .text_size(px(f.size))
+                .line_height(px(f.line))
+                .font_weight(gpui::FontWeight(if r.bold { 600. } else { 400. }))
+                .text_color(match token {
+                    Some(tok) => t.hsla(tok),
+                    None => t.accent_hsla(AccentRole::Link),
+                })
+                .child(r.text.clone());
+            if r.italic {
+                piece = piece.italic();
+            }
+            if r.link.is_some() {
+                piece = piece.underline().debug_selector(move || format!("signature-link-{li}-{ri}"));
+            } else if r.bold {
+                piece = piece.debug_selector(move || format!("signature-bold-{li}-{ri}"));
+            }
+            row = row.child(piece);
+        }
+        col = col.child(row);
+    }
+    col
 }

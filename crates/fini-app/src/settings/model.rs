@@ -343,16 +343,26 @@ impl Default for AppearanceMore {
 
 // ---------------------------------------------------------------- Signatures & Compose
 
-/// One row of the Signatures table, per send-as address.
+/// One From address's signature (D174): Fini's own, in Markdown (plain
+/// text, bold, italic, links). A Gmail alias's row is seeded once from its
+/// `sendAs` signature; after that only Settings changes it.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SignatureRow {
+    /// The account the address belongs to (its settings id).
+    pub account: String,
     pub address: String,
-    /// `gmail` | `fini` | `none`
+    /// The signature, Markdown. Empty adds nothing to a message.
+    pub text: String,
+    /// 0.1.17 and earlier: `gmail` | `fini` | `none`. Read once by
+    /// [`Settings::migrated`], never written.
+    #[serde(skip_serializing)]
     pub source: String,
-    /// The Fini signature, Markdown.
+    /// 0.1.17 and earlier: the Fini signature. Read once, never written.
+    #[serde(skip_serializing)]
     pub fini: String,
-    /// The Gmail signature (HTML) as last fetched from `sendAs`; read-only.
+    /// 0.1.17 and earlier: the last Gmail signature (HTML). Read once, never written.
+    #[serde(skip_serializing)]
     pub gmail: String,
 }
 

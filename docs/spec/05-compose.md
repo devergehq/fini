@@ -57,30 +57,32 @@ Both composers edit the same way (D163). The caret blinks in the focused field. 
 - *A `contenteditable` editor in WKWebView.* The reading-pane spike (RDR) already records that a WebView draws above GPUI and takes keyboard focus. The command palette could not cover the editor, and `Cmd-K` and the compose shortcuts would have to be routed back across the WebView boundary.
 - *Plain text only.* Links and lists would arrive bare, and a reply into an HTML thread would look broken to the recipient.
 
-### D3. Signatures come from the provider, per alias
+### D3. Fini owns the signature, per alias (D174)
 
-**Chosen:** for Gmail, the signature for each From address is the `signature` field of that alias in `users.settings.sendAs`. Fini reads it and does not edit it in v1. It is fetched at account connect, again at every launch, and when the user picks *Refresh signatures*. For other providers:
+**Chosen** (D174, Patrick 2026-12-20, superseding the provider-owned rule): every From address of every account has one signature held by Fini, in `settings.json` (`compose.signatures[]`), and edited in Settings → Signatures & Compose as other mail clients do. For Gmail, the first time an alias is seen its `users.settings.sendAs` signature seeds Fini's copy; after that Fini's copy is the one used, and a later fetch never overwrites it. The aliases themselves are still fetched at account connect, at every launch and on *Refresh signatures*, so a new alias arrives with its Gmail signature as its starting point. Fini never writes a signature back to Gmail and asks for no extra OAuth scope. Alias and seed sources by provider:
 
-| Provider | Alias source | Signature source |
+| Provider | Alias source | Seed for Fini's signature (first sight only) |
 |---|---|---|
-| Gmail / Workspace | `users.settings.sendAs.list` | `sendAs.signature` (HTML) |
-| Microsoft Graph | primary address plus aliases and shared mailboxes the user adds in Settings | Fini-held signature per address, pasted or written in Settings. Graph exposes no signature API. |
-| IMAP/SMTP | addresses the user adds in Settings | Fini-held signature per address |
+| Gmail / Workspace | `users.settings.sendAs.list` | `sendAs.signature` (HTML), converted to Markdown |
+| Microsoft Graph | primary address plus aliases and shared mailboxes the user adds in Settings | none: written in Settings. Graph exposes no signature API. |
+| IMAP/SMTP | addresses the user adds in Settings | none: written in Settings |
 | JMAP | `Identity/get` | `Identity.htmlSignature` / `textSignature` |
+
+**The stored form** is Markdown limited to plain text, **bold**, *italic* and links, the composer's own Markdown (05 D2), shown in Settings as it will look when sent. A Gmail seed keeps its text, bold, italic and links; other markup (tables, colours, images) is reduced to text. Images are out of scope.
 
 **Representation and placement** (all providers):
 
-- **HTML part:** the alias's HTML signature is passed through the same sanitiser as the reader (RDR) and inserted as `<div class="gmail_signature">`, preceded by `<br>`, after the body.
+- **HTML part:** the alias's signature, rendered from its Markdown, is passed through the same sanitiser as the reader (RDR) and inserted as `<div class="gmail_signature">`, preceded by `<br>`, after the body.
 - **Plain part, and *Plain text only*:** the signature is converted to text (block elements and `<br>` become line breaks, links become `text <url>`, images become their `alt` text or nothing). No HTML tag ever reaches the `text/plain` part.
 - **The `-- ` delimiter only when nothing follows the signature.** The RFC 3676 delimiter line `-- ` (dash, dash, space) precedes the plain-text signature only when the signature is the last thing in the part: a new message, or a reply or forward whose quote was removed before sending. When a quote or forwarded message follows the signature, there is **no** `-- ` line and no `--` line of any kind. This is decided at send, from what the message actually contains. The reason is that RFC 3676-aware readers treat everything after `-- ` as signature. Thunderbird greys that text out and drops it from the quote when the recipient replies (preference `mail.strip_sig_on_reply`, on by default; Mozilla bugs 142439, 201581 and 216678). A delimiter above the quote would therefore cost every Fini reply its quoted history in those clients. The HTML part never carries a `--` line.
 - **Position in a reply or forward:** above the quoted text, directly after the body. The quote follows the signature. This is **not** Gmail's default: Gmail puts the signature below the quoted text and precedes it with a `--` line. Gmail offers the placement Fini uses only as an opt-in setting, *"Insert this signature before quoted text in replies and remove the '--' line that precedes it"*, which moves the signature above the quote and drops the delimiter in the same step, as Fini does. Fini puts it above because a reply is read top-first, and a signature under a long quote is buried.
-- **In the editor:** a read-only block under the body, rendered. It can be **removed** for this message (the block's × or the palette command *Remove Signature*, undone with `Cmd-Z`), or **converted to text** (*Convert Signature to Text*), which inserts its plain-text form into the Markdown body where it can be edited for this message only. The alias's stored signature is never changed from compose.
+- **In the editor:** a read-only block under the body, rendered. It can be **removed** for this message (the block's × or the palette command *Remove Signature*, undone with `Cmd-Z`), or **converted to text** (*Convert Signature to Text*), which inserts its plain-text form into the Markdown body where it can be edited for this message only. The alias's stored signature is never changed from compose; it is changed only in Settings.
 - **Empty signature:** if the alias has no signature, nothing is inserted: no block, no `-- ` line, no extra blank lines.
 - **Changing From** swaps the block for the new alias's signature (REQ-CMP-15). A signature that was removed or converted stays removed for that message.
 
 **Rejected:**
-- *Fini-only signatures for every provider.* This is the Apple Mail failure Patrick named: signatures drift from Gmail and differ between the phone and the desktop.
-- *Editing Gmail signatures from Fini in v1.* It needs the `gmail.settings.basic` scope as well, which widens the consent screen, and Gmail's web settings already do the job. Planned for later.
+- *Gmail's signature as the live source* (this decision's first form). Patrick's 0.1.17 dogfood showed no signature at all on his Gmail accounts, and he wants to set the signature in Fini, as other mail clients let him, rather than in Gmail's web settings (D174). The cost he accepts: a signature changed later in Gmail web does not reach Fini.
+- *Writing Fini's signature back to Gmail.* It needs the `gmail.settings.basic` scope as well, which widens the consent screen (D174: never write back, no new scope).
 
 ### D4. Drafts are provider drafts, autosaved
 
@@ -253,12 +255,12 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
   Acceptance: `Cmd-Shift-M` opens a list containing all aliases from all accounts, grouped by account. Choosing one with arrows and `Enter` updates the field.
 - **REQ-CMP-13** Changing From to an address in a different account moves the draft: it is created in the new account's drafts and deleted from the old one. A moved reply keeps `In-Reply-To` and `References`, drops the provider thread id, and the composer shows the new-thread warning (D4).
   Acceptance: After switching a reply's From from the personal account to the Deverge account, the draft exists only in Deverge's Gmail Drafts, its raw source still has the original `In-Reply-To`, and the warning "Sending from Deverge starts a new thread in Deverge's mailbox" is visible.
-- **REQ-CMP-14** For Gmail accounts, the signature appended for each From address is that alias's `users.settings.sendAs` signature, fetched at connect, at each launch and on *Refresh signatures*.
-  Acceptance: Change an alias's signature in Gmail web, choose *Refresh signatures*, and a new draft from that alias shows the new signature.
+- **REQ-CMP-14** The signature appended for each From address is the one Fini holds for that alias (D174). For a Gmail alias seen for the first time, at connect, at launch or on *Refresh signatures*, Fini's copy is seeded from its `users.settings.sendAs` signature; once seeded, a later fetch never replaces it, and Fini never writes it back to Gmail.
+  Acceptance: A Gmail alias whose sendAs signature is `<b>Pat</b>` seeds Fini's signature `**Pat**` and a new draft from it shows Pat in bold. After the signature is edited in Settings and the sendAs signature then changes and *Refresh signatures* runs, a new draft shows the Settings text, and no request to Gmail writes a signature.
 - **REQ-CMP-15** Changing From replaces the current signature with the new address's signature and leaves the body text unchanged.
   Acceptance: Switching From between two aliases with different signatures swaps the signature block, and the typed body is identical before and after.
-- **REQ-CMP-16** For Graph and IMAP accounts, Settings → Signatures & Compose lets the user add aliases and a signature for each address. For JMAP, identities and signatures come from `Identity/get`.
-  Acceptance: On an IMAP account, adding an alias with a signature in Settings makes it selectable in From, and its signature appears in new drafts.
+- **REQ-CMP-16** Settings → Signatures & Compose edits one signature for each From address of every account, Gmail included (D174): plain text with bold, italic and links, written as the composer's Markdown and previewed as it will be sent. On Graph and IMAP accounts the user adds the aliases themselves; for JMAP, identities come from `Identity/get` and seed their signatures once.
+  Acceptance: On an IMAP account, adding an alias and writing `**Pat** · [site](https://example.com)` for it in Settings makes it selectable in From, and a new draft from it shows Pat in bold and a link to example.com; the same editor changes a Gmail alias's signature.
 
 ### Body, Markdown, quoting
 
@@ -331,7 +333,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 - **REQ-CMP-41** The signature sits after the body and above any quoted text. In the `text/plain` part, and with *Plain text only*, it is the HTML signature converted to text, with no HTML tags. A `-- ` delimiter line precedes it only when nothing follows the signature. A signature placed above quoted or forwarded text has no delimiter line (D3).
   Acceptance: A reply from an alias whose signature is HTML with a link and a bold name, sent with *Plain text only*, has a single `text/plain` part in which the signature appears as readable text after the body and above the `> ` quoted lines. No line of that part is `-- ` or `--`, and the part contains no `<` tags. A new message from the same alias, and a reply whose quote was removed before sending, each end with a `-- ` line followed by the signature text.
 - **REQ-CMP-42** The signature block can be removed or converted to editable text for one message without changing the alias's stored signature; an alias with no signature adds nothing.
-  Acceptance: Removing the block and sending gives a message with no signature, and the next new draft from that alias has it again. A draft from an alias with an empty Gmail signature contains no `-- ` line and no `gmail_signature` element.
+  Acceptance: Removing the block and sending gives a message with no signature, and the next new draft from that alias has it again. A draft from an alias whose signature is empty in Settings contains no `-- ` line and no `gmail_signature` element.
 
 ### Quoting
 

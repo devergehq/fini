@@ -951,7 +951,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(txt(t, format!("Signature · {from} (from Gmail)"), 11.0, 400.0, h(t, "text.tertiary")).line_height(px(13.)).probe("compose-signature-caption"))
+                        .child(txt(t, format!("Signature · {from}"), 11.0, 400.0, h(t, "text.tertiary")).line_height(px(13.)).probe("compose-signature-caption"))
                         .child(txt(t, crate::compose::signature::html_to_text(sig), 13.0, 400.0, h(t, "text.secondary")).line_height(px(20.))),
                 )
                 .child(remove_x(t, "signature-remove", "Remove signature", "fini.signature.remove", None, cx)),

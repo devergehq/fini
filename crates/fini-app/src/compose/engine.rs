@@ -134,6 +134,17 @@ pub struct ComposeEngine {
     pub focus_requests: Vec<ComposerId>,
     /// Errors to show (failed provider writes).
     pub notices: Vec<String>,
+    /// The send-as list each account's provider last returned, kept even
+    /// when it arrives before the engine knows the account (D174: at launch
+    /// it used to be dropped, so every composer had no signature).
+    pub fetched: HashMap<AccountId, Vec<SendAsAlias>>,
+    /// Fini's signature per From address, Markdown, from Settings (D174).
+    pub signatures: Vec<(String, String)>,
+    /// Send-as lists waiting to seed Settings' signature rows (D174).
+    pub seeds: Vec<(AccountId, Vec<SendAsAlias>)>,
+    /// Failed alias fetches, per account, shown as a window banner until that
+    /// account's next success or a click dismisses them.
+    pub signature_failures: BTreeMap<AccountId, String>,
     /// Composers whose surface was closed (their draft is saved).
     pub closed: std::collections::HashSet<ComposerId>,
     /// Holds left from the last run were looked at (REQ-CMP-40).
@@ -196,6 +207,10 @@ impl ComposeEngine {
             jobs: vec![],
             focus_requests: vec![],
             notices: vec![],
+            fetched: HashMap::new(),
+            signatures: vec![],
+            seeds: vec![],
+            signature_failures: BTreeMap::new(),
             closed: Default::default(),
             recovered: false,
             want_file_picker: false,
@@ -251,7 +266,10 @@ impl ComposeEngine {
     pub fn sync_accounts(&mut self, accounts: &[crate::state::mailbox::AccountEntry]) {
         let mut out = vec![];
         for a in accounts {
-            let aliases = self.identities.account(a.id()).map(|x| x.aliases.clone()).unwrap_or_default();
+            let aliases = match self.fetched.get(a.id()) {
+                Some(f) => f.clone(),
+                None => self.identities.account(a.id()).map(|x| x.aliases.clone()).unwrap_or_default(),
+            };
             out.push(AccountIdentity {
                 account: a.id().clone(),
                 label: a.short_label.clone(),
@@ -274,6 +292,15 @@ impl ComposeEngine {
         }
     }
 
+    /// The banner for failed alias fetches (D174), if any account's failed.
+    pub fn signature_notice(&self) -> Option<String> {
+        self.signature_failures.values().next().cloned()
+    }
+
+    fn label_of(&self, account: &AccountId) -> String {
+        self.identities.account(account).map(|a| a.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "an account".into())
+    }
+
     /// Remove Account: compose stops reaching the account's provider.
     pub fn unregister(&mut self, account: &AccountId) {
         self.backends.remove(account);
@@ -292,10 +319,50 @@ impl ComposeEngine {
         id
     }
 
-    fn apply_alias(c: &mut Composer, al: &SendAsAlias) {
+    /// The HTML Fini inserts for `email` (D174): its Settings signature,
+    /// rendered from Markdown; `None` when it has none or it is empty.
+    pub fn signature_html(&self, email: &str) -> Option<String> {
+        let md = self.signatures.iter().find(|(a, _)| a.eq_ignore_ascii_case(email.trim())).map(|(_, m)| m.trim())?;
+        (!md.is_empty()).then(|| super::signature::markdown_html(md))
+    }
+
+    /// Take Settings' signatures (D174). Open composers on an untouched
+    /// signature block show the new text.
+    pub fn set_signatures(&mut self, rows: Vec<(String, String)>) {
+        if rows == self.signatures {
+            return;
+        }
+        self.signatures = rows;
+        self.refresh_open_signatures(None);
+    }
+
+    fn refresh_open_signatures(&mut self, account: Option<&AccountId>) {
+        let ids: Vec<ComposerId> = self.composers.keys().copied().collect();
+        for id in ids {
+            let (from, acc) = {
+                let c = &self.composers[&id];
+                (c.from.clone(), c.account.clone())
+            };
+            if account.is_some_and(|a| *a != acc) {
+                continue;
+            }
+            let sig = self.signature_html(&from);
+            if let Some(c) = self.composers.get_mut(&id) {
+                c.signature_html = sig;
+            }
+        }
+    }
+
+    /// The send-as lists that arrived since the last call, for Settings to
+    /// seed its rows from (D174).
+    pub fn take_seeds(&mut self) -> Vec<(AccountId, Vec<SendAsAlias>)> {
+        std::mem::take(&mut self.seeds)
+    }
+
+    fn apply_alias(&self, c: &mut Composer, al: &SendAsAlias) {
         c.from = al.email.clone();
         c.from_name = al.display_name.clone().filter(|n| !n.is_empty());
-        c.signature_html = al.signature_html.clone().filter(|s| !s.trim().is_empty());
+        c.signature_html = self.signature_html(&al.email);
     }
 
     /// A new message from an account's default send-as (05 D6).
@@ -305,7 +372,7 @@ impl ComposeEngine {
         let al = self.identities.account(account).map(|a| a.default_alias());
         let mut c = Composer::new(id, Kind::New, account.clone(), al.as_ref().map(|a| a.email.clone()).unwrap_or_default(), now);
         if let Some(al) = &al {
-            Self::apply_alias(&mut c, al);
+            self.apply_alias(&mut c, al);
         }
         self.composers.insert(id, c);
         id
@@ -331,7 +398,7 @@ impl ComposeEngine {
         let now = self.now();
         let (account, alias) = self.identities.reply_from(o);
         let mut c = Composer::new(id, kind, account, alias.email.clone(), now);
-        Self::apply_alias(&mut c, &alias);
+        self.apply_alias(&mut c, &alias);
         c.thread_onto(o);
         c.reply_thread = Some(o.thread.clone());
         match kind {
@@ -383,8 +450,11 @@ impl ComposeEngine {
     pub fn set_from(&mut self, id: ComposerId, email: &str) -> bool {
         let Some((acc, alias)) = self.identities.owner(email).map(|(a, al)| (a.clone(), al)) else { return false };
         let now = self.now();
+        let sig = self.signature_html(&alias.email);
         let Some(c) = self.composers.get_mut(&id) else { return false };
-        Self::apply_alias(c, &alias);
+        c.from = alias.email.clone();
+        c.from_name = alias.display_name.clone().filter(|n| !n.is_empty());
+        c.signature_html = sig;
         if acc.account != c.account {
             let old_account = std::mem::replace(&mut c.account, acc.account.clone());
             if c.thread.take().is_some() {
@@ -529,7 +599,7 @@ impl ComposeEngine {
         let from = first("From").map(|f| addr::addresses(&f).into_iter().next().map(|a| a.email).unwrap_or_default()).unwrap_or_default();
         let mut c = Composer::new(id, Kind::New, k.account.clone(), from.clone(), now);
         if let Some(al) = self.identities.account(&k.account).and_then(|a| a.alias(&from)) {
-            Self::apply_alias(&mut c, &al);
+            self.apply_alias(&mut c, &al);
         }
         Self::apply_remote(&mut c, &k.raw);
         c.cc = first("Cc").unwrap_or_default();
@@ -960,24 +1030,22 @@ impl ComposeEngine {
             }
             Done::SendAs { account, result } => match result {
                 Ok(aliases) => {
+                    // Account and count only: never an address or a signature.
+                    tracing::info!(account = %account.as_str(), aliases = aliases.len(), "signature: aliases loaded");
+                    self.signature_failures.remove(&account);
+                    self.fetched.insert(account.clone(), aliases.clone());
                     if let Some(a) = self.identities.account_mut(&account) {
-                        a.aliases = aliases;
+                        a.aliases = aliases.clone();
                     }
-                    // Open composers on an untouched signature show the new one.
-                    let ids: Vec<ComposerId> = self.composers.keys().copied().collect();
-                    for id in ids {
-                        let al = {
-                            let c = &self.composers[&id];
-                            self.identities.account(&c.account).and_then(|a| a.alias(&c.from))
-                        };
-                        if let (Some(al), Some(c)) = (al, self.composers.get_mut(&id)) {
-                            if c.account == account {
-                                c.signature_html = al.signature_html.filter(|s| !s.trim().is_empty());
-                            }
-                        }
-                    }
+                    self.seeds.push((account.clone(), aliases));
+                    self.refresh_open_signatures(Some(&account));
                 }
-                Err(e) => self.notices.push(format!("Signatures not refreshed: {e}")),
+                Err(e) => {
+                    tracing::warn!(account = %account.as_str(), error = %signature_error_kind(&e), "signature: aliases not loaded");
+                    let text = format!("Signatures not loaded for {}: {}. Choose Refresh Signatures to try again.", self.label_of(&account), signature_error_kind(&e));
+                    self.signature_failures.insert(account.clone(), text);
+                    self.notices.push(format!("Signatures not refreshed: {e}"));
+                }
             },
             Done::Drafts { account, result } => {
                 let Ok(list) = result else { return };
@@ -1243,5 +1311,19 @@ pub async fn pump(engine: &EngineRef) {
                 engine.borrow_mut().apply(done);
             }
         }
+    }
+}
+
+/// What went wrong with an alias fetch, without the response body (D174's
+/// log line carries no content).
+pub fn signature_error_kind(e: &ProviderError) -> String {
+    match e {
+        ProviderError::Auth(_) => "sign-in needed".into(),
+        ProviderError::RateLimited { .. } => "rate limited".into(),
+        ProviderError::NotFound => "not found".into(),
+        ProviderError::Offline(_) => "offline".into(),
+        ProviderError::Http { status: 403, .. } => "permission refused (HTTP 403)".into(),
+        ProviderError::Http { status, .. } => format!("HTTP {status}"),
+        ProviderError::CursorExpired | ProviderError::Protocol(_) => "unreadable response".into(),
     }
 }
