@@ -12,6 +12,13 @@ path = "src/lib.rs"
 name = "fini-app"
 path = "src/main.rs"
 
+# The signature editor in a real WKWebView (D175): WebKit needs the main
+# thread, so this test binary has its own main.
+[[test]]
+name = "sig_webkit"
+path = "tests/sig_webkit.rs"
+harness = false
+
 [dependencies]
 tracing = "0.1"
 fini-core = { path = "../fini-core" }

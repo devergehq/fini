@@ -33,6 +33,7 @@ pub mod sendagent;
 pub mod spelling;
 pub mod stub;
 pub mod update;
+pub mod webedit;
 
 #[cfg(target_os = "macos")]
 pub mod macos;

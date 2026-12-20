@@ -1,11 +1,14 @@
-//! Signatures (05 D3): the alias's HTML signature, sanitised like the reader,
-//! and its plain-text form for the `text/plain` part (REQ-CMP-41/42).
+//! Signatures (05 D3, D175): Fini's HTML signature per alias, sanitised on
+//! the reader's allow-list; its plain-text form for the `text/plain` part
+//! (REQ-CMP-41/42); and the one-time move of Markdown signatures (0.1.17's
+//! Fini signatures, and D174's) to HTML.
 
 use crate::state::text::{decode_entities, entity};
 
-/// The signature as it goes into the HTML part: through the reader's sanitiser.
+/// A signature as Fini stores, previews and sends it (D175): the reader's
+/// allow-list, with its images keeping their address.
 pub fn sanitize(html: &str) -> String {
-    fini_render::sanitize::sanitize(html).html
+    fini_render::sanitize::sanitize_signature(html)
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
@@ -33,12 +36,17 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-const BLOCKS: &[&str] = &["div", "p", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "ul", "ol", "hr"];
+// A table cell starts a line too: a logo beside the name is a two-cell row.
+const BLOCKS: &[&str] = &["div", "p", "br", "tr", "td", "th", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "ul", "ol", "hr"];
 
 /// HTML to readable text (05 D3 "Plain part"): block elements and `<br>`
 /// become line breaks, links become `text <url>`, images their `alt` text,
 /// and no tag survives.
 pub fn html_to_text(html: &str) -> String {
+    convert(html)
+}
+
+fn convert(html: &str) -> String {
     let mut out = String::new();
     let mut link: Option<(String, usize)> = None;
     let mut skip = 0usize; // inside <style>/<script>
@@ -119,4 +127,29 @@ pub fn html_to_text(html: &str) -> String {
 /// Whether an alias signature is empty (nothing is inserted, REQ-CMP-42).
 pub fn is_empty(html: Option<&str>) -> bool {
     html.is_none_or(|h| html_to_text(h).trim().is_empty() && !h.contains("<img"))
+}
+
+/// Each line break of a signature is a line break when sent (a signature is
+/// lines, not paragraphs): Markdown's hard break on every non-blank line.
+fn hard_breaks(md: &str) -> String {
+    let lines: Vec<&str> = md.trim_end().lines().collect();
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        out.push_str(l.trim_end());
+        let next_blank = lines.get(i + 1).is_none_or(|n| n.trim().is_empty());
+        if i + 1 < lines.len() {
+            out.push_str(if l.trim().is_empty() || next_blank { "\n" } else { "\\\n" });
+        }
+    }
+    out
+}
+
+/// A Markdown signature (0.1.17's Fini signature, D174's stored form) as
+/// HTML, once, when its row moves to D175's HTML: through the composer's
+/// Markdown (05 D2), one `<div>` per paragraph, each line kept.
+pub fn markdown_html(md: &str) -> String {
+    use pulldown_cmark::{html, Options, Parser};
+    let mut out = String::new();
+    html::push_html(&mut out, Parser::new_ext(&super::markdown::autolink(&hard_breaks(md)), Options::ENABLE_STRIKETHROUGH));
+    out.trim_end().replace("<p>", "<div>").replace("</p>", "</div>")
 }

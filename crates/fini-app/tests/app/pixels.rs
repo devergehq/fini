@@ -187,3 +187,168 @@ fn pixels_every_threshold_has_a_test() {
         assert!(src.contains(&test), "thresholds.json has {frame} but tests/app/pixels.rs has no `{test}`");
     }
 }
+
+/// A named offscreen render for the PR's screenshots (fixture data only),
+/// saved at 2x to target/design-diff/shots/<name>.png.
+pub fn shot(name: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32) -> std::path::PathBuf {
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let img = render(name, scene, dark, window, w, h);
+    let out = root().join("target/design-diff/shots");
+    std::fs::create_dir_all(&out).unwrap();
+    let p = out.join(format!("{name}.png"));
+    img.save(&p).unwrap();
+    p
+}
+
+/// The Signatures & Compose pane offscreen, with `prep` run on the view
+/// first (an Edit opened), for the PR's screenshots (fixture data only).
+fn settings_shot(name: &str, dark: bool, w: f32, h: f32, prep: impl FnOnce(&mut fini_app::views::settings::SettingsView)) -> std::path::PathBuf {
+    settings_shot_with(name, dark, w, h, |_, _| {}, prep)
+}
+
+/// [`settings_shot`], with `seed` run on the settings (and their folder)
+/// before the window opens.
+fn settings_shot_with(
+    name: &str,
+    dark: bool,
+    w: f32,
+    h: f32,
+    seed: impl FnOnce(&mut fini_app::settings::Settings, &std::path::Path),
+    prep: impl FnOnce(&mut fini_app::views::settings::SettingsView),
+) -> std::path::PathBuf {
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = fini_app::design_capture::shared("settings-compose", dark);
+    let s2 = shared.clone();
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    let dir = std::env::temp_dir().join(format!("fini-shots-{name}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    seed(&mut shared.borrow_mut().settings, &dir);
+    shared.borrow().settings.save(&dir).unwrap();
+    cx.update(|cx| fini_app::views::settings::init_in(cx, dir.clone(), dir.join("keymap.json")));
+    let handle = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| fini_app::views::settings::SettingsView::new(window, cx))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |root, _, cx| {
+        let view = root.downcast::<fini_app::views::settings::SettingsView>().unwrap();
+        view.update(cx, |v, cx| {
+            prep(v);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle.into()).expect("headless render");
+    cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    fini_app::integration::runtime::uninstall();
+    let out = root().join("target/design-diff/shots");
+    std::fs::create_dir_all(&out).unwrap();
+    let p = out.join(format!("{name}.png"));
+    img.save(&p).unwrap();
+    p
+}
+
+const SIG_LOGO: &[u8] = include_bytes!("../fixtures/signature-logo.png");
+
+/// A formatted signature with a stored logo (fixture data only), the way the
+/// editor saves one: the logo as a `fini-sig:` file beside the settings.
+fn seed_logo_signature(s: &mut fini_app::settings::Settings, dir: &std::path::Path) {
+    let images = fini_app::compose::sig_images::SigImages::new(fini_app::compose::sig_images::dir_for(dir));
+    let logo = images.put(SIG_LOGO).unwrap();
+    let html = format!(
+        "<div><img src=\"{logo}\" width=\"180\" height=\"48\" alt=\"Deverge\"></div><div><font face=\"georgia, serif\" size=\"4\" color=\"#0b5394\"><b>Patrick D'Orival</b></font></div><div><i>Director</i>, Deverge Consulting</div><div><span style=\"background-color: rgb(255, 242, 204);\">Accounts · billing</span> · <a href=\"https://deverge.example\">deverge.example</a></div>"
+    );
+    s.set_signature("deverge", "patrick@deverge.example", &html).unwrap();
+}
+
+/// The Signatures pane (D175) rendered offscreen in light and dark: every
+/// From address of the design's accounts, each signature drawn as it is
+/// sent (a formatted one with a logo); and with that signature open in the
+/// editor. The headless renderer draws no native view, so the editor's
+/// frame is recorded (`signatures-editor-{mode}.json`) for the WebKit
+/// test's snapshot of the page to be laid into it.
+#[test]
+fn shots_signatures_pane() {
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        assert!(settings_shot_with(&format!("signatures-pane-{mode}"), dark, 900., 760., seed_logo_signature, |_| {}).exists());
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(None::<std::path::PathBuf>));
+        let o2 = opened.clone();
+        let p = settings_shot_with(
+            &format!("signatures-editor-{mode}"),
+            dark,
+            900.,
+            900.,
+            |s, dir| {
+                seed_logo_signature(s, dir);
+                *o2.borrow_mut() = Some(dir.to_path_buf());
+            },
+            |v| {
+                let html = v.shared.borrow().settings.signature_for("patrick@deverge.example").unwrap();
+                let t = fini_app::theme::Theme { appearance: if dark { fini_app::theme::Appearance::Dark } else { fini_app::theme::Appearance::Light }, ..Default::default() };
+                let dir = opened.borrow().clone().unwrap();
+                v.sig_editor = Some(fini_app::views::settings::sig_editor::SigEditor::open(
+                    "deverge",
+                    "patrick@deverge.example",
+                    &html,
+                    fini_app::compose::sig_images::SigImages::new(fini_app::compose::sig_images::dir_for(&dir)),
+                    &t,
+                    std::rc::Rc::new(|| {}),
+                ));
+            },
+        );
+        assert!(p.exists());
+        let (x, y, w, h) = fini_app::views::settings::sig_editor::surface_bounds().expect("the editor's frame was drawn");
+        std::fs::write(p.with_extension("json"), format!("{{\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h}}}")).unwrap();
+    }
+}
+
+/// Compose (05 D3, D175) with the formatted logo signature, drawn as it is
+/// sent, offscreen in light and dark for the PR (fixture data only).
+#[test]
+fn shots_compose_signature() {
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+            Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+        });
+        let shared = fini_app::design_capture::shared("compose", dark);
+        let s2 = shared.clone();
+        cx.update(|cx| fini_app::app::init(cx, s2));
+        let dir = std::env::temp_dir().join(format!("fini-shots-compose-sig-{mode}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        seed_logo_signature(&mut shared.borrow_mut().settings, &dir);
+        let html = shared.borrow().settings.signature_for("patrick@deverge.example").unwrap();
+        let images = fini_app::compose::sig_images::SigImages::new(fini_app::compose::sig_images::dir_for(&dir));
+        let parts = images.parts(&html);
+        let model = fini_app::design_capture::compose_window(&shared);
+        {
+            let eng = fini_app::compose::engine(&shared);
+            let mut e = eng.borrow_mut();
+            let id = *e.hosts.values().next().expect("a composer");
+            let c = e.get_mut(id).unwrap();
+            c.signature_html = Some(html.clone());
+            c.signature_parts = parts;
+        }
+        let handle: gpui::AnyWindowHandle = cx.open_window(size(px(820.), px(720.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        let img = cx.capture_screenshot(handle).expect("headless render");
+        cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+        cx.run_until_parked();
+        fini_app::integration::runtime::uninstall();
+        let out = root().join("target/design-diff/shots");
+        std::fs::create_dir_all(&out).unwrap();
+        // The logo is drawn: its blue is in the signature.
+        let blue = img.pixels().filter(|p| p[2] > 200 && p[0] < 60 && p[1] > 90 && p[1] < 140).count();
+        assert!(blue > 500, "the logo's blue drawn: {blue} px");
+        img.save(out.join(format!("compose-signature-{mode}.png"))).unwrap();
+    }
+}

@@ -464,20 +464,33 @@ pub fn open_reply(model: &mut WindowModel) {
 }
 
 /// The settings-signatures-and-compose frame's settings: the Compose pane
-/// remembered, two aliases on their Gmail signatures.
+/// remembered, Deverge's two Gmail aliases seeded with their signatures.
 pub fn settings_compose(s: &mut crate::settings::Settings) {
     settings_pane(s, "compose");
 }
 
-/// The settings frames: the two aliases on their Gmail signatures, and the
-/// pane `id` remembered so Settings opens on it.
+/// The settings frames: Deverge's two Gmail aliases seeded from their
+/// sendAs signatures as a first sync seeds them (D174), and the pane `id`
+/// remembered so Settings opens on it.
 pub fn settings_pane(s: &mut crate::settings::Settings, id: &str) {
-    use crate::settings::model::SignatureRow;
-    s.compose.signatures = ["patrick@deverge.example", "accounts@deverge.example"]
-        .iter()
-        .map(|a| SignatureRow { address: (*a).into(), source: "gmail".into(), ..Default::default() })
-        .collect();
+    use fini_provider::model::SendAsAlias;
     accounts(s);
+    let alias = |email: &str, sig: &str, primary: bool| SendAsAlias {
+        email: email.into(),
+        display_name: None,
+        reply_to: None,
+        signature_html: Some(sig.into()),
+        is_primary: primary,
+        is_default: primary,
+        verified: true,
+    };
+    s.apply_send_as(
+        "deverge",
+        &[
+            alias("patrick@deverge.example", "<div><b>Patrick D'Orival</b></div><div>Director, Deverge Consulting</div>", true),
+            alias("accounts@deverge.example", "<div><b>Deverge Accounts</b></div><div>Accounts · <a href=\"https://deverge.example\">deverge.example</a></div>", false),
+        ],
+    );
     let ui = s.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
     if let Some(o) = ui.as_object_mut() {
         o.insert("settings_pane".into(), serde_json::Value::from(id));

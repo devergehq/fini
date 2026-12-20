@@ -442,14 +442,153 @@ fn settings_window_follows_the_compose_frame(cx: &mut TestAppContext) {
         let icon = vcx.debug_bounds(sel(format!("pane-icon-{}", p.id()))).expect("tab icon");
         assert!(tab.contains(&icon.origin), "{p:?} icon inside its tab: {tab:?} {icon:?}");
     }
-    // The Compose pane: segmented format, pop-up undo delay, summary signatures.
+    // The Compose pane: segmented format, pop-up undo delay, and every
+    // account's From addresses with their signatures (D174, D175).
     assert!(has(&mut vcx, "opt-compose.format-0") && has(&mut vcx, "ctl-compose.undo_send_secs"));
-    assert!(has(&mut vcx, "signatures-summary"), "one line for uniform signatures");
-    assert!(!has(&mut vcx, "sig-0-gmail"));
-    click(&mut vcx, "signatures-summary");
-    assert!(has(&mut vcx, "sig-0-gmail") && has(&mut vcx, "sig-1-fini"), "per-alias choices open");
+    assert!(has(&mut vcx, "signatures") && has(&mut vcx, "signatures-note"));
+    assert!(has(&mut vcx, "signature-account-deverge") && has(&mut vcx, "signature-account-personal"));
+    assert!(has(&mut vcx, "signature-preview-1"), "Deverge's seeded signature drawn as sent");
+    assert!(has(&mut vcx, "sig-edit-0") && !has(&mut vcx, "signature-editor"));
     // Restore Defaults is still at the foot (REQ-SET-06).
     assert!(has(&mut vcx, "restore-defaults"));
+}
+
+// ---- Signatures: one editable signature per From address (D174, D175) -------
+
+fn type_text(vcx: &mut VisualTestContext, s: &str) {
+    for ch in s.chars() {
+        let key = if ch == ' ' { "space".to_string() } else { ch.to_string() };
+        vcx.simulate_keystrokes(&key);
+    }
+}
+
+/// The editor's web view in tests: records what Fini runs in the page and
+/// lets the test post as the page would.
+#[derive(Default)]
+struct FakePage {
+    page: RefCell<String>,
+    evals: RefCell<Vec<String>>,
+    pastes: std::cell::Cell<usize>,
+    post: RefCell<Option<Box<dyn Fn(String)>>>,
+}
+
+struct FakeHost(Rc<FakePage>);
+
+impl sv::sig_editor::EditorHost for FakeHost {
+    fn view(&self) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+        // The test window keeps the handle without touching it.
+        Some(std::ptr::NonNull::dangling())
+    }
+    fn eval(&self, js: &str) {
+        self.0.evals.borrow_mut().push(js.to_string());
+    }
+    fn paste(&self) {
+        self.0.pastes.set(self.0.pastes.get() + 1);
+    }
+    fn edit_action(&self, _selector: &str) {}
+}
+
+fn fake_page() -> Rc<FakePage> {
+    let page = Rc::new(FakePage::default());
+    let p2 = page.clone();
+    sv::sig_editor::set_host_factory(Some(Rc::new(move |html: &str, _dir: PathBuf, on: Box<dyn Fn(String)>| {
+        *p2.page.borrow_mut() = html.to_string();
+        *p2.post.borrow_mut() = Some(on);
+        Some(Rc::new(FakeHost(p2.clone())) as Rc<dyn sv::sig_editor::EditorHost>)
+    })));
+    page
+}
+
+fn post(page: &FakePage, vcx: &mut VisualTestContext, msg: Value) {
+    (page.post.borrow().as_ref().expect("page open"))(msg.to_string());
+    vcx.run_until_parked();
+}
+
+fn last_eval(page: &FakePage) -> String {
+    page.evals.borrow().last().cloned().unwrap_or_default()
+}
+
+#[gpui::test]
+fn cmp_16_set_13_signature_editor_keeps_html_images_and_pastes(cx: &mut TestAppContext) {
+    use base64::Engine;
+    let png: &[u8] = include_bytes!("../fixtures/signature-logo.png");
+    let data_url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    // Rows: a's two Gmail aliases, b's address, IMAP's address and its hand-added alias.
+    let h = setup(cx, "sig-editor", |s| {
+        accounts(s);
+        s.add_alias("i", "billing@imap.example", "Billing").unwrap();
+    });
+    let page = fake_page();
+    let fixture = h.dir.join("picked-logo.png");
+    std::fs::write(&fixture, png).unwrap();
+    let f2 = fixture.clone();
+    sv::sig_editor::set_image_picker(Some(Rc::new(move || Some(f2.clone()))));
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::SignaturesCompose);
+    assert!(has(&mut vcx, "sig-edit-4"), "the IMAP alias has a row");
+    click(&mut vcx, "sig-edit-4");
+    assert!(has(&mut vcx, "signature-editor") && has(&mut vcx, "signature-editor-surface"));
+    assert!(has(&mut vcx, "sig-save") && has(&mut vcx, "sig-cancel"));
+    // The page: WYSIWYG with Gmail's toolbar, scripts only with its nonce.
+    let html = page.page.borrow().clone();
+    assert!(html.contains("contenteditable=\"true\"") && !html.contains("{{"), "filled template");
+    for cmd in ["undo", "redo", "bold", "italic", "underline", "ol", "ul", "indent", "outdent", "clear"] {
+        assert!(html.contains(&format!("data-cmd=\"{cmd}\"")), "{cmd} button");
+    }
+    for pop in ["fontpop", "sizepop", "colourpop", "linkpop", "imagepop", "alignpop"] {
+        assert!(html.contains(&format!("data-pop=\"{pop}\"")), "{pop}");
+    }
+    for font in ["Sans Serif", "Serif", "Fixed width", "Wide", "Narrow", "Comic Sans", "Garamond", "Georgia", "Tahoma", "Trebuchet", "Verdana"] {
+        assert!(html.contains(&format!("[\"{font}\",")), "{font} in the font list");
+    }
+    let csp = html.split("Content-Security-Policy").nth(1).and_then(|c| c.split("\">").next()).unwrap_or_default().to_string();
+    assert!(csp.contains("script-src 'nonce-") && !csp.split("script-src").nth(1).unwrap_or_default().contains("unsafe-inline"), "no inline script without the nonce: {csp}");
+    // Ready: Fini loads the stored signature (none yet).
+    post(&page, &mut vcx, json!({"t": "ready"}));
+    assert_eq!(last_eval(&page), "fini.load(\"\")");
+    // Pasted rich HTML comes back sanitised, formatting kept, its image a file.
+    post(&page, &mut vcx, json!({"t": "paste", "id": "p1", "html": format!("<span style=\"color:#cc0000;font-family:georgia\"><b>Pat</b></span><script>steal()</script><img src=\"{data_url}\" onerror=\"x()\">")}));
+    let fill = last_eval(&page);
+    assert!(fill.starts_with("fini.fill(\"p1\", "), "{fill}");
+    assert!(fill.contains("color:#cc0000") && fill.contains("\\u003cb>Pat") && fill.contains("fini-sig:"), "{fill}");
+    assert!(!fill.contains("steal") && !fill.contains("onerror") && !fill.contains("data:"), "{fill}");
+    // A dropped or pasted image file becomes a stored image.
+    post(&page, &mut vcx, json!({"t": "image", "id": "p2", "data": data_url}));
+    assert!(last_eval(&page).starts_with("fini.fill(\"p2\", \"\\u003cimg src=\\\"fini-sig:"), "{}", last_eval(&page));
+    // Upload from file… through the open panel.
+    post(&page, &mut vcx, json!({"t": "pick", "id": "p3"}));
+    assert!(last_eval(&page).starts_with("fini.fill(\"p3\", \"\\u003cimg src=\\\"fini-sig:"), "{}", last_eval(&page));
+    // ⌘V in the editor pastes into the page (WebKit leaves it to the app).
+    vcx.simulate_keystrokes("cmd-v");
+    assert_eq!(page.pastes.get(), 1, "cmd-v reached the page");
+    // The page's HTML at Save: sanitised, data images moved to files.
+    post(&page, &mut vcx, json!({"t": "change", "html": format!("<font face=\"georgia, serif\" color=\"#cc0000\"><b>Pat</b></font><div align=\"center\"><u>Billing</u></div><img src=\"{data_url}\" width=\"128\" onclick=\"x()\"><a href=\"javascript:alert(1)\">bad</a>")}));
+    click(&mut vcx, "sig-save");
+    assert!(!has(&mut vcx, "signature-editor"));
+    let stored = h.shared.borrow().settings.signature_for("billing@imap.example").unwrap();
+    for keep in ["face=\"georgia, serif\"", "color=\"#cc0000\"", "<b>Pat</b>", "align=\"center\"", "<u>Billing</u>", "width=\"128\"", "src=\"fini-sig:"] {
+        assert!(stored.contains(keep), "{keep} in {stored}");
+    }
+    assert!(!stored.contains("data:") && !stored.contains("onclick") && !stored.contains("javascript"), "{stored}");
+    let row = file(&h)["compose"]["signatures"].as_array().unwrap().iter().find(|r| r["address"] == "billing@imap.example").unwrap().clone();
+    assert_eq!(row["html"], json!(stored), "saved with the other settings");
+    let name = fini_app::compose::sig_images::refs(&stored).remove(0);
+    assert!(h.dir.join("signature-images").join(&name).exists(), "the image is a file beside settings.json");
+    assert!(has(&mut vcx, "signature-preview-4"), "drawn in its row");
+    // Cancel leaves the stored signature alone.
+    click(&mut vcx, "sig-edit-0");
+    post(&page, &mut vcx, json!({"t": "change", "html": "<b>never saved</b>"}));
+    click(&mut vcx, "sig-cancel");
+    assert_eq!(h.shared.borrow().settings.signature_for("pat@example.com"), None);
+    // The Google half: the same editor changes a Gmail alias's signature.
+    click(&mut vcx, "sig-edit-1");
+    post(&page, &mut vcx, json!({"t": "ready"}));
+    post(&page, &mut vcx, json!({"t": "change", "html": "<b>Desk</b>"}));
+    click(&mut vcx, "sig-save");
+    assert_eq!(h.shared.borrow().settings.signature_for("alias@example.com").as_deref(), Some("<b>Desk</b>"));
+    assert!(has(&mut vcx, "signature-preview-1"), "drawn in its row");
+    sv::sig_editor::set_host_factory(None);
+    sv::sig_editor::set_image_picker(None);
 }
 
 // ---- Every pane renders from the capture scene's settings (D147) -------------

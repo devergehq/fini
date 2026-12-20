@@ -18,7 +18,7 @@ const STYLES: &[(&str, &str)] = &[
 
 /// Bare `http(s)://` URLs become `<…>` autolinks (GFM's extended autolink),
 /// except inside code spans and existing link syntax.
-fn autolink(md: &str) -> String {
+pub(crate) fn autolink(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let mut in_code = false;
     let mut i = 0;

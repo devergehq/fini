@@ -205,6 +205,11 @@ pub struct Theme {
     pub windows: bool,
 }
 
+/// The light paper a signature designed in colours sits on in dark mode
+/// (D175, as the reader's paper card, REQ-RDR-13), with Gmail's default
+/// signature text and link colours: background, text, link.
+pub const SIGNATURE_PAPER: (&str, &str, &str) = ("#ffffff", "#222222", "#1155cc");
+
 impl Default for Theme {
     fn default() -> Self {
         Theme {

@@ -190,7 +190,7 @@ Built from 08's model (clients made by a human, 08's nine scope names, per-clien
 | Control | Type | Default | Key / notes |
 |---|---|---|---|
 | Compose format | Segmented: Markdown / Plain text | Markdown | `compose.format` (VISION: Markdown converted to HTML) |
-| Signatures | Table: one row per send-as address, Source popup (Gmail signature / Fini signature / None), editor for Fini signatures | Gmail signature for every alias | `compose.signatures[]`; Gmail signatures are fetched from `users.settings.sendAs` and refreshed on each sync |
+| Signatures | Table: one row per From address, grouped by account, each drawn as sent (logo included) with an Edit that opens a WYSIWYG editor with Gmail's toolbar, images and Cancel/Save (D175) | Each Gmail alias seeded once from its `users.settings.sendAs` signature, HTML kept; other addresses empty | `compose.signatures[]` (`account`, `address`, `html`, sanitised); images as files in `signature-images/` beside `settings.json`; seeding never overwrites a row, and Fini never writes to Gmail |
 | Signature position in replies | Segmented: Above quoted text / Below quoted text | Above quoted text | `compose.signature_position` |
 | Undo send delay | Popup: Off / 5 s / 10 s / 20 s / 30 s | 10 s | `compose.undo_send_secs` = 10 |
 | Default reply | Segmented: Reply / Reply All | Reply | `compose.default_reply` |
@@ -271,7 +271,7 @@ One row per class in 03's vocabulary, so every message matches exactly one class
 | Storage | `settings.json`, readable and watched for edits | Opaque `NSUserDefaults` plist (not diffable, awkward for agents to read, and different on Windows) |
 | MCP default | Off, read-only scope once on | On by default (an agent surface must be an explicit choice); write scopes on by default (violates least privilege) |
 | Remote images | Blocked by default | Load by default (tracking pixels; Apple Mail's Privacy Protection proxies images, but Fini has no server to proxy through) |
-| Signatures | Gmail signatures by default | Fini-only signatures (this is exactly the Apple Mail complaint in GOAL-BRIEF) |
+| Signatures | Fini owns each alias's signature, seeded once from Gmail (D174), stored as sanitised HTML and edited WYSIWYG (D175) | Gmail's signature as the live source (Patrick's 0.1.17 dogfood: he sets his signature in Fini, as other clients do); writing back to Gmail (a wider OAuth scope); Markdown-only signatures (no logo, D175) |
 | Undo send | 10 s | 5 s (too short to catch a mistake); 30 s (delays every send) |
 | Number of settings | Only what a person would plausibly change; everything else is hard-coded | Exposing every knob (against *calm*, and every combination multiplies testing) |
 | Screener scope | Per account, on for Ownership = Mine (D35) | "Personal accounts / All accounts" (undefined against the Ownership values, and D53 conflicted with D2) |
@@ -317,8 +317,8 @@ One row per class in 03's vocabulary, so every message matches exactly one class
   Acceptance: With Pause agents on, `mark_done` from `bob` returns `-32010` `agents_paused` and the thread keeps `INBOX`, while `get_thread` from `bob` succeeds and `events_since` returns an `agents_paused` event; the App menu reads "Resume Agents"; after relaunch the toggle is still on.
 - **REQ-SET-12** Keyboard settings let the person record a new binding for any command, flag duplicates and macOS-reserved combinations, and save only overrides to `keymap.json`.
   Acceptance: Recording ⌘Space for Star shows a conflict marker naming Spotlight, and `keymap.json` contains only the one changed binding.
-- **REQ-SET-13** Signatures & Compose lists one row per send-as address with Gmail signature as the default source, and the Gmail signature is refreshed on every sync.
-  Acceptance: After changing a signature in Gmail web, the next sync shows the new signature in the row preview and in a new compose from that alias.
+- **REQ-SET-13** Signatures & Compose lists one editable signature per account and From address (D174), stored as sanitised HTML (D175). A Gmail alias's row is seeded from its sendAs signature, HTML and logo kept, the first time the alias is fetched; after that the row is Fini's and later fetches leave it alone. Rows saved by 0.1.17 or by D174's Markdown migrate to HTML once.
+  Acceptance: After the first sync a Gmail alias's row shows its Gmail signature, logo included; editing the row in Settings saves sanitised HTML to `settings.json`, with any pasted image as a file under `signature-images/`, and a new compose from that alias shows the edit; a later sync that carries a changed Gmail signature leaves the row as edited.
 - **REQ-SET-14** The undo-send delay defaults to 10 s and offers Off, 5, 10, 20 and 30 s.
   Acceptance: With the default, after Send the "Undo" toast stays for 10 s, and the message is absent from Gmail Sent until the delay ends.
 - **REQ-SET-15** Notifications are set with exactly one row per 03 class: Critical defaults to Banner + sound, Important to Banner, Notifications and Marketing to None (D37), and Critical still notifies during quiet hours.

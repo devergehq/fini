@@ -63,8 +63,11 @@ pub struct Composer {
     pub cursor: usize,
     /// Selected body range (chars), for `Cmd-B` and friends.
     pub selection: Option<std::ops::Range<usize>>,
-    /// The current alias's HTML signature (unsanitised, as Gmail holds it).
+    /// The current alias's signature: Fini's sanitised HTML (D175).
     pub signature_html: Option<String>,
+    /// The stored images (`fini-sig:`) that signature shows, sent as
+    /// inline `cid:` parts.
+    pub signature_parts: Vec<super::sig_images::SigPart>,
     pub sig: SigState,
     /// A signature removed with × that `Cmd-Z` can restore.
     pub sig_undo: bool,
@@ -118,6 +121,7 @@ impl Composer {
             cursor: 0,
             selection: None,
             signature_html: None,
+            signature_parts: vec![],
             sig: SigState::Block,
             sig_undo: false,
             saved_at_ms: None,
