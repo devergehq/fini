@@ -217,3 +217,145 @@ fn tri_35_recognised_machine_mail_bypasses_the_screener() {
     let out = deliver(&mut t, &mut g, msg(PERSONAL, "v", "v-m", "billing@vendor.example", "Statement", NOW), NOW);
     assert!(!out.screened);
 }
+
+const LISTS: [View; 5] = [View::Important, View::Other, View::OtherNotifications, View::OtherMarketing, View::Screener];
+
+/// D171: a blocked sender is unblocked from the Blocked tab with a lane. The
+/// block goes, their blocked mail comes back in that lane, their next mail
+/// goes there too, and Undo puts the block back exactly.
+#[test]
+fn tri_48_unblock_routes_blocked_and_future_mail_into_the_chosen_lane_and_undoes() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    let from = |th: &str, d| msg(PERSONAL, th, &format!("{th}-m"), "kate@friend.example", "Dinner on Friday?", d);
+    deliver(&mut t, &mut g, from("k1", NOW - 2 * MIN), NOW);
+    deliver(&mut t, &mut g, from("k2", NOW - MIN), NOW);
+    let sender = SenderKey::Address("kate@friend.example".into());
+    let acct = PERSONAL.into();
+    t.screen_out(&acct, &sender, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert_eq!(t.blocked_from(&acct, &sender).len(), 2);
+
+    // Unblock into Notifications.
+    let toast = t.screen_in(&acct, &sender, MailClass::Notification, NOW);
+    assert_eq!(toast.text, "Unblocked kate@friend.example → Notifications · U to undo");
+    drain(&mut t, &mut g, NOW);
+    assert_eq!(t.screener.account(&acct).unwrap().decision(&sender), Some(screener::Decision::In { class: MailClass::Notification }));
+    assert!(t.blocked_from(&acct, &sender).is_empty());
+    let notif = t.inbox.view_threads(&View::OtherNotifications, &AccountFilter::All);
+    for th in ["k1", "k2"] {
+        let id = format!("{th}-m");
+        assert!(notif.contains(&key(PERSONAL, th)), "{th} back, in Notifications");
+        assert!(g.has(PERSONAL, &id, &Label::Inbox), "{th}: INBOX back on Gmail");
+        assert!(!g.has(PERSONAL, &id, &Label::ScreenedOut), "{th}: the block label is gone on Gmail");
+        assert!(g.has(PERSONAL, &id, &Label::Class(MailClass::Notification)));
+        assert!(!t.inbox.view_threads(&View::ScreenedOut, &AccountFilter::All).contains(&key(PERSONAL, th)));
+    }
+    // Their next mail goes straight to the lane: no block, no Screener.
+    let out = deliver(&mut t, &mut g, from("k3", NOW + MIN), NOW);
+    assert!(!out.screened);
+    assert_eq!(out.class, MailClass::Notification);
+    assert!(t.inbox.view_threads(&View::OtherNotifications, &AccountFilter::All).contains(&key(PERSONAL, "k3")));
+    assert!(g.has(PERSONAL, "k3-m", &Label::Inbox));
+
+    // Undo the unblock (k3 aside): the block and its labels come back.
+    let mut t = triage();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, from("k1", NOW - MIN), NOW);
+    t.screen_out(&acct, &sender, NOW);
+    drain(&mut t, &mut g, NOW);
+    t.screen_in(&acct, &sender, MailClass::Important, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert!(t.inbox.view_threads(&View::Important, &AccountFilter::All).contains(&key(PERSONAL, "k1")));
+    t.undo(NOW).unwrap();
+    drain(&mut t, &mut g, NOW);
+    assert_eq!(t.screener.account(&acct).unwrap().decision(&sender), Some(screener::Decision::Out));
+    assert!(t.inbox.view_threads(&View::ScreenedOut, &AccountFilter::All).contains(&key(PERSONAL, "k1")));
+    assert!(!g.has(PERSONAL, "k1-m", &Label::Inbox) && g.has(PERSONAL, "k1-m", &Label::ScreenedOut));
+    assert!(t.pipeline.memory.get(&acct, &sender).is_none(), "sender memory restored");
+    let again = deliver(&mut t, &mut g, from("k4", NOW + MIN), NOW);
+    assert!(!in_any_inbox_list(&t, &again.key, &LISTS), "blocked again after undo");
+}
+
+/// D171: the Allowed tab lists every allowed sender, seeded or decided, with
+/// the lane their mail goes to; Move changes the lane of their mail now and
+/// later, and Block from there screens them out. Both undo.
+#[test]
+fn tri_49_allowed_lists_senders_with_their_lane_and_moves_or_blocks_them() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    let acct: fini_core::AccountId = PERSONAL.into();
+    // Seeded from Sent: Ana. Decided: a newsletter screened in as Marketing.
+    t.screener.account_mut(&acct).screened_in.insert(SenderKey::Address("ana@studio.example".into()));
+    let mut it = msg(PERSONAL, "n1", "n1-m", "news@letter.example", "Issue 1", NOW - 3 * MIN);
+    it.message.from = fini_core::Address::new(Some("The Letter".into()), "news@letter.example");
+    deliver(&mut t, &mut g, it, NOW);
+    let letter = SenderKey::Address("news@letter.example".into());
+    t.screen_in(&acct, &letter, MailClass::Marketing, NOW);
+    let mut it = msg(PERSONAL, "a1", "a1-m", "ana@studio.example", "Draft contract", NOW - 2 * MIN);
+    it.message.from = fini_core::Address::new(Some("Ana Ruiz".into()), "ana@studio.example");
+    deliver(&mut t, &mut g, it, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert!(t.inbox.view_threads(&View::Important, &AccountFilter::All).contains(&key(PERSONAL, "a1")), "a seeded sender skips the Screener");
+
+    let allowed = t.allowed_senders(&AccountFilter::All);
+    let rows: Vec<(Option<String>, String, Option<MailClass>, bool)> = allowed.iter().map(|s| (s.name.clone(), s.address(), s.lane, s.decided)).collect();
+    assert_eq!(
+        rows,
+        vec![
+            (Some("Ana Ruiz".into()), "ana@studio.example".into(), None, false),
+            (Some("The Letter".into()), "news@letter.example".into(), Some(MailClass::Marketing), true),
+        ],
+        "by name; a seeded sender's lane is the rules' (None), a decided one's is its lane"
+    );
+    assert_eq!(t.screener.allowed_count(&acct), 2, "the list and the old count agree");
+    assert!(t.allowed_senders(&AccountFilter::one(DEVERGE)).is_empty(), "the account filter applies");
+
+    // Move Ana to Notifications: her inbox mail moves now and later.
+    let ana = SenderKey::Address("ana@studio.example".into());
+    let toast = t.move_sender(&acct, &ana, MailClass::Notification, NOW);
+    assert_eq!(toast.text, "Moved ana@studio.example → Notifications · U to undo");
+    drain(&mut t, &mut g, NOW);
+    assert!(t.inbox.view_threads(&View::OtherNotifications, &AccountFilter::All).contains(&key(PERSONAL, "a1")));
+    assert!(g.has(PERSONAL, "a1-m", &Label::Class(MailClass::Notification)));
+    assert_eq!(t.allowed_senders(&AccountFilter::All)[0].lane, Some(MailClass::Notification));
+    let later = deliver(&mut t, &mut g, msg(PERSONAL, "a2", "a2-m", "ana@studio.example", "Signed", NOW), NOW);
+    assert_eq!(later.class, MailClass::Notification);
+    // Undo the move: Important again, and Ana is a seeded sender again.
+    t.undo(NOW).unwrap();
+    drain(&mut t, &mut g, NOW);
+    assert!(t.inbox.view_threads(&View::Important, &AccountFilter::All).contains(&key(PERSONAL, "a1")));
+    assert!(!t.allowed_senders(&AccountFilter::All)[0].decided);
+
+    // Block the newsletter from Allowed: its mail leaves the inbox, it leaves
+    // Allowed and its future mail is screened out.
+    t.screen_out(&acct, &letter, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert!(!in_any_inbox_list(&t, &key(PERSONAL, "n1"), &LISTS));
+    assert!(t.inbox.view_threads(&View::ScreenedOut, &AccountFilter::All).contains(&key(PERSONAL, "n1")));
+    assert!(!g.has(PERSONAL, "n1-m", &Label::Inbox));
+    assert_eq!(t.allowed_senders(&AccountFilter::All).len(), 1);
+    let next = deliver(&mut t, &mut g, msg(PERSONAL, "n2", "n2-m", "news@letter.example", "Issue 2", NOW), NOW);
+    assert!(!in_any_inbox_list(&t, &next.key, &LISTS));
+    t.undo(NOW).unwrap();
+    assert_eq!(t.allowed_senders(&AccountFilter::All).len(), 2, "undo puts the sender back on Allowed");
+}
+
+/// D171: the Screener's count is the senders waiting for a decision, read or
+/// unread, one per sender however many threads they sent.
+#[test]
+fn tri_28_screener_counts_waiting_senders_read_or_unread() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, msg(PERSONAL, "s1", "s1-m", "one@new.example", "Hi", NOW - 3 * MIN), NOW);
+    deliver(&mut t, &mut g, msg(PERSONAL, "s2", "s2-m", "one@new.example", "Hi again", NOW - 2 * MIN), NOW);
+    deliver(&mut t, &mut g, msg(PERSONAL, "s3", "s3-m", "two@new.example", "Hello", NOW - MIN).read(), NOW);
+    let c = t.inbox.sidebar_counts(&AccountFilter::All);
+    assert_eq!(c.screener_senders, 2, "two senders, three threads, one of them read");
+    assert_eq!(c.view(&View::Screener), 2, "the unread count it replaces would say 2 threads");
+    assert_eq!(t.inbox.screener_senders(&AccountFilter::one(DEVERGE)), 0, "the account filter applies");
+    t.act(fini_core::TriageAction::MarkRead, &[key(PERSONAL, "s1"), key(PERSONAL, "s2")], NOW);
+    assert_eq!(t.inbox.sidebar_counts(&AccountFilter::All).screener_senders, 2, "reading does not decide");
+    t.screen_in(&PERSONAL.into(), &SenderKey::Address("one@new.example".into()), MailClass::Important, NOW);
+    assert_eq!(t.inbox.sidebar_counts(&AccountFilter::All).screener_senders, 1, "a decision does");
+}

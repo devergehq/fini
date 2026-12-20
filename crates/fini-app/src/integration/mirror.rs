@@ -137,7 +137,9 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
             }),
         }
     }
-    mb.screener_allowed = t.inbox.accounts.values().map(|i| (i.account.id.clone(), t.screener.allowed_count(&i.account.id))).collect();
+    mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
+    mb.screener_waiting =
+        t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
     mb.threads.clear();
     mb.messages.clear();
     mb.possibly_critical.clear();

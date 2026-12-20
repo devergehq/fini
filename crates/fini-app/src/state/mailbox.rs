@@ -79,6 +79,8 @@ pub enum View {
     Snoozed,
     Muted,
     ScreenedOut,
+    /// The Screener's Allowed tab: allowed senders, one row each (D171).
+    Allowed,
     AgentDrafts,
     PossiblyCritical,
     /// The Critical lane: the band's threads as a list, opened from the
@@ -98,8 +100,8 @@ impl View {
     /// Screened Out is the Screener's Blocked tab in the design frames, not a
     /// sidebar row (D136); Go › Screened Out still opens it. Every list is its
     /// own row, Agent drafts under the Screener: the sidebar is the only
-    /// navigation (D169).
-    pub const SIDEBAR: [View; 9] = [
+    /// navigation (D169). Sent sits under Starred, with no count (D172).
+    pub const SIDEBAR: [View; 10] = [
         View::Inbox,
         View::Important,
         View::Other,
@@ -108,6 +110,7 @@ impl View {
         View::Screener,
         View::AgentDrafts,
         View::Starred,
+        View::Sent,
         View::Muted,
     ];
 
@@ -123,6 +126,7 @@ impl View {
             View::Snoozed => "Snoozed".into(),
             View::Muted => "Muted".into(),
             View::ScreenedOut => "Screened Out".into(),
+            View::Allowed => "Allowed".into(),
             View::AgentDrafts => "Agent Drafts".into(),
             View::PossiblyCritical => "Possibly Critical".into(),
             View::Critical => "Critical".into(),
@@ -200,10 +204,16 @@ impl View {
         })
     }
 
+    /// The Screener's three tabs: New senders, Allowed and Blocked (D138,
+    /// D171). Each list's cursor row carries the decision chips and keys.
+    pub fn is_screener_tab(&self) -> bool {
+        matches!(self, View::Screener | View::Allowed | View::ScreenedOut)
+    }
+
     /// The 09 context the list takes in this view.
     pub fn list_context(&self) -> &'static str {
         match self {
-            View::Screener => "Screener",
+            View::Screener | View::Allowed | View::ScreenedOut => "Screener",
             View::AgentDrafts => "AgentDrafts",
             View::Attachments => "AttachmentLibrary",
             _ => "List",
@@ -292,8 +302,10 @@ pub struct Mailbox {
     /// Agents connected over MCP, for the sidebar's Agents card and the
     /// footer's "MCP: 1 agent connected" (D135).
     pub agents: Vec<AgentPresence>,
-    /// Allowed senders per account, for the Screener's Allowed tab (D138).
-    pub screener_allowed: BTreeMap<AccountId, usize>,
+    /// Allowed senders, by name, for the Screener's Allowed tab (D171).
+    pub allowed: Vec<fini_triage::AllowedSender>,
+    /// Senders waiting in the Screener per account, read or unread (D171).
+    pub screener_waiting: BTreeMap<AccountId, usize>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
     pub tags: BTreeMap<ThreadId, String>,
@@ -549,7 +561,7 @@ impl Mailbox {
                         m.from.email.to_lowercase().contains(&q) || m.from.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&q))
                     })
             }
-            View::AgentDrafts | View::Outbox | View::Attachments => false,
+            View::Allowed | View::AgentDrafts | View::Outbox | View::Attachments => false,
         }
     }
 
@@ -576,6 +588,15 @@ impl Mailbox {
     }
 
     fn compute_rows(&self, view: &View, filter: &[AccountId]) -> Vec<Row> {
+        if *view == View::Allowed {
+            // One row per sender, not per thread: its id names the sender.
+            return self
+                .allowed
+                .iter()
+                .filter(|a| Self::passes_filter(filter, &a.account))
+                .map(|a| Row { thread: allowed_row_id(&a.key), account: a.account.clone(), critical_band: false })
+                .collect();
+        }
         let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id)).collect();
         if matches!(view, View::Search(_)) {
             // Matching a query needs no class facts: narrow first, then sort
@@ -638,11 +659,23 @@ impl Mailbox {
         c
     }
 
-    /// Threads counted for a view's sidebar badge (unread in the view).
-    /// Senders allowed through the Screener on the filtered accounts (D138).
+    /// Senders allowed through the Screener on the filtered accounts.
     pub fn allowed_senders(&self, filter: &[AccountId]) -> usize {
-        self.screener_allowed.iter().filter(|(a, _)| filter.is_empty() || filter.contains(a)).map(|(_, n)| n).sum()
+        self.allowed.iter().filter(|a| Self::passes_filter(filter, &a.account)).count()
     }
+
+    /// The allowed sender an Allowed row names (D171).
+    pub fn allowed_sender(&self, row: &Row) -> Option<&fini_triage::AllowedSender> {
+        self.allowed.iter().find(|a| a.account == row.account && allowed_row_id(&a.key) == row.thread)
+    }
+
+    /// Senders waiting in the Screener on the filtered accounts, read or
+    /// unread: the Screener's count (D171).
+    pub fn screener_senders(&self, filter: &[AccountId]) -> usize {
+        self.screener_waiting.iter().filter(|(a, _)| Self::passes_filter(filter, a)).map(|(_, n)| n).sum()
+    }
+
+    /// Threads in a view, the Critical band left out.
 
     pub fn count(&self, view: &View, filter: &[AccountId]) -> usize {
         self.rows_shared(view, filter).iter().filter(|r| !r.critical_band).count()
@@ -754,6 +787,14 @@ impl Mailbox {
                 self.provider.apply(&a, &d);
             }
         }
+    }
+}
+
+/// An Allowed row's id: the sender, never a thread id (Gmail's are hex).
+pub fn allowed_row_id(k: &fini_rules::SenderKey) -> ThreadId {
+    match k {
+        fini_rules::SenderKey::Address(a) => ThreadId::new(format!("sender:{a}")),
+        fini_rules::SenderKey::ListId(l) => ThreadId::new(format!("list:{l}")),
     }
 }
 

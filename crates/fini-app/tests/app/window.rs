@@ -652,8 +652,16 @@ fn win_22_sidebar_order_and_account_folders() {
     let labels: Vec<String> = m.sidebar().into_iter().map(|(l, _)| l).collect();
     assert_eq!(
         labels,
-        ["Inbox", "Important", "Other", "Other › Notifications", "Other › Marketing", "Screener", "Agent drafts", "Starred", "Muted", "Searches", "Invoices", "ME", "DEV", "ACME"]
+        ["Inbox", "Important", "Other", "Other › Notifications", "Other › Marketing", "Screener", "Agent drafts", "Starred", "Sent", "Muted", "Searches", "Invoices", "ME", "DEV", "ACME"]
     );
+    // Sent (D172): its own row under Starred, with no count, lit while shown.
+    let sent = labels.iter().position(|l| l == "Sent").unwrap();
+    assert_eq!(m.sidebar_count_labels()[sent], None, "Sent has no count");
+    m.click_sidebar(sent);
+    assert_eq!(m.view, View::Sent);
+    assert!(m.sidebar_lit(Some(&View::Sent)) && !m.sidebar_lit(Some(&View::Inbox)));
+    assert_eq!(inbox_ids(&m), vec!["s1"]);
+    m.go(View::Inbox);
     assert!(!labels.iter().any(|l| l == "Critical" || l == "Notifications" || l == "Feed"));
     let dev = labels.iter().position(|l| l == "DEV").unwrap();
     m.click_disclosure(dev);
@@ -820,7 +828,7 @@ fn mnu_08_unshipped_commands_absent() {
             assert!(!i.title.contains("Snooze") && !i.title.contains("Send Later") && !i.title.contains("Redirect"), "{}", i.title);
         }
     }
-    for i in menus::message_row_menu(&km, 1, false).into_iter().flatten() {
+    for i in menus::message_row_menu(&km, 1, false, false).into_iter().flatten() {
         assert!(!i.title.contains("Snooze") && !i.title.contains("Redirect"), "{}", i.title);
     }
     assert!(!m.run("fini.snooze"));

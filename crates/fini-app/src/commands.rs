@@ -127,6 +127,7 @@ impl Category {
             "fini.screener.block",
             "fini.screener.allow_notifications",
             "fini.screener.allow_marketing",
+            "fini.screener.unblock",
             "fini.copy_thread",
             "fini.copy_message_id",
             "fini.copy_gmail_link",

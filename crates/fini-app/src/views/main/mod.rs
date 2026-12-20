@@ -660,6 +660,7 @@ impl MainView {
             let crit = (view == Some(View::Inbox) && critical > 0).then_some(critical);
             let aria = match (count.clone(), crit) {
                 (Some(n), _) if view == Some(View::Outbox) => format!("{label_text}, {n} waiting to send"),
+                (Some(n), _) if view == Some(View::Screener) => format!("{label_text}, {n} waiting"),
                 (Some(n), Some(c)) => format!("{label_text}, {n} unread, {c} critical"),
                 (Some(n), None) => format!("{label_text}, {n} unread"),
                 _ => label_text.clone(),
@@ -707,6 +708,7 @@ impl MainView {
                 Some(View::Marketing) => (Some("megaphone"), 36.0, "Marketing".into()),
                 Some(View::Screener) => (Some("user-check"), 8.0, "Screener".into()),
                 Some(View::Starred) => (Some("star"), 8.0, "Starred".into()),
+                Some(View::Sent) => (Some("send"), 8.0, "Sent".into()),
                 Some(View::Snoozed) => (Some("alarm-clock"), 8.0, "Snoozed".into()),
                 Some(View::Muted) => (Some("bell-off"), 8.0, "Muted".into()),
                 Some(View::Outbox) => (Some("clock-4"), 8.0, "Outbox".into()),
@@ -923,12 +925,28 @@ impl MainView {
         let no_critical = band.is_empty() && m.thread.is_none() && m.view.is_inbox_view() && !matches!(m.view, View::Search(_));
         // The Screener's cursor row grows its decision chips, so its rows are
         // not uniform; a new-senders list is short enough to lay out whole.
-        let list = if m.view == View::Screener {
+        let list = if matches!(m.view, View::Screener | View::ScreenedOut) {
             let mut col = div().id("screener-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.));
             for (i, r) in rows.iter().enumerate().skip(nb) {
                 col = col.child(self.row(t, i, r, None, row_h, focused_list, cx));
             }
             col.into_any_element()
+        } else if m.view == View::Allowed {
+            // Every allowed sender, seeded from 24 months of mail: thousands,
+            // so the list stays virtual, each row one height (D171).
+            uniform_list(
+                "allowed-rows",
+                n,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let t = this.theme();
+                    let rows = this.model.rows();
+                    range.filter_map(|i| rows.get(i).cloned().map(|r| (i, r))).map(|(i, r)| this.allowed_row(&t, i, &r, focused_list, cx)).collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.list_scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
         } else {
             list.into_any_element()
         };
@@ -983,11 +1001,17 @@ impl MainView {
                     (None, "Done today", mb.critical_done_today),
                 ],
             ),
-            View::Screener | View::ScreenedOut => (
-                if m.view == View::Screener { 0 } else { 2 },
+            // New senders counts the senders waiting, read or unread; Allowed
+            // has no count, since it only grows; Blocked counts its threads (D171).
+            View::Screener | View::Allowed | View::ScreenedOut => (
+                match m.view {
+                    View::Screener => 0,
+                    View::Allowed => 1,
+                    _ => 2,
+                },
                 vec![
-                    (Some(Tab::View(View::Screener)), "New senders", mb.count(&View::Screener, &m.filter)),
-                    (None, "Allowed", mb.allowed_senders(&m.filter)),
+                    (Some(Tab::View(View::Screener)), "New senders", mb.screener_senders(&m.filter)),
+                    (Some(Tab::View(View::Allowed)), "Allowed", 0),
                     (Some(Tab::View(View::ScreenedOut)), "Blocked", mb.count(&View::ScreenedOut, &m.filter)),
                 ],
             ),
@@ -1003,7 +1027,7 @@ impl MainView {
                     .id(("list-tab", k))
                     .debug_selector(move || format!("list-tab-{k}"))
                     .role(Role::Tab)
-                    .aria_label(format!("{name}, {count}"))
+                    .aria_label(if count > 0 { format!("{name}, {count}") } else { name.to_string() })
                     .aria_selected(on)
                     .flex()
                     .flex_col()
@@ -1227,6 +1251,13 @@ impl MainView {
             let kinds: Vec<_> = a.merges.get(&q).map(|mg| mg.accounts.keys().filter_map(|id| s.mailbox.account(id).map(|x| x.account.provider)).collect()).unwrap_or_default();
             Some(crate::search::footer_line(a, &q, &kinds))
         });
+        // The Allowed tab counts its senders (D171, window-screener-allowed).
+        let search = search.or_else(|| {
+            (m.view == View::Allowed).then(|| match s.mailbox.allowed_senders(&m.filter) {
+                1 => "1 allowed sender".to_string(),
+                n => format!("{n} allowed senders"),
+            })
+        });
         div()
             .debug_selector(|| "list-footer".into())
             .flex_none()
@@ -1285,7 +1316,8 @@ impl MainView {
         // The Screener draws "Name <address>", the lane the sender would land
         // in, and on the cursor row the four decisions (window-screener, D138).
         // A critical row above the Screener's list is the band's, not a new sender's.
-        let screener = m.view == View::Screener && remote.is_none() && !r.critical_band;
+        let screener = matches!(m.view, View::Screener | View::ScreenedOut) && remote.is_none() && !r.critical_band;
+        let blocked = m.view == View::ScreenedOut;
         let sender = match (screener, msg) {
             (true, Some(msg)) => match &msg.from.name {
                 Some(n) if !n.eq_ignore_ascii_case(&msg.from.email) => format!("{n} <{}>", msg.from.email),
@@ -1294,6 +1326,7 @@ impl MainView {
             _ => sender,
         };
         let lane = screener.then(|| match mb.display_class(&r.thread) {
+            _ if blocked => "Blocked",
             fini_core::MailClass::Notification => "Notification",
             fini_core::MailClass::Marketing => "Marketing",
             _ => "New",
@@ -1314,6 +1347,8 @@ impl MainView {
                 ("fini.screener.block", "Block"),
             ]
             .into_iter()
+            // A blocked sender is already blocked: Allow unblocks (D171).
+            .filter(|(cmd, _)| !(blocked && *cmd == "fini.screener.block"))
             .enumerate()
             .map(|(k, (cmd, text))| {
                 let key = s.keymap.bindings_for(cmd).into_iter().find(|b| b.context == "Screener").map(|b| b.keys.display(s.keymap.platform));
@@ -1470,7 +1505,7 @@ impl MainView {
             .aria_label(aria)
             .aria_selected(selected)
             .w_full()
-            .when(m.view != View::Screener, |d| d.h(px(row_h)))
+            .when(!matches!(m.view, View::Screener | View::ScreenedOut), |d| d.h(px(row_h)))
             .flex_none()
             .overflow_hidden()
             // 12 pt inside the frame's inner stroke: the 1 pt border plus 11.
@@ -1589,6 +1624,135 @@ impl MainView {
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     this.model.open_row_menu(i, (f32::from(e.position.x), f32::from(e.position.y)));
+                    this.after_change(window, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// One allowed sender on the Screener's Allowed tab (D171): "Name
+    /// <address>" and the lane their mail goes to, then how they were
+    /// allowed; on the cursor row the moves and Block, with their keys. Every
+    /// row is one height, so the list stays virtual.
+    fn allowed_row(&self, t: &Theme, i: usize, r: &crate::state::mailbox::Row, focused_list: bool, cx: &mut Context<Self>) -> AnyElement {
+        let m = &self.model;
+        let s = m.shared.borrow();
+        let Some(a) = s.mailbox.allowed_sender(r).cloned() else { return div().into_any_element() };
+        let cursor = i == m.cursor;
+        let who = match &a.name {
+            Some(n) if !n.eq_ignore_ascii_case(&a.address()) => format!("{n} <{}>", a.address()),
+            _ => a.address(),
+        };
+        let lane = a.lane.map(fini_triage::lane_name).unwrap_or("Sorted by rules");
+        let how = if a.decided { "Allowed by you" } else { "From your mail history" };
+        let moves: Vec<(usize, Option<String>, &'static str, String)> = if cursor {
+            [
+                ("fini.screener.allow", Some(fini_core::MailClass::Important)),
+                ("fini.screener.allow_notifications", Some(fini_core::MailClass::Notification)),
+                ("fini.screener.allow_marketing", Some(fini_core::MailClass::Marketing)),
+                ("fini.screener.block", None),
+            ]
+            .into_iter()
+            // No move to the lane they are in already.
+            .filter(|(_, c)| c.is_none() || *c != a.lane)
+            .enumerate()
+            .map(|(k, (cmd, c))| {
+                let key = s.keymap.bindings_for(cmd).into_iter().find(|b| b.context == "Screener").map(|b| b.keys.display(s.keymap.platform));
+                let text = match c {
+                    Some(c) => format!("Move → {}", fini_triage::lane_name(c)),
+                    None => "Block".to_string(),
+                };
+                (k, key, cmd, text)
+            })
+            .collect()
+        } else {
+            vec![]
+        };
+        drop(s);
+        let metrics = t.metrics();
+        let sender_tok = t.font("font.list.sender.unread");
+        let mono = t.font("font.mono").family;
+        let row_h = metrics.list_row_padding_y * 2. + sender_tok.line + 6. + 24.;
+        let selected = cursor || m.selection.contains(&r.thread);
+        let bg = if selected { Some(t.row_selected(focused_list)) } else { None };
+        let line1 = div()
+            .w_full()
+            .h(px(sender_tok.line))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(sender_tok.family)
+                    .text_size(px(sender_tok.size))
+                    .line_height(px(sender_tok.line))
+                    .font_weight(gpui::FontWeight(sender_tok.weight as f32))
+                    .text_color(h(t, "text.primary"))
+                    .child(who)
+                    .probe(format!("allowed-sender-{i}")),
+            )
+            .child(div().debug_selector(move || format!("allowed-lane-{i}")).flex_none().px(px(6.)).rounded(px(4.)).bg(h(t, "bg.row.hover")).child(txt(t, lane, 11.0, 400.0, h(t, "text.secondary"))));
+        let line2 = if moves.is_empty() {
+            div().h(px(24.)).flex().items_center().child(txt(t, how, 12.0, 400.0, h(t, "text.tertiary")).probe(format!("allowed-how-{i}")))
+        } else {
+            let mut chips = div().debug_selector(|| "allowed-actions".into()).h(px(24.)).flex().items_center().gap(px(8.));
+            for (k, key, cmd, text) in moves {
+                chips = chips.child(
+                    div()
+                        .id(("allowed-action", k))
+                        .debug_selector(move || format!("allowed-action-{k}"))
+                        .role(Role::Button)
+                        .aria_label(text.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(h(t, "bg.sidebar"))
+                        .border_1()
+                        .border_color(h(t, "border.subtle"))
+                        .when_some(key, |d, k| d.child(div().font_family(mono).text_size(px(10.)).text_color(h(t, "text.tertiary")).child(k)))
+                        .child(txt(t, text, 12.0, 400.0, h(t, "text.primary")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.model.put_cursor(i);
+                            this.run(cmd, None, window, cx);
+                        })),
+                );
+            }
+            chips
+        };
+        div()
+            .id(("row", i))
+            .debug_selector(move || format!("row-{i}"))
+            .role(Role::ListItem)
+            .aria_label(format!("{}, {lane}, {how}", a.address()))
+            .aria_selected(selected)
+            .w_full()
+            .h(px(row_h))
+            .flex_none()
+            .overflow_hidden()
+            .px(px(11.))
+            .py(px((metrics.list_row_padding_y - 1.).max(0.)))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when_some(bg, |d, bg| d.bg(bg).border_color(h(t, "border.subtle")))
+            .hover(|d| d.bg(h(t, "bg.row.hover")))
+            .child(line1)
+            .child(line2)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.model.click_row(i, e.modifiers.platform);
                     this.after_change(window, cx);
                 }),
             )

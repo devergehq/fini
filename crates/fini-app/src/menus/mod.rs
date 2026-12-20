@@ -431,7 +431,9 @@ fn row_hint(keymap: &Keymap, cmd: &str) -> Option<String> {
 }
 
 /// The message-row context menu (11, REQ-MNU-10) for a selection of `count`.
-pub fn message_row_menu(keymap: &Keymap, count: usize, screener_sender: bool) -> Vec<Option<ContextItem>> {
+/// `blocked_sender`: the row's sender is blocked (Screened Out), so From
+/// Sender offers Unblock Sender (D171).
+pub fn message_row_menu(keymap: &Keymap, count: usize, screener_sender: bool, blocked_sender: bool) -> Vec<Option<ContextItem>> {
     let mut out = Vec::new();
     for r in model::context_table("Message row (list)") {
         let item = r[0].trim();
@@ -457,6 +459,8 @@ pub fn message_row_menu(keymap: &Keymap, count: usize, screener_sender: bool) ->
             if screener_sender {
                 v.insert(1, ("Allow Sender…", "fini.screener.allow"));
                 v.insert(2, ("Screen Out Sender", "fini.screener.block"));
+            } else if blocked_sender {
+                v.insert(1, ("Unblock Sender", "fini.screener.unblock"));
             }
             let sub = v.into_iter().map(|(t, c)| ContextItem::new(t, Some(c.into()), row_hint(keymap, c))).collect();
             out.push(Some(ContextItem { submenu: sub, ..ContextItem::new("From Sender", None, None) }));

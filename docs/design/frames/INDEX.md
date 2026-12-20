@@ -9,6 +9,8 @@ Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = 
 - `window-critical-lane.png`: Window — Critical Lane [T2a3l6]
 - `window-notifications-lane.png`: Window — Notifications Lane [krMuz]
 - `window-screener.png`: Window — Screener [XeNqK]
+- `window-screener-allowed.png`: Window — Screener — Allowed [WRe6K]
+- `window-screener-blocked.png`: Window — Screener — Blocked [A782Kg]
 - `window-search-results.png`: Window — Search Results [zkJrw]
 - `window-metadata-and-raw-source.png`: Window — Metadata & Raw Source [O04b3Q]
 - `window-empty-loading-offline-states.png`: Window — Empty, Loading, Offline States [wtrU9]

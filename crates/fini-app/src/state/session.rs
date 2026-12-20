@@ -75,6 +75,7 @@ pub fn view_from_key(k: &str) -> View {
         View::Snoozed,
         View::Muted,
         View::ScreenedOut,
+        View::Allowed,
         View::AgentDrafts,
         View::PossiblyCritical,
         View::Drafts,

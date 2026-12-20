@@ -12,6 +12,7 @@ use fini_app::views::main::MainView;
 use gpui::{point, px, size, AnyWindowHandle, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Run `f` in a test app whose text is laid out by Core Text (as the app ships).
@@ -843,5 +844,89 @@ fn cmp_31_the_outbox_row_shows_a_held_send_and_its_actions_work() {
         assert!(eng.borrow().sends.is_empty(), "Discard drops it");
         assert!(drawn(&mut m, "outbox-empty"));
         assert!(!drawn(&mut m, "sidebar-item-outbox"), "the row goes once nothing waits");
+    });
+}
+
+/// A send provider that accepts every message and records its subject.
+#[derive(Default)]
+struct Accepting(std::sync::Mutex<Vec<String>>);
+
+impl Accepting {
+    fn subjects(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl fini_core::SendProvider for Accepting {
+    fn send<'a>(&'a self, _c: &'a fini_core::HumanCaller, msg: fini_core::OutgoingMessage) -> fini_core::send::BoxFuture<'a, Result<fini_core::SendReceipt, fini_core::SendError>> {
+        let raw = String::from_utf8_lossy(&msg.rfc822).into_owned();
+        let subject = raw.lines().find_map(|l| l.strip_prefix("Subject: ")).unwrap_or_default().to_string();
+        self.0.lock().unwrap().push(subject);
+        Box::pin(async { Ok(fini_core::SendReceipt { message: "m1".into(), thread: "t1".into() }) })
+    }
+}
+
+#[test]
+fn cmp_28_cmp_38_sent_mail_leaves_on_time_and_quit_does_not_ask_once_the_outbox_is_empty() {
+    // Patrick's 0.1.16 check (D168): Send closes the composer, nothing else
+    // ticks but the app's own ticker, and the message leaves when the undo
+    // window ends, not before. While it is held, quitting asks; once the
+    // Outbox is empty, quitting asks nothing.
+    real_text(|cx| {
+        let _ = fini_core::HumanCaller::for_tests();
+        fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+        // The app's driver hands provider calls to tokio (compose::boot);
+        // here they run on the test executor, against the offline provider.
+        let acx = cx.to_async();
+        fini_app::views::compose::set_driver(Rc::new(move |eng: &fini_app::compose::EngineRef| {
+            for f in fini_app::compose::engine::job_futures(eng) {
+                let eng = eng.clone();
+                acx.spawn(async move |cx| {
+                    if let Some(done) = f.await {
+                        eng.borrow_mut().apply(done);
+                        fini_app::views::compose::kick(&eng);
+                        cx.update(|cx| cx.refresh_windows());
+                    }
+                })
+                .detach();
+            }
+        }));
+        let (main, eng) = send_from_compose_window(cx, "hi there mate");
+        // The design scene's offline provider refuses every send; this one
+        // accepts and records, and nothing leaves the process.
+        let sent = Arc::new(Accepting::default());
+        for b in eng.borrow_mut().backends.values_mut() {
+            b.send = sent.clone();
+        }
+        let mut m = vcx(cx, main);
+        assert!(!drawn(&mut m, "compose-send"), "no composer is drawn anywhere");
+        assert!(drawn(&mut m, "sidebar-item-outbox"), "the Outbox shows it");
+        // ⌘Q while it is held: the quit sheet asks.
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-sheet"), "a held send asks before quitting");
+        click(&mut m, "quit-cancel");
+        assert!(!drawn(&mut m, "quit-sheet"));
+        // Just inside the undo window: still held.
+        let undo = eng.borrow().settings.undo_secs as i64 * 1000;
+        eng.borrow_mut().advance(undo - 500);
+        cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+        cx.run_until_parked();
+        assert_eq!(eng.borrow().sends[0].state, fini_app::compose::store::SendState::Held, "not before the undo window ends");
+        // Past it: released by the app ticker alone, handed to the provider,
+        // and gone from the Outbox.
+        eng.borrow_mut().advance(1_000);
+        for _ in 0..5 {
+            cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+            cx.run_until_parked();
+        }
+        assert!(eng.borrow().sends.is_empty(), "sent and gone: {:?}", eng.borrow().sends.iter().map(|s| &s.state).collect::<Vec<_>>());
+        assert_eq!(sent.subjects(), vec!["hi there mate".to_string()], "handed to the provider once");
+        assert!(compose_windows(cx).is_empty());
+        assert!(!eng.borrow().busy(), "nothing left to tick: the ticker stops");
+        assert!(!drawn(&mut m, "sidebar-item-outbox"), "the Outbox row goes");
+        // ⌘Q now: no sheet. The quit goes ahead (the test app's quit is a no-op).
+        keys(&mut m, "cmd-q");
+        assert!(eng.borrow().quit.is_none(), "nothing to ask about");
+        assert!(!drawn(&mut m, "quit-sheet"), "the quit sheet does not appear once the Outbox is empty");
     });
 }

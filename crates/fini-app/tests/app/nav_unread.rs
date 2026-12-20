@@ -341,3 +341,50 @@ fn tri_02_app_06_win_22_rows_and_bar_render_light_dark_compact() {
         assert!(dot > 50, "{name}: unread dots drawn ({dot} px)");
     }
 }
+
+/// D171 and D172 as drawn: the Screener's three tabs and the Sent row,
+/// rendered offscreen through the live offline path. The scene's new senders
+/// arrive after the first sync, so the Screener holds them; Blocked comes from
+/// a real Screen out and Allowed from real decisions. The renders land in
+/// target/d171-d172/ for the PR.
+#[test]
+fn tri_48_tri_49_win_22_screener_tabs_and_sent_render() {
+    let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/d171-d172");
+    std::fs::create_dir_all(&out).unwrap();
+    let at = |m: &WindowModel, thread: &str| m.rows().iter().position(|r| r.thread.as_str() == thread);
+    let cases: [(&str, bool, &str); 5] = [("screener-light", false, "new"), ("screener-dark", true, "new"), ("blocked-light", false, "blocked"), ("allowed-light", false, "allowed"), ("allowed-dark", true, "allowed")];
+    for (name, dark, tab) in cases {
+        let mut seen = None;
+        let img = render_scene("screener", dark, Density::Comfortable, |m| {
+            let (olivia, deals) = (at(m, "t-olivia"), at(m, "t-deals"));
+            assert!(olivia.is_some() && deals.is_some(), "{name}: both new senders wait in the Screener");
+            match tab {
+                "blocked" => {
+                    m.cursor = deals.unwrap();
+                    assert!(m.run("fini.screener.block"));
+                    m.go(View::ScreenedOut);
+                    m.cursor = at(m, "t-deals").expect("the blocked sender's mail is in Blocked");
+                }
+                "allowed" => {
+                    m.cursor = olivia.unwrap();
+                    assert!(m.run("fini.screener.allow"));
+                    m.cursor = at(m, "t-deals").unwrap();
+                    assert!(m.run("fini.screener.allow_marketing"));
+                    m.go(View::Allowed);
+                    m.cursor = 0;
+                }
+                _ => m.cursor = olivia.unwrap(),
+            }
+            m.toast = None;
+            seen = Some((m.view.clone(), m.rows().len()));
+        });
+        img.save(out.join(format!("{name}.png"))).unwrap();
+        let (view, rows) = seen.unwrap();
+        match tab {
+            "blocked" => assert_eq!(view, View::ScreenedOut, "{name}"),
+            "allowed" => assert!(view == View::Allowed && rows >= 2, "{name}: both allowed senders ({rows})"),
+            _ => assert_eq!(view, View::Screener, "{name}"),
+        }
+    }
+}

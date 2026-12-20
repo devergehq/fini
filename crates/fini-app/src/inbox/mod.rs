@@ -68,14 +68,17 @@ fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
+    if w.view == View::Allowed && cmd.starts_with("fini.screener.") {
+        return Some(run_allowed(hub, w, cmd));
+    }
     let now = now_ms(w);
     let targets = w.targets();
     let mut t = hub.triage.lock().unwrap();
     let keys: Vec<ThreadKey> = targets.iter().filter_map(|id| key_for(&t, id)).collect();
-    const ON_THREADS: [&str; 16] = [
+    const ON_THREADS: [&str; 17] = [
         "fini.done", "fini.undone", "fini.star", "fini.mute", "fini.toggle_read", "fini.trash", "fini.spam", "fini.classify.critical",
         "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
-        "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing",
+        "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
     ];
     if ON_THREADS.contains(&cmd) && keys.is_empty() {
         return Some(true);
@@ -115,7 +118,9 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
             }
             None => None,
         },
-        "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" => {
+        // On a blocked thread, Allow is Unblock: screen_in replaces the
+        // block with the lane and brings the sender's blocked mail back (D171).
+        "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
             let Some(k) = keys.first() else { return Some(true) };
             let Some(sender) = sender_of(&t, k) else { return Some(true) };
             if cmd != "fini.screener.block" {
@@ -145,6 +150,33 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         w.selection.clear();
     }
     Some(true)
+}
+
+/// A Screener decision on the Allowed tab's cursor row (D171): Y / P / M
+/// move the sender to Inbox / Notifications / Marketing, N blocks them.
+/// Always handled: an Allowed row is a sender, never a thread.
+fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
+    let now = now_ms(w);
+    let Some(row) = w.focused_row() else { return true };
+    let Some(sender) = w.shared.borrow().mailbox.allowed_sender(&row).cloned() else { return true };
+    let class = match cmd {
+        "fini.screener.allow" | "fini.screener.unblock" => Some(MailClass::Important),
+        "fini.screener.allow_notifications" => Some(MailClass::Notification),
+        "fini.screener.allow_marketing" => Some(MailClass::Marketing),
+        "fini.screener.block" => None,
+        _ => return true,
+    };
+    tracing::info!(command = cmd, "triage: allowed sender");
+    let toast = {
+        let mut t = hub.triage.lock().unwrap();
+        match class {
+            Some(c) => t.move_sender(&sender.account, &sender.key, c, now),
+            None => t.screen_out(&sender.account, &sender.key, now),
+        }
+    };
+    w.toast = Some(toast.text);
+    after_change(hub, w);
+    true
 }
 
 /// Run `action` on `threads` through triage when the integration is live

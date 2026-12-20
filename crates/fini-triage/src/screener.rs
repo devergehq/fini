@@ -82,6 +82,28 @@ impl ScreenerBook {
         keys.len()
     }
 
+    /// Every sender allowed on an account, as the Allowed list shows them
+    /// (D171): the screened-in list and Screen in decisions, less any later
+    /// Screen out, each with its decision when one was made.
+    pub fn allowed(&self, a: &AccountId) -> Vec<(SenderKey, Option<Decision>)> {
+        let Some(s) = self.account(a) else { return vec![] };
+        let mut out: BTreeMap<String, (SenderKey, Option<Decision>)> = BTreeMap::new();
+        for k in &s.screened_in {
+            match s.decision(k) {
+                Some(Decision::Out) => {}
+                d => {
+                    out.insert(AccountScreener::key_str(k), (k.clone(), d));
+                }
+            }
+        }
+        for (ks, (k, d)) in &s.decisions {
+            if matches!(d, Decision::In { .. }) {
+                out.insert(ks.clone(), (k.clone(), Some(*d)));
+            }
+        }
+        out.into_values().collect()
+    }
+
     /// On the screened-in list, or screened in by decision.
     pub fn is_screened_in(&self, a: &AccountId, it: &MailItem) -> bool {
         let Some(s) = self.account(a) else { return false };
