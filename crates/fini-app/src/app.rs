@@ -11,7 +11,7 @@ use crate::keymap::{Keymap, Stroke};
 use crate::menus::{self, BuiltItem, Node};
 use crate::state::compose::Draft;
 use crate::state::layout::{Frame, WindowKind};
-use crate::state::session::Session;
+use crate::state::session::{SavedWindow, Session};
 use crate::keymap::user::KeymapFile;
 use crate::views::main::model::{Request, SharedRef, WindowModel};
 use crate::views::main::MainView;
@@ -50,6 +50,12 @@ pub struct FiniGlobal {
     pub shared: SharedRef,
     pub last_menus: Option<Vec<menus::BuiltMenu>>,
     pub menu_keys: Vec<(String, String)>,
+    /// The last viewer window closed, as relaunch would save it: a Dock
+    /// click reopens it as it was (D173).
+    pub last_viewer: Option<SavedWindow>,
+    /// A reopened viewer is on its way (`open_window` is asynchronous): a
+    /// second reopen meanwhile opens nothing (D173).
+    pub reopening: bool,
 }
 
 impl Global for FiniGlobal {}
@@ -63,7 +69,7 @@ pub fn init(cx: &mut App, shared: SharedRef) {
     crate::icons::register_fonts(cx);
     // Held, queued and overdue sends are ticked by the app, not by drawing (D168).
     crate::views::compose::start_ticker(cx, &shared);
-    cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![] });
+    cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![], last_viewer: None, reopening: false });
     cx.intercept_keystrokes(|ev, window, cx| {
         let Some(Some(view)) = window.root::<MainView>() else { return };
         let stroke = Stroke::from_gpui(&ev.keystroke);
@@ -211,7 +217,12 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::OpenViewer => cx.defer(move |cx| open(cx, |s| WindowModel::new(s, WindowKind::Viewer), Some(me))),
             Request::OpenThread(t) => cx.defer(move |cx| open(cx, move |s| WindowModel::thread_window(s, t), Some(me))),
             Request::Close if view.platform_closing => {}
-            Request::Close => window.remove_window(),
+            Request::Close => {
+                if view.model.kind == WindowKind::Viewer {
+                    remember_viewer(cx, &view.model, window);
+                }
+                window.remove_window()
+            }
             Request::FocusOrigin => {
                 if let Some(o) = view.origin {
                     cx.defer(move |cx| {
@@ -352,7 +363,8 @@ fn to_frame(b: Bounds<gpui::Pixels>) -> Frame {
     Frame { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
 }
 
-/// Save every open window for relaunch (REQ-WIN-20).
+/// Save every open window for relaunch (REQ-WIN-20). With none open, the
+/// last viewer closed is saved, so the next launch opens it where it was.
 pub fn save_session(cx: &mut App) {
     let mut session = Session::default();
     for w in cx.windows() {
@@ -360,7 +372,71 @@ pub fn save_session(cx: &mut App) {
             let _ = h.update(cx, |v, window, _| session.windows.push(v.model.saved(to_frame(window.bounds()))));
         }
     }
+    if session.windows.is_empty() {
+        if let Some(last) = cx.try_global::<FiniGlobal>().and_then(|g| g.last_viewer.clone()) {
+            session.windows.push(last);
+        }
+    }
     let _ = session.save(&crate::settings::support_dir());
+}
+
+/// A viewer window is closing: keep what reopening it needs (D173).
+pub fn remember_viewer(cx: &mut App, model: &WindowModel, window: &Window) {
+    let saved = model.saved(frame_of(window));
+    if cx.has_global::<FiniGlobal>() {
+        cx.global_mut::<FiniGlobal>().last_viewer = Some(saved);
+    }
+}
+
+/// A window's frame as the session saves it.
+pub fn frame_of(window: &Window) -> Frame {
+    to_frame(window.bounds())
+}
+
+/// The open viewer (main) windows, frontmost first where the platform
+/// knows the order.
+pub fn viewer_windows(cx: &mut App) -> Vec<WindowHandle<MainView>> {
+    let order = cx.window_stack().unwrap_or_else(|| cx.windows());
+    order
+        .into_iter()
+        .filter_map(|w| w.downcast::<MainView>())
+        .filter(|h| h.read(cx).is_ok_and(|v| v.model.kind == WindowKind::Viewer))
+        .collect()
+}
+
+/// A Dock click with no window showing (REQ-WIN-26, D173): bring the
+/// frontmost viewer back if one is open but minimised, or reopen one. It
+/// reopens the last viewer closed, at its frame, with its view, account
+/// filter and selection, on the running hub: sync, the send ticker and the update check never stopped,
+/// so nothing starts twice and nobody is asked to sign in again.
+pub fn reopen_main(cx: &mut App) {
+    if let Some(h) = viewer_windows(cx).into_iter().next() {
+        let _ = h.update(cx, |_, window, _| window.activate_window());
+        cx.activate(true);
+        return;
+    }
+    let Some(g) = cx.try_global::<FiniGlobal>() else { return };
+    if g.reopening {
+        return;
+    }
+    let shared = g.shared.clone();
+    let model = match &g.last_viewer {
+        Some(w) => WindowModel::restore(shared, w),
+        None => WindowModel::new(shared, WindowKind::Viewer),
+    };
+    cx.global_mut::<FiniGlobal>().reopening = true;
+    let opening = open_main(cx, model);
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        cx.update(|cx| {
+            cx.global_mut::<FiniGlobal>().reopening = false;
+            if let Ok(h) = opened {
+                let _ = h.update(cx, |_, window, _| window.activate_window());
+            }
+            cx.activate(true);
+        });
+    })
+    .detach();
 }
 
 /// `keyboard.preset` as a [`crate::keymap::Preset`].

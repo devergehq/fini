@@ -9,7 +9,11 @@ use fini_app::state::session::{self, Session};
 use fini_app::views::main::model::WindowModel;
 
 fn main() {
-    gpui_platform::application().with_assets(fini_app::icons::Assets).run(|cx: &mut App| {
+    let application = gpui_platform::application().with_assets(fini_app::icons::Assets);
+    // A Dock click (or a second launch) with no window showing reopens the
+    // viewer; macOS itself brings a visible one forward (REQ-WIN-26, D173).
+    application.on_reopen(fini_app::app::reopen_main);
+    application.run(|cx: &mut App| {
         // Design-conformance capture: a normal launch whose mail comes from the
         // offline provider (the design's messages through the real hub, sync
         // and store), one window; screenshot, then quit.
