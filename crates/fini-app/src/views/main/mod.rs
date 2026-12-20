@@ -75,6 +75,15 @@ impl MainView {
                 true
             });
         }
+        // A viewer's close button: keep it for a Dock click to reopen as
+        // it was (D173).
+        if model.kind == crate::state::layout::WindowKind::Viewer {
+            let me = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                let _ = me.update(cx, |v, cx| app::remember_viewer(cx, &v.model, window));
+                true
+            });
+        }
         let s = window.viewport_size();
         let mut model = model;
         model.width = f32::from(s.width);

@@ -107,6 +107,7 @@ Clicking an account row's name applies the account filter (REQ-TRI-03); clicking
 - **File › New Viewer Window** (`fini.window.new_viewer`, `Cmd-Alt-N` in 09) opens another main window with its own view, selection and column widths. It shares the account and sync state.
 - **Open Thread in New Window** (`fini.open_in_window`, `Alt-Enter` in 09's List context, or double-click a row) opens a reader-only thread window. Triage keys work in it. After `E` (Done) the thread window closes, and focus returns to the window it came from.
 - **No in-app tabs, and native window tabbing is disabled** (`NSWindow.allowsAutomaticWindowTabbing = false`). See Decisions.
+- **Dock reopen:** closing the last window never quits Fini. A Dock click with no window showing reopens the last viewer closed, as it was (REQ-WIN-26, D173).
 - **State restoration:** on relaunch Fini restores every open viewer window, thread window and compose window: frame, view, selection and draft content (compose state comes from the local draft store, so this works even offline).
 
 ## Sync Activity
@@ -244,6 +245,8 @@ Every state has a frame in `Window — Empty, Loading, Offline States`. States n
   Acceptance: With three accounts and DEV at position 2, pressing `⌘2` (`fini.account.n` in 09) in Inbox shows `● DEV ×` beside "Inbox" and the window title "Inbox · DEV — Fini"; clicking `×` shows all three accounts' threads, removes the token, and the title returns to "Inbox — Fini".
 - **REQ-WIN-24** Window › Sync Activity (`fini.window.sync_activity`, `⌥⌘Y`) opens a single window beside the window it was invoked from, showing one status block per account (state in words, last and next sync, full-sync progress, outbox pending, changes set aside) above a live feed of every event Fini logs at INFO and above (the last 2,000, the same lines and redaction as the log file), with a Copy button that puts both on the clipboard; `⌘W` closes it.
   Acceptance: With one account up to date and one rate limited until 13:03:34, pressing `⌥⌘Y` in a viewer opens Sync Activity 36 pt down and right of it, showing "Up to date" and "Rate limited, retrying at 13:03:34"; a warning fini-gmail logs appears in the feed and in `fini.log`; an account in error shows "Error: 400 Invalid request"; Copy puts the blocks and the feed on the clipboard; a second `⌥⌘Y` opens no second window; `⌘W` closes it.
+- **REQ-WIN-26** Closing the last window leaves Fini running, with sync, the send ticker and the update check carrying on; a Dock click with no window showing then reopens the viewer on the running hub, at the last viewer's frame, with its view, account filter and selection, and a Dock click with a viewer open but minimised brings it back and opens no second one (D173).
+  Acceptance: `⌘W` on the only viewer leaves no window and Fini running; a Dock click opens exactly one viewer at the frame it closed at, showing the view, filter and selected thread it had, with no sign-in prompt and no second sync; a second Dock click opens no second viewer; with the viewer minimised, a Dock click restores it; `⌘W` on a thread or compose window still closes only that window.
 
 ## Cross-file dependencies
 

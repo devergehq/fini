@@ -14,6 +14,7 @@ mod nav_unread;
 mod parity;
 mod pixels;
 mod privacy;
+mod reopen;
 mod reader;
 mod search_live;
 mod search_ui;
