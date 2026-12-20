@@ -989,3 +989,93 @@ fn rdr_fixed_width_email_shrinks_to_a_narrow_column_and_links_still_hit(cx: &mut
     redraw(&mut o);
     assert_eq!(o.vcx.opened_url().as_deref(), Some("https://example.org/button"));
 }
+
+// ---- The From Row in a narrow pane: one line each, the Reply-To chip below ---------------------
+
+/// A notification whose From, To and Reply-To are all long, and whose
+/// Reply-To is on another domain (REQ-RDR-24's chip), like Patrick's
+/// GitHub mail in a narrow reading pane.
+fn long_headers() -> Vec<u8> {
+    "From: Release Robot <notifications@builds.vendor.example>\r\n\
+To: \"Acme-Corp/customer-portal\" <customer-portal@noreply.builds.vendor.example>\r\n\
+Reply-To: Acme-Corp/customer-portal <customer-portal@noreply.other-domain.example>\r\n\
+Subject: Run failed: Nightly full test suite\r\n\
+Message-ID: <run-failed@vendor.example>\r\n\
+MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe run failed.\r\n"
+        .as_bytes()
+        .to_vec()
+}
+
+thread_local! {
+    static LIST: RefCell<std::collections::HashMap<String, Bounds<Pixels>>> = RefCell::new(Default::default());
+}
+
+/// The To list's bounds recorded by [`from_row_at`] for `name`.
+fn list_bounds(name: &str) -> Bounds<Pixels> {
+    LIST.with(|l| l.borrow()[name])
+}
+
+/// The From Row's parts at a window width: (reader, name, to-line, time, chip).
+fn from_row_at(cx: &mut TestAppContext, width: f32, name: &str) -> [Bounds<Pixels>; 5] {
+    let (mb, src) = mailbox(&[long_headers()]);
+    let mut o = open_scaled(cx, mb, src, name, false, 1.0, width);
+    redraw(&mut o);
+    let list = o.vcx.debug_bounds("reader-to-list-0").expect("To list drawn");
+    LIST.with(|l| l.borrow_mut().insert(name.to_string(), list));
+    ["reader", "reader-from-name-0", "reader-to-0", "reader-to-time-0", "reply-to-mismatch-0"].map(|s| o.vcx.debug_bounds(s).unwrap_or_else(|| panic!("{s} drawn")))
+}
+
+fn right(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.origin.x + b.size.width)
+}
+
+fn bottom(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.origin.y + b.size.height)
+}
+
+/// Each line is one line tall, the chip sits under the to-line in the same
+/// column, and nothing reaches past the reading pane.
+fn assert_tidy(parts: [Bounds<Pixels>; 5], what: &str) {
+    let [reader, name, to, time, chip] = parts;
+    assert_eq!(f32::from(name.size.height), 16., "{what}: name and address on one line");
+    assert_eq!(f32::from(to.size.height), 15., "{what}: to-line on one line");
+    assert!(chip.origin.y >= to.origin.y + to.size.height, "{what}: chip below the to-line, not beside it");
+    assert_eq!(chip.origin.x, name.origin.x, "{what}: chip in the text column");
+    assert!(f32::from(chip.size.height) <= 18., "{what}: chip on one line");
+    for (b, n) in [(name, "name"), (to, "to-line"), (time, "time"), (chip, "chip")] {
+        assert!(right(b) <= right(reader) + 0.5, "{what}: {n} ends at {} inside the pane's {}", right(b), right(reader));
+    }
+    assert!(time.size.width > px(20.) && right(time) <= right(to) + 0.5, "{what}: the time is drawn in full: {time:?}");
+}
+
+#[gpui::test]
+fn rdr_from_row_stays_one_line_in_a_narrow_pane(cx: &mut TestAppContext) {
+    let parts = from_row_at(cx, NARROW_WINDOW, "rdr-from-narrow");
+    let reader = f32::from(parts[0].size.width);
+    assert!((380. ..=460.).contains(&reader), "the test needs a ~420 pt pane: {reader}");
+    assert_tidy(parts, "narrow");
+    // The To list gives way, not the time: it shrinks to leave room for " · 3:09 am".
+    let gap = f32::from(parts[3].origin.x) - right(list_bounds("rdr-from-narrow"));
+    assert!((0. ..30.).contains(&gap), "the time follows the shortened To list: {gap}");
+}
+
+#[gpui::test]
+fn rdr_from_row_wide_pane_unchanged_but_chip_below(cx: &mut TestAppContext) {
+    let parts = from_row_at(cx, 1800., "rdr-from-wide");
+    assert_tidy(parts, "wide");
+    // Wide: the whole To list is drawn, with " · " and the time straight after.
+    let gap = f32::from(parts[3].origin.x) - right(list_bounds("rdr-from-wide"));
+    assert!((0. ..30.).contains(&gap), "the time follows the To list: {gap}");
+}
+
+#[gpui::test]
+fn rdr_from_row_full_addresses_in_its_label(cx: &mut TestAppContext) {
+    let (mb, src) = mailbox(&[long_headers()]);
+    let mut o = open_scaled(cx, mb, src, "rdr-from-label", false, 1.0, NARROW_WINDOW);
+    let tree = a11y_nodes(&mut o).to_string();
+    assert!(tree.contains("notifications@builds.vendor.example") && tree.contains("customer-portal@noreply.builds.vendor.example"), "full From and To in the label: {tree}");
+    assert!(tree.contains("Reply goes to another domain: Acme-Corp/customer-portal <customer-portal@noreply.other-domain.example>"));
+}
+
+/// The window width that gives a ~420 pt reading pane.
+const NARROW_WINDOW: f32 = 1072.;

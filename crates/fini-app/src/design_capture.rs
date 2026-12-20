@@ -173,6 +173,17 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             l.raw = Some(html_newsletter_raw());
             v.push(l);
         }
+        "reader-header" => {
+            // The From Row in a narrow pane (Patrick's GitHub run-failed mail):
+            // long From and To, and a Reply-To on another domain.
+            let mut l = letter("client", "t-run-failed", ("Release Robot", "notifications@builds.vendor.example"), "[Acme-Corp/customer-portal] Run failed: Nightly full test suite", 0, Important, m);
+            l.raw = Some(
+                "From: Release Robot <notifications@builds.vendor.example>\r\nTo: \"Acme-Corp/customer-portal\" <customer-portal@noreply.builds.vendor.example>\r\nReply-To: Acme-Corp/customer-portal <customer-portal@noreply.other-domain.example>\r\nSubject: [Acme-Corp/customer-portal] Run failed: Nightly full test suite\r\nDate: Fri, 11 Dec 2026 09:41:00 +1100\r\nMessage-ID: <run-failed@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe nightly full test suite failed on dev.\r\n"
+                    .as_bytes()
+                    .to_vec(),
+            );
+            v.push(l);
+        }
         "dogfood-reader" => {
             // The real-app run for D166 and D167: unstyled GitHub mail as in
             // Patrick's 26.png, and a newsletter whose images come from a
@@ -606,7 +617,11 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
     };
     // The thread the scene opens: the newsletter in the html-mail scenes,
     // else Harbour Legal.
-    let open = if matches!(scene, "html-mail" | "html-reading") { "t-digest" } else { "t-harbour" };
+    let open = match scene {
+        "html-mail" | "html-reading" => "t-digest",
+        "reader-header" => "t-run-failed",
+        _ => "t-harbour",
+    };
     if matches!(scene, "reading" | "reply" | "html-reading") {
         // Reader Off (stacked) with the thread open full width.
         model.layout.reader = crate::state::layout::ReaderPosition::Off;
@@ -614,7 +629,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         model.stacked_open = true;
         model.focus = crate::views::main::model::Pane::Reader;
     }
-    if scene == "html-mail" {
+    if matches!(scene, "html-mail" | "reader-header") {
         model.cursor = model.rows().iter().position(|r| r.thread.as_str() == open).unwrap_or(0);
     }
     if scene == "search" {
@@ -651,7 +666,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
 pub fn prepare_reader(scene: &str) -> bool {
     let raw = scene == "raw";
     // The html-mail scenes show the body with no metadata panel over it.
-    let html = matches!(scene, "html-mail" | "html-reading");
+    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header");
     crate::reader::configure(|s| if raw { s.raw_on_open = true } else if !html { s.metadata_on_open = true });
     raw || html
 }

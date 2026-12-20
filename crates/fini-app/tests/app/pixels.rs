@@ -352,3 +352,16 @@ fn shots_compose_signature() {
         img.save(out.join(format!("compose-signature-{mode}.png"))).unwrap();
     }
 }
+
+/// The reader's From Row with a long From, To and a Reply-To on another
+/// domain, in a narrow (~420 pt) and a wide reading pane, light and dark,
+/// offscreen for the PR (fixture data only).
+#[test]
+fn shots_reader_from_row() {
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        for (width, w) in [("narrow", 1060.), ("wide", 1600.)] {
+            assert!(shot(&format!("reader-from-row-{width}-{mode}"), "reader-header", dark, "main", w, 520.).exists());
+        }
+    }
+}

@@ -515,14 +515,54 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let initials = c.sender.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
     let name_line = if email.is_empty() { c.sender.clone() } else { format!("{}  <{email}>", c.sender) };
     let time = crate::timefmt::reader_time(c.date_ms, clock.0, clock.1);
-    let to_line = if to.is_empty() { time } else { format!("to {to} · {time}") };
+    // In a narrow pane each line stays one line and ellipsises; the To list
+    // gives way before the time does. The full text is in the label and the
+    // column's tooltip.
+    let full = if to.is_empty() { format!("{name_line}\n{time}") } else { format!("{name_line}\nto {to} · {time}") };
+    let mut to_line = div().font_family("Inter").text_size(px(12.)).line_height(px(15.)).font_weight(gpui::FontWeight(400.)).text_color(t.hsla("text.tertiary")).flex().flex_row().min_w_0().overflow_hidden().whitespace_nowrap();
+    if !to.is_empty() {
+        to_line = to_line.child(div().min_w_0().truncate().debug_selector(move || format!("reader-to-list-{i}")).child(format!("to {to}"))).child(div().flex_none().child(" · "));
+    }
+    let to_line = to_line.child(div().flex_none().debug_selector(move || format!("reader-to-time-{i}")).child(time.clone()));
+    let label = if to.is_empty() { format!("{name_line}, {time}, open; collapse") } else { format!("{name_line}, to {to}, {time}, open; collapse") };
     // A click on an open message's header folds it back to its line.
     let st_fold = st.clone();
-    let mut header = div()
+    let mut column = div()
+        .id(("reader-from-column", i))
+        .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(tx(name_line, 13., 16., 500., t.hsla("text.primary"), false).truncate().probe(format!("reader-from-name-{i}")))
+        .child(to_line.probe(format!("reader-to-{i}")));
+    if c.reply_to_mismatch {
+        // Its own line under the to-line, inside the text column, so it never
+        // squeezes the addresses beside it.
+        let rt = c.parsed.header("Reply-To").map(|h| h.value.clone()).unwrap_or_default();
+        let l = format!("Reply-To: {rt}");
+        column = column.child(
+            div()
+                .id(("reply-to-mismatch", i))
+                .debug_selector(move || format!("reply-to-mismatch-{i}"))
+                .role(Role::Alert)
+                .aria_label(format!("Reply goes to another domain: {rt}"))
+                .mt(px(2.))
+                .self_start()
+                .max_w_full()
+                .min_w_0()
+                .px(px(SPACING[1]))
+                .rounded(px(RADIUS_CHIP))
+                .bg(t.hsla("bg.warning.tint"))
+                .child(text(t, l, "warning.text", "font.ui").truncate()),
+        );
+    }
+    let header = div()
         .id(("reader-from", i))
         .debug_selector(move || format!("reader-from-{i}"))
         .role(Role::Button)
-        .aria_label(format!("{}, open; collapse", c.sender))
+        .aria_label(label)
         .aria_expanded(true)
         .cursor_pointer()
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -535,31 +575,7 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         .items_center()
         .gap(px(10.))
         .child(div().size(px(30.)).flex_none().rounded_full().bg(t.hsla("border.subtle")).flex().items_center().justify_center().child(tx(initials, 11., 13., 600., t.hsla("text.secondary"), false)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(tx(name_line, 13., 16., 500., t.hsla("text.primary"), false).probe(format!("reader-from-name-{i}")))
-                .child(tx(to_line, 12., 15., 400., t.hsla("text.tertiary"), false).probe(format!("reader-to-{i}"))),
-        );
-    if c.reply_to_mismatch {
-        let rt = c.parsed.header("Reply-To").map(|h| h.value.clone()).unwrap_or_default();
-        let l = format!("Reply-To: {rt}");
-        header = header.child(
-            div()
-                .id(("reply-to-mismatch", i))
-                .debug_selector(move || format!("reply-to-mismatch-{i}"))
-                .role(Role::Alert)
-                .aria_label(format!("Reply goes to another domain: {rt}"))
-                .px(px(SPACING[1]))
-                .rounded(px(RADIUS_CHIP))
-                .bg(t.hsla("bg.warning.tint"))
-                .child(text(t, l, "warning.text", "font.ui")),
-        );
-    }
+        .child(column);
     if part == Part::Header {
         return header.into_any_element();
     }
