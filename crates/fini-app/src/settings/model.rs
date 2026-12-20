@@ -352,13 +352,19 @@ pub struct SignatureRow {
     /// The account the address belongs to (its settings id).
     pub account: String,
     pub address: String,
-    /// The signature, Markdown. Empty adds nothing to a message.
+    /// The signature, sanitised HTML (D175). Its own images are
+    /// `fini-sig:<file>` under `signature-images/`; remote images stay URLs.
+    /// Empty adds nothing to a message.
+    pub html: String,
+    /// D174 builds: the signature as Markdown. Read once by
+    /// [`Settings::migrated`], never written.
+    #[serde(skip_serializing)]
     pub text: String,
     /// 0.1.17 and earlier: `gmail` | `fini` | `none`. Read once by
     /// [`Settings::migrated`], never written.
     #[serde(skip_serializing)]
     pub source: String,
-    /// 0.1.17 and earlier: the Fini signature. Read once, never written.
+    /// 0.1.17 and earlier: the Fini signature, Markdown. Read once, never written.
     #[serde(skip_serializing)]
     pub fini: String,
     /// 0.1.17 and earlier: the last Gmail signature (HTML). Read once, never written.

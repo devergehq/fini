@@ -119,9 +119,10 @@ fn env_with(launch_order: bool) -> Env {
     env
 }
 
-/// The HTML a Gmail signature becomes once it has seeded Fini's copy (D174).
+/// The HTML a Gmail signature becomes once it has seeded Fini's copy
+/// (D175): Gmail's own HTML, through the signature policy.
 fn seeded(html: &str) -> String {
-    signature::markdown_html(&signature::html_to_markdown(html))
+    signature::sanitize(html)
 }
 
 impl Env {
@@ -704,8 +705,8 @@ fn cmp_14_aliases_fetched_before_compose_knows_the_account_still_sign() {
     let cw = env.compose_window(&mut w);
     let id = env.active(&cw);
     assert_eq!(env.eng.borrow().get(id).unwrap().signature_html.as_deref(), Some(seeded(ME_SIG).as_str()), "the new message is signed");
-    // Settings holds the seeded row, as Markdown.
-    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some("**Pat Example**\n[pat.example.com](https://pat.example.com)"));
+    // Settings holds the seeded row: Gmail's HTML as Gmail held it (D175).
+    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some(seeded(ME_SIG).as_str()));
     // The aliases are kept too, so the From picker offers them (0.1.17 had none).
     let aliases: Vec<String> = env.eng.borrow().identities.account(&AccountId::new("me")).unwrap().aliases.iter().map(|a| a.email.clone()).collect();
     assert_eq!(aliases, ["pat@example.com", "alias@example.com"]);
@@ -719,12 +720,13 @@ fn cmp_14_fini_signature_seeded_once_and_kept_over_gmail_changes() {
     let cw = env.compose_window(&mut w);
     let id = env.active(&cw);
     let first = env.eng.borrow().get(id).unwrap().signature_html.clone().unwrap();
-    assert!(first.contains("<strong>Pat Example</strong>") && first.contains("<a href=\"https://pat.example.com\">"), "seeded from Gmail: {first}");
-    // Edited in Settings (D174: Fini owns it from here).
+    assert!(first.contains("<b>Pat Example</b>") && first.contains("<a href=\"https://pat.example.com\">"), "seeded from Gmail: {first}");
+    // Edited in Settings (D174, D175: Fini owns it from here).
+    let mine = "<b>Pat</b> in Fini · <a href=\"https://example.com\">site</a>";
     {
         let mut sh = env.shared.borrow_mut();
         let r = sh.settings.compose.signatures.iter_mut().find(|r| r.address == "pat@example.com").unwrap();
-        r.text = "**Pat** in Fini · [site](https://example.com)".into();
+        r.html = mine.into();
     }
     // Changed in Gmail web, then refreshed: the Fini text stays.
     env.me.gmail.with(|s| s.send_as[0].signature = Some("<div>New sig v2</div>".into()));
@@ -734,9 +736,9 @@ fn cmp_14_fini_signature_seeded_once_and_kept_over_gmail_changes() {
     let cw2 = env.compose_window(&mut w);
     let id2 = env.active(&cw2);
     let sig = env.eng.borrow().get(id2).unwrap().signature_html.clone().unwrap();
-    assert!(sig.contains("<strong>Pat</strong> in Fini") && sig.contains("<a href=\"https://example.com\">site</a>"), "{sig}");
+    assert_eq!(sig, mine);
     assert!(!sig.contains("New sig v2"));
-    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some("**Pat** in Fini · [site](https://example.com)"));
+    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some(mine));
     // Never written back: every sendAs request was a read.
     let writes: Vec<String> = env.me.gmail.with(|s| s.requests.iter().filter(|r| r.path.contains("settings")).filter(|r| r.method != "GET").map(|r| format!("{} {}", r.method, r.path)).collect());
     assert!(writes.is_empty(), "{writes:?}");
@@ -761,15 +763,27 @@ fn cmp_14_failed_alias_fetch_warns_and_logs_no_content() {
     assert!(env.eng.borrow().signature_notice().is_none());
 }
 
+/// The fixture logo (a PNG made for the tests; no real brand asset).
+const LOGO: &[u8] = include_bytes!("../fixtures/signature-logo.png");
+
+/// A signature with a stored logo, a remote logo and Gmail-style
+/// formatting, for `pat@example.com`; the engine keeps images in `dir`.
+fn logo_signature(env: &Env, dir: &std::path::Path) -> (String, String) {
+    let store = fini_app::compose::sig_images::SigImages::new(dir.join("signature-images"));
+    let url = store.put(LOGO).unwrap();
+    env.eng.borrow_mut().set_signature_images(store);
+    let html = format!(
+        "<table><tr><td><img src=\"{url}\" width=\"128\" height=\"34\" alt=\"Deverge\"></td><td><font face=\"georgia, serif\" color=\"#1155cc\"><b>Pat Example</b></font><br><span style=\"background-color:#fff2cc\">Director</span><br><img src=\"https://cdn.deverge.example/badge.png\" width=\"16\" alt=\"\"> <a href=\"https://deverge.example\">deverge.example</a></td></tr></table>"
+    );
+    env.shared.borrow_mut().settings.compose.signatures.push(fini_app::settings::model::SignatureRow { account: "me".into(), address: "pat@example.com".into(), html: html.clone(), ..Default::default() });
+    (html, url.trim_start_matches("fini-sig:").to_string())
+}
+
 #[test]
-fn cmp_14_cmp_41_markdown_signature_sent_bold_and_linked() {
+fn cmp_14_cmp_41_html_signature_logo_sent_inline_remote_logo_stays_url() {
     let env = env();
-    env.shared.borrow_mut().settings.compose.signatures.push(fini_app::settings::model::SignatureRow {
-        account: "me".into(),
-        address: "pat@example.com".into(),
-        text: "**Pat** · *desk*\n[site](https://example.com)".into(),
-        ..Default::default()
-    });
+    let dir = tempfile::tempdir().unwrap();
+    let (_html, name) = logo_signature(&env, dir.path());
     let mut w = env.window();
     w.run("fini.compose");
     let mut cw = env.compose_window(&mut w);
@@ -777,11 +791,107 @@ fn cmp_14_cmp_41_markdown_signature_sent_bold_and_linked() {
     env.type_body(&mut cw, "Hello");
     send_and_release(&env, &mut cw);
     let raw = sent_one(&env, &env.me);
+    let cid = format!("{name}@sig.fini");
+    // The stored logo is an inline part of multipart/related, never an attachment.
+    let types = part_types(&raw);
+    assert!(types.contains(&"multipart/related".to_string()) && types.contains(&"image/png".to_string()), "{types:?}");
+    let p = parse(&raw);
+    let part = p.inline_part(&cid).expect("logo sent as an inline cid part");
+    assert_eq!(part.bytes, LOGO);
+    // Not an attachment: every part beyond the bodies is inline with a
+    // Content-ID and no file name (as compose/original.rs tells them apart).
+    let m = mail_parser::MessageParser::new().parse(&raw[..]).unwrap();
+    for a in m.attachments() {
+        assert!(a.is_inline() && a.content_id().is_some() && a.attachment_name().is_none(), "an attachment: {:?}", a.content_type());
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(text.contains("Content-Disposition: inline"), "inline disposition");
+    // The HTML part: the logo by cid, the remote image by its URL, formatting kept.
     let html = html_part(&raw).unwrap();
-    assert!(html.contains("gmail_signature") && html.contains("<strong>Pat</strong>") && html.contains("<em>desk</em>") && html.contains("href=\"https://example.com\""), "{html}");
-    let text = text_part(&raw);
-    assert!(text.contains("-- \r\nPat · desk") || text.contains("-- \nPat · desk"), "{text}");
-    assert!(text.contains("site <https://example.com>"), "{text}");
+    assert!(html.contains(&format!("src=\"cid:{cid}\"")), "{html}");
+    assert!(html.contains("src=\"https://cdn.deverge.example/badge.png\""), "remote image stays a URL: {html}");
+    assert!(html.contains("face=\"georgia, serif\"") && html.contains("color=\"#1155cc\"") && html.contains("background-color:#fff2cc") && html.contains("width=\"128\""), "{html}");
+    assert!(!html.contains("fini-sig:") && !html.contains("data:"), "{html}");
+    // The plain part: readable text, the logo by its alt text.
+    let plain = text_part(&raw);
+    assert!(plain.contains("Deverge") && plain.contains("Pat Example") && plain.contains("Director") && plain.contains("deverge.example"), "{plain}");
+    assert!(plain.replace("\r\n", "\n").contains("Deverge\nPat Example"), "a table cell is a line: {plain}");
+    assert!(!plain.contains("<img") && !plain.contains("<td") && !plain.contains("<b>"), "{plain}");
+}
+
+#[test]
+fn cmp_14_cmp_18_compose_preview_draws_the_logo() {
+    use fini_app::compose::sig_render;
+    struct Fixture(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl fini_render::fetch::Fetcher for Fixture {
+        fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+            assert_eq!(url, "https://cdn.deverge.example/badge.png", "only the signature's own remote image");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(LOGO.to_vec())
+        }
+    }
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let (html, _) = logo_signature(&env, dir.path());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    sig_render::set_fetcher(Some(std::sync::Arc::new(Fixture(calls.clone()))));
+    let mut w = env.window();
+    w.run("fini.compose");
+    let cw = env.compose_window(&mut w);
+    let id = env.active(&cw);
+    let c = env.eng.borrow().get(id).unwrap().clone();
+    assert_eq!(c.signature_parts.len(), 1, "the stored logo travels with the composer");
+    // Prepared as the preview prepares it: the stored logo resolves at once…
+    let prepared = sig_render::prepare(&fini_app::compose::mime::html_part(&c), &c.signature_parts, Default::default());
+    assert_eq!(prepared.pending, ["https://cdn.deverge.example/badge.png"]);
+    let before = sig_render::render(&prepared, 600, fini_render::render::Scheme::Light, None).expect("drawn");
+    // …and the remote one once fetched (the fixture fetcher, never the network).
+    let mut jobs = vec![];
+    sig_render::fetch_pending(&prepared.pending, |u, f| jobs.push((u, f)));
+    for (u, f) in jobs {
+        sig_render::fetched(u.clone(), f.get(&u).ok());
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let again = sig_render::prepare(&fini_app::compose::mime::html_part(&c), &c.signature_parts, Default::default());
+    assert!(again.pending.is_empty());
+    let (img, h) = sig_render::render(&again, 600, fini_render::render::Scheme::Light, None).expect("drawn");
+    assert!(h >= before.1 && h > 30.0, "the logo has height: {h}");
+    // The logo's blue (#1a73e8) is in the picture.
+    let bytes = img.as_bytes(0).expect("frame");
+    let blue = bytes.chunks(4).filter(|p| (p[0] as i32 - 0xe8).abs() < 12 && (p[1] as i32 - 0x73).abs() < 12 && (p[2] as i32 - 0x1a).abs() < 12).count();
+    assert!(blue > 400, "logo pixels drawn: {blue}");
+    let _ = html;
+    sig_render::set_fetcher(None);
+}
+
+#[test]
+fn cmp_14_fini_draft_reopened_keeps_its_signature_block() {
+    let env = env();
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_field(&mut cw, "kate@client.example");
+    env.type_body(&mut cw, "Draft text");
+    env.settle(&mut cw);
+    let id = env.active(&cw);
+    cw.run("window.close");
+    env.pump();
+    let (draft_id, raw) = env.drafts(&env.me).remove(0);
+    assert!(html_part(&raw).unwrap().contains("gmail_signature"));
+    // Opened later from the synced draft (not the composer still in memory).
+    env.eng.borrow_mut().composers.remove(&id);
+    env.eng.borrow_mut().closed.remove(&id);
+    env.eng.borrow_mut().sync_drafts();
+    env.pump();
+    let mut w2 = env.window();
+    w2.run_arg("fini.draft.open", Some(&draft_id));
+    let cw2 = env.compose_window(&mut w2);
+    let id2 = env.active(&cw2);
+    let e = env.eng.borrow();
+    let c = e.get(id2).unwrap();
+    assert_eq!(c.body, "Draft text", "the signature's text left the body");
+    assert_eq!(c.sig, fini_app::compose::composer::SigState::Block, "shown as a block, rendered");
+    assert_eq!(c.live_signature(), Some(seeded(ME_SIG).as_str()));
 }
 
 #[test]
@@ -1550,7 +1660,7 @@ fn cmp_42_remove_or_convert_signature_per_message() {
     let mut cw2 = cw2;
     cw2.run("fini.signature.to_text");
     assert!(cw2.compose.as_ref().unwrap().draft.body.text.contains("Pat Example"));
-    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some("**Pat Example**\n[pat.example.com](https://pat.example.com)"));
+    assert_eq!(env.shared.borrow().settings.signature_for("pat@example.com").as_deref(), Some(seeded(ME_SIG).as_str()));
     // An alias with an empty signature adds nothing.
     let mut w3 = env.window();
     w3.run("fini.compose");

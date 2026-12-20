@@ -21,6 +21,8 @@ pub mod original;
 pub mod quote;
 pub mod quote_remote;
 pub mod signature;
+pub mod sig_images;
+pub mod sig_render;
 pub mod spell;
 pub mod store;
 

@@ -152,7 +152,7 @@ SMTP submission does not file a Sent copy. After a successful submission, Fini `
 
 ## Aliases and send-as
 
-- **Gmail:** `users.settings.sendAs.list` returns every verified send-as address with its display name, reply-to and **HTML signature**. Fini imports these and refreshes them daily and on demand. An alias's signature seeds Fini's own copy the first time the alias is seen; after that the signature is edited in Fini (D174).
+- **Gmail:** `users.settings.sendAs.list` returns every verified send-as address with its display name, reply-to and **HTML signature**. Fini imports these and refreshes them daily and on demand. An alias's signature seeds Fini's own copy the first time the alias is seen; after that the signature is edited in Fini (D174), as HTML with Gmail's toolbar (D175).
 - **Graph:** there is no documented API that lists send-as rights or returns Outlook signatures. Fini offers the primary address and lets the user add aliases and a signature by hand. A failed send-as (`ErrorSendAsDenied`) shows on the draft and the draft is kept.
 - **IMAP/SMTP and JMAP:** aliases are added by hand (IMAP), or come from `Identity/get` (JMAP).
 - A reply's default From is the address the original was sent to, if that address is an alias of the receiving account. Otherwise it is the account's primary address.

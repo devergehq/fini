@@ -275,21 +275,29 @@ fn set_07_send_as_orchid_and_imap_alias() {
 }
 
 #[test]
-fn set_13_gmail_signature_seeds_once_then_the_row_is_finis() {
+fn set_13_gmail_signature_seeds_once_verbatim_then_the_row_is_finis() {
     let mut s = Settings::default();
     s.add_account("g", ProviderKind::Gmail, "pat@example.com", "Pat", Ownership::Mine);
-    s.apply_send_as("g", &gmail_send_as(Some("<div><b>Pat</b> \u{2014} <i>alias</i> desk</div>")));
+    let gmail = "<div dir=\"ltr\"><img src=\"https://lh3.googleusercontent.com/logo=s96\" width=\"96\" height=\"32\"><br><font face=\"georgia, serif\" color=\"#1155cc\"><b>Pat</b></font> \u{2014} <i>alias</i> desk<script>x()</script></div>";
+    s.apply_send_as("g", &gmail_send_as(Some(gmail)));
     let rows: Vec<(&str, &str)> = s.compose.signatures.iter().map(|r| (r.account.as_str(), r.address.as_str())).collect();
     assert_eq!(rows, [("g", "pat@example.com"), ("g", "alias@example.com")], "one row per send-as address");
-    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some("**Pat** \u{2014} *alias* desk"), "seeded from Gmail, as Markdown");
-    assert_eq!(s.signature_for("pat@example.com").as_deref(), Some("Pat"));
+    // Gmail's HTML as Gmail held it (D175), sanitised: the logo URL, the font and colour stay.
+    let seeded = s.signature_for("alias@example.com").unwrap();
+    assert!(seeded.contains("src=\"https://lh3.googleusercontent.com/logo=s96\"") && seeded.contains("width=\"96\""), "{seeded}");
+    assert!(seeded.contains("face=\"georgia, serif\"") && seeded.contains("color=\"#1155cc\"") && seeded.contains("<b>Pat</b>") && seeded.contains("<i>alias</i>"), "{seeded}");
+    assert!(!seeded.contains("script") && !seeded.contains("x()"), "{seeded}");
     // Edited in Settings, then a later sync carries a changed Gmail signature.
-    s.set_signature("g", "alias@example.com", "**Desk** · [site](https://example.com)").unwrap();
+    s.set_signature("g", "alias@example.com", "<b>Desk</b> · <a href=\"https://example.com\" onclick=\"x()\">site</a>").unwrap();
     s.apply_send_as("g", &gmail_send_as(Some("<div>New desk</div>")));
-    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some("**Desk** · [site](https://example.com)"), "the row stays as edited");
-    // Saved with the other settings, not with the provider's copy.
+    let mine = "<b>Desk</b> · <a href=\"https://example.com\">site</a>";
+    assert_eq!(s.signature_for("alias@example.com").as_deref(), Some(mine), "the row stays as edited, sanitised");
+    // Saved with the other settings, as HTML, not with the provider's copy.
     let json: Value = serde_json::from_str(&s.to_json()).unwrap();
-    assert_eq!(json["compose"]["signatures"][1], serde_json::json!({"account": "g", "address": "alias@example.com", "text": "**Desk** · [site](https://example.com)"}));
+    assert_eq!(json["compose"]["signatures"][1], serde_json::json!({"account": "g", "address": "alias@example.com", "html": mine}));
+    // A signature with no text and no image is stored empty (adds nothing).
+    s.set_signature("g", "pat@example.com", "<div><br></div>").unwrap();
+    assert_eq!(s.signature_for("pat@example.com"), None);
     // The table lists every From address of every account, empty ones too.
     s.add_account("i", ProviderKind::Imap, "pat@imap.example", "IMAP", Ownership::Mine);
     let table: Vec<(String, String)> = s.signature_table().into_iter().map(|(a, _, addr, _)| (a, addr)).collect();
@@ -298,19 +306,45 @@ fn set_13_gmail_signature_seeds_once_then_the_row_is_finis() {
 }
 
 #[test]
-fn set_13_rows_saved_by_0_1_17_migrate_once() {
+fn set_13_rows_saved_by_0_1_17_and_d174_migrate_to_html_once() {
     let old = r#"{"compose":{"signatures":[
-        {"address":"a@example.com","source":"gmail","fini":"","gmail":"<div><b>A</b><br><a href=\"https://a.example\">site</a></div>"},
+        {"address":"a@example.com","source":"gmail","fini":"","gmail":"<div><img src=\"https://a.example/logo.png\" width=\"80\"><b>A</b><br><a href=\"https://a.example\">site</a></div>"},
         {"address":"b@example.com","source":"fini","fini":"**B** by hand","gmail":"<div>ignored</div>"},
-        {"address":"c@example.com","source":"none","fini":"x","gmail":"<div>y</div>"}]}}"#;
+        {"address":"c@example.com","source":"none","fini":"x","gmail":"<div>y</div>"},
+        {"account":"d","address":"d@example.com","text":"**D** · *desk*\n[site](https://d.example)"},
+        {"account":"e","address":"e@example.com","html":"<b>E</b>"}]}}"#;
     let s = Settings::parse(old).unwrap();
-    assert_eq!(s.signature_for("a@example.com").as_deref(), Some("**A**\n[site](https://a.example)"));
-    assert_eq!(s.signature_for("b@example.com").as_deref(), Some("**B** by hand"));
+    // 0.1.17's Gmail signature: kept as HTML, logo included (D174 had turned it into Markdown).
+    let a = s.signature_for("a@example.com").unwrap();
+    assert!(a.contains("src=\"https://a.example/logo.png\"") && a.contains("<b>A</b>") && a.contains("href=\"https://a.example\""), "{a}");
+    // Markdown (0.1.17's Fini signature, D174's rows) becomes HTML.
+    assert_eq!(s.signature_for("b@example.com").as_deref(), Some("<div><strong>B</strong> by hand</div>"));
     assert_eq!(s.signature_for("c@example.com"), None);
+    let d = s.signature_for("d@example.com").unwrap();
+    assert!(d.contains("<strong>D</strong>") && d.contains("<em>desk</em>") && d.contains("<a href=\"https://d.example\">site</a>") && d.contains("<br>"), "{d}");
+    assert_eq!(s.signature_for("e@example.com").as_deref(), Some("<b>E</b>"));
     // Written back without the old fields, and reading it again changes nothing.
     let json = s.to_json();
-    assert!(!json.contains("\"source\"") && !json.contains("\"gmail\""), "{json}");
+    assert!(!json.contains("\"source\"") && !json.contains("\"gmail\"") && !json.contains("\"text\""), "{json}");
     assert_eq!(Settings::parse(&json).unwrap().compose.signatures, s.compose.signatures);
+}
+
+#[test]
+fn set_13_cmp_16_stored_signature_keeps_images_as_files_not_data() {
+    use fini_app::compose::sig_images::{refs, SigImages};
+    let png: &[u8] = include_bytes!("../fixtures/signature-logo.png");
+    let dir = tmp("set13-images");
+    let store = SigImages::new(dir.join("signature-images"));
+    use base64::Engine;
+    let pasted = format!("<p><b>Pat</b></p><img src=\"data:image/png;base64,{}\" onerror=\"x()\" width=\"120\">", base64::engine::general_purpose::STANDARD.encode(png));
+    let html = store.store_html(&pasted);
+    assert!(!html.contains("data:") && !html.contains("onerror"), "{html}");
+    let names = refs(&html);
+    assert_eq!(names.len(), 1);
+    assert!(dir.join("signature-images").join(&names[0]).exists(), "kept under the settings directory");
+    assert_eq!(store.get(&names[0]).unwrap().bytes, png);
+    // The same image twice is one file.
+    assert_eq!(refs(&store.store_html(&pasted)), names);
 }
 
 // ---------------------------------------------------------------- SET-09

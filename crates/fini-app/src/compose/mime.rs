@@ -4,10 +4,11 @@
 //! (`text/plain` Markdown source, `text/html` rendered), with inline `cid:`
 //! parts in the related part and files in the mixed part. Each level is left
 //! out when it would have one child. *Plain text only* sends a single
-//! `text/plain` part.
+//! `text/plain` part. The signature's own images (D175, `fini-sig:`) are
+//! inline `cid:` parts of the related part; its remote images stay URLs.
 
 use super::composer::Composer;
-use super::{addr, markdown, signature};
+use super::{addr, markdown, sig_images, signature};
 use mail_builder::headers::address::Address as MbAddress;
 use mail_builder::mime::MimePart;
 use mail_builder::MessageBuilder;
@@ -48,13 +49,23 @@ pub fn plain_part(c: &Composer) -> String {
 pub fn html_part(c: &Composer) -> String {
     let mut out = format!("<div dir=\"ltr\">{}</div>", markdown::to_html(&c.body));
     if let Some(sig) = c.live_signature() {
-        out.push_str(&format!("<br><div dir=\"ltr\" class=\"gmail_signature\">{}</div>", signature::sanitize(sig)));
+        out.push_str(&format!("<br><div dir=\"ltr\" class=\"gmail_signature\">{}</div>", sig_images::to_cid(&signature::sanitize(sig))));
     }
     if let Some(q) = c.live_quote() {
         out.push_str("<br>");
         out.push_str(&q.html(&c.forward_headers));
     }
     out
+}
+
+/// The signature's stored images the sent HTML refers to (D175), once each.
+pub fn signature_parts(c: &Composer) -> Vec<&sig_images::SigPart> {
+    if c.plain_only {
+        return vec![];
+    }
+    let Some(sig) = c.live_signature() else { return vec![] };
+    let names = sig_images::refs(sig);
+    names.iter().filter_map(|n| c.signature_parts.iter().find(|p| &p.name == n)).collect()
 }
 
 /// The whole message.
@@ -90,6 +101,9 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
             for p in &q.cids {
                 inline.push(MimePart::new(p.mime_type.clone(), p.bytes.clone()).inline().cid(p.content_id.clone()));
             }
+        }
+        for p in signature_parts(c) {
+            inline.push(MimePart::new(p.mime.clone(), p.bytes.clone()).inline().cid(p.content_id()));
         }
         for a in c.attachments.iter().filter(|a| a.inline_cid.is_some()) {
             inline.push(MimePart::new(a.mime.clone(), a.bytes.clone()).inline().cid(a.inline_cid.clone().unwrap()));

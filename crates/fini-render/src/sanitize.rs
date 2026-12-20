@@ -423,27 +423,44 @@ fn data_ok(v: &str) -> bool {
     !l.starts_with("data:") || is_raster_data_url(v)
 }
 
+/// The reader's allow-listed tags (REQ-RDR-03).
+const TAGS: &[&str] = &[
+    "a", "abbr", "acronym", "address", "area", "article", "aside", "b", "bdi", "bdo", "big", "blockquote", "br",
+    "caption", "center", "cite", "code", "col", "colgroup", "data", "dd", "del", "details", "dfn", "div", "dl", "dt",
+    "em", "figcaption", "figure", "font", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr",
+    "i", "img", "ins", "kbd", "li", "map", "mark", "nav", "ol", "p", "pre", "q", "rp", "rt", "rtc", "ruby", "s",
+    "samp", "section", "small", "span", "strike", "strong", "style", "sub", "summary", "sup", "table", "tbody",
+    "td", "th", "thead", "tfoot", "time", "tr", "tt", "u", "ul", "var", "wbr", "main",
+];
+
+/// The reader's allow-listed attributes, on any allowed tag. Signature
+/// styling needs nothing more: inline `style`, `font` `face`/`size`/`color`,
+/// `align`, and `img` `width`/`height` are all here.
+const ATTRS: &[&str] = &[
+    "style", "class", "id", "align", "valign", "bgcolor", "background", "width", "height", "border",
+    "cellpadding", "cellspacing", "dir", "lang", "color", "face", "size", "title", "role", "nowrap", "colspan",
+    "rowspan", "span", "start", "type", "alt", "src", "href", "name", "summary", "abbr", "scope", "headers",
+    "hspace", "vspace", "frame", "rules", "char", "charoff", "clear", "compact", "noshade", "datetime", "cite",
+    "reversed", "value", "aria-hidden", "aria-label",
+];
+
+/// Content removed with its tag, not just unwrapped.
+const CLEAN_CONTENT: &[&str] = &["script", "noscript", "iframe", "frame", "object", "embed", "applet", "template", "title", "svg", "math", "form", "textarea", "select", "button"];
+
+fn scripted(l: &str) -> bool {
+    l.starts_with("javascript:") || l.starts_with("vbscript:")
+}
+
+/// A style value that loads or runs anything.
+fn style_unsafe(value: &str) -> bool {
+    let l = value.to_ascii_lowercase();
+    l.contains("expression(") || l.contains("javascript:") || l.contains("url(\"http") || l.contains("url(http") || l.contains("url(//") || l.contains("url(\"//") || l.contains("data:image/svg")
+}
+
 /// The allow-list pass.
 fn clean(html: &str) -> String {
-    let tags: HashSet<&str> = [
-        "a", "abbr", "acronym", "address", "area", "article", "aside", "b", "bdi", "bdo", "big", "blockquote", "br",
-        "caption", "center", "cite", "code", "col", "colgroup", "data", "dd", "del", "details", "dfn", "div", "dl", "dt",
-        "em", "figcaption", "figure", "font", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr",
-        "i", "img", "ins", "kbd", "li", "map", "mark", "nav", "ol", "p", "pre", "q", "rp", "rt", "rtc", "ruby", "s",
-        "samp", "section", "small", "span", "strike", "strong", "style", "sub", "summary", "sup", "table", "tbody",
-        "td", "th", "thead", "tfoot", "time", "tr", "tt", "u", "ul", "var", "wbr", "main",
-    ]
-    .into_iter()
-    .collect();
-    let generic: HashSet<&str> = [
-        "style", "class", "id", "align", "valign", "bgcolor", "background", "width", "height", "border",
-        "cellpadding", "cellspacing", "dir", "lang", "color", "face", "size", "title", "role", "nowrap", "colspan",
-        "rowspan", "span", "start", "type", "alt", "src", "href", "name", "summary", "abbr", "scope", "headers",
-        "hspace", "vspace", "frame", "rules", "char", "charoff", "clear", "compact", "noshade", "datetime", "cite",
-        "reversed", "value", "aria-hidden", "aria-label",
-    ]
-    .into_iter()
-    .collect();
+    let tags: HashSet<&str> = TAGS.iter().copied().collect();
+    let generic: HashSet<&str> = ATTRS.iter().copied().collect();
     let schemes: HashSet<&str> = ["http", "https", "mailto", "tel", "fini-blocked", "fini-cid", "fini-action", "data"]
         .into_iter()
         .collect();
@@ -454,12 +471,12 @@ fn clean(html: &str) -> String {
         .link_rel(None)
         .url_relative(ammonia::UrlRelative::Deny)
         .strip_comments(true)
-        .clean_content_tags(["script", "noscript", "iframe", "frame", "object", "embed", "applet", "template", "title", "svg", "math", "form", "textarea", "select", "button"].into_iter().collect())
+        .clean_content_tags(CLEAN_CONTENT.iter().copied().collect())
         .attribute_filter(|_el, attr, value| {
             match attr {
                 "src" | "href" | "background" | "poster" | "lowsrc" | "cite" => {
                     let l = value.trim().to_ascii_lowercase();
-                    if !data_ok(value) || l.starts_with("javascript:") || l.starts_with("vbscript:") {
+                    if !data_ok(value) || scripted(&l) {
                         return None;
                     }
                     // Only the remote-content policy and the link handler resolve URLs; a remote
@@ -470,9 +487,8 @@ fn clean(html: &str) -> String {
                     Some(value.into())
                 }
                 "style" => {
-                    let l = value.to_ascii_lowercase();
                     // The walk already rewrote every style; anything still remote or scripted is dropped.
-                    if l.contains("expression(") || l.contains("javascript:") || l.contains("url(\"http") || l.contains("url(http") || l.contains("url(//") || l.contains("url(\"//") || l.contains("data:image/svg") {
+                    if style_unsafe(value) {
                         return None;
                     }
                     Some(value.into())
@@ -482,4 +498,46 @@ fn clean(html: &str) -> String {
         });
     let _ = px;
     b.clean(html).to_string()
+}
+
+/// The scheme of a signature image Fini keeps under Application Support
+/// (`fini-sig:<file>`, D175). It goes out as an inline `cid:` part.
+pub const SIGNATURE_IMAGE_SCHEME: &str = "fini-sig";
+
+/// A signature as Fini stores, edits, previews and sends it (05 D3, D175):
+/// the reader's allow-list (no scripts, frames, forms, event handlers or
+/// `javascript:` URLs), with two differences a signature needs. Its images
+/// keep their address: a remote logo stays a URL, and `fini-sig:`, `cid:`
+/// and raster `data:` images survive (Fini moves `data:` images to files
+/// before it stores them). And it may not carry a `<style>` block, which
+/// would restyle the whole message it is added to. Remote CSS (`url(…)` in
+/// a style) is still dropped. Idempotent.
+pub fn sanitize_signature(html: &str) -> String {
+    let tags: HashSet<&str> = TAGS.iter().copied().filter(|t| *t != "style").collect();
+    let generic: HashSet<&str> = ATTRS.iter().copied().collect();
+    let schemes: HashSet<&str> = ["http", "https", "mailto", "tel", "cid", SIGNATURE_IMAGE_SCHEME, "data"].into_iter().collect();
+    let mut content: HashSet<&str> = CLEAN_CONTENT.iter().copied().collect();
+    content.insert("style");
+    let mut b = ammonia::Builder::empty();
+    b.tags(tags)
+        .generic_attributes(generic)
+        .url_schemes(schemes)
+        .link_rel(None)
+        .url_relative(ammonia::UrlRelative::Deny)
+        .strip_comments(true)
+        .clean_content_tags(content)
+        .attribute_filter(|_el, attr, value| match attr {
+            "src" | "background" | "lowsrc" => {
+                let l = value.trim().to_ascii_lowercase();
+                let image = l.starts_with("https:") || l.starts_with("http:") || l.starts_with("cid:") || l.starts_with("fini-sig:") || (l.starts_with("data:") && is_raster_data_url(value));
+                image.then(|| value.into())
+            }
+            "href" | "cite" => {
+                let l = value.trim().to_ascii_lowercase();
+                (!scripted(&l) && !l.starts_with("data:") && !l.starts_with("fini-") && !l.starts_with("cid:")).then(|| value.into())
+            }
+            "style" => (!style_unsafe(value)).then(|| value.into()),
+            _ => Some(value.into()),
+        });
+    b.clean(html).to_string().trim().to_string()
 }

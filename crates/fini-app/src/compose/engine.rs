@@ -138,8 +138,11 @@ pub struct ComposeEngine {
     /// when it arrives before the engine knows the account (D174: at launch
     /// it used to be dropped, so every composer had no signature).
     pub fetched: HashMap<AccountId, Vec<SendAsAlias>>,
-    /// Fini's signature per From address, Markdown, from Settings (D174).
+    /// Fini's signature per From address, sanitised HTML, from Settings (D175).
     pub signatures: Vec<(String, String)>,
+    /// Where signature images are kept (`<settings dir>/signature-images`);
+    /// `None` until Settings starts, when `fini-sig:` images have no bytes.
+    pub signature_images: Option<super::sig_images::SigImages>,
     /// Send-as lists waiting to seed Settings' signature rows (D174).
     pub seeds: Vec<(AccountId, Vec<SendAsAlias>)>,
     /// Failed alias fetches, per account, shown as a window banner until that
@@ -209,6 +212,7 @@ impl ComposeEngine {
             notices: vec![],
             fetched: HashMap::new(),
             signatures: vec![],
+            signature_images: None,
             seeds: vec![],
             signature_failures: BTreeMap::new(),
             closed: Default::default(),
@@ -319,11 +323,27 @@ impl ComposeEngine {
         id
     }
 
-    /// The HTML Fini inserts for `email` (D174): its Settings signature,
-    /// rendered from Markdown; `None` when it has none or it is empty.
+    /// The HTML Fini inserts for `email` (D175): its Settings signature,
+    /// sanitised; `None` when it has none or it is empty.
     pub fn signature_html(&self, email: &str) -> Option<String> {
-        let md = self.signatures.iter().find(|(a, _)| a.eq_ignore_ascii_case(email.trim())).map(|(_, m)| m.trim())?;
-        (!md.is_empty()).then(|| super::signature::markdown_html(md))
+        let html = self.signatures.iter().find(|(a, _)| a.eq_ignore_ascii_case(email.trim())).map(|(_, h)| h.trim())?;
+        (!super::signature::is_empty(Some(html))).then(|| super::signature::sanitize(html))
+    }
+
+    /// `email`'s signature with the stored images it shows (D175).
+    fn signature_with_parts(&self, email: &str) -> (Option<String>, Vec<super::sig_images::SigPart>) {
+        let html = self.signature_html(email);
+        let parts = match (&html, &self.signature_images) {
+            (Some(h), Some(store)) => store.parts(h),
+            _ => vec![],
+        };
+        (html, parts)
+    }
+
+    /// Where signature images are kept (Settings' directory, D175).
+    pub fn set_signature_images(&mut self, store: super::sig_images::SigImages) {
+        self.signature_images = Some(store);
+        self.refresh_open_signatures(None);
     }
 
     /// Take Settings' signatures (D174). Open composers on an untouched
@@ -346,9 +366,10 @@ impl ComposeEngine {
             if account.is_some_and(|a| *a != acc) {
                 continue;
             }
-            let sig = self.signature_html(&from);
+            let (sig, parts) = self.signature_with_parts(&from);
             if let Some(c) = self.composers.get_mut(&id) {
                 c.signature_html = sig;
+                c.signature_parts = parts;
             }
         }
     }
@@ -362,7 +383,7 @@ impl ComposeEngine {
     fn apply_alias(&self, c: &mut Composer, al: &SendAsAlias) {
         c.from = al.email.clone();
         c.from_name = al.display_name.clone().filter(|n| !n.is_empty());
-        c.signature_html = self.signature_html(&al.email);
+        (c.signature_html, c.signature_parts) = self.signature_with_parts(&al.email);
     }
 
     /// A new message from an account's default send-as (05 D6).
@@ -450,11 +471,12 @@ impl ComposeEngine {
     pub fn set_from(&mut self, id: ComposerId, email: &str) -> bool {
         let Some((acc, alias)) = self.identities.owner(email).map(|(a, al)| (a.clone(), al)) else { return false };
         let now = self.now();
-        let sig = self.signature_html(&alias.email);
+        let (sig, parts) = self.signature_with_parts(&alias.email);
         let Some(c) = self.composers.get_mut(&id) else { return false };
         c.from = alias.email.clone();
         c.from_name = alias.display_name.clone().filter(|n| !n.is_empty());
         c.signature_html = sig;
+        c.signature_parts = parts;
         if acc.account != c.account {
             let old_account = std::mem::replace(&mut c.account, acc.account.clone());
             if c.thread.take().is_some() {
@@ -610,8 +632,14 @@ impl ComposeEngine {
             c.message_id = mid.trim().to_string();
         }
         c.draft_id = Some(k.draft.clone());
-        // The draft body carries its signature and quote as text already.
-        c.sig = SigState::Converted;
+        // A draft Fini built keeps its signature block (its HTML part marks
+        // it): the alias's signature shows rendered, logo included, and its
+        // text left the body above. Any other draft carries its signature
+        // as text already.
+        let fini_block = p.html_bodies.first().is_some_and(|h| h.contains("gmail_signature"));
+        if !(fini_block && c.signature_html.is_some()) {
+            c.sig = SigState::Converted;
+        }
         let thread = synced_thread(k.thread.as_deref().unwrap_or(""), c.in_reply_to.as_deref());
         if let Some(t) = &thread {
             c.kind = Kind::Reply;

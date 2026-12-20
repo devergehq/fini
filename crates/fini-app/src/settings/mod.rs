@@ -127,18 +127,29 @@ impl Settings {
     /// Signature rows saved by 0.1.17 or earlier become Fini's own (D174):
     /// a `fini` source keeps its text, a `gmail` source converts its last
     /// Gmail signature to Markdown, `none` is empty. Runs once per row.
+    /// Move signature rows saved by earlier builds to D175's HTML, once:
+    /// D174's Markdown and 0.1.17's Fini Markdown become HTML through the
+    /// composer's Markdown; 0.1.17's Gmail signature is kept as Gmail held
+    /// it (sanitised), logo URL included. The old fields are never written.
     pub fn migrated(mut self) -> Settings {
+        use crate::compose::signature::{markdown_html, sanitize};
         for r in &mut self.compose.signatures {
-            if r.source.is_empty() && r.fini.is_empty() && r.gmail.is_empty() {
+            let legacy = !r.text.is_empty() || !r.source.is_empty() || !r.fini.is_empty() || !r.gmail.is_empty();
+            if !legacy {
                 continue;
             }
-            if r.text.is_empty() {
-                r.text = match r.source.as_str() {
-                    "fini" => r.fini.clone(),
-                    "none" => String::new(),
-                    _ => crate::compose::signature::html_to_markdown(&r.gmail),
+            if r.html.is_empty() {
+                r.html = if !r.text.trim().is_empty() {
+                    sanitize(&markdown_html(&r.text))
+                } else {
+                    match r.source.as_str() {
+                        "fini" if !r.fini.trim().is_empty() => sanitize(&markdown_html(&r.fini)),
+                        "fini" | "none" => String::new(),
+                        _ => sanitize(&r.gmail),
+                    }
                 };
             }
+            r.text.clear();
             r.source.clear();
             r.fini.clear();
             r.gmail.clear();

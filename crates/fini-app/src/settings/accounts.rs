@@ -244,7 +244,8 @@ impl Settings {
     /// Store the send-as list a sync read from Gmail (`users.settings.sendAs`)
     /// or JMAP (`Identity/get`) (REQ-SET-07), and seed a signature row for
     /// each address seen for the first time from its provider signature
-    /// (D174, REQ-SET-13). An address that already has a row keeps it: after
+    /// (D175, REQ-SET-13): Gmail's HTML as Gmail holds it, sanitised, its
+    /// logo URL included. An address that already has a row keeps it: after
     /// the first sight the signature is Fini's. Returns true when anything changed.
     pub fn apply_send_as(&mut self, id: &str, list: &[SendAsAlias]) -> bool {
         let before = (self.account(id).map(|a| a.send_as.clone()), self.compose.signatures.clone());
@@ -257,8 +258,9 @@ impl Settings {
         }
         for s in list.iter().filter(|s| s.verified || s.is_primary) {
             if self.signature_row(&s.email).is_none() {
-                let text = s.signature_html.as_deref().map(crate::compose::signature::html_to_markdown).unwrap_or_default();
-                self.compose.signatures.push(SignatureRow { account: id.into(), address: s.email.clone(), text, ..Default::default() });
+                let html = s.signature_html.as_deref().map(crate::compose::signature::sanitize).unwrap_or_default();
+                let html = if crate::compose::signature::is_empty(Some(&html)) { String::new() } else { html };
+                self.compose.signatures.push(SignatureRow { account: id.into(), address: s.email.clone(), html, ..Default::default() });
             }
         }
         before != (self.account(id).map(|a| a.send_as.clone()), self.compose.signatures.clone())
@@ -268,45 +270,49 @@ impl Settings {
         self.compose.signatures.iter().find(|r| r.address.eq_ignore_ascii_case(address.trim()))
     }
 
-    /// Fini's signature for `address`, Markdown (D174); `None` when empty.
+    /// Fini's signature for `address`, sanitised HTML (D175); `None` when empty.
     pub fn signature_for(&self, address: &str) -> Option<String> {
-        self.signature_row(address).map(|r| r.text.clone()).filter(|t| !t.trim().is_empty())
+        self.signature_row(address).map(|r| r.html.clone()).filter(|h| !crate::compose::signature::is_empty(Some(h)))
     }
 
-    /// Set the signature of one From address of an account, from Settings (D174).
-    pub fn set_signature(&mut self, id: &str, address: &str, text: &str) -> Result<(), String> {
+    /// Set the signature of one From address of an account, from Settings
+    /// (D175). The HTML is sanitised again here; a signature with no text
+    /// and no image is stored empty. Images should already be files
+    /// (`SigImages::store_html`).
+    pub fn set_signature(&mut self, id: &str, address: &str, html: &str) -> Result<(), String> {
         let a = self.account(id).ok_or_else(|| format!("unknown account {id}"))?;
         if !a.from_addresses().iter().any(|x| x.eq_ignore_ascii_case(address)) {
             return Err(format!("{address} is not a From address of this account"));
         }
-        let text = text.trim_end().to_string();
+        let html = crate::compose::signature::sanitize(html);
+        let html = if crate::compose::signature::is_empty(Some(&html)) { String::new() } else { html };
         match self.compose.signatures.iter_mut().find(|r| r.address.eq_ignore_ascii_case(address)) {
             Some(r) => {
-                r.text = text;
+                r.html = html;
                 r.account = id.into();
             }
-            None => self.compose.signatures.push(SignatureRow { account: id.into(), address: address.into(), text, ..Default::default() }),
+            None => self.compose.signatures.push(SignatureRow { account: id.into(), address: address.into(), html, ..Default::default() }),
         }
         Ok(())
     }
 
-    /// The Signatures table (D174, REQ-SET-13): every account in order, each
+    /// The Signatures table (D175, REQ-SET-13): every account in order, each
     /// From address with its signature (empty when it has none):
-    /// `(account id, account name, address, Markdown)`.
+    /// `(account id, account name, address, HTML)`.
     pub fn signature_table(&self) -> Vec<(String, String, String, String)> {
         let mut out = vec![];
         for a in &self.accounts {
             for addr in a.from_addresses() {
-                let text = self.signature_row(&addr).map(|r| r.text.clone()).unwrap_or_default();
+                let text = self.signature_row(&addr).map(|r| r.html.clone()).unwrap_or_default();
                 out.push((a.id.clone(), a.shown_name(), addr, text));
             }
         }
         out
     }
 
-    /// What compose inserts per From address: `(address, Markdown)` (D174).
+    /// What compose inserts per From address: `(address, HTML)` (D175).
     pub fn compose_signatures(&self) -> Vec<(String, String)> {
-        self.compose.signatures.iter().map(|r| (r.address.clone(), r.text.clone())).collect()
+        self.compose.signatures.iter().map(|r| (r.address.clone(), r.html.clone())).collect()
     }
 
     /// The From a new message defaults to: position 1's default From (REQ-PRV-27).
