@@ -5,6 +5,10 @@
 //! The shell calls [`init`] once after `app::init` (it starts the live reload
 //! of `settings.json`) and [`open`] for `Request::Settings` (⌘,).
 
+pub mod sig_editor;
+
+use gpui::Focusable as _;
+
 use crate::views::probe::Probe;
 use crate::app;
 use crate::keymap::{Keymap, Stroke};
@@ -19,7 +23,7 @@ use crate::views::main::model::SharedRef;
 use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    div, px, size, AnyElement, App, Bounds, Context, FocusHandle, Global, KeyDownEvent, Point, Pixels, SharedString, Window, WindowBounds,
+    canvas, div, px, size, AnyElement, App, Bounds, Context, FocusHandle, Global, KeyDownEvent, Point, Pixels, SharedString, Window, WindowBounds,
     WindowHandle, WindowOptions,
 };
 use fini_core::account::Ownership;
@@ -232,6 +236,8 @@ pub fn init(cx: &mut App) {
 /// [`init`] with explicit paths (tests, profiles).
 pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
     let shared = app::shared(cx);
+    // Signature images live beside settings.json (D175).
+    crate::compose::engine(&shared).borrow_mut().set_signature_images(crate::compose::sig_images::SigImages::new(crate::compose::sig_images::dir_for(&dir)));
     let store = {
         let mut s = shared.borrow_mut();
         let (st, loaded) = SettingsStore::open(&dir);
@@ -419,6 +425,8 @@ pub struct SettingsView {
     pub removing: Option<String>,
     /// What the last account action reported (removal, re-authentication).
     pub account_note: Option<String>,
+    /// The signature editor, while one From address's signature is open (D175).
+    pub sig_editor: Option<sig_editor::SigEditor>,
 }
 
 /// A control the generic form edits that the keyboard can change.
@@ -456,6 +464,7 @@ impl SettingsView {
             adding: None,
             removing: None,
             account_note: None,
+            sig_editor: None,
         }
     }
 
@@ -652,9 +661,124 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Open the signature editor on one From address (D175). Its page
+    /// posts to an inbox; each post wakes this view to handle it.
+    pub fn open_signature_editor(&mut self, account: &str, address: &str, html: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use futures::StreamExt;
+        let t = self.shared.borrow().theme();
+        let dir = crate::compose::sig_images::dir_for(Self::store(cx).borrow().dir());
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        let wake: Rc<dyn Fn()> = Rc::new(move || {
+            let _ = tx.unbounded_send(());
+        });
+        let mut ed = sig_editor::SigEditor::open(account, address, html, crate::compose::sig_images::SigImages::new(dir), &t, wake);
+        if let Some(ptr) = ed.host.as_ref().and_then(|h| h.view()) {
+            // SAFETY: a live WKWebView the host just made and nothing else holds in a view hierarchy.
+            match unsafe { gpui::NativeView::new(ptr, window, cx) } {
+                Ok(nv) => {
+                    nv.set_background(t.hsla("bg.raised"), cx);
+                    window.focus(&nv.focus_handle(cx), cx);
+                    ed.native = Some(nv);
+                }
+                Err(e) => tracing::warn!(error = %e, "signature editor: no native view"),
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                if this.update(cx, |v, cx| v.signature_editor_wake(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.editing = None;
+        self.sig_editor = Some(ed);
+        cx.notify();
+    }
+
+    /// Handle what the editor's page posted (tests call this after
+    /// putting messages in the editor's inbox).
+    pub fn signature_editor_wake(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.sig_editor.as_mut() else { return };
+        for id in ed.drain() {
+            self.pick_signature_image(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// *Upload from file…*: the open panel, then the image into the page.
+    fn pick_signature_image(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(p) = sig_editor::image_picker() {
+            let path = p();
+            if let Some(ed) = self.sig_editor.as_mut() {
+                ed.picked(&id, path);
+            }
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Insert".into()) });
+        cx.spawn(async move |this, cx| {
+            let path = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next());
+            let _ = this.update(cx, |v, cx| {
+                if let Some(ed) = v.sig_editor.as_mut() {
+                    ed.picked(&id, path);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Save: the page's HTML, sanitised, its images as files (D175); new
+    /// composers take it at once.
+    pub fn save_signature(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut ed) = self.sig_editor.take() else { return };
+        let html = ed.stored_html();
+        let (account, address) = (ed.account.clone(), ed.address.clone());
+        self.edit(cx, move |s| s.set_signature(&account, &address, &html));
+        crate::compose::sync_signatures(&self.shared, &crate::compose::engine(&self.shared));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_signature(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sig_editor = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     /// Typing: into the field being edited, else the search field.
     pub fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
+        // In the signature editor, ⌘V pastes into the page (WebKit leaves
+        // it to the app's Edit commands), as do ⌘C, ⌘X and ⌘A (D175).
+        if let Some(h) = self.sig_editor.as_ref().filter(|e| e.native.as_ref().is_some_and(|n| n.focus_handle(cx).is_focused(window))).and_then(|e| e.host.clone()) {
+            let m = &k.modifiers;
+            if m.platform && !m.alt && !m.control && !m.shift {
+                let done = match k.key.as_str() {
+                    "v" => {
+                        h.paste();
+                        true
+                    }
+                    "c" => {
+                        h.edit_action("copy:");
+                        true
+                    }
+                    "x" => {
+                        h.edit_action("cut:");
+                        true
+                    }
+                    "a" => {
+                        h.edit_action("selectAll:");
+                        true
+                    }
+                    _ => false,
+                };
+                if done {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
         if self.recording.is_some() {
             if k.key == "escape" {
                 self.recording = None;
@@ -1007,6 +1131,13 @@ impl SettingsView {
         // under its label rather than squeezing into the control column.
         if c.pane == Pane::Keyboard && c.label == "Shortcuts" {
             col = col.gap(px(6.)).child(label).child(div().w_full().child(control));
+        } else if c.pane == Pane::SignaturesCompose && c.label == "Signatures" {
+            // The signature table takes the row's width under its label (D174).
+            let note = text(t, "Added to new mail, replies and forwards", "text.secondary", "font.footer").debug_selector(|| "signatures-note".into());
+            col = col
+                .gap(px(4.))
+                .child(div().flex().flex_row().items_center().justify_between().gap(px(SPACING[3])).min_h(px(ROW_H - 12.)).child(div().flex_1().child(label)).child(note))
+                .child(div().w_full().child(control));
         } else {
             col = col.child(div().flex().flex_row().items_center().justify_between().gap(px(SPACING[3])).min_h(px(ROW_H - 12.)).child(div().flex_1().child(label)).child(control));
         }
@@ -1364,64 +1495,109 @@ impl SettingsView {
         col.into_any_element()
     }
 
+    /// Signatures (D175, REQ-SET-13): every account's From addresses, each
+    /// with its signature drawn as recipients will see it and an Edit
+    /// button; the row being edited opens the editor in place.
     fn signatures(&self, t: &Theme, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
-        if s.compose.signatures.is_empty() {
-            return text(t, "Signatures load from Gmail on the next sync", "text.tertiary", "font.ui").into_any_element();
+        let table = s.signature_table();
+        if table.is_empty() {
+            return text(t, "Add an account to write its signatures", "text.tertiary", "font.ui").into_any_element();
         }
-        // One line while every alias uses the same source (settings frame);
-        // the per-alias choices open from it.
-        let first = s.compose.signatures[0].source.clone();
-        let uniform = s.compose.signatures.iter().all(|r| r.source == first);
-        let open = self.open_popup.as_deref() == Some("signatures");
-        let toggle = cx.listener(|this, _, _, cx| {
-            this.open_popup = if this.open_popup.as_deref() == Some("signatures") { None } else { Some("signatures".into()) };
-            cx.notify();
-        });
-        if uniform && !open {
-            let what = match first.as_str() {
-                "gmail" => "Gmail signature for every alias",
-                "fini" => "Fini signature for every alias",
-                _ => "No signature on any alias",
-            };
-            return div()
-                .id("signatures-summary")
-                .debug_selector(|| "signatures-summary".into())
-                .role(Role::Button)
-                .aria_label(what)
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .text_color(t.hsla("text.secondary"))
-                .child(what)
-                .on_click(toggle)
-                .into_any_element();
-        }
-        let mut col = div().flex().flex_col().items_end().gap(px(SPACING[1]));
-        if uniform {
-            col = col.child(div().id("signatures-collapse").debug_selector(|| "signatures-collapse".into()).cursor_pointer().text_size(px(12.)).text_color(t.hsla("text.tertiary")).child("Done").on_click(toggle));
-        }
-        for (i, r) in s.compose.signatures.iter().enumerate() {
-            let mut seg = div().flex().flex_row().gap(px(SPACING[1]));
-            for (src, title) in [("gmail", "Gmail signature"), ("fini", "Fini signature"), ("none", "None")] {
-                seg = seg.child(chip(t, format!("sig-{i}-{src}"), title, r.source == src).role(Role::RadioButton).on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit(cx, move |s| {
-                        s.compose.signatures[i].source = src.into();
-                        Ok(())
-                    })
-                })));
+        let images = crate::compose::sig_images::SigImages::new(crate::compose::sig_images::dir_for(Self::store(cx).borrow().dir()));
+        let mut col = div().id("signatures").debug_selector(|| "signatures".into()).role(Role::Table).aria_label("Signatures").w_full().flex().flex_col().gap(px(2.));
+        let mut last: Option<String> = None;
+        for (i, (account, name, address, html)) in table.into_iter().enumerate() {
+            if last.as_deref() != Some(account.as_str()) {
+                let sel = format!("signature-account-{account}");
+                col = col.child(text(t, name, "text.secondary", "font.footer").font_weight(gpui::FontWeight(600.)).pt(px(6.)).debug_selector(move || sel.clone()));
+                last = Some(account.clone());
             }
-            let preview: String = s.signature_for(&r.address).unwrap_or_default().chars().take(60).collect();
+            if self.sig_editor.as_ref().is_some_and(|e| e.account == account && e.address.eq_ignore_ascii_case(&address)) {
+                col = col.child(self.signature_editor(t, i, &address, cx));
+                continue;
+            }
+            let shown: AnyElement = if crate::compose::signature::is_empty(Some(&html)) {
+                text(t, "No signature", "text.tertiary", "font.ui").into_any_element()
+            } else {
+                signature_picture(t, &html, &images, format!("signature-preview-{i}"), cx).into_any_element()
+            };
+            let (acc, addr, init) = (account.clone(), address.clone(), html.clone());
             col = col.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_end()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(SPACING[3]))
+                    .py(px(4.))
                     .debug_selector(move || format!("signature-{i}"))
-                    .child(text(t, r.address.clone(), "text.primary", "font.ui"))
-                    .child(seg)
-                    .child(text(t, preview, "text.secondary", "font.footer")),
+                    .child(text(t, address.clone(), "text.primary", "font.ui").w(px(220.)).flex_none().truncate().pt(px(4.)))
+                    .child(div().flex_1().min_w_0().child(shown))
+                    .child(chip(t, format!("sig-edit-{i}"), "Edit", false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_signature_editor(&acc, &addr, &init, window, cx);
+                    }))),
             );
         }
         col.into_any_element()
+    }
+
+    /// The signature editor (D175): Gmail's toolbar and the signature as it
+    /// will look, in a web view, then Cancel and Save.
+    fn signature_editor(&self, t: &Theme, i: usize, address: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ed) = self.sig_editor.as_ref() else { return div().into_any_element() };
+        let frame = div()
+            .id("signature-editor-surface")
+            .debug_selector(|| "signature-editor-surface".into())
+            .role(Role::Group)
+            .aria_label(SharedString::from(format!("Signature editor for {address}")))
+            .w_full()
+            .h(px(sig_editor::HEIGHT))
+            .rounded(px(RADIUS_INPUT))
+            .overflow_hidden()
+            .bg(t.hsla("bg.raised"))
+            .border_1()
+            .border_color(t.accent_hsla(AccentRole::FocusRing))
+            .relative()
+            .child(canvas(|_, _, _| (), |bounds, _, _, _| sig_editor::note_surface(bounds)).absolute().top_0().left_0().size_full());
+        let surface: AnyElement = match &ed.native {
+            Some(nv) => frame.child(nv.clone()).into_any_element(),
+            // No web view (tests, or a platform without one): the frame it would fill.
+            None => frame.into_any_element(),
+        };
+        let mut col = div()
+            .id(SharedString::from(format!("signature-editor-{i}")))
+            .debug_selector(|| "signature-editor".into())
+            .flex()
+            .flex_col()
+            .gap(px(SPACING[2]))
+            .my(px(4.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(t.hsla("bg.sidebar"))
+            .border_1()
+            .border_color(t.hsla("border.subtle"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(text(t, format!("Signature for {address}"), "text.primary", "font.ui").font_weight(gpui::FontWeight(600.)).debug_selector(|| "signature-editor-title".into()))
+                    .child(text(t, "Paste or drop a logo, or use Insert image", "text.tertiary", "font.footer").debug_selector(|| "signature-editor-hint".into())),
+            )
+            .child(surface);
+        if let Some(e) = &ed.error {
+            col = col.child(text(t, e.clone(), "text.secondary", "font.footer").debug_selector(|| "signature-editor-error".into()));
+        }
+        col.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(SPACING[2]))
+                .child(chip(t, "sig-cancel", "Cancel", false).on_click(cx.listener(|this, _, window, cx| this.cancel_signature(window, cx))))
+                .child(chip(t, "sig-save", "Save", true).on_click(cx.listener(|this, _, window, cx| this.save_signature(window, cx)))),
+        )
+        .into_any_element()
     }
 
     fn shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2271,4 +2447,30 @@ fn provider_copy(kind: fini_core::ProviderKind) -> (&'static str, &'static str, 
 /// Pixels helper for tests: the 900 pt width as GPUI pixels.
 pub fn width_px() -> Pixels {
     px(WIDTH)
+}
+
+/// The width Settings draws a signature at, in points.
+const SIG_PICTURE_WIDTH: u32 = 360;
+
+/// A signature drawn as recipients will see it (D175): the reader's engine
+/// on a white card, logo included (stored images from `images`, remote
+/// ones once fetched).
+fn signature_picture(t: &Theme, html: &str, images: &crate::compose::sig_images::SigImages, id: String, cx: &mut Context<SettingsView>) -> gpui::Div {
+    use crate::compose::sig_render;
+    let prepared = sig_render::prepare_stored(html, Some(images));
+    sig_render::fetch_for(&prepared.pending, cx);
+    let ink = sig_render::Ink { dark: t.dark(), bg: crate::views::probe::hex(t.hsla("bg.raised")), text: crate::views::probe::hex(t.hsla("text.primary")), link: crate::views::probe::hex(t.accent_hsla(AccentRole::Link)) };
+    let (pic, paper) = sig_render::picture(&prepared, SIG_PICTURE_WIDTH, &ink);
+    let card = div()
+        .debug_selector(move || id.clone())
+        .p(px(8.))
+        .rounded(px(6.))
+        .bg(if paper { gpui::white() } else { t.hsla("bg.raised") })
+        .border_1()
+        .border_color(t.hsla("border.subtle"))
+        .w(px(SIG_PICTURE_WIDTH as f32 + 16.));
+    match pic {
+        Some((image, h)) => card.child(gpui::img(gpui::ImageSource::Render(image)).w(px(SIG_PICTURE_WIDTH as f32)).h(px(h))),
+        None => card.child(text(t, crate::compose::signature::html_to_text(html), "text.primary", "font.ui")),
+    }
 }

@@ -437,11 +437,6 @@ pub fn restore_pane(s: &mut Settings, pane: Pane) {
                 a.remote_content_sent_to = false;
             }
         }
-        Pane::SignaturesCompose => {
-            for r in &mut s.compose.signatures {
-                r.source = "gmail".into();
-            }
-        }
         _ => {}
     }
 }

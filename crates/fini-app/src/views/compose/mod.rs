@@ -137,46 +137,41 @@ struct PreviewCache {
 }
 
 /// The message as it will be sent, rendered by the reader's engine (Blitz)
-/// at the body's width, light, with nothing fetched: a picture of the
-/// `text/html` part, or the `text/plain` part when sending plain text only.
+/// at the body's width, light: a picture of the `text/html` part, or the
+/// `text/plain` part when sending plain text only. Nothing is fetched but
+/// the signature's own remote images (D175), so its logo shows as
+/// recipients will see it; the quote's remote content stays unloaded.
 fn preview(t: &Theme, c: &Composer, tight: bool, cx: &mut Context<MainView>) -> AnyElement {
-    let _ = cx;
     let html = if c.plain_only {
         format!("<pre style=\"white-space:pre-wrap;font:14px -apple-system,sans-serif;margin:0\">{}</pre>", html_escape(&mime::plain_part(c)))
     } else {
         mime::html_part(c)
     };
+    let mut cids = std::collections::HashMap::new();
+    if let Some(q) = c.live_quote() {
+        for p in &q.cids {
+            cids.insert(p.content_id.clone(), p.bytes.clone());
+        }
+    }
+    for a in c.attachments.iter() {
+        if let Some(cid) = &a.inline_cid {
+            cids.insert(cid.clone(), a.bytes.clone());
+        }
+    }
+    // Only the signature's remote images load: the quote's follow the
+    // reader's policy, which this picture does not apply.
+    let sig_remote: Vec<String> = c.live_signature().map(crate::compose::sig_render::remote_urls).unwrap_or_default();
+    let prepared = crate::compose::sig_render::prepare(&html, &c.signature_parts, cids);
+    let pending: Vec<String> = prepared.pending.iter().filter(|u| sig_remote.contains(u)).cloned().collect();
+    crate::compose::sig_render::fetch_for(&pending, cx);
+    let key = prepared.html.clone();
     let measured = PREVIEW_WIDTH.with(|w| w.get());
     let width = if measured > 0.0 { measured.floor() as u32 } else { 600 };
-    let cached = PREVIEW.with(|p| p.borrow().as_ref().filter(|p| p.html == html && p.width == width).map(|p| (p.image.clone(), p.height)));
+    let cached = PREVIEW.with(|p| p.borrow().as_ref().filter(|p| p.html == key && p.width == width).map(|p| (p.image.clone(), p.height)));
     let rendered = cached.or_else(|| {
-        let mut cids = std::collections::HashMap::new();
-        if let Some(q) = c.live_quote() {
-            for p in &q.cids {
-                cids.insert(p.content_id.clone(), p.bytes.clone());
-            }
-        }
-        for a in c.attachments.iter() {
-            if let Some(cid) = &a.inline_cid {
-                cids.insert(cid.clone(), a.bytes.clone());
-            }
-        }
-        let req = fini_render::render::RenderRequest {
-            html: html.clone(),
-            width: width.max(200),
-            scale: 2.0,
-            scheme: fini_render::render::Scheme::Light,
-            theme_css: None,
-            // The mail as it will be sent: the reader's own stylesheet (D166) is not part of it.
-            reader_css: None,
-            net: std::sync::Arc::new(fini_render::net::LocalNet::new(cids)),
-        };
-        use fini_render::render::HtmlEngine;
-        let mut body = fini_render::render::BlitzEngine.render(req, fini_render::render::RENDER_DEADLINE).ok()?;
-        let height = body.height();
-        let bitmap = body.paint(0.0, height).ok()?;
-        let image = crate::views::reader::to_render_image(&bitmap);
-        PREVIEW.with(|p| *p.borrow_mut() = Some(PreviewCache { html: html.clone(), width, image: image.clone(), height }));
+        // The mail as it will be sent: the reader's own stylesheet (D166) is not part of it.
+        let (image, height) = crate::compose::sig_render::render(&prepared, width.max(200), fini_render::render::Scheme::Light, None)?;
+        PREVIEW.with(|p| *p.borrow_mut() = Some(PreviewCache { html: key.clone(), width, image: image.clone(), height }));
         Some((image, height))
     });
     let plain = mime::plain_part(c);
@@ -931,15 +926,30 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
         col = col.child(b);
     }
     // Signature block (05 D3): read-only, removable, convertible. Its
-    // caption names where it came from (the frame's "Signature · Deverge (from Gmail)").
+    // caption names the account; the signature is drawn as recipients will
+    // see it (D175), logo included, on the white of a message.
     if let (SigState::Block, Some(sig)) = (c.sig, c.live_signature()) {
         let from = acc.map(|a| a.name.clone()).unwrap_or_default();
+        let sig_text = crate::compose::signature::html_to_text(sig);
+        let prepared = crate::compose::sig_render::prepare(&crate::compose::sig_images::to_cid(sig), &c.signature_parts, Default::default());
+        crate::compose::sig_render::fetch_for(&prepared.pending, cx);
+        let measured = PREVIEW_WIDTH.with(|w| w.get());
+        let width = (if measured > 0.0 { measured.floor() as u32 } else { 520 }).clamp(200, 560) - 24;
+        let ink = crate::compose::sig_render::Ink { dark: t.dark(), bg: crate::views::probe::hex(h(t, "bg.window")), text: crate::views::probe::hex(h(t, "text.secondary")), link: crate::views::probe::hex(t.accent_hsla(crate::theme::AccentRole::Link)) };
+        let drawn: AnyElement = match crate::compose::sig_render::picture(&prepared, width, &ink) {
+            (Some((image, height)), paper) => div()
+                .debug_selector(|| "compose-signature-render".into())
+                .when(paper, |d| d.p(px(8.)).rounded(px(6.)).bg(gpui::white()))
+                .child(gpui::img(gpui::ImageSource::Render(image)).w(px(width as f32)).h(px(height)))
+                .into_any_element(),
+            (None, _) => txt(t, sig_text.clone(), 13.0, 400.0, h(t, "text.secondary")).line_height(px(20.)).into_any_element(),
+        };
         col = col.child(
             div()
                 .id("compose-signature")
                 .debug_selector(|| "compose-signature".into())
                 .role(Role::Group)
-                .aria_label("Signature")
+                .aria_label(SharedString::from(format!("Signature: {sig_text}")))
                 .flex()
                 .items_start()
                 .pt(px(9.))
@@ -951,8 +961,8 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(txt(t, format!("Signature · {from} (from Gmail)"), 11.0, 400.0, h(t, "text.tertiary")).line_height(px(13.)).probe("compose-signature-caption"))
-                        .child(txt(t, crate::compose::signature::html_to_text(sig), 13.0, 400.0, h(t, "text.secondary")).line_height(px(20.))),
+                        .child(txt(t, format!("Signature · {from}"), 11.0, 400.0, h(t, "text.tertiary")).line_height(px(13.)).probe("compose-signature-caption"))
+                        .child(drawn),
                 )
                 .child(remove_x(t, "signature-remove", "Remove signature", "fini.signature.remove", None, cx)),
         );

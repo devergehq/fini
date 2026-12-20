@@ -121,7 +121,40 @@ impl Settings {
     }
 
     pub fn parse(src: &str) -> Result<Settings, serde_json::Error> {
-        serde_json::from_str(src)
+        serde_json::from_str::<Settings>(src).map(Settings::migrated)
+    }
+
+    /// Signature rows saved by 0.1.17 or earlier become Fini's own (D174):
+    /// a `fini` source keeps its text, a `gmail` source converts its last
+    /// Gmail signature to Markdown, `none` is empty. Runs once per row.
+    /// Move signature rows saved by earlier builds to D175's HTML, once:
+    /// D174's Markdown and 0.1.17's Fini Markdown become HTML through the
+    /// composer's Markdown; 0.1.17's Gmail signature is kept as Gmail held
+    /// it (sanitised), logo URL included. The old fields are never written.
+    pub fn migrated(mut self) -> Settings {
+        use crate::compose::signature::{markdown_html, sanitize};
+        for r in &mut self.compose.signatures {
+            let legacy = !r.text.is_empty() || !r.source.is_empty() || !r.fini.is_empty() || !r.gmail.is_empty();
+            if !legacy {
+                continue;
+            }
+            if r.html.is_empty() {
+                r.html = if !r.text.trim().is_empty() {
+                    sanitize(&markdown_html(&r.text))
+                } else {
+                    match r.source.as_str() {
+                        "fini" if !r.fini.trim().is_empty() => sanitize(&markdown_html(&r.fini)),
+                        "fini" | "none" => String::new(),
+                        _ => sanitize(&r.gmail),
+                    }
+                };
+            }
+            r.text.clear();
+            r.source.clear();
+            r.fini.clear();
+            r.gmail.clear();
+        }
+        self
     }
 
     pub fn to_json(&self) -> String {
@@ -171,7 +204,13 @@ impl Settings {
     }
 
     /// Rules that tie controls together, applied after every change.
-    pub fn normalised(mut self) -> Settings {
+    pub fn normalised(self) -> Settings {
+        let mut self_ = self.migrated();
+        self_.normalise_rest();
+        self_
+    }
+
+    fn normalise_rest(&mut self) {
         // Undo history and toast never go below 03's minimums.
         self.inbox.undo_depth = self.inbox.undo_depth.clamp(UNDO_DEPTH_RANGE.0 as u32, UNDO_DEPTH_RANGE.1 as u32);
         self.inbox.undo_toast_secs = self.inbox.undo_toast_secs.max(5);
@@ -197,7 +236,6 @@ impl Settings {
         if self.advanced.log_level != "debug" {
             self.advanced.log_level_debug_since_ms = None;
         }
-        self
     }
 
     /// Debug logging reverts to Info 24 hours after it was chosen (REQ-SET-18).

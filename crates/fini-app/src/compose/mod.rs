@@ -21,6 +21,8 @@ pub mod original;
 pub mod quote;
 pub mod quote_remote;
 pub mod signature;
+pub mod sig_images;
+pub mod sig_render;
 pub mod spell;
 pub mod store;
 
@@ -72,13 +74,20 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
     }
     use_file_store(shared, crate::settings::support_dir().join("outbox.json"));
     let acx = cx.to_async();
+    let weak = Rc::downgrade(shared);
     crate::views::compose::set_driver(Rc::new(move |eng: &EngineRef| {
         for f in job_futures(eng) {
             let handle = crate::integration::runtime::spawn(f);
             let eng = eng.clone();
+            let weak = weak.clone();
             acx.spawn(async move |cx| {
                 if let Ok(Some(done)) = handle.await {
                     eng.borrow_mut().apply(done);
+                    // A send-as list seeds Settings at once, whether or not a
+                    // composer is open (D174); the settings poll writes it.
+                    if let Some(shared) = weak.upgrade() {
+                        sync_signatures(&shared, &eng);
+                    }
                     crate::views::compose::kick(&eng);
                     cx.update(|cx| cx.refresh_windows());
                 }
@@ -86,6 +95,26 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
             .detach();
         }
     }));
+}
+
+/// Seed Settings' signature rows from the send-as lists that arrived since
+/// the last call, then hand compose Settings' signatures (D174). Returns
+/// whether Settings changed.
+pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
+    // Called from inside a borrow of the shell (a command run while the
+    // window reads it): leave the seeds for the next call.
+    let Ok(mut s) = shared.try_borrow_mut() else { return false };
+    let seeds = eng.borrow_mut().take_seeds();
+    let mut changed = false;
+    let rows = {
+        for (account, list) in &seeds {
+            changed |= s.settings.apply_send_as(account.as_str(), list);
+        }
+        s.settings.compose_signatures()
+    };
+    drop(s);
+    eng.borrow_mut().set_signatures(rows);
+    changed
 }
 
 pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
@@ -250,6 +279,7 @@ impl ComposeArea {
     /// Tie the window's compose host to its composer and copy the shell's
     /// buffers into it.
     fn link(&self, w: &mut WindowModel, eng: &EngineRef) {
+        sync_signatures(&w.shared, eng);
         {
             let s = w.shared.borrow();
             eng.borrow_mut().sync_accounts(&s.mailbox.accounts);

@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- The signature editor (05 D3, D175). No inline handler or injected
+     script can run: scripts need this page's nonce. Images load only from
+     the sources Fini allows ({{IMG_SRC}}). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {{IMG_SRC}}; style-src 'unsafe-inline'; script-src 'nonce-{{NONCE}}'">
+<style>
+:root {
+  color-scheme: {{SCHEME}};
+  --bg: {{BG}}; --fg: {{FG}}; --muted: {{MUTED}}; --border: {{BORDER}};
+  --bar: {{BAR}}; --hover: {{HOVER}}; --on: {{ON}}; --accent: {{ACCENT}}; --pop: {{POP}};
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px -apple-system, "Inter", sans-serif; }
+body { display: flex; flex-direction: column; }
+#bar { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 4px 6px; background: var(--bar); border-bottom: 1px solid var(--border); user-select: none; -webkit-user-select: none; }
+.sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+button { font: inherit; color: var(--fg); background: transparent; border: 0; border-radius: 4px; height: 26px; min-width: 26px; padding: 0 5px; display: inline-flex; align-items: center; justify-content: center; gap: 3px; cursor: default; }
+button:hover { background: var(--hover); }
+button.on { background: var(--on); }
+button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+button .caret { width: 8px; height: 8px; }
+#font { min-width: 92px; justify-content: space-between; }
+/* The signature on the white of a message, as recipients will see it,
+   in either theme (only the toolbar follows Fini's). */
+#editor { flex: 1; overflow: auto; padding: 10px 12px; outline: none; font-family: arial, sans-serif; font-size: small; line-height: 1.35; word-wrap: break-word; background: #ffffff; color: #202124; color-scheme: light; caret-color: #202124; }
+#editor:empty::before { content: "Write a signature"; color: #80868b; }
+#editor img { max-width: 100%; }
+#editor img.picked { outline: 2px solid var(--accent); outline-offset: 1px; }
+#editor a { color: #1a73e8; }
+.pop { position: fixed; z-index: 10; background: var(--pop); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.18); padding: 6px; display: none; }
+.pop.open { display: block; }
+.menu button { display: flex; width: 100%; justify-content: flex-start; padding: 0 10px; height: 28px; }
+.menu button.chk::before { content: "✓"; width: 14px; }
+.menu button:not(.chk)::before { content: ""; width: 14px; }
+.palettes { display: flex; gap: 12px; }
+.palette .title { color: var(--muted); font-size: 11px; margin: 2px 0 6px; }
+.grid { display: grid; grid-template-columns: repeat(8, 16px); gap: 3px; }
+.grid button { width: 16px; height: 16px; min-width: 0; padding: 0; border-radius: 2px; border: 1px solid rgba(128,128,128,.35); }
+.form { display: grid; grid-template-columns: auto 220px; gap: 6px 8px; align-items: center; padding: 4px; }
+.form label { color: var(--muted); }
+.form input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; }
+.form .row { grid-column: 1 / 3; display: flex; justify-content: flex-end; gap: 6px; }
+.form .primary { background: var(--accent); color: #fff; padding: 0 12px; }
+#imgbubble { display: none; gap: 2px; align-items: center; }
+#imgbubble.open { display: flex; }
+</style>
+</head>
+<body>
+<div id="bar" role="toolbar" aria-label="Signature formatting">
+  <button data-cmd="undo" title="Undo (⌘Z)" aria-label="Undo"><svg viewBox="0 0 16 16"><path d="M6 4 3 7l3 3"/><path d="M3 7h6a4 4 0 0 1 0 8H7"/></svg></button>
+  <button data-cmd="redo" title="Redo (⇧⌘Z)" aria-label="Redo"><svg viewBox="0 0 16 16"><path d="m10 4 3 3-3 3"/><path d="M13 7H7a4 4 0 0 0 0 8h2"/></svg></button>
+  <span class="sep"></span>
+  <button id="font" data-pop="fontpop" title="Font" aria-label="Font"><span id="fontname">Sans Serif</span><svg class="caret" viewBox="0 0 8 8"><path d="m1 3 3 3 3-3"/></svg></button>
+  <button id="size" data-pop="sizepop" title="Size" aria-label="Size"><svg viewBox="0 0 16 16"><path d="M2 13 6 3l4 10M3.5 9.5h5"/><path d="M10 13l2.5-6 2.5 6M10.8 11h3.4"/></svg><svg class="caret" viewBox="0 0 8 8"><path d="m1 3 3 3 3-3"/></svg></button>
+  <span class="sep"></span>
+  <button data-cmd="bold" title="Bold (⌘B)" aria-label="Bold"><svg viewBox="0 0 16 16"><path d="M4 3h5a2.5 2.5 0 0 1 0 5H4zM4 8h6a2.5 2.5 0 0 1 0 5H4z" stroke-width="2"/></svg></button>
+  <button data-cmd="italic" title="Italic (⌘I)" aria-label="Italic"><svg viewBox="0 0 16 16"><path d="M10 3H6.5M9.5 13H6M9 3 7 13"/></svg></button>
+  <button data-cmd="underline" title="Underline (⌘U)" aria-label="Underline"><svg viewBox="0 0 16 16"><path d="M4.5 3v5a3.5 3.5 0 0 0 7 0V3M3.5 14h9"/></svg></button>
+  <button id="colour" data-pop="colourpop" title="Text colour" aria-label="Text colour"><svg viewBox="0 0 16 16"><path d="M4.5 11 8 2.5l3.5 8.5M5.7 8h4.6"/><path d="M2.5 14h11" stroke-width="2.4" id="colourbar" stroke="#000"/></svg><svg class="caret" viewBox="0 0 8 8"><path d="m1 3 3 3 3-3"/></svg></button>
+  <span class="sep"></span>
+  <button id="link" data-pop="linkpop" title="Insert link" aria-label="Insert link"><svg viewBox="0 0 16 16"><path d="M6.5 9.5a3 3 0 0 0 4.2 0l2-2a3 3 0 0 0-4.2-4.2l-.8.8"/><path d="M9.5 6.5a3 3 0 0 0-4.2 0l-2 2a3 3 0 0 0 4.2 4.2l.8-.8"/></svg></button>
+  <button id="image" data-pop="imagepop" title="Insert image" aria-label="Insert image"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="6" cy="6.5" r="1.2"/><path d="m3 12 3.5-3.5 2.5 2.5 1.5-1.5L13 12"/></svg><svg class="caret" viewBox="0 0 8 8"><path d="m1 3 3 3 3-3"/></svg></button>
+  <span class="sep"></span>
+  <button id="align" data-pop="alignpop" title="Align" aria-label="Align"><svg viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h7M2.5 12h11"/></svg><svg class="caret" viewBox="0 0 8 8"><path d="m1 3 3 3 3-3"/></svg></button>
+  <button data-cmd="ol" title="Numbered list" aria-label="Numbered list"><svg viewBox="0 0 16 16"><path d="M6.5 4h7M6.5 8h7M6.5 12h7"/><path d="M2.5 3h1v3M2 6h2.2M2.2 9.5c.3-.6 1.8-.6 1.8.4 0 .8-1.9 1.4-1.9 2.1H4" stroke-width="1.2"/></svg></button>
+  <button data-cmd="ul" title="Bulleted list" aria-label="Bulleted list"><svg viewBox="0 0 16 16"><path d="M6.5 4h7M6.5 8h7M6.5 12h7"/><circle cx="3" cy="4" r=".8" fill="currentColor"/><circle cx="3" cy="8" r=".8" fill="currentColor"/><circle cx="3" cy="12" r=".8" fill="currentColor"/></svg></button>
+  <button data-cmd="outdent" title="Indent less" aria-label="Indent less"><svg viewBox="0 0 16 16"><path d="M7 4h6.5M7 8h6.5M7 12h6.5M2.5 12h1M5 6 3 8l2 2"/></svg></button>
+  <button data-cmd="indent" title="Indent more" aria-label="Indent more"><svg viewBox="0 0 16 16"><path d="M7 4h6.5M7 8h6.5M7 12h6.5M2.5 6l2 2-2 2"/></svg></button>
+  <button data-cmd="clear" title="Remove formatting" aria-label="Remove formatting"><svg viewBox="0 0 16 16"><path d="M5 3h8M9 3 6.5 13M2.5 2.5l11 11"/></svg></button>
+</div>
+<div id="editor" contenteditable="true" spellcheck="true" role="textbox" aria-multiline="true" aria-label="Signature"></div>
+
+<div id="fontpop" class="pop menu" role="menu"></div>
+<div id="sizepop" class="pop menu" role="menu">
+  <button data-cmd="size" data-arg="small">Small</button>
+  <button data-cmd="size" data-arg="normal" class="chk">Normal</button>
+  <button data-cmd="size" data-arg="large">Large</button>
+  <button data-cmd="size" data-arg="huge">Huge</button>
+</div>
+<div id="colourpop" class="pop"><div class="palettes">
+  <div class="palette"><div class="title">Background colour</div><div class="grid" id="bggrid"></div></div>
+  <div class="palette"><div class="title">Text colour</div><div class="grid" id="fggrid"></div></div>
+</div></div>
+<div id="alignpop" class="pop menu" role="menu">
+  <button data-cmd="align" data-arg="left">Left</button>
+  <button data-cmd="align" data-arg="center">Centre</button>
+  <button data-cmd="align" data-arg="right">Right</button>
+</div>
+<div id="linkpop" class="pop"><div class="form">
+  <label for="linktext">Text to display</label><input id="linktext">
+  <label for="linkurl">Link to</label><input id="linkurl" placeholder="https:// or an email address">
+  <div class="row"><button id="unlink">Remove link</button><button id="linkok" class="primary">OK</button></div>
+</div></div>
+<div id="imagepop" class="pop"><div class="form">
+  <label for="imgurl">Image URL</label><input id="imgurl" placeholder="https://…/logo.png">
+  <div class="row"><button id="imgpick">Upload from file…</button><button id="imgok" class="primary">Insert</button></div>
+</div></div>
+<div id="imgpop" class="pop"><div id="imgbubble" class="open">
+  <button data-cmd="image-size" data-arg="small">Small</button>
+  <button data-cmd="image-size" data-arg="medium">Medium</button>
+  <button data-cmd="image-size" data-arg="large">Large</button>
+  <button data-cmd="image-size" data-arg="original">Original</button>
+  <span class="sep"></span>
+  <button data-cmd="image-remove">Remove</button>
+</div></div>
+
+<script nonce="{{NONCE}}">
+(function () {
+  "use strict";
+  const ed = document.getElementById("editor");
+  const post = (m) => { try { window.webkit.messageHandlers.fini.postMessage(JSON.stringify(m)); } catch (e) {} };
+  const $ = (id) => document.getElementById(id);
+
+  // Gmail's font list, with the families Gmail writes for each.
+  const FONTS = [
+    ["Sans Serif", "arial, sans-serif"], ["Serif", "\"times new roman\", serif"], ["Fixed width", "monospace, monospace"],
+    ["Wide", "\"arial black\", sans-serif"], ["Narrow", "\"arial narrow\", sans-serif"], ["Comic Sans", "\"comic sans ms\", sans-serif"],
+    ["Garamond", "garamond, \"times new roman\", serif"], ["Georgia", "georgia, serif"], ["Tahoma", "tahoma, sans-serif"],
+    ["Trebuchet", "\"trebuchet ms\", sans-serif"], ["Verdana", "verdana, sans-serif"],
+  ];
+  // Legacy font sizes Gmail writes: Small 1, Normal (none), Large 4, Huge 6.
+  const SIZES = { small: "1", normal: null, large: "4", huge: "6" };
+  // Largest width per image size, in CSS px; Original is the image's own.
+  const IMAGE_WIDTHS = { small: 64, medium: 128, large: 256 };
+  const PALETTE = [
+    "#000000","#444444","#666666","#999999","#cccccc","#eeeeee","#f3f3f3","#ffffff",
+    "#ff0000","#ff9900","#ffff00","#00ff00","#00ffff","#0000ff","#9900ff","#ff00ff",
+    "#f4cccc","#fce5cd","#fff2cc","#d9ead3","#d0e0e3","#cfe2f3","#d9d2e9","#ead1dc",
+    "#ea9999","#f9cb9c","#ffe599","#b6d7a8","#a2c4c9","#9fc5e8","#b4a7d6","#d5a6bd",
+    "#e06666","#f6b26b","#ffd966","#93c47d","#76a5af","#6fa8dc","#8e7cc3","#c27ba0",
+    "#cc0000","#e69138","#f1c232","#6aa84f","#45818e","#3d85c6","#674ea7","#a64d79",
+    "#990000","#b45f06","#bf9000","#38761d","#134f5c","#0b5394","#351c75","#741b47",
+    "#660000","#783f04","#7f6000","#274e13","#0c343d","#073763","#20124d","#4c1130",
+  ];
+
+  for (const [name, family] of FONTS) {
+    const b = document.createElement("button");
+    b.dataset.cmd = "font"; b.dataset.arg = family; b.textContent = name; b.style.fontFamily = family;
+    $("fontpop").appendChild(b);
+  }
+  for (const [grid, cmd] of [["bggrid", "highlight"], ["fggrid", "color"]]) {
+    for (const c of PALETTE) {
+      const b = document.createElement("button");
+      b.dataset.cmd = cmd; b.dataset.arg = c; b.style.background = c; b.title = c; b.setAttribute("aria-label", c);
+      $(grid).appendChild(b);
+    }
+  }
+
+  // ---- selection kept across toolbar clicks and popover inputs
+  let saved = null;
+  function save() {
+    const s = window.getSelection();
+    if (s.rangeCount && ed.contains(s.getRangeAt(0).commonAncestorContainer)) saved = s.getRangeAt(0).cloneRange();
+  }
+  function restore() {
+    ed.focus();
+    if (saved) { const s = window.getSelection(); s.removeAllRanges(); s.addRange(saved); }
+  }
+  document.addEventListener("selectionchange", () => { save(); refresh(); });
+
+  let picked = null; // the image the size bubble acts on
+  function pick(img) {
+    if (picked) picked.classList.remove("picked");
+    picked = img;
+    if (!img) { close("imgpop"); return; }
+    img.classList.add("picked");
+    const r = img.getBoundingClientRect();
+    open("imgpop", r.left, Math.min(r.bottom + 4, window.innerHeight - 40));
+  }
+
+  function changed() {
+    const clone = ed.cloneNode(true);
+    clone.querySelectorAll(".picked").forEach((e) => { e.classList.remove("picked"); if (!e.className) e.removeAttribute("class"); });
+    clone.querySelectorAll("[data-fini-pending]").forEach((e) => e.remove());
+    post({ t: "change", html: clone.innerHTML });
+  }
+  ed.addEventListener("input", changed);
+
+  function exec(name, arg) { document.execCommand(name, false, arg === undefined ? null : arg); }
+
+  // ---- the commands (toolbar, keys, and Fini's tests call these)
+  const COMMANDS = {
+    undo: () => exec("undo"), redo: () => exec("redo"),
+    bold: () => exec("bold"), italic: () => exec("italic"), underline: () => exec("underline"),
+    font: (f) => { exec("styleWithCSS", false); exec("fontName", f); },
+    size: (k) => {
+      exec("styleWithCSS", false);
+      exec("fontSize", SIZES[k] || "3");
+      if (!SIZES[k]) {
+        ed.querySelectorAll('font[size="3"]').forEach((f) => {
+          f.removeAttribute("size");
+          if (!f.attributes.length) f.replaceWith(...f.childNodes);
+        });
+      }
+    },
+    color: (c) => { exec("styleWithCSS", false); exec("foreColor", c); },
+    highlight: (c) => { exec("styleWithCSS", true); exec("hiliteColor", c); exec("styleWithCSS", false); },
+    align: (a) => exec({ left: "justifyLeft", center: "justifyCenter", right: "justifyRight" }[a] || "justifyLeft"),
+    ol: () => exec("insertOrderedList"), ul: () => exec("insertUnorderedList"),
+    indent: () => exec("indent"), outdent: () => exec("outdent"),
+    clear: () => { exec("removeFormat"); exec("unlink"); },
+    link: (a) => setLink(a.url, a.text),
+    unlink: () => { const a = currentLink(); if (a) { selectNode(a); } exec("unlink"); },
+    "image-url": (u) => { const url = safeImageUrl(u); if (url) insertHtml(`<img src="${attr(url)}" alt="">`); },
+    "image-size": (k) => sizeImage(picked, k),
+    "image-remove": () => { if (picked) { const p = picked; pick(null); p.remove(); } },
+  };
+  function run(name, arg) {
+    const f = COMMANDS[name];
+    if (!f) return false;
+    if (!name.startsWith("image-")) restore();
+    f(arg);
+    save(); refresh(); changed();
+    return true;
+  }
+
+  function attr(s) { return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;"); }
+  function text(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+  function insertHtml(h) { restore(); exec("insertHTML", h); }
+  function selectNode(n) { const r = document.createRange(); r.selectNodeContents(n); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); saved = r.cloneRange(); }
+
+  function safeLinkUrl(u) {
+    u = (u || "").trim();
+    if (!u) return null;
+    if (/^(https?:|mailto:|tel:)/i.test(u)) return u;
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(u)) return "mailto:" + u;
+    if (/^[^\s:]+\.[^\s:]+/.test(u)) return "https://" + u;
+    return null;
+  }
+  function safeImageUrl(u) {
+    u = (u || "").trim();
+    return /^(https?:|fini-sig:)/i.test(u) ? u : null;
+  }
+  function currentLink() {
+    const s = window.getSelection();
+    let n = s.rangeCount ? s.getRangeAt(0).startContainer : null;
+    while (n && n !== ed) { if (n.nodeName === "A") return n; n = n.parentNode; }
+    return null;
+  }
+  function setLink(url, label) {
+    const href = safeLinkUrl(url);
+    if (!href) return;
+    const a = currentLink();
+    if (a) { a.setAttribute("href", href); if (label && label !== a.textContent) a.textContent = label; return; }
+    const s = window.getSelection();
+    if (!s.rangeCount || s.isCollapsed) insertHtml(`<a href="${attr(href)}">${text(label || url)}</a>`);
+    else exec("createLink", href);
+  }
+
+  function sizeImage(img, k) {
+    if (!img) return;
+    const nw = img.naturalWidth || img.width, nh = img.naturalHeight || img.height;
+    img.removeAttribute("style");
+    if (k === "original" || !IMAGE_WIDTHS[k]) {
+      if (nw && nh) { img.setAttribute("width", nw); img.setAttribute("height", nh); }
+      else { img.removeAttribute("width"); img.removeAttribute("height"); }
+    } else {
+      const w = nw ? Math.min(nw, IMAGE_WIDTHS[k]) : IMAGE_WIDTHS[k];
+      img.setAttribute("width", w);
+      if (nw && nh) img.setAttribute("height", Math.round((w * nh) / nw)); else img.removeAttribute("height");
+    }
+    changed();
+    pick(img);
+  }
+
+  // ---- toolbar state (bold on, current font, …)
+  function refresh() {
+    for (const c of ["bold", "italic", "underline"]) {
+      const b = document.querySelector(`#bar [data-cmd="${c}"]`);
+      let on = false; try { on = document.queryCommandState(c); } catch (e) {}
+      b.classList.toggle("on", on);
+    }
+    const norm = (x) => x.toLowerCase().replace(/['"]/g, "").replace(/\s*,\s*/g, ", ").trim();
+    const first = (x) => x.split(",")[0].trim();
+    let f = ""; try { f = norm(document.queryCommandValue("fontName") || ""); } catch (e) {}
+    const hit = FONTS.find(([, fam]) => norm(fam) === f) || FONTS.find(([, fam]) => first(norm(fam)) === first(f));
+    $("fontname").textContent = hit ? hit[0] : "Sans Serif";
+  }
+
+  // ---- popovers
+  function open(id, x, y) {
+    document.querySelectorAll(".pop.open").forEach((p) => { if (p.id !== id && !(id === "imgpop")) p.classList.remove("open"); });
+    const p = $(id);
+    p.classList.add("open");
+    const w = p.offsetWidth, h = p.offsetHeight;
+    p.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 4)) + "px";
+    p.style.top = Math.max(4, Math.min(y, window.innerHeight - h - 4)) + "px";
+  }
+  function close(id) { if (id) $(id).classList.remove("open"); else document.querySelectorAll(".pop.open").forEach((p) => p.classList.remove("open")); }
+
+  // A toolbar or menu click never takes the selection from the editor.
+  document.addEventListener("mousedown", (e) => {
+    const b = e.target.closest("button");
+    if (b && !e.target.closest(".form")) e.preventDefault();
+    if (!e.target.closest(".pop") && !e.target.closest("[data-pop]")) { close(); }
+    if (e.target.nodeName !== "IMG" && !e.target.closest("#imgpop")) pick(null);
+  });
+  document.addEventListener("click", (e) => {
+    if (e.target.nodeName === "IMG" && ed.contains(e.target)) { pick(e.target); return; }
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.pop) {
+      const pop = $(b.dataset.pop);
+      if (pop.classList.contains("open")) { close(b.dataset.pop); return; }
+      const r = b.getBoundingClientRect();
+      if (b.dataset.pop === "linkpop") {
+        const a = currentLink();
+        $("linkurl").value = a ? a.getAttribute("href").replace(/^mailto:/, "") : "";
+        $("linktext").value = a ? a.textContent : String(window.getSelection());
+        $("unlink").style.display = a ? "" : "none";
+      }
+      if (b.dataset.pop === "imagepop") $("imgurl").value = "";
+      open(b.dataset.pop, r.left, r.bottom + 4);
+      if (b.dataset.pop === "linkpop") $("linkurl").focus();
+      if (b.dataset.pop === "imagepop") $("imgurl").focus();
+      return;
+    }
+    if (b.dataset.cmd) {
+      run(b.dataset.cmd, b.dataset.arg);
+      if (b.closest(".menu") || b.closest(".grid")) close();
+    }
+  });
+  $("linkok").addEventListener("click", () => { close("linkpop"); run("link", { url: $("linkurl").value, text: $("linktext").value }); });
+  $("unlink").addEventListener("click", () => { close("linkpop"); run("unlink"); });
+  $("imgok").addEventListener("click", () => { close("imagepop"); run("image-url", $("imgurl").value); });
+  $("imgpick").addEventListener("click", () => { close("imagepop"); post({ t: "pick", id: marker() }); });
+  for (const [input, ok] of [["linkurl", "linkok"], ["linktext", "linkok"], ["imgurl", "imgok"]]) {
+    $(input).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $(ok).click(); } if (e.key === "Escape") close(); });
+  }
+
+  // ---- keys: ⌘B ⌘I ⌘U, ⌘Z ⇧⌘Z (⌘V is the app's: it sends paste:)
+  ed.addEventListener("keydown", (e) => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    const name = k === "b" ? "bold" : k === "i" ? "italic" : k === "u" ? "underline" : k === "z" ? (e.shiftKey ? "redo" : "undo") : null;
+    if (name && !(e.shiftKey && k !== "z")) { e.preventDefault(); run(name); }
+  });
+
+  // ---- paste, drop and file pick go through Fini, which sanitises and
+  // keeps images as files; a marker holds the place until it answers.
+  let seq = 0;
+  function marker(at) {
+    const id = "p" + (++seq);
+    const m = document.createElement("span");
+    m.dataset.finiPending = id;
+    let r = at;
+    if (!r) { restore(); const s = window.getSelection(); r = s.rangeCount ? s.getRangeAt(0) : null; }
+    if (r && ed.contains(r.commonAncestorContainer)) { r.deleteContents(); r.insertNode(m); }
+    else ed.appendChild(m);
+    return id;
+  }
+  function readImages(files, at) {
+    for (const f of files) {
+      if (!/^image\/(png|jpeg|gif|webp)$/.test(f.type)) continue;
+      const id = marker(at);
+      const fr = new FileReader();
+      fr.onload = () => post({ t: "image", id, data: fr.result });
+      fr.readAsDataURL(f);
+    }
+  }
+  ed.addEventListener("paste", (e) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    e.preventDefault();
+    save();
+    const html = dt.getData("text/html");
+    const files = [...(dt.files || [])];
+    if (html) post({ t: "paste", id: marker(), html });
+    else if (files.length) readImages(files);
+    else { const t = dt.getData("text/plain"); if (t) exec("insertText", t); }
+  });
+  ed.addEventListener("dragover", (e) => { e.preventDefault(); });
+  document.addEventListener("dragover", (e) => e.preventDefault());
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const at = document.caretRangeFromPoint ? document.caretRangeFromPoint(e.clientX, e.clientY) : null;
+    const files = [...(dt.files || [])];
+    const html = dt.getData("text/html");
+    if (files.length) readImages(files, at);
+    else if (html) post({ t: "paste", id: marker(at), html });
+  });
+
+  // ---- what Fini calls
+  window.fini = {
+    load(html) { ed.innerHTML = html || ""; saved = null; pick(null); refresh(); },
+    html() { const c = ed.cloneNode(true); c.querySelectorAll(".picked").forEach((e) => { e.classList.remove("picked"); if (!e.className) e.removeAttribute("class"); }); return c.innerHTML; },
+    fill(id, html) {
+      const m = ed.querySelector(`[data-fini-pending="${id}"]`);
+      if (!m) return false;
+      const t = document.createElement("template");
+      t.innerHTML = html || "";
+      m.replaceWith(t.content);
+      changed();
+      return true;
+    },
+    cmd(name, arg) { return run(name, arg); },
+    // Test helpers: select text, an image, or everything.
+    selectText(needle) {
+      const w = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        const i = n.data.indexOf(needle);
+        if (i >= 0) { const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + needle.length); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); saved = r.cloneRange(); return true; }
+      }
+      return false;
+    },
+    selectAll() { selectNode(ed); },
+    caretAtEnd() { const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); saved = r.cloneRange(); },
+    pickImage(i) { const img = ed.querySelectorAll("img")[i || 0]; if (img) pick(img); return !!img; },
+    state(name) { try { return document.queryCommandState(name); } catch (e) { return false; } },
+    fontName() { return $("fontname").textContent; },
+    click(selector) { const b = document.querySelector(selector); if (!b) return false; b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); b.click(); return true; },
+    openPop(id) { const b = document.querySelector(`[data-pop="${id}"]`); return this.click(`[data-pop="${id}"]`) && $(id).classList.contains("open"); },
+  };
+  refresh();
+  post({ t: "ready" });
+})();
+</script>
+</body>
+</html>
