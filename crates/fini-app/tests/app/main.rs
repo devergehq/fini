@@ -18,6 +18,7 @@ mod reopen;
 mod reader;
 mod search_live;
 mod search_ui;
+mod search_ux;
 mod selection;
 mod settings_ui;
 mod settings;

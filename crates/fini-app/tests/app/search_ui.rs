@@ -42,7 +42,7 @@ fn src_01_slash_then_escape_restores_view_and_selection(cx: &mut TestAppContext)
     });
     vcx.simulate_keystrokes("/");
     view.read_with(vcx, |v, _| assert_eq!(v.model.focus, Pane::Search));
-    assert!(vcx.debug_bounds("search-dropdown").is_some(), "the search box is open");
+    assert!(vcx.debug_bounds("search-dropdown").is_none(), "nothing to suggest: no empty box (D177)");
     vcx.simulate_keystrokes("escape");
     view.read_with(vcx, |v, _| {
         assert_eq!(v.model.view, View::Inbox);
@@ -58,7 +58,8 @@ fn src_01_slash_then_escape_restores_view_and_selection(cx: &mut TestAppContext)
     view.read_with(vcx, |v, _| assert_eq!(v.model.view, View::Search("Subject".into())));
     vcx.simulate_keystrokes("/ escape");
     view.read_with(vcx, |v, _| {
-        assert_eq!(v.model.view, View::Search("Subject".into()), "Esc leaves the box, back to where / was pressed");
+        assert_eq!(v.model.view, View::Inbox, "Esc leaves search, back to where it was entered (D177)");
+        assert_eq!(v.model.focused_thread(), Some(fifth.clone()), "with its row");
     });
 
     // From the reader too.

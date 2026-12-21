@@ -52,6 +52,11 @@ pub struct Suggestion {
 
 const DATES: [&str; 3] = ["yesterday", "last week", "march"];
 
+/// Every operator, for a new word at byte `at`.
+pub fn every(at: usize) -> Vec<Suggestion> {
+    operators().iter().map(|o| Suggestion { replace_from: at, text: format!("{}:", o.name) }).collect()
+}
+
 /// Suggestions for the word ending at the end of `text` (the caret).
 pub fn suggest(text: &str, vocab: &Vocabulary) -> Vec<Suggestion> {
     let start = text.rfind(|c: char| c.is_whitespace() || c == '(' || c == '{').map(|i| i + 1).unwrap_or(0);
