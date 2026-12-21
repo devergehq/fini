@@ -184,6 +184,15 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             );
             v.push(l);
         }
+        "reader-table" => {
+            // A GitHub-style table notification (name | comment | time), whose
+            // comment a narrow pane squashed to a few characters a line (D176).
+            let gh = include_str!("../../fini-render/tests/fixtures/github-comment-table.html");
+            let from = ("octo-reviewer[bot]", "notifications@github.example");
+            let mut l = letter("client", "t-gh-table", from, "Re: [example/price-book] Record a client's acceptance (PR #69)", 0, Important, m);
+            l.raw = Some(html_raw(from, "Re: [example/price-book] Record a client's acceptance (PR #69)", gh, "gh-table"));
+            v.push(l);
+        }
         "dogfood-reader" => {
             // The real-app run for D166 and D167: unstyled GitHub mail as in
             // Patrick's 26.png, and a newsletter whose images come from a
@@ -620,6 +629,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
     let open = match scene {
         "html-mail" | "html-reading" => "t-digest",
         "reader-header" => "t-run-failed",
+        "reader-table" => "t-gh-table",
         _ => "t-harbour",
     };
     if matches!(scene, "reading" | "reply" | "html-reading") {
@@ -629,7 +639,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         model.stacked_open = true;
         model.focus = crate::views::main::model::Pane::Reader;
     }
-    if matches!(scene, "html-mail" | "reader-header") {
+    if matches!(scene, "html-mail" | "reader-header" | "reader-table") {
         model.cursor = model.rows().iter().position(|r| r.thread.as_str() == open).unwrap_or(0);
     }
     if scene == "search" {
@@ -666,7 +676,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
 pub fn prepare_reader(scene: &str) -> bool {
     let raw = scene == "raw";
     // The html-mail scenes show the body with no metadata panel over it.
-    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header");
+    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table");
     crate::reader::configure(|s| if raw { s.raw_on_open = true } else if !html { s.metadata_on_open = true });
     raw || html
 }

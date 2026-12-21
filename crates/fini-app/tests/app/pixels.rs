@@ -365,3 +365,15 @@ fn shots_reader_from_row() {
         }
     }
 }
+
+/// A GitHub-style table notification in a narrow (~420 pt) and a wide
+/// reading pane, light and dark, offscreen for the PR (fixture data only).
+#[test]
+fn shots_reader_table() {
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        for (width, w) in [("narrow", 1060.), ("wide", 1600.)] {
+            assert!(shot(&format!("reader-table-{width}-{mode}"), "reader-table", dark, "main", w, 1000.).exists());
+        }
+    }
+}

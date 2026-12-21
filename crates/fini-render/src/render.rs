@@ -125,7 +125,8 @@ pub trait RenderedBody: Send {
     /// The width in logical px the body is laid out at: the requested width,
     /// or wider when the email's own content is wider than that (a fixed
     /// 600 px table in a narrower column). The view then draws it shrunk to
-    /// fit, as Apple Mail does, instead of clipping its right side.
+    /// fit, as Apple Mail does, or, in a column too narrow for mail, at full
+    /// size in a sideways scroll (REQ-RDR-35).
     fn layout_width(&self) -> Option<u32> {
         None
     }
