@@ -110,14 +110,15 @@ Any query can be saved with a name. Saved searches appear in the sidebar under "
 Modelled on Superhuman, where `/` opens search and common operators are shown beside the box ([Superhuman Help](https://help.superhuman.com/hc/en-us/articles/40183187164051-Search)), and on Linear's palette feel.
 
 - **`/` opens search** from any list or the reader. The current view is remembered.
-- **As you type**, local results update on every keystroke (once the index exists); provider results update 300 ms after the last keystroke, cancelling the previous request.
-- **Autocomplete** for operators (typing `fr` offers `from:`), for addresses after `from:`/`to:` (from contacts and recent senders, across accounts), for labels after `label:`, for accounts after `account:`, and for dates after `after:`/`before:` (accepting `yesterday`, `last week`, `march`).
-- **Recent searches** appear when the box is empty; `↑`/`↓` pick one.
+- **As you type**, local results update on every keystroke (once the index exists); provider results update 300 ms after the last keystroke, cancelling the previous request. No row is selected until `Return` or a click, so typing never opens a message or marks one read, and the list never shows the inbox's empty card for a query (D177).
+- **Autocomplete** for operators (typing `fr` offers `from:`), for addresses after `from:`/`to:` (from contacts and recent senders, across accounts), for labels after `label:`, for accounts after `account:`, and for dates after `after:`/`before:` (accepting `yesterday`, `last week`, `march`, inserted as the date). Suggestions hang under the search field, clear of the toolbar and the list's tabs; each can be clicked, or chosen with `↑`/`↓` and `Return`; a click elsewhere closes them; with nothing to suggest there is no box (D177).
+- **Recent searches** appear when the box is empty; `↑`/`↓` and `Return`, or a click, run one.
 - **Results are a normal message list.** Every triage key (`E`, `S`, `U`, `J`/`K`) works on results. Each row shows its account marker.
 - **Matched terms are highlighted** in result snippets and in the reader when a result is opened.
-- **`Esc`** closes search and returns to the previous view with its selection intact.
+- **`Esc`**, from the box or from the results, closes search and returns to the view it was opened from with its tab, row and selection intact.
+- **No results** says so and names the accounts searched, with Clear search; an account that failed is named as not searched (D177).
 - **Find in thread** (`⌘F` in the reader) searches the open thread's text, including collapsed messages and quoted text, which it expands to show the match.
-- **Scope chips** above the results show which accounts answered, which are still loading, which failed, and which engine (server, local) contributed. Above them sit tabs (All accounts, the account with the most results, Attachments) and the query's operators as chips with "+ operator"; once every account has answered without error, the scope chips give way to the results footer ("12 results · Gmail server search (3 accounts) + local index · 84 ms"), and they return while any account is loading or failed (D141).
+- **Scope chips** above the results show which accounts answered, which are still loading, which failed, and which engine (server, local) contributed. Above them sit tabs (All accounts, the account with the most results, Attachments), which filter the list, and the query's operators as chips with "+ operator"; once every account has answered without error, the scope chips give way to the results footer ("12 results · Gmail server search (3 accounts) + local index · 84 ms"), and they return while any account is loading or failed (D141).
 
 ## Decisions
 

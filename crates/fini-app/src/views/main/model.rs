@@ -269,6 +269,9 @@ pub struct WindowModel {
     pub stacked_open: bool,
     pub chord: ChordState,
     pub search: TextBuffer,
+    /// The list shows results for a query still being typed (D177): no row
+    /// is selected, so none is opened or marked read.
+    pub search_preview: bool,
     pub compose: Option<ComposeHost>,
     pub back: Vec<View>,
     pub forward: Vec<View>,
@@ -328,6 +331,7 @@ impl WindowModel {
             stacked_open: false,
             chord: ChordState::default(),
             search: TextBuffer::default(),
+            search_preview: false,
             compose: None,
             back: vec![],
             forward: vec![],
@@ -462,6 +466,12 @@ impl WindowModel {
         self.anchor = self.list().get(i).map(|r| (i, r.thread.clone()));
     }
 
+    /// Put the cursor at `i`, anchored to `thread` wherever it is now.
+    pub fn place_cursor(&mut self, i: usize, thread: Option<ThreadId>) {
+        self.cursor = i;
+        self.anchor = thread.map(|t| (i, t));
+    }
+
     /// Bring `cursor` to its thread after the list changed under it, and
     /// anchor it there. Run before anything reads or moves the cursor.
     pub fn settle_cursor(&mut self) {
@@ -483,6 +493,9 @@ impl WindowModel {
     pub fn focused_thread(&self) -> Option<ThreadId> {
         if let Some(t) = &self.thread {
             return Some(t.clone());
+        }
+        if self.search_preview {
+            return None;
         }
         let rows = self.list();
         rows.get(self.cursor_in(&rows)).map(|r| r.thread.clone())
@@ -946,6 +959,8 @@ impl WindowModel {
     /// Refresh what the frame draws from the areas: search highlight terms
     /// (also handed to the reader, REQ-SRC-12) and saved-search counts (REQ-SRC-20).
     pub fn refresh_derived(&mut self) {
+        // The field shows the list's query, unless one is being typed (D177).
+        crate::search::area(self, |a, w| a.settle(w));
         // The highlighted row follows its thread when the list moved (D162).
         self.settle_cursor();
         let terms = crate::search::area(self, |a, w| a.highlight_terms(&w.view)).unwrap_or_default();
@@ -1759,6 +1774,7 @@ impl WindowModel {
         } else {
             self.selection.clear();
         }
+        self.search_preview = false;
         self.set_cursor(i);
         self.focus = Pane::List;
     }
@@ -2331,6 +2347,8 @@ pub enum EmptyKind {
     Loading,
     Offline,
     AuthExpired,
+    /// A search that found nothing (D177).
+    NoResults,
 }
 
 fn thousands(n: u32) -> String {
@@ -2356,7 +2374,7 @@ fn provider_name(p: fini_core::account::ProviderKind) -> &'static str {
 
 impl WindowModel {
     /// The key the live keymap binds to `cmd`, for a button's hint.
-    fn key_for(&self, cmd: &str) -> String {
+    pub fn key_for(&self, cmd: &str) -> String {
         let s = self.shared.borrow();
         s.keymap
             .bindings_for(cmd)
@@ -2372,6 +2390,10 @@ impl WindowModel {
     /// sync still running, then being offline; otherwise the view is clear.
     pub fn empty_card(&self) -> Option<EmptyCard> {
         let lines = self.empty_state()?;
+        // A search answers for itself: never the inbox's card (D177).
+        if let Some(card) = crate::areas::area_ref::<crate::search::SearchArea>(self).and_then(|a| a.empty_card(self)) {
+            return Some(card);
+        }
         let footer: Vec<String> = lines.iter().skip(2).filter(|l| !l.contains(" has ")).cloned().collect();
         let pointer = lines.iter().skip(2).find(|l| l.contains(" has ")).cloned();
         let s = self.shared.borrow();

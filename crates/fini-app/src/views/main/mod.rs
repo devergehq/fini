@@ -194,6 +194,7 @@ impl MainView {
 
     /// Called after every state change: run requests, retitle, refresh menus.
     pub fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::search::follow(&mut self.model);
         self.model.caret_on = true;
         self.model.caret_epoch += 1;
         self.ensure_blink(cx);
@@ -361,7 +362,7 @@ impl Render for MainView {
             WindowKind::Thread => self.reader(&t, cx).into_any_element(),
             _ => self.columns(&t, cx).into_any_element(),
         };
-        root = root.child(div().flex_1().min_h_0().flex().child(body));
+        root = root.child(div().relative().flex_1().min_h_0().flex().child(body).children(crate::views::search::under_tabs(&self.model, cx)));
         // A compose window has its own action bar in place of the footer (D144).
         if self.model.layout.footer_visible && kind != WindowKind::Compose {
             root = root.child(self.footer(&t));
@@ -481,14 +482,33 @@ impl MainView {
         bar = bar.child(title);
         if m.kind == WindowKind::Viewer {
             let empty = m.search.text.is_empty();
-            let search_text = if empty { "Search all accounts".to_string() } else { m.search.text.clone() };
-            bar = bar.child(
+            let on = m.focus == Pane::Search;
+            // Idle, the text as the frame draws it; while typing, the caret
+            // and the selection, the caret's end kept in view.
+            let shown = if on && !empty {
+                let color = h(t, "text.primary");
+                let line = crate::views::textline::buffer(&m.search, Some(color), 14., "search-caret", t.accent_hsla(AccentRole::Selection).opacity(0.35), |s| text(s, color, 400.0).text_size(px(12.)));
+                let at_end = m.search.cursor * 2 >= m.search.text.chars().count();
+                div().flex_1().min_w_0().overflow_hidden().flex().when(at_end, |d| d.justify_end()).child(line.flex_grow_1().flex_shrink_0())
+            } else {
+                let search_text = if empty { "Search all accounts".to_string() } else { m.search.text.clone() };
+                let line = text(search_text, h(t, if empty { "text.tertiary" } else { "text.primary" }), 400.0).text_size(px(12.)).whitespace_nowrap().text_ellipsis().probe("search-placeholder");
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .when(on, |d| d.child(div().debug_selector(|| "search-caret".into()).flex_none().w(px(1.)).h(px(14.)).bg(h(t, "text.primary"))))
+                    .child(line.min_w_0().overflow_hidden())
+            };
+            bar = bar.child(div().relative().w(px(crate::views::search::FIELD_WIDTH)).flex_none().children(crate::views::search::under_field(m, cx)).child(
                 div()
                     .id("search")
                     .debug_selector(|| "search".into())
                     .role(Role::SearchInput)
                     .aria_label("Search mail")
-                    .w(px(320.))
+                    .w_full()
                     .h(px(28.))
                     .flex_none()
                     .flex()
@@ -499,10 +519,10 @@ impl MainView {
                     .bg(h(t, "bg.row.hover"))
                     .when(m.focus == Pane::Search, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
                     .child(crate::icons::icon("search", 14.0, h(t, "text.tertiary")))
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(text(search_text, h(t, if empty { "text.tertiary" } else { "text.primary" }), 400.0).text_size(px(12.)).probe("search-placeholder")))
+                    .child(shown)
                     .child(div().font_family(mono).text_size(px(11.)).text_color(h(t, "text.tertiary")).child("/"))
                     .on_click(cx.listener(|this, _, window, cx| this.run("fini.search", None, window, cx))),
-            );
+            ));
         }
         let icon_button = |id: &'static str, icon: &'static str, aria: &'static str, cmd: &'static str, cx: &mut Context<Self>| {
             div()
@@ -895,7 +915,9 @@ impl MainView {
             // An empty list keeps its top bar, the card under it (D169): the
             // filter that emptied it stays in reach.
             let card = self.empty_card(t, lines, card, cx);
-            return match self.list_tabs(t, cx) {
+            // A search keeps its tabs, operators and account chips.
+            let header = crate::areas::area_ref::<crate::search::SearchArea>(m).and_then(|a| crate::views::search::list_header(a, m, cx));
+            return match header.or_else(|| self.list_tabs(t, cx)) {
                 Some(tabs) => div().debug_selector(|| "list".into()).size_full().flex().flex_col().child(tabs).child(div().flex_1().min_h_0().child(card)).into_any_element(),
                 None => card,
             };
@@ -1077,6 +1099,12 @@ impl MainView {
                 .child(row)
                 .child(
                     div()
+                        .id("list-search-hint")
+                        .debug_selector(|| "list-search-hint".into())
+                        .role(Role::Button)
+                        .aria_label("Search mail")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| this.run("fini.search", None, window, cx)))
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -1190,6 +1218,7 @@ impl MainView {
             EmptyKind::Loading => ("loader", h(t, "text.secondary")),
             EmptyKind::Offline => ("wifi-off", h(t, "warning.text")),
             EmptyKind::AuthExpired => ("key-round", h(t, "critical.text")),
+            EmptyKind::NoResults => ("search", h(t, "text.secondary")),
         };
         let mono = t.font("font.mono").family;
         let mut buttons = div().flex().gap(px(8.)).justify_center().pt(px(6.));
@@ -1369,7 +1398,7 @@ impl MainView {
         };
         drop(s);
         let (hl_subject, hl_snippet) = m.row_highlights(i);
-        let cursor = i == m.cursor;
+        let cursor = i == m.cursor && !m.search_preview;
         let selected = cursor || m.selection.contains(&r.thread);
         let bg = if selected { Some(t.row_selected(focused_list)) } else { None };
         let metrics = t.metrics();
@@ -1477,7 +1506,7 @@ impl MainView {
         }
         // A hairline between unselected rows, from the text column to the right
         // padding; the selected card and the row just above it draw none.
-        let divider = !selected && m.cursor != i + 1;
+        let divider = !selected && (m.cursor != i + 1 || m.search_preview);
         if !decisions.is_empty() {
             let mut chips = div().debug_selector(|| "screener-actions".into()).flex().flex_wrap().gap(px(8.)).pt(px(6.));
             for (k, key, cmd, text) in decisions {

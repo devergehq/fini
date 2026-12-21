@@ -494,3 +494,94 @@ fn src_02_src_11_live_provider_only_result_draws_its_row_and_opens_into_the_read
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+// ---- D177: answers while the query is typed --------------------------------
+
+fn eyebrow(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(vcx, |v, _| v.model.empty_card().map(|c| c.eyebrow))
+}
+
+/// Keys typed one by one: the servers are asked once, for the last of them,
+/// and the list says Searching…, never "All clear", until they answer.
+#[gpui::test]
+fn d177_live_typing_asks_the_servers_once_after_a_pause(cx: &mut TestAppContext) {
+    let w = World::new(&["a", "b"]);
+    serve(w.mock("a"), &[vec![t("ta", 2_000)]]);
+    serve(w.mock("b"), &[vec![t("tb", 3_000)]]);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    vcx.simulate_keystrokes("/");
+    for k in ["s", "u", "b", "j", "e", "c", "t"] {
+        vcx.simulate_input(k);
+        vcx.run_until_parked();
+        assert_eq!(eyebrow(&view, vcx).as_deref(), Some("SEARCHING"));
+    }
+    assert!(vcx.debug_bounds("empty-card").is_some() && vcx.debug_bounds("search-chip-0").is_some());
+    wait(&view, vcx, "both accounts", |v| v.model.rows().len() == 2);
+    for a in ["a", "b"] {
+        assert_eq!(qs(w.mock(a)), ["subject"], "{a}: no request per key");
+    }
+    // Return keeps what is on screen: the same query is not asked again.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    std::thread::sleep(live::POLL * 4);
+    assert_eq!(shown(&view, vcx), ["tb", "ta"]);
+    assert_eq!(qs(w.mock("a")).len(), 1);
+    // Leaving stops the run.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    view.update(vcx, |v, _| {
+        assert_eq!(v.model.view, View::Inbox);
+        assert!(search::area(&mut v.model, |s, _| s.current.is_none()).unwrap());
+    });
+}
+
+/// No answer to show, and one account that could not be asked: said so, with
+/// its retry chip still over the list.
+#[gpui::test]
+fn d177_live_no_results_and_failed_account_are_told_apart(cx: &mut TestAppContext) {
+    let w = World::new(&["a", "b"]);
+    serve(w.mock("a"), &[vec![]]);
+    serve(w.mock("b"), &[vec![]]);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    vcx.simulate_keystrokes("/");
+    vcx.simulate_input("zebra");
+    vcx.simulate_keystrokes("enter");
+    wait(&view, vcx, "no results", |v| v.model.empty_card().is_some_and(|c| c.eyebrow == "NO RESULTS"));
+    vcx.simulate_keystrokes("escape");
+    serve(w.mock("a"), &[vec![]]);
+    w.mock("b").script(Some("GET"), "users/me/threads", 400, r#"{"error":{"code":400,"message":"bad"}}"#, None, 1);
+    vcx.simulate_keystrokes("/");
+    vcx.simulate_input("yak");
+    vcx.simulate_keystrokes("enter");
+    wait(&view, vcx, "B's failure", |v| v.model.empty_card().is_some_and(|c| c.eyebrow == "SEARCH FAILED"));
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| assert_eq!(v.model.empty_card().unwrap().title, "Couldn't search B"));
+    assert!(vcx.debug_bounds("search-chip-1").is_some(), "B's retry chip");
+}
+
+/// The tabs over the results filter them (window-search-results), and the
+/// selection holds while another account's rows arrive.
+#[gpui::test]
+fn d177_live_result_tabs_filter_the_list(cx: &mut TestAppContext) {
+    let w = World::new(&["a", "b"]);
+    serve(w.mock("a"), &[vec![t("a1", 3_000), t("a2", 1_000)]]);
+    serve(w.mock("b"), &[vec![t("b1", 2_000)]]);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    vcx.simulate_keystrokes("/");
+    vcx.simulate_input("x");
+    vcx.simulate_keystrokes("enter");
+    wait(&view, vcx, "all rows", |v| v.model.rows().len() == 3);
+    let click = |vcx: &mut VisualTestContext, id: &'static str| {
+        let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        vcx.simulate_click(b.center(), Modifiers::default());
+        vcx.run_until_parked();
+    };
+    click(vcx, "search-tab-1");
+    assert_eq!(shown(&view, vcx), ["a1", "a2"], "the account with the most results");
+    vcx.simulate_keystrokes("j");
+    view.read_with(vcx, |v, _| assert_eq!(v.model.focused_thread(), Some(ThreadId::new("a2")), "keys walk the rows shown"));
+    click(vcx, "search-tab-2");
+    assert_eq!(eyebrow(&view, vcx).as_deref(), Some("NO ATTACHMENTS"));
+    click(vcx, "empty-action-0");
+    assert_eq!(shown(&view, vcx).len(), 3, "back to every result");
+}

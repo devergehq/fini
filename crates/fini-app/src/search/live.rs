@@ -90,7 +90,7 @@ pub struct Running {
     abort: tokio::task::AbortHandle,
     /// A Load more is in flight; the next delivery clears it.
     pub loading: bool,
-    /// When the run started (the results footer's time).
+    /// When the servers are asked (the results footer's time starts here).
     pub started: std::time::Instant,
 }
 
@@ -170,9 +170,10 @@ pub fn installed() -> bool {
     driver().is_some()
 }
 
-/// Start `text` for the window that owns `area`: local results first, then
-/// the provider fan-out. Replaces (and so cancels) the area's previous run.
-pub fn start(area: &mut SearchArea, w: &mut crate::views::main::model::WindowModel, view: &str, text: &str) {
+/// Start `text` for the window that owns `area`: local results first, then,
+/// once `pause` has passed without a newer search, the provider
+/// fan-out. Replaces (and so cancels) the area's previous run.
+pub fn start(area: &mut SearchArea, w: &mut crate::views::main::model::WindowModel, view: &str, text: &str, pause: Duration) {
     let Some(d) = driver() else { return };
     let Ok(Some(query)) = super::query::parse(text) else { return };
     area.current = None;
@@ -200,6 +201,10 @@ pub fn start(area: &mut SearchArea, w: &mut crate::views::main::model::WindowMod
         let send = |m: &Merge| {
             let _ = out_tx.send(m.clone());
         };
+        if !pause.is_zero() {
+            // Typed over within the pause: this task is aborted unsent.
+            tokio::time::sleep(pause).await;
+        }
         session.run(send).await;
         while let Some(c) = ctl_rx.next().await {
             match c {
@@ -211,7 +216,7 @@ pub fn start(area: &mut SearchArea, w: &mut crate::views::main::model::WindowMod
             send(&session.merge);
         }
     });
-    area.current = Some(Running { id, view: view.to_string(), query: text.to_string(), ctl: ctl_tx, abort: handle.abort_handle(), loading: false, started: std::time::Instant::now() });
+    area.current = Some(Running { id, view: view.to_string(), query: text.to_string(), ctl: ctl_tx, abort: handle.abort_handle(), loading: false, started: std::time::Instant::now() + pause });
     let q = text.to_string();
     d.acx
         .spawn(async move |cx| loop {
@@ -361,7 +366,10 @@ pub fn open_remote(w: &mut crate::views::main::model::WindowModel) -> bool {
 pub fn open_remote_from(a: &SearchArea, w: &mut crate::views::main::model::WindowModel) -> bool {
     let Some(d) = driver() else { return false };
     // The area is detached from `w` here, so read the focused row from it.
-    let Some(hit) = a.query_of(&w.view).and_then(|q| a.results.get(&q)).and_then(|l| l.rows.get(w.cursor)).cloned() else { return false };
+    if w.search_preview {
+        return false; // nothing is selected while the query is typed
+    }
+    let Some(hit) = a.query_of(&w.view).and_then(|q| a.under(w, &q, &a.tab).into_iter().nth(w.cursor)) else { return false };
     let (account, thread) = (hit.account, hit.thread);
     if w.shared.borrow().mailbox.thread(&thread).is_some() || crate::reader::remote_known(&thread) {
         return false;

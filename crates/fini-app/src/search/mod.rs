@@ -18,33 +18,23 @@ pub mod operators;
 pub mod plan;
 pub mod query;
 pub mod saved;
+pub mod session;
 pub mod source;
 
-use crate::areas::{with_area, Area, Slot};
+use crate::areas::{with_area, Area};
 use crate::state::mailbox::{Row, View};
 use crate::views::main::model::{Pane, WindowModel};
-use crate::views::main::MainView;
 use find::{Find, FindMessage};
-use gpui::{AnyElement, Context};
 use merge::{Merge, ResultList};
 use operators::{Suggestion, Vocabulary};
 use query::ParseError;
 use fini_core::ids::ThreadId;
 use saved::SavedSearches;
+pub use session::{Item, Prior, ResultTab};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Recent searches kept (REQ-SRC-10).
 pub const RECENT_MAX: usize = 20;
-
-/// Where `/` was pressed, restored by `Esc` (REQ-SRC-01).
-#[derive(Clone, Debug)]
-pub struct Prior {
-    pub view: View,
-    pub cursor: usize,
-    pub scroll_top: usize,
-    pub selection: BTreeSet<ThreadId>,
-    pub focus: Pane,
-}
 
 /// A chip above the results (07 "Scope chips").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,10 +49,23 @@ pub struct Chip {
 
 #[derive(Default)]
 pub struct SearchArea {
+    /// Where this visit to search began; `Esc` goes back there.
     pub prior: Option<Prior>,
+    /// The query this visit's list shows.
+    session: Option<String>,
+    /// The query text last acted on.
+    seen: String,
+    /// The box under the field was closed by a click elsewhere.
+    pub dismissed: bool,
+    /// "+ operator": offer every operator.
+    offer_all: bool,
+    /// The highlighted row under the field.
+    pub pick: Option<usize>,
+    pub scroll: gpui::ScrollHandle,
+    /// The tab over the results.
+    pub tab: ResultTab,
     /// Newest first.
     pub recent: Vec<String>,
-    pub recent_cursor: Option<usize>,
     /// The parse error of the text last run, underlined in the box.
     pub error: Option<ParseError>,
     /// Results per query (the text of `View::Search`).
@@ -139,66 +142,6 @@ impl SearchArea {
         Ok(())
     }
 
-    fn open(&mut self, w: &mut WindowModel) {
-        if w.focus != Pane::Search {
-            self.prior = Some(Prior { view: w.view.clone(), cursor: w.cursor, scroll_top: w.scroll_top, selection: w.selection.clone(), focus: w.focus });
-        }
-        w.focus = Pane::Search;
-        self.vocab = vocabulary(&w.shared.borrow().mailbox);
-        self.recent_cursor = if w.search.text.is_empty() && !self.recent.is_empty() { Some(0) } else { None };
-    }
-
-    fn close(&mut self, w: &mut WindowModel) {
-        self.error = None;
-        self.recent_cursor = None;
-        match self.prior.take() {
-            Some(p) => {
-                if w.view != p.view {
-                    w.go(p.view);
-                }
-                w.put_cursor(p.cursor);
-                w.scroll_top = p.scroll_top;
-                w.selection = p.selection;
-                w.focus = if p.focus == Pane::Search { Pane::List } else { p.focus };
-            }
-            None => w.focus = Pane::List,
-        }
-    }
-
-    fn run_query(&mut self, w: &mut WindowModel) {
-        let typed = w.search.text.trim().to_string();
-        let text = if typed.is_empty() { self.recent_cursor.and_then(|i| self.recent.get(i).cloned()).unwrap_or_default() } else { typed };
-        if text.is_empty() {
-            return;
-        }
-        match query::parse(&text) {
-            Err(e) => {
-                // Never sent (REQ-SRC-07); the box keeps focus with the error underlined.
-                self.error = Some(e);
-                w.focus = Pane::Search;
-            }
-            Ok(_) => {
-                self.error = None;
-                self.recent_cursor = None;
-                self.remember(&text);
-                self.runs.push(text.clone());
-                w.go(View::Search(text.clone()));
-                w.focus = Pane::List;
-                self.start_live(w, &text);
-            }
-        }
-    }
-
-    /// Start the live search for the view's text (a query, or a saved
-    /// search's name), and refresh an opened saved search's count.
-    pub fn start_live(&mut self, w: &mut WindowModel, view_text: &str) {
-        let q = self.saved.get(view_text).map(|s| s.query.clone()).unwrap_or_else(|| view_text.to_string());
-        live::start(self, w, view_text, &q);
-        if self.saved.get(view_text).is_some() {
-            live::refresh_count(self, view_text, saved::Trigger::Opened);
-        }
-    }
-
     /// The view shows a search that no live run is serving (opened from the
     /// sidebar, the palette or a split): start one.
     pub fn ensure_live(&mut self, w: &mut WindowModel) -> bool {
@@ -220,15 +163,19 @@ pub fn deliver(w: &mut WindowModel, q: &str, m: &Merge) {
 /// [`deliver`] on an area already in hand (inside its own command).
 pub fn deliver_into(a: &mut SearchArea, w: &mut WindowModel, q: &str, m: &Merge) {
     let showing = a.query_of(&w.view).as_deref() == Some(q);
-    let list = a.results.entry(q.to_string()).or_default();
-    if showing {
-        list.cursor = w.cursor;
-        list.scroll_top = w.scroll_top;
-    }
-    list.replace(m.shown());
-    if showing {
-        w.put_cursor(list.cursor);
-        w.scroll_top = list.scroll_top;
+    // The list on screen: the tab's rows, with its selection and scroll.
+    let tab = a.tab.clone();
+    let mut view = merge::ResultList { rows: a.under(w, q, &tab), cursor: w.cursor, scroll_top: w.scroll_top, pointer: None };
+    a.results.entry(q.to_string()).or_default().replace(m.shown());
+    if showing && w.search_preview {
+        // Still typing: nothing is selected to hold in place.
+        w.place_cursor(0, None);
+        w.scroll_top = 0;
+    } else if showing {
+        view.replace(a.under(w, q, &tab));
+        // The area is detached here, so name the row's thread outright.
+        w.place_cursor(view.cursor, view.rows.get(view.cursor).map(|h| h.thread.clone()));
+        w.scroll_top = view.scroll_top;
     }
     if !a.timings.contains_key(q) && !m.accounts.is_empty() && m.accounts.values().all(|s| s.answered || s.error.is_some()) {
         if let Some(r) = a.current.as_ref().filter(|r| r.query == q) {
@@ -341,6 +288,12 @@ pub fn splits(w: &mut WindowModel) -> Vec<String> {
     area(w, |a, _| a.saved.splits().iter().map(|s| s.name.clone()).collect()).unwrap_or_default()
 }
 
+/// The window changed (a key, a paste, a click): keep the list, the field
+/// and the box under it in step with the query (D177).
+pub fn follow(w: &mut WindowModel) {
+    area(w, |a, w| a.follow(w));
+}
+
 /// Run a closure on the window's search area.
 pub fn area<R>(w: &mut WindowModel, f: impl FnOnce(&mut SearchArea, &mut WindowModel) -> R) -> Option<R> {
     with_area::<SearchArea, _>(w, f)
@@ -353,21 +306,22 @@ impl Area for SearchArea {
 
     fn run(&mut self, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> bool {
         match cmd {
-            "fini.search" => self.open(w),
+            "fini.search" => self.open(w, arg),
             "fini.search.close" => self.close(w),
             "fini.search.run" => self.run_query(w),
             "fini.search.recent_next" | "fini.search.recent_previous" => {
-                if self.recent.is_empty() {
-                    return true;
-                }
-                let n = self.recent.len();
-                let fwd = cmd.ends_with("next");
-                self.recent_cursor = Some(match self.recent_cursor {
-                    None => 0,
-                    Some(i) if fwd => (i + 1).min(n - 1),
-                    Some(i) => i.saturating_sub(1),
-                });
+                self.move_pick(w, cmd.ends_with("next"));
             }
+            // A click on a row under the field, and one anywhere else.
+            "fini.search.accept" => {
+                if let Some(i) = arg.and_then(|a| a.parse().ok()) {
+                    self.accept(w, i);
+                }
+            }
+            "fini.search.dismiss" => self.dismissed = true,
+            "fini.search.tab" => self.set_tab(w, arg.unwrap_or("all")),
+            // `Esc` in the results leaves search, once nothing is selected.
+            "fini.back" if w.focus == Pane::List && w.selection.is_empty() && self.unsaved_search(w) => self.close(w),
             "fini.search.save" => {
                 let Some(q) = self.query_of(&w.view).or_else(|| Some(w.search.text.trim().to_string()).filter(|s| !s.is_empty())) else { return true };
                 let name = arg.map(str::to_string).unwrap_or_else(|| q.clone());
@@ -394,7 +348,7 @@ impl Area for SearchArea {
             // Moving within 10 rows of the end loads more (REQ-SRC-27); the
             // shell still moves the cursor.
             "fini.next" | "fini.last" | "fini.page_down" if matches!(w.view, View::Search(_)) => {
-                let n = self.query_of(&w.view).and_then(|q| self.results.get(&q)).map(|l| l.rows.len()).unwrap_or(0);
+                let n = self.query_of(&w.view).map_or(0, |q| self.under(w, &q, &self.tab).len());
                 let to = if cmd == "fini.next" { w.cursor + 1 } else { n };
                 if n > 0 && to + live::LOAD_MORE_WITHIN + 1 >= n {
                     live::load_more(self);
@@ -415,17 +369,10 @@ impl Area for SearchArea {
         true
     }
 
-    fn rows(&self, view: &View, _w: &WindowModel) -> Option<Vec<Row>> {
+    fn rows(&self, view: &View, w: &WindowModel) -> Option<Vec<Row>> {
         let q = self.query_of(view)?;
-        let list = self.results.get(&q)?;
-        Some(list.rows.iter().map(|h| Row { thread: h.thread.clone(), account: h.account.clone(), critical_band: false }).collect())
-    }
-
-    fn render(&self, slot: Slot, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
-        match slot {
-            Slot::Overlay => crate::views::search::overlay(self, w, cx),
-            _ => None,
-        }
+        self.results.get(&q)?;
+        Some(self.under(w, &q, &self.tab).iter().map(|h| Row { thread: h.thread.clone(), account: h.account.clone(), critical_band: false }).collect())
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

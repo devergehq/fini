@@ -116,7 +116,7 @@ pub fn fts_hits(store: &fini_store::Store, query: &Node, accounts: &[AccountId])
     if words.is_empty() {
         return vec![];
     }
-    let Ok(found) = store.search(&words.join(" "), accounts, FTS_LIMIT) else { return vec![] };
+    let Ok(found) = store.search_prefix(&words.join(" "), accounts, FTS_LIMIT) else { return vec![] };
     let mut out: Vec<Hit> = found
         .into_iter()
         .filter_map(|f| store.message(&f.account, &f.message).ok().flatten())

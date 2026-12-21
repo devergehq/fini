@@ -58,9 +58,19 @@ pub fn to_fts_query(text: &str) -> String {
     text.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect::<Vec<_>>().join(" ")
 }
 
+/// [`to_fts_query`] with the last word a prefix, for a query still being
+/// typed: `invo` finds "invoice".
+pub fn to_fts_prefix_query(text: &str) -> String {
+    let q = to_fts_query(text);
+    if q.is_empty() { q } else { format!("{q}*") }
+}
+
 /// Full-text search, best match first. `accounts` empty means every account.
 pub fn search(c: &Connection, text: &str, accounts: &[AccountId], limit: usize) -> Result<Vec<Hit>, StoreError> {
-    let q = to_fts_query(text);
+    matching(c, to_fts_query(text), accounts, limit)
+}
+
+fn matching(c: &Connection, q: String, accounts: &[AccountId], limit: usize) -> Result<Vec<Hit>, StoreError> {
     if q.is_empty() {
         return Ok(vec![]);
     }
@@ -98,6 +108,10 @@ pub fn autocomplete(c: &Connection, fragment: &str, limit: usize) -> Result<Vec<
 impl crate::Store {
     pub fn search(&self, text: &str, accounts: &[AccountId], limit: usize) -> Result<Vec<Hit>, StoreError> {
         self.read(|c| search(c, text, accounts, limit))
+    }
+    /// [`Store::search`] with the last word matched as a prefix.
+    pub fn search_prefix(&self, text: &str, accounts: &[AccountId], limit: usize) -> Result<Vec<Hit>, StoreError> {
+        self.read(|c| matching(c, to_fts_prefix_query(text), accounts, limit))
     }
     pub fn autocomplete(&self, fragment: &str, limit: usize) -> Result<Vec<Address>, StoreError> {
         self.read(|c| autocomplete(c, fragment, limit))
