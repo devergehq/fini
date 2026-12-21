@@ -8,7 +8,7 @@
 
 use crate::views::probe::Probe;
 use crate::areas::Slot;
-use crate::reader::state::{plain_paragraphs, Card, Effect, ReaderState};
+use crate::reader::state::{plain_paragraphs, scrolls_sideways, Card, Effect, ReaderState};
 use crate::reader::{raw_mode_label, ReaderArea, ORIGINAL_COLOURS};
 use crate::state::layout::READER_BODY_MAX;
 use crate::state::mailbox::ReaderChip;
@@ -17,7 +17,7 @@ use crate::views::main::model::{Placement, WindowModel};
 use crate::views::main::MainView;
 use accesskit::Role;
 use gpui::prelude::*;
-use gpui::{canvas, div, img, px, AnyElement, Hsla, Bounds, ClickEvent, Context, ImageSource, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, RenderImage, SharedString, Window};
+use gpui::{canvas, div, img, px, AnyElement, Hsla, Bounds, ClickEvent, Context, ImageSource, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::Method;
 use fini_mime::raw::RawMode;
@@ -195,6 +195,9 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         .flex_col()
         .gap(px(20.))
         .overflow_y_scroll()
+        // Beside a body that scrolls sideways, a sideways swipe is the body's
+        // alone; GPUI would otherwise turn it into a vertical scroll here.
+        .when(scrolls_sideways(html_w), |d| d.restrict_scroll_to_axis())
         .px(px(pad_x))
         .pt(px(28.))
         .pb(px(SPACING[3]));
@@ -711,7 +714,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         s.fit_width(i, html_w);
     }
     let c: &Card = &s.cards[i];
-    let (id, gen) = (c.id.clone(), c.generation);
+    let (id, gen, scroll_x) = (c.id.clone(), c.generation, c.scroll_x.clone());
     // The column the body was laid out for; an email wider than it was laid
     // out at its own width and is drawn shrunk to this.
     let fit_w = c.body.as_ref().map(|b| b.width() as f32).unwrap_or(f32::MAX);
@@ -722,8 +725,10 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             let Some(bitmap) = s.ensure_bitmap(i) else { return base.into_any_element() };
             let scale = crate::reader::shared().borrow().scale.max(0.01);
             let laid_w = bitmap.width as f32 / scale;
+            // A column too narrow for mail: full size, scrolled sideways (D176).
+            let sideways = scrolls_sideways(html_w);
             // Logical px drawn per laid-out px: 1, or less for a shrunk email.
-            let zoom = if laid_w > fit_w { fit_w / laid_w } else { 1.0 };
+            let zoom = if laid_w > fit_w && !sideways { fit_w / laid_w } else { 1.0 };
             let (w_px, h_px) = (laid_w * zoom, bitmap.height as f32 / scale * zoom);
             let tiles = {
                 let mut cache = area.images.borrow_mut();
@@ -740,7 +745,9 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
             let b2 = bounds.clone();
             let st = area.state.clone();
-            base.relative()
+            let body = base
+                .relative()
+                .flex_none()
                 .w(px(w_px))
                 .h(px(h_px))
                 .cursor_pointer()
@@ -754,8 +761,8 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                         let eff = st.borrow_mut().click(i, x, y);
                         apply(this, eff, window, cx);
                     }),
-                )
-                .into_any_element()
+                );
+            if sideways { sideways_scroll(i, t, body.into_any_element(), html_w, w_px, scroll_x, cx) } else { body.into_any_element() }
         }
         Some(Body::Simplified(_)) => {
             let hl = s.highlights(&body_text);
@@ -779,6 +786,59 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         }
         None => base.max_w(px(body_max)).into_any_element(),
     }
+}
+
+/// An HTML body `body_w` pt wide in a column only `col_w` pt wide (REQ-RDR-35,
+/// D176): clipped to the column and scrolled sideways, with a scroll bar
+/// under it. A vertical wheel over it still scrolls the reader.
+fn sideways_scroll(i: usize, t: &Theme, body: AnyElement, col_w: f32, body_w: f32, scroll: gpui::ScrollHandle, cx: &mut Context<MainView>) -> AnyElement {
+    let max = (body_w - col_w).max(0.0);
+    let at = (-f32::from(scroll.offset().x)).clamp(0.0, max);
+    let thumb = (col_w * col_w / body_w.max(1.0)).min(col_w);
+    let left = if max > 0.0 { at / max * (col_w - thumb) } else { 0.0 };
+    let wheel = scroll.clone();
+    div()
+        .w(px(col_w))
+        .flex()
+        .flex_col()
+        .gap(px(SPACING[1]))
+        .child(
+            div()
+                .id(("reader-body-scroll", i))
+                .debug_selector(move || format!("reader-body-scroll-{i}"))
+                .w_full()
+                .flex()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&scroll)
+                // macOS reports shift+wheel as a sideways delta, handled
+                // above; a device that reports it as vertical scrolls the same.
+                .on_scroll(cx.listener(move |_, e: &ScrollEvent, window, cx| {
+                    let d = e.delta.pixel_delta(window.line_height());
+                    if e.modifiers.shift && d.x == px(0.) && d.y != px(0.) {
+                        let mut o = wheel.offset();
+                        o.x = (o.x + d.y).clamp(px(-max), px(0.));
+                        wheel.set_offset(o);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(body),
+        )
+        .child(
+            div().relative().w_full().h(px(6.)).child(
+                div()
+                    .debug_selector(move || format!("reader-body-scrollbar-{i}"))
+                    .absolute()
+                    .top_0()
+                    .left(px(left))
+                    .w(px(thumb))
+                    .h_full()
+                    .rounded_full()
+                    .bg(t.hsla("text.tertiary").opacity(0.5)),
+            ),
+        )
+        .into_any_element()
 }
 
 /// One paragraph of a text body: drag across paragraphs (or double-click

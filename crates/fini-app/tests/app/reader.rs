@@ -5,10 +5,10 @@
 //! the toggles, the panels, keys and AccessKit. No network: the fetcher is a
 //! counting stub, and remote content is blocked unless a test allows it.
 
-use gpui::{point, px, size, Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use gpui::{point, px, size, Bounds, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use fini_app::app;
 use fini_app::keymap::{Keymap, Platform, Preset};
-use fini_app::reader::state::ReaderState;
+use fini_app::reader::state::{ReaderState, MIN_BODY_WIDTH};
 use fini_app::reader::{self as reader, MemorySource};
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
@@ -913,8 +913,8 @@ fn rdr_html_body_fills_the_reader_column_not_a_fixed_640(cx: &mut TestAppContext
     assert!(col > 700.0, "the test needs a wide column: {col}");
     let body = o.vcx.debug_bounds("reader-body-0").expect("body drawn");
     assert!((f32::from(body.size.width) - col).abs() <= 1.0, "body {} pt in a {col} pt column", f32::from(body.size.width));
-    // Narrow the window: the body follows, never wider than its column.
-    o.vcx.simulate_resize(size(px(1300.), px(900.)));
+    // Narrow the window to the default: the body follows, never wider than its column.
+    o.vcx.simulate_resize(size(px(1440.), px(900.)));
     redraw(&mut o);
     redraw(&mut o);
     let col = column_width(&mut o);
@@ -973,11 +973,12 @@ fn rdr_link_still_hit_after_load_images_relayout(cx: &mut TestAppContext) {
 const FIXED_600: &str = "<table width=\"600\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:600px\"><tr><td style=\"height:200px\">Header</td></tr><tr><td><a href=\"https://example.org/button\" style=\"display:block;margin-left:400px;width:180px;height:60px;font-size:20px\">Button</a></td></tr></table>";
 
 #[gpui::test]
-fn rdr_fixed_width_email_shrinks_to_a_narrow_column_and_links_still_hit(cx: &mut TestAppContext) {
+fn rdr_fixed_width_email_shrinks_to_a_column_wide_enough_for_mail_and_links_still_hit(cx: &mut TestAppContext) {
     let raws = vec![html("Vendor <news@vendor.com>", "Fixed", "", FIXED_600)];
-    let mut o = open_retina(cx, &raws, "rdr-fixed", 1300.);
+    let mut o = open_retina(cx, &raws, "rdr-fixed", 1440.);
     let col = column_width(&mut o);
-    assert!(col < 600.0, "the test needs a column narrower than the email: {col}");
+    assert!((MIN_BODY_WIDTH..600.0).contains(&col), "the test needs a column narrower than the email but not than the minimum: {col}");
+    assert!(o.vcx.debug_bounds("reader-body-scroll-0").is_none(), "the default window never scrolls mail sideways");
     let body = o.vcx.debug_bounds("reader-body-0").expect("body drawn");
     let w = f32::from(body.size.width);
     assert!((w - col).abs() <= 1.0, "the email is shrunk into its {col} pt column, not clipped: {w}");
@@ -988,6 +989,123 @@ fn rdr_fixed_width_email_shrinks_to_a_narrow_column_and_links_still_hit(cx: &mut
     o.vcx.simulate_click(at(body, (8. + 490.) * zoom, (8. + 230.) * zoom), Modifiers::none());
     redraw(&mut o);
     assert_eq!(o.vcx.opened_url().as_deref(), Some("https://example.org/button"));
+}
+
+// ---- REQ-RDR-35 (D176): mail keeps a readable width in a narrow pane and scrolls sideways ------
+
+/// A GitHub-style notification: name | comment | time in one table row.
+const GITHUB_TABLE: &str = include_str!("../../../fini-render/tests/fixtures/github-comment-table.html");
+
+/// One wheel or trackpad event at `p`.
+fn scroll(o: &mut Opened, p: gpui::Point<Pixels>, delta: ScrollDelta, modifiers: Modifiers) {
+    o.vcx.simulate_event(ScrollEvent { position: p, delta, modifiers, touch_phase: gpui::TouchPhase::Started, ..Default::default() });
+    redraw(o);
+}
+
+fn x(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.origin.x)
+}
+
+/// The window point in the middle of the visible part of body 0.
+fn over_body(o: &mut Opened) -> gpui::Point<Pixels> {
+    let view = o.vcx.debug_bounds("reader-body-scroll-0").expect("a sideways scroll");
+    at(view, 100., 20.)
+}
+
+fn with_attachment(body: &str) -> Vec<u8> {
+    format!("From: Octo <notifications@vendor.example>\r\nTo: me@example.com\r\nSubject: Table\r\nMessage-ID: <table@vendor.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{body}<div style=\"height:1500px\"></div>\r\n--b1\r\nContent-Type: text/plain; name=notes.txt\r\nContent-Disposition: attachment; filename=notes.txt\r\n\r\nnotes\r\n--b1--\r\n").into_bytes()
+}
+
+#[gpui::test]
+fn rdr_35_github_table_in_a_narrow_pane_keeps_its_width_and_is_not_squashed(cx: &mut TestAppContext) {
+    let raws = vec![html("Octo <notifications@vendor.example>", "Table", "", GITHUB_TABLE)];
+    let mut o = open_retina(cx, &raws, "rdr-35-narrow", NARROW_WINDOW);
+    let col = column_width(&mut o);
+    assert!(col < 400., "the test needs a narrow column: {col}");
+    let (view, body) = (o.vcx.debug_bounds("reader-body-scroll-0").expect("scrolls sideways"), o.vcx.debug_bounds("reader-body-0").unwrap());
+    assert!((f32::from(view.size.width) - col).abs() <= 1., "clipped to the column: {view:?}");
+    assert!((f32::from(body.size.width) - MIN_BODY_WIDTH).abs() <= 1., "laid out and drawn at the minimum, not wrapped or scaled: {body:?}");
+    let narrow_h = f32::from(body.size.height);
+    assert!(narrow_h < 300., "at a 340 pt layout this table is over 1200 pt tall; here {narrow_h}");
+    let bar = o.vcx.debug_bounds("reader-body-scrollbar-0").expect("scroll bar drawn");
+    assert!(bar.size.width < view.size.width && bar.origin.y >= view.origin.y + view.size.height, "a scroll bar under the body: {bar:?}");
+}
+
+#[gpui::test]
+fn rdr_35_trackpad_and_shift_wheel_scroll_only_the_body_sideways(cx: &mut TestAppContext) {
+    let mut o = open_retina(cx, &[with_attachment(GITHUB_TABLE)], "rdr-35-scroll", NARROW_WINDOW);
+    let fixed = ["reader-from-0", "open-in-browser-0", "attachment-0-0"];
+    let spots = |o: &mut Opened| fixed.map(|s| o.vcx.debug_bounds(s).unwrap_or_else(|| panic!("{s} drawn")));
+    let (before, body0) = (spots(&mut o), o.vcx.debug_bounds("reader-body-0").unwrap());
+    let reader = o.vcx.debug_bounds("reader").unwrap();
+    for (b, n) in before.iter().zip(fixed) {
+        assert!(x(*b) >= x(reader) && right(*b) <= right(reader), "{n} inside the pane: {b:?}");
+    }
+    let shift = Modifiers::shift();
+    let p = over_body(&mut o);
+    // A trackpad swipe, shift+wheel as macOS reports it (sideways), and
+    // shift+wheel reported as vertical: each moves the body left.
+    let mut last = x(body0);
+    for (d, m, what) in [
+        (ScrollDelta::Pixels(point(px(-40.), px(0.))), Modifiers::none(), "trackpad"),
+        (ScrollDelta::Lines(point(-1., 0.)), shift, "shift+wheel"),
+        (ScrollDelta::Lines(point(0., -1.)), shift, "shift+wheel, vertical delta"),
+    ] {
+        scroll(&mut o, p, d, m);
+        let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+        assert!(x(b) < last - 5., "{what} scrolled the body sideways: {last} to {}", x(b));
+        assert_eq!(b.origin.y, body0.origin.y, "{what} did not scroll the reader vertically");
+        assert_eq!(spots(&mut o), before, "{what}: header, buttons and attachments stay put");
+        last = x(b);
+    }
+    // It stops at the body's right edge.
+    scroll(&mut o, p, ScrollDelta::Pixels(point(px(-5000.), px(0.))), Modifiers::none());
+    let (view, b) = (o.vcx.debug_bounds("reader-body-scroll-0").unwrap(), o.vcx.debug_bounds("reader-body-0").unwrap());
+    assert!((right(b) - right(view)).abs() <= 1., "right edges meet: {b:?} in {view:?}");
+    let bar = o.vcx.debug_bounds("reader-body-scrollbar-0").unwrap();
+    assert!((right(bar) - right(view)).abs() <= 1., "the scroll bar is at its end: {bar:?}");
+    // A plain vertical wheel over the body scrolls the reader, not the body.
+    scroll(&mut o, p, ScrollDelta::Pixels(point(px(0.), px(-50.))), Modifiers::none());
+    let v = o.vcx.debug_bounds("reader-body-0").unwrap();
+    assert_eq!(v.origin.x, b.origin.x, "vertical wheel does not move it sideways");
+    assert!((f32::from(b.origin.y - v.origin.y) - 50.).abs() <= 1., "the reader scrolled down 50 pt: {b:?} to {v:?}");
+}
+
+#[gpui::test]
+fn rdr_35_link_beyond_the_narrow_column_is_hit_after_scrolling(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <news@vendor.com>", "Fixed", "", FIXED_600)];
+    let mut o = open_retina(cx, &raws, "rdr-35-link", NARROW_WINDOW);
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    assert!((f32::from(body.size.width) - 616.).abs() <= 1., "a fixed 600 pt email at its own width, not shrunk: {body:?}");
+    let p = over_body(&mut o);
+    scroll(&mut o, p, ScrollDelta::Pixels(point(px(-5000.), px(0.))), Modifiers::none());
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    o.vcx.simulate_click(at(body, 8. + 490., 8. + 230.), Modifiers::none());
+    redraw(&mut o);
+    assert_eq!(o.vcx.opened_url().as_deref(), Some("https://example.org/button"));
+}
+
+#[gpui::test]
+fn rdr_35_wide_pane_fills_the_column_with_no_sideways_scroll(cx: &mut TestAppContext) {
+    let raws = vec![html("Octo <notifications@vendor.example>", "Table", "", GITHUB_TABLE)];
+    let mut o = open_retina(cx, &raws, "rdr-35-wide", 1800.);
+    let col = column_width(&mut o);
+    assert!(col > 700., "the test needs a wide column: {col}");
+    assert!(o.vcx.debug_bounds("reader-body-scroll-0").is_none() && o.vcx.debug_bounds("reader-body-scrollbar-0").is_none());
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    assert!((f32::from(body.size.width) - col).abs() <= 1., "fills its {col} pt column: {body:?}");
+}
+
+#[gpui::test]
+fn rdr_35_plain_text_still_wraps_at_a_narrow_pane(cx: &mut TestAppContext) {
+    let text = "A long plain text paragraph that has to wrap in a narrow reading pane. ".repeat(6);
+    let raw = format!("From: A <a@vendor.example>\r\nTo: me@example.com\r\nSubject: Plain\r\nMessage-ID: <plain@vendor.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n").into_bytes();
+    let mut o = open_retina(cx, &[raw], "rdr-35-plain", NARROW_WINDOW);
+    let col = column_width(&mut o);
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    assert!(f32::from(body.size.width) <= col + 1., "plain text stays in its {col} pt column: {body:?}");
+    assert!(f32::from(body.size.height) > 60., "wrapped over several lines: {body:?}");
+    assert!(o.vcx.debug_bounds("reader-body-scroll-0").is_none());
 }
 
 // ---- The From Row in a narrow pane: one line each, the Reply-To chip below ---------------------

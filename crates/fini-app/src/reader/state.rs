@@ -152,6 +152,8 @@ pub struct Card {
     pub generation: u64,
     pub bitmap: Option<Bitmap>,
     pub text: Option<String>,
+    /// The body's sideways scroll in a column narrower than [`MIN_BODY_WIDTH`].
+    pub scroll_x: gpui::ScrollHandle,
 }
 
 /// The raw source view (REQ-RDR-25).
@@ -267,8 +269,19 @@ pub struct ReaderState {
     pub reader_w: f32,
 }
 
-/// The narrowest an HTML body is laid out, in logical px.
-pub const MIN_BODY_WIDTH: f32 = 280.0;
+/// The narrowest an HTML body is laid out, in logical px (REQ-RDR-35, D176).
+/// Email is designed for about 600 px and its tables collapse to a few
+/// characters a line well below that. 520 is the widest round number that
+/// still fits the default window's column (536 pt, 522 pt in a thread), so
+/// mail there never needs a sideways scroll. In a narrower column the body
+/// keeps this width and scrolls sideways in its card.
+pub const MIN_BODY_WIDTH: f32 = 520.0;
+
+/// Whether an HTML column `width` pt wide is too narrow to lay mail out in,
+/// so its body scrolls sideways. False before the first measure (0).
+pub fn scrolls_sideways(width: f32) -> bool {
+    width > 0.0 && width < MIN_BODY_WIDTH
+}
 
 fn settings(s: &ReaderShared, dark: bool) -> ReaderSettings {
     ReaderSettings { dark, dark_default: s.dark_default, width: s.width, scale: s.scale, deadline: s.deadline, ink: s.ink.clone() }
@@ -463,6 +476,7 @@ impl ReaderState {
                     generation: 0,
                     bitmap: None,
                     text: None,
+                    scroll_x: Default::default(),
                 });
             }
         }
@@ -548,8 +562,8 @@ impl ReaderState {
     }
 
     /// Lay card `i`'s HTML body out at `width` logical px, the column it is
-    /// drawn in, so the email's own `max-width` decides how wide it is and
-    /// the reader never clips it narrower. A relayout in place: nothing is
+    /// drawn in, or [`MIN_BODY_WIDTH`] if that is wider, so the email's own
+    /// `max-width` decides how wide it is and a table is never squashed. A relayout in place: nothing is
     /// fetched again. New messages open at this width.
     pub fn fit_width(&mut self, i: usize, width: f32) {
         let width = width.floor().max(MIN_BODY_WIDTH) as u32;
