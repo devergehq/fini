@@ -47,6 +47,7 @@ fn render(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32) ->
             // app's window is 900 pt wide too (P6, D159).
             cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| fini_app::views::settings::SettingsView::new(window, cx))).unwrap().into()
         }
+        "invites" => cx.open_window(size(px(w), px(h)), move |_, cx| cx.new(|_| fini_app::design_capture::InviteBoard::new(dark))).unwrap().into(),
         "compose" => {
             let s3 = shared.clone();
             cx.open_window(size(px(w), px(h)), move |window, cx| cx.new(|cx| MainView::new(fini_app::design_capture::compose_window(&s3), None, window, cx))).unwrap().into()
@@ -96,9 +97,13 @@ fn compare(frame: &str) -> (f64, f64) {
     // The frames are exported 1 px wider and taller than the window (their
     // outer stroke): compare the window's area.
     let (rw, rh) = (rw.min(aw), rh.min(ah));
+    // "crop": [x, y, w, h] compares that part only: a sheet whose frame is
+    // drawn over a view this build does not have yet.
+    let crop = v["crop"].as_array().map_or([0, 0, rw, rh], |c| [0, 1, 2, 3].map(|k| c[k].as_u64().unwrap() as u32));
+    let inside = |x: u32, y: u32| x >= crop[0] && y >= crop[1] && x < (crop[0] + crop[2]).min(rw) && y < (crop[1] + crop[3]).min(rh);
     let mut diff = GrayImage::new(rw, rh);
     let (mut sum, mut changed) = (0u64, 0u64);
-    for (x, y, q) in app.enumerate_pixels().filter(|(x, y, _)| *x < rw && *y < rh) {
+    for (x, y, q) in app.enumerate_pixels().filter(|(x, y, _)| inside(*x, *y)) {
         let p = reference.get_pixel(x, y);
         let d = |i: usize| (p[i] as i32 - q[i] as i32).unsigned_abs() as f64;
         // Luma of the difference image, as PIL's convert("L").
@@ -110,7 +115,7 @@ fn compare(frame: &str) -> (f64, f64) {
             changed += 1;
         }
     }
-    let n = (rw * rh) as f64;
+    let n = (crop[2] * crop[3]) as f64;
     let out = root().join("target/design-diff");
     std::fs::create_dir_all(&out).unwrap();
     app.save(out.join(format!("{frame}.app.png"))).unwrap();
@@ -176,6 +181,26 @@ fn pixels_compose_reply_inline() {
 #[test]
 fn pixels_settings_accounts() {
     gate("settings-accounts");
+}
+
+#[test]
+fn pixels_reader_invite_cards_light() {
+    gate("reader-invite-cards-light");
+}
+
+#[test]
+fn pixels_reader_invite_cards_dark() {
+    gate("reader-invite-cards-dark");
+}
+
+#[test]
+fn pixels_calendar_consent_light() {
+    gate("calendar-consent-light");
+}
+
+#[test]
+fn pixels_calendar_consent_dark() {
+    gate("calendar-consent-dark");
 }
 
 /// Every thresholds entry has a test above, so a frame added to the gate is checked.
@@ -385,5 +410,61 @@ fn shots_invite_chip_and_paperclip() {
     for dark in [false, true] {
         let mode = if dark { "dark" } else { "light" };
         assert!(shot(&format!("invite-{mode}"), "invite", dark, "main", 1440., 900.).exists());
+    }
+}
+
+/// The reader with fixture invite `n` open and its card brought to a state no
+/// frame draws in a window, for the PR's screenshots (fixture data only).
+fn invite_shot(name: &str, n: usize, dark: bool, w: f32, prep: impl FnOnce(&mut fini_app::views::main::model::WindowModel, &fini_app::reader::invite::Key)) {
+    use fini_app::design_capture as dc;
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = dc::shared_with_invite(n);
+    shared.borrow_mut().settings.theme = if dark { fini_app::theme::ThemeMode::Dark } else { fini_app::theme::ThemeMode::Light };
+    let client = fini_core::ids::AccountId::new("client");
+    fini_app::integration::hub().unwrap().calendars.lock().unwrap().insert(client.clone(), Arc::new(fini_app::integration::offline::OfflineCalendar::new(true, vec![])));
+    let s2 = shared.clone();
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    dc::prepare_reader("invite");
+    let key = fini_app::reader::invite::Key::new(&client, &dc::INVITES[n].invite());
+    let handle = cx
+        .open_window(size(px(w), px(944.)), move |window, cx| {
+            let mut m = dc::scene_model(shared, "invite");
+            prep(&mut m, &key);
+            cx.new(|cx| MainView::new(m, None, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle.into()).expect("headless render");
+    cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    fini_app::integration::runtime::uninstall();
+    let out = root().join("target/design-diff/shots");
+    std::fs::create_dir_all(&out).unwrap();
+    img.save(out.join(format!("{name}.png"))).unwrap();
+}
+
+#[test]
+fn shots_invite_cards_in_the_reader() {
+    use fini_app::reader::invite::{desk, Done, Lookup};
+    use fini_mime::invite::Answer;
+    use fini_provider::calendar::{CalendarEvent, Response};
+    let event = |r, imported| CalendarEvent { id: "e".into(), ical_uid: String::new(), cancelled: false, me: Some(("patrick@client.example".into(), r)), link: None, imported, original_start_ms: None };
+    let looked = |found| move |_: &mut _, key: &fini_app::reader::invite::Key| desk().borrow_mut().done(Done::Lookup { key: key.clone(), found }, |_| String::new(), 0);
+    invite_shot("invite-new-light", 0, false, 1440., looked(Lookup::Found(event(Response::NeedsAction, false))));
+    invite_shot("invite-missing-narrow-dark", 4, true, 1000., looked(Lookup::Missing));
+    invite_shot("invite-email-answer-light", 4, false, 1440., move |_, key| {
+        let now = fini_app::design_capture::NOW;
+        desk().borrow_mut().done(Done::Answered { key: key.clone(), answer: Answer::Yes, start: String::new(), result: Ok(event(Response::Accepted, true)) }, |_| String::new(), now);
+    });
+    for (name, declined) in [("consent-waiting-light", false), ("consent-declined-dark", true)] {
+        let s = render(name, if declined { "consent-declined" } else { "consent-waiting" }, declined, "main", 1440., 944.);
+        let out = root().join("target/design-diff/shots");
+        std::fs::create_dir_all(&out).unwrap();
+        s.save(out.join(format!("{name}.png"))).unwrap();
     }
 }

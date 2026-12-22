@@ -16,6 +16,7 @@ use fini_provider::model::{
     Address, Change, ChangeSet, Draft, DraftContent, LabelOp, Mailbox as PMailbox, MailboxKind, MailboxShape, Memberships, MessageMeta,
     MessageRef, Page, SendAsAlias, SyncCursor, TriageVerb,
 };
+use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, NewEvent, Response};
 use fini_provider::{Provider, ProviderError, ProviderResult};
 use fini_sync::auth::{AccountAuth, ReauthError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -392,7 +393,7 @@ pub fn connect(settings: &crate::settings::Settings, mail: &OfflineMail, hub: &s
     let gmails = providers(settings, mail);
     for (id, gmail) in &gmails {
         let (id, gmail) = (id.clone(), gmail.clone());
-        let linked = crate::accounts::Linked { provider: gmail, auth: Arc::new(OfflineAuth), store: store.clone(), clock: clock.clone(), send: send_provider() };
+        let linked = crate::accounts::Linked { provider: gmail, auth: Arc::new(OfflineAuth), store: store.clone(), clock: clock.clone(), send: send_provider(), calendar: Some(Arc::new(OfflineCalendar::new(false, vec![]))) };
         if let Err(e) = crate::accounts::connect(&id, settings, hub, compose, linked) {
             eprintln!("fini: offline account {id}: {e}");
         }
@@ -406,5 +407,65 @@ pub fn remember(hub: &super::Hub, mail: &OfflineMail) {
     let mut t = hub.triage.lock().unwrap();
     for (account, sender, class) in &mail.memory {
         t.pipeline.memory.remember(&AccountId::new(account.as_str()), fini_rules::SenderKey::Address(sender.clone()), *class);
+    }
+}
+
+/// An in-memory Google Calendar: events by UID, answers and additions kept in
+/// place, every call written down. It never opens a socket.
+pub struct OfflineCalendar {
+    events: Mutex<Vec<CalendarEvent>>,
+    granted: std::sync::atomic::AtomicBool,
+    /// How the next request for the permission ends.
+    pub consent: Mutex<Consent>,
+    /// Every call, in order: `list u-1`, `answer e-1 yes`, `import u-1`, `consent`.
+    pub calls: Mutex<Vec<String>>,
+    /// Set to make every call fail with it.
+    pub failing: Mutex<Option<CalendarError>>,
+}
+
+impl OfflineCalendar {
+    pub fn new(granted: bool, events: Vec<CalendarEvent>) -> OfflineCalendar {
+        OfflineCalendar { events: Mutex::new(events), granted: granted.into(), consent: Mutex::new(Consent::Granted), calls: Mutex::default(), failing: Mutex::default() }
+    }
+
+    fn call(&self, what: String) -> Result<(), CalendarError> {
+        self.calls.lock().unwrap().push(what);
+        match self.failing.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None if !self.granted() => Err(CalendarError::NotGranted),
+            None => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl CalendarApi for OfflineCalendar {
+    fn granted(&self) -> bool {
+        self.granted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn request_access(&self) -> Consent {
+        self.calls.lock().unwrap().push("consent".into());
+        let c = self.consent.lock().unwrap().clone();
+        if c == Consent::Granted {
+            self.granted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        c
+    }
+    async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError> {
+        self.call(format!("list {uid}"))?;
+        Ok(self.events.lock().unwrap().iter().filter(|e| e.ical_uid == uid).cloned().collect())
+    }
+    async fn answer(&self, _: &fini_core::HumanCaller, id: &str, me: &str, r: Response) -> Result<CalendarEvent, CalendarError> {
+        self.call(format!("answer {id} {me} {}", r.as_str()))?;
+        let mut events = self.events.lock().unwrap();
+        let e = events.iter_mut().find(|e| e.id == id).ok_or(CalendarError::Other("no such event".into()))?;
+        e.me = Some((me.into(), r));
+        Ok(e.clone())
+    }
+    async fn import(&self, _: &fini_core::HumanCaller, n: &NewEvent) -> Result<CalendarEvent, CalendarError> {
+        self.call(format!("import {} {}", n.ical_uid, n.me))?;
+        let e = CalendarEvent { id: format!("imported-{}", n.ical_uid), ical_uid: n.ical_uid.clone(), cancelled: false, me: Some((n.me.clone(), Response::NeedsAction)), link: None, imported: true, original_start_ms: None };
+        self.events.lock().unwrap().push(e.clone());
+        Ok(e)
     }
 }

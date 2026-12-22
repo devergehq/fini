@@ -8,6 +8,7 @@
 //! focus off the window's root, so `J`, `K`, `E`, `H` and `⌘K` reach the
 //! keymap on the first press (REQ-RDR-06).
 
+pub mod invite;
 pub mod source;
 pub mod state;
 
@@ -61,6 +62,8 @@ pub struct ReaderArea {
     /// The metadata panel's measured height down to its Thread row (D153);
     /// 0 until the first layout.
     pub(crate) metadata_fit: Rc<std::cell::Cell<f32>>,
+    /// The calendar consent sheet was asked for in this window.
+    pub(crate) consent: std::cell::Cell<bool>,
 }
 
 impl Default for ReaderArea {
@@ -68,7 +71,7 @@ impl Default for ReaderArea {
         let state = Rc::new(RefCell::new(ReaderState::default()));
         state.borrow_mut().metadata = shared().borrow().metadata_on_open;
         shared().borrow_mut().windows.push(Rc::downgrade(&state));
-        ReaderArea { state, images: Rc::default(), metadata_fit: Rc::default() }
+        ReaderArea { state, images: Rc::default(), metadata_fit: Rc::default(), consent: Default::default() }
     }
 }
 
@@ -101,6 +104,13 @@ impl Area for ReaderArea {
     }
 
     fn run(&mut self, w: &mut WindowModel, cmd: &str, _arg: Option<&str>) -> bool {
+        // Escape on the consent sheet is Not now.
+        if self.consent.get() && matches!(cmd, "fini.escape" | "fini.back") {
+            self.consent.set(false);
+            if invite::desk().borrow_mut().sheet.take().is_some() {
+                return true;
+            }
+        }
         if w.focused_thread().is_none() {
             return false;
         }
@@ -133,7 +143,11 @@ impl Area for ReaderArea {
     }
 
     fn render(&self, slot: Slot, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
-        (slot == Slot::Reader).then(|| crate::views::reader::render(self, w, cx))
+        match slot {
+            Slot::Reader => Some(crate::views::reader::render(self, w, cx)),
+            Slot::Overlay if self.consent.get() => crate::views::reader::invite::sheet(w, cx),
+            _ => None,
+        }
     }
 }
 

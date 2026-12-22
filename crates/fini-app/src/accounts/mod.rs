@@ -243,7 +243,7 @@ pub fn new_account_id(settings: &Settings) -> AccountId {
     AccountId::new(format!("google-{n}"))
 }
 
-fn spec(c: &Connector, account: &AccountId, address: &str) -> Result<GoogleAccountSpec, String> {
+fn spec(c: &Connector, account: &AccountId, address: &str, calendar_granted: bool) -> Result<GoogleAccountSpec, String> {
     let (client_id, client_secret) = fini_sync::google_shared_client(c.secrets.as_ref()).ok_or("No Google OAuth client is stored")?;
     Ok(GoogleAccountSpec {
         account: account.clone(),
@@ -254,6 +254,7 @@ fn spec(c: &Connector, account: &AccountId, address: &str) -> Result<GoogleAccou
         secrets: c.secrets.clone(),
         opener: c.opener.clone(),
         clock: c.clock.clone(),
+        calendar_granted,
     })
 }
 
@@ -261,7 +262,7 @@ fn spec(c: &Connector, account: &AccountId, address: &str) -> Result<GoogleAccou
 /// connector's opener, then the primary send-as address. Run it on the app's
 /// runtime; hand the result to [`AddAccount::signed_in`].
 pub fn sign_in(c: &Connector, account: AccountId) -> impl std::future::Future<Output = Result<SignedIn, String>> + Send + 'static {
-    let parts = spec(c, &account, "").and_then(|s| google_account_parts(s).map_err(|e| e.to_string()));
+    let parts = spec(c, &account, "", false).and_then(|s| google_account_parts(s).map_err(|e| e.to_string()));
     async move {
         let parts = parts?;
         parts.auth.reauthenticate().await.map_err(|e| format!("Sign-in did not finish: {e:?}"))?;
@@ -299,9 +300,10 @@ pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &
         settings.add_account(&id, ProviderKind::Gmail, &form.address, &form.name, form.ownership);
     }
     settings.set_account_colour(&id, form.colour)?;
-    let parts = google_account_parts(spec(c, &form.account, &form.address)?).map_err(|e| e.to_string())?;
+    let calendar = settings.account(&id).is_some_and(|a| a.calendar_access);
+    let parts = google_account_parts(spec(c, &form.account, &form.address, calendar)?).map_err(|e| e.to_string())?;
     let send = Arc::new(fini_send::GmailSendProvider::with_base_url(parts.tokens.api_base(), Arc::new(SendTokens(parts.tokens.clone()))));
-    connect(&form.account, settings, hub, compose, Linked { provider: parts.provider, auth: parts.auth, store: c.store.clone(), clock: c.clock.clone(), send })
+    connect(&form.account, settings, hub, compose, Linked { provider: parts.provider, auth: parts.auth, store: c.store.clone(), clock: c.clock.clone(), send, calendar: Some(parts.calendar) })
 }
 
 /// What an account syncs and sends through: Google's (`commit`) or the
@@ -312,6 +314,7 @@ pub struct Linked {
     pub store: Arc<dyn fini_sync::SyncStore>,
     pub clock: Arc<dyn fini_sync::auth::Clock>,
     pub send: Arc<dyn fini_core::SendProvider>,
+    pub calendar: Option<Arc<dyn fini_provider::calendar::CalendarApi>>,
 }
 
 /// Hand an account in Settings to sync and compose: its name, short label
@@ -322,6 +325,9 @@ pub fn connect(account: &AccountId, settings: &Settings, hub: &Hub, compose: &En
     let colour = settings.account_colour_token(id).unwrap_or("account.1");
     let core = settings.core_account(id).ok_or("account not in settings")?;
     hub.connect(NewAccount { info: fini_triage::AccountInfo::new(core, &label, colour), provider: l.provider.clone(), store: l.store, auth: l.auth, clock: l.clock });
+    if let Some(c) = l.calendar {
+        hub.calendars.lock().unwrap().insert(account.clone(), c);
+    }
     compose.borrow_mut().register(account.clone(), Backend { drafts: l.provider, send: l.send });
     hub.bump();
     Ok(())
@@ -346,6 +352,7 @@ pub fn remove(
     settings.remove_account(account.as_str());
     compose.borrow_mut().unregister(account);
     hub.disconnect(account.clone());
+    hub.calendars.lock().unwrap().remove(account);
     hub.bump();
     let (store, secrets, origin, account) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone());
     async move {

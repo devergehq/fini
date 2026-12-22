@@ -6,6 +6,7 @@ use crate::auth::{AccountAuth, Clock, GmailAuth};
 use fini_core::wipe::WipeReport;
 use fini_core::SecretStore;
 use fini_gmail::{GmailProvider, GoogleCredentials, GoogleEndpoints, GoogleOAuthClient};
+use fini_provider::calendar::CalendarApi;
 use fini_provider::{AccountId, Provider};
 use std::sync::Arc;
 use url::Url;
@@ -45,6 +46,8 @@ pub struct GoogleAccountSpec {
     pub secrets: Arc<dyn SecretStore>,
     pub opener: Arc<dyn BrowserOpener>,
     pub clock: Arc<dyn Clock>,
+    /// The account had the calendar permission when last seen (REQ-PRV-31).
+    pub calendar_granted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub struct GoogleAccount {
     pub provider: Arc<dyn Provider>,
     pub auth: Arc<dyn AccountAuth>,
     pub tokens: Arc<GoogleAccessTokens>,
+    pub calendar: Arc<dyn CalendarApi>,
 }
 
 /// Why an access token could not be had.
@@ -110,11 +114,21 @@ pub fn google_account_parts(spec: GoogleAccountSpec) -> Result<GoogleAccount, Go
     let endpoints = spec.origin.endpoints();
     let http = fini_gmail::http_client();
     let creds = Arc::new(GoogleCredentials::new(client, spec.secrets, fini_gmail::onboarding::refresh_token_key(&spec.account)));
+    creds.set_calendar_granted(spec.calendar_granted);
     let provider: Arc<dyn Provider> = Arc::new(GmailProvider::new(http.clone(), endpoints.clone(), creds.clone(), spec.address.clone()));
     let tokens = Arc::new(GoogleAccessTokens { creds: creds.clone(), http: http.clone(), endpoints: endpoints.clone() });
+    let clock = spec.clock.clone();
+    let calendar: Arc<dyn CalendarApi> = Arc::new(fini_gmail::calendar::GoogleCalendar {
+        http: http.clone(),
+        endpoints: endpoints.clone(),
+        creds: creds.clone(),
+        opener: spec.opener.clone(),
+        address: spec.address.clone(),
+        now: Arc::new(move || clock.now_ms() / 1000),
+    });
     let auth: Arc<dyn AccountAuth> =
         Arc::new(GmailAuth { creds, http, endpoints, opener: spec.opener, clock: spec.clock, login_hint: (!spec.address.is_empty()).then_some(spec.address) });
-    Ok(GoogleAccount { provider, auth, tokens })
+    Ok(GoogleAccount { provider, auth, tokens, calendar })
 }
 
 /// The Google OAuth client every Google account uses (REQ-PRV-32): the one the user

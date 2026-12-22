@@ -3,6 +3,7 @@
 
 pub mod authres;
 pub mod headers;
+pub mod invite;
 pub mod localauth;
 pub mod message;
 pub mod metadata;

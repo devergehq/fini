@@ -6,6 +6,8 @@
 //! (REQ-RDR-06, REQ-RDR-17, REQ-RDR-18). Every colour, font, size and radius
 //! comes from `crate::theme` (REQ-APP-01).
 
+pub mod invite;
+
 use crate::views::probe::Probe;
 use crate::areas::Slot;
 use crate::reader::state::{plain_paragraphs, scrolls_sideways, Card, Effect, ReaderState};
@@ -222,7 +224,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             // The thread-reading frame: the newest message's from-row under
             // the subject, the summary, the earlier messages, then its body.
             let lift = n > 0 && area.state.borrow().cards[n - 1].state == CardState::Expanded;
-            let from_row = lift.then(|| card(area, n - 1, &t, dark, clock, (body_max, html_w), Part::Header, cx));
+            let from_row = lift.then(|| card(area, w, n - 1, &t, dark, clock, (body_max, html_w), Part::Header, cx));
             col = col.child(message_header(w, tid, &t, from_row));
             let summary = w.shared.borrow().mailbox.summaries.get(tid).cloned();
             if let Some(sm) = summary {
@@ -232,12 +234,12 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             if earlier > 0 {
                 let mut stack = div().id("thread-stack").debug_selector(|| "thread-stack".into()).flex().flex_col().gap(px(8.));
                 for i in 0..earlier {
-                    stack = stack.child(card(area, i, &t, dark, clock, (body_max, html_w), Part::Whole, cx));
+                    stack = stack.child(card(area, w, i, &t, dark, clock, (body_max, html_w), Part::Whole, cx));
                 }
                 col = col.child(stack);
             }
             if lift {
-                col = col.child(card(area, n - 1, &t, dark, clock, (body_max, html_w), Part::Body, cx));
+                col = col.child(card(area, w, n - 1, &t, dark, clock, (body_max, html_w), Part::Body, cx));
             }
             // The full-width thread's reply prompt; the inbox frame's
             // reading pane draws none (D140).
@@ -308,7 +310,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
 }
 
 /// Text in the design's own type: Inter, or JetBrains Mono for header values.
-fn tx(s: impl Into<SharedString>, size: f32, line: f32, weight: f32, colour: Hsla, mono: bool) -> gpui::Div {
+pub(crate) fn tx(s: impl Into<SharedString>, size: f32, line: f32, weight: f32, colour: Hsla, mono: bool) -> gpui::Div {
     div()
         .font_family(if mono { "JetBrains Mono" } else { "Inter" })
         .text_size(px(size))
@@ -473,7 +475,7 @@ fn ensure_quit_hook(cx: &mut Context<MainView>) {
 
 #[allow(clippy::too_many_arguments)]
 /// `widths` is (text body max, HTML column width or 0 before the first measure).
-fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), widths: (f32, f32), part: Part, cx: &mut Context<MainView>) -> AnyElement {
+fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clock: (i64, i32), widths: (f32, f32), part: Part, cx: &mut Context<MainView>) -> AnyElement {
     let (body_max, html_w) = widths;
     let st = area.state.clone();
     let mut s = area.state.borrow_mut();
@@ -678,12 +680,13 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         );
     }
     let body_text = c.body_text();
+    let invite = invite::for_message(&mut s, i, &w.shared, t, cx);
     // In a thread every card keeps room for the focus ring's indent, so
     // moving focus never lays an email out again.
     let html_w = if multi && html_w > 0.0 { html_w - FOCUS_RING_INDENT } else { html_w };
     let body = body_view(&mut s, i, t, area, body_text, (body_max, html_w), cx);
     drop(s);
-    let mut body_col = div().flex().flex_col().gap(px(14.)).child(body);
+    let mut body_col = div().flex().flex_col().gap(px(14.)).children(invite).child(body);
     if !atts.is_empty() {
         let mut row = div().flex().flex_wrap().gap(px(8.));
         for (k, (name, size, invite)) in atts.into_iter().enumerate() {

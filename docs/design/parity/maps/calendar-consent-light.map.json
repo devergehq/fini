@@ -1,0 +1,35 @@
+{
+ "scene": "consent",
+ "appearance": "light",
+ "size": [
+  1440,
+  944
+ ],
+ "window": "main",
+ "nodes": {
+  "Consent Sheet": "calendar-consent",
+  "Consent Icon Tile": "consent-tile",
+  "Consent Title": "consent-title",
+  "Consent Account Label": "consent-account",
+  "Consent Explain": {
+   "selector": "consent-explain",
+   "check": "xywh"
+  },
+  "Scope Box": "consent-scopes",
+  "Scope Heading": "consent-scopes-heading",
+  "Scope Google Wording": "consent-scope",
+  "Scope Id": "consent-scope-id",
+  "Pending Answer": "consent-pending",
+  "Pending Text": "consent-pending-text",
+  "Consent Footnote": "consent-footnote",
+  "Not Now Button": "consent-not-now",
+  "Not Now Label": "consent-not-now-label",
+  "Continue Button": "consent-continue",
+  "Continue Label": "consent-continue-label",
+  "Fini reads your even Promise Text": "consent-promise-0",
+  "Fini sets only your  Promise Text": "consent-promise-1",
+  "Fini never creates,  Promise Text": "consent-promise-2",
+  "Agents over MCP can  Promise Text": "consent-promise-3",
+  "Remove it any time i Promise Text": "consent-promise-4"
+ }
+}

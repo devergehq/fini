@@ -399,6 +399,23 @@ impl ComposeEngine {
         id
     }
 
+    /// "Email my answer" (REQ-ATT-41): put the answer into the undo-send hold
+    /// from `from` (the invited address when it is one of the account's own,
+    /// else the default). Only a click on the invite card calls this.
+    pub fn hold_invite_reply(&mut self, account: &AccountId, from: &str, l: crate::reader::invite::Letter) -> Option<(String, i64)> {
+        let id = self.new_message(account);
+        let alias = self.identities.account(account).and_then(|a| a.alias(from));
+        let mut c = self.composers.remove(&id)?;
+        if let Some(al) = &alias {
+            self.apply_alias(&mut c, al);
+        }
+        (c.signature_html, c.signature_parts) = (None, vec![]);
+        (c.to, c.subject, c.body, c.plain_only) = (l.to, l.subject, l.body, true);
+        c.calendar_reply = Some(l.calendar);
+        self.composers.insert(id, c);
+        self.hold(id, None)
+    }
+
     /// The original a reply quotes: its raw bytes if synced, else its metadata.
     pub fn original(&self, m: &fini_core::mail::Message) -> Original {
         match self.originals.get(&m.id) {
@@ -1021,6 +1038,7 @@ impl ComposeEngine {
                     Ok(_) => {
                         let s = self.sends.remove(pos);
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
+                        crate::reader::invite::mail_ended(&s.key, true);
                         if let Some(d) = s.draft {
                             self.jobs.push(Job::DeleteDraft { account: AccountId::new(s.account), draft: d });
                         }

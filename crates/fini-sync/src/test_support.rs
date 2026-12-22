@@ -44,6 +44,7 @@ pub fn google_account_on_mock(
         secrets: secrets.clone(),
         opener: Arc::new(NoBrowser),
         clock: ManualClock::new(0),
+        calendar_granted: false,
     })
     .expect("test client is valid");
     (p, a, secrets)

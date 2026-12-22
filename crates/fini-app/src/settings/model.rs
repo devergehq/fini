@@ -123,6 +123,9 @@ pub struct AccountSettings {
     pub oauth_client: Option<String>,
     /// Privacy › "Also load for people I have written to".
     pub remote_content_sent_to: bool,
+    /// The account gave Fini the calendar permission (REQ-PRV-31), so signing
+    /// in again asks for it too. Google's own answer corrects it.
+    pub calendar_access: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -144,6 +147,7 @@ impl Default for AccountSettings {
             default_from: None,
             oauth_client: None,
             remote_content_sent_to: false,
+            calendar_access: false,
             extra: Extra::new(),
         }
     }

@@ -99,6 +99,9 @@ pub struct Composer {
     /// A Send that asked for confirmation; the next Send goes ahead.
     pub confirm_pending: Option<String>,
     pub conflict: Option<Conflict>,
+    /// "Email my answer" (REQ-ATT-41): the iTIP `REPLY` this message carries.
+    /// Such a message is never shown in a composer; undoing it drops it.
+    pub calendar_reply: Option<String>,
 }
 
 impl Composer {
@@ -145,6 +148,7 @@ impl Composer {
             bcc_only: false,
             confirm_pending: None,
             conflict: None,
+            calendar_reply: None,
         }
     }
 
