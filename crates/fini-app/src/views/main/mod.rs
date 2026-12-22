@@ -1339,6 +1339,8 @@ impl MainView {
         let color = acc.map(|a| a.color).unwrap_or(0);
         let unread = mb.is_unread(&r.thread);
         let starred = mb.is_starred(&r.thread);
+        // A paperclip for real files, a calendar for an invite (REQ-ATT-40, D181).
+        let (paperclip, invite) = (mb.thread_has_files(&r.thread), mb.thread_has_invite(&r.thread));
         // The account stripe shows only when the list can hold mail from more
         // than one account (D170): one account in view needs no marker.
         let accounts_in_view = if m.filter.is_empty() { mb.accounts.len() } else { m.filter.len() };
@@ -1466,6 +1468,8 @@ impl MainView {
             .when(chips_on_line1, |d| d.children(chips.take()))
             .child(div().flex_1())
             .when(starred, |d| d.child(crate::icons::icon("star", 13.0, t.accent_hsla(AccentRole::Link))))
+            .when(invite, |d| d.child(div().debug_selector(move || format!("row-invite-{i}")).flex_none().child(crate::icons::icon("calendar", 12.0, h(t, "text.tertiary")))))
+            .when(paperclip, |d| d.child(div().debug_selector(move || format!("row-paperclip-{i}")).flex_none().child(crate::icons::icon("paperclip", 12.0, h(t, "text.tertiary")))))
             // The time shares the sender's line box, so the two sit on one baseline.
             .child(
                 div()

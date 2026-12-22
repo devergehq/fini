@@ -94,6 +94,9 @@ pub struct AttachmentsArea {
     pub now_ms: i64,
     /// Save As… asked for a save panel: (attachment id, default folder).
     pub save_panel: Option<(String, PathBuf)>,
+    /// Bytes of chips built from the message's raw source in memory, by
+    /// record id (REQ-ATT-39): no cache lookup or download for these.
+    pub raw: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl AttachmentsArea {
@@ -107,13 +110,52 @@ impl AttachmentsArea {
         if records.first().map(|r| &r.message) != self.strip.records.first().map(|r| &r.message) {
             self.strip.focused = None;
         }
+        self.raw.clear();
         self.strip.records = records.into_iter().filter(|r| r.disposition != fini_store::attachments::Disposition::CloudLink).collect();
         self.strip.html = html;
     }
 
-    /// Load the strip for the focused thread's newest message from the store,
-    /// when nothing was shown for it yet.
+    /// Show a message's chips built from its raw source, with their bytes
+    /// (REQ-ATT-39). The chips are in the order the reader draws them.
+    pub fn show_raw(&mut self, chips: Vec<(AttachmentRecord, Vec<u8>)>, html: String) {
+        let same = chips.first().map(|(r, _)| &r.message) == self.strip.records.first().map(|r| &r.message);
+        if !same {
+            self.strip.focused = None;
+        }
+        self.raw = chips.iter().map(|(r, b)| (r.id.clone(), b.clone())).collect();
+        self.strip.records = chips.into_iter().map(|(r, _)| r).collect();
+        self.strip.html = html;
+    }
+
+    /// Show message `message` of `thread` from its raw source in memory, if the reader has it.
+    pub fn show_message(&mut self, w: &WindowModel, thread: &fini_core::ids::ThreadId, message: &fini_core::ids::MessageId) -> bool {
+        let m = {
+            let s = w.shared.borrow();
+            s.mailbox.thread_messages(thread).into_iter().find(|m| &m.id == message).cloned()
+        };
+        let Some(m) = m else { return false };
+        let Some(raw) = crate::reader::state::raw_in_memory(&m.account_id, &m.id) else { return false };
+        let sender = m.from.email.clone();
+        let chips = meta::from_raw(&m.account_id, &m.id, thread, &sender, m.date_ms, &raw);
+        let html = fini_mime::message::ParsedMessage::parse(&raw).html_bodies.into_iter().next().unwrap_or_default();
+        self.show_raw(chips, html);
+        true
+    }
+
+    /// Load the strip for the focused thread's newest message: from its raw
+    /// source in memory, else from the store, when nothing was shown for it yet.
     fn load(&mut self, w: &WindowModel) {
+        if let Some(t) = w.focused_thread() {
+            let newest = w.shared.borrow().mailbox.thread(&t).and_then(|th| th.messages.last().cloned());
+            if let Some(id) = newest {
+                if self.strip.records.first().is_some_and(|r| r.message == id) {
+                    return;
+                }
+                if self.show_message(w, &t, &id) {
+                    return;
+                }
+            }
+        }
         let Some(t) = w.focused_thread() else { return };
         let msg = {
             let s = w.shared.borrow();
@@ -139,6 +181,9 @@ impl AttachmentsArea {
     fn bytes(&mut self, id: &str) -> Option<(AttachmentRecord, Vec<u8>)> {
         let now = self.now_ms;
         let mut r = self.strip.records.iter().find(|r| r.id == id)?.clone();
+        if let Some(b) = self.raw.get(id) {
+            return Some((r, b.clone()));
+        }
         let s = self.services.as_ref()?;
         match s.cache.get(&mut r, now).ok().flatten() {
             Some(b) => Some((r, b.to_vec())),
@@ -203,6 +248,14 @@ impl AttachmentsArea {
                 self.strip.focused = self.strip.chips().iter().position(|r| r.id == id);
                 w.focus = Pane::Reader;
             }
+        }
+    }
+
+    /// Open With's apps for the focused chip, the remembered one first (REQ-ATT-09).
+    pub fn open_with_apps(&self) -> Vec<String> {
+        match (self.strip.focused_record(), self.services.as_ref()) {
+            (Some(r), Some(s)) => s.handoff.apps_for(r),
+            _ => vec![],
         }
     }
 

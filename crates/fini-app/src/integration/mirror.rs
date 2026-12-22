@@ -36,6 +36,7 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
         let _ = mb.registry.remove(id);
     }
     mirror_triage(&t, mb);
+    mirror_parts(&hub.parts.lock().unwrap(), mb);
     mb.notices = t.banners.clone();
     order_accounts(&hub.account_order.lock().unwrap(), mb);
     for a in &mut mb.accounts {
@@ -103,6 +104,22 @@ pub fn order_accounts(order: &[(fini_core::ids::AccountId, u8)], mb: &mut Mailbo
         pos += 1;
     }
     mb.reindex();
+}
+
+/// The list's paperclip and invite icon from each message's parts (REQ-ATT-40).
+pub fn mirror_parts(parts: &std::collections::BTreeMap<fini_core::ids::MessageId, crate::attachments::meta::Summary>, mb: &mut Mailbox) {
+    for (id, p) in parts {
+        if p.files > 0 {
+            mb.attachments.insert(id.clone(), p.files);
+        } else {
+            mb.attachments.remove(id);
+        }
+        if p.invite {
+            mb.invites.insert(id.clone());
+        } else {
+            mb.invites.remove(id);
+        }
+    }
 }
 
 /// The triage half of [`mirror`] (no sync status).

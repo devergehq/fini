@@ -1034,3 +1034,61 @@ fn att_38_dmarc_fail_and_screener_raise_risk_one_level_with_reason() {
     a.strip.in_screener = false;
     assert_eq!(a.strip.assessment(&docm).level, Risk::Caution);
 }
+
+// ---- REQ-ATT-40 (D181): what earns the list's paperclip ---------------------------------------
+
+fn mixed(parts: &str) -> Vec<u8> {
+    format!("From: a@example.com\r\nTo: b@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>hi</p><img src=\"cid:sig@x\">\r\n{parts}--m--\r\n").into_bytes()
+}
+
+fn part_raw(name: &str, ctype: &str, disposition: &str, cid: Option<&str>, body: &str) -> String {
+    let cid = cid.map(|c| format!("Content-ID: <{c}>\r\n")).unwrap_or_default();
+    let fname = if name.is_empty() { String::new() } else { format!("; filename=\"{name}\"") };
+    format!("--m\r\nContent-Type: {ctype}\r\n{cid}Content-Disposition: {disposition}{fname}\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n")
+}
+
+#[test]
+fn att_40_paperclip_counts_real_files_only() {
+    use base64::Engine as _;
+    let b = |x: &[u8]| base64::engine::general_purpose::STANDARD.encode(x);
+    let pdf = part_raw("report.pdf", "application/pdf", "attachment", None, &b(b"%PDF-1.4"));
+    let ics_named = part_raw("invite.ics", "text/calendar", "attachment", None, &b(b"BEGIN:VCALENDAR"));
+    let ics_unnamed = part_raw("", "text/calendar; method=REQUEST", "inline", None, &b(b"BEGIN:VCALENDAR"));
+    let sig = part_raw("sig.png", "image/png", "inline", Some("sig@x"), &b(PNG_1X1));
+    let logo = part_raw("logo.png", "image/png", "inline", Some("unref@x"), &b(PNG_1X1));
+    let photo = part_raw("photo.png", "image/png", "attachment", None, &b(PNG_1X1));
+    let s = |p: &str| meta::summary(&mixed(p));
+    assert_eq!(s(&pdf), meta::Summary { files: 1, invite: false });
+    assert_eq!(s(&ics_named), meta::Summary { files: 0, invite: true }, "a named .ics is an invite, not a file");
+    assert_eq!(s(&ics_unnamed), meta::Summary { files: 0, invite: true });
+    assert_eq!(s(&format!("{sig}{logo}")), meta::Summary::default(), "cid and inline images (signatures, logos) never count");
+    assert_eq!(s(&photo).files, 1, "an image sent as a file counts");
+    assert_eq!(s(&format!("{pdf}{ics_unnamed}{sig}")), meta::Summary { files: 1, invite: true });
+    // Cloud links are links in the body, not parts.
+    let cloud = mixed("").into_iter().collect::<Vec<u8>>();
+    let cloud = String::from_utf8(cloud).unwrap().replace("<p>hi</p>", "<a href=\"https://drive.google.com/file/d/abc/view\">plan.pdf</a>");
+    assert_eq!(meta::summary(cloud.as_bytes()), meta::Summary::default());
+    // winmail.dat counts the files inside it, by the same rule.
+    let dat = tnef::encode(&[tnef::TnefFile { name: "a.docx".into(), bytes: b"PK".to_vec() }, tnef::TnefFile { name: "b.ics".into(), bytes: b"BEGIN:VCALENDAR".to_vec() }]);
+    let tnef_part = part_raw("winmail.dat", "application/ms-tnef", "attachment", None, &b(&dat));
+    assert_eq!(s(&tnef_part), meta::Summary { files: 1, invite: true });
+    let empty = part_raw("winmail.dat", "application/ms-tnef", "attachment", None, &b(&tnef::encode(&[])));
+    assert_eq!(s(&empty).files, 0, "a winmail.dat with no files inside earns no paperclip");
+}
+
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+];
+
+#[test]
+fn att_40_sync_summaries_reach_the_list_through_the_mirror() {
+    use fini_app::integration::mirror::mirror_parts;
+    let mut mb = fini_app::state::mailbox::Mailbox::default();
+    let mut parts = std::collections::BTreeMap::new();
+    parts.insert(MessageId::new("m-pdf"), meta::Summary { files: 2, invite: false });
+    parts.insert(MessageId::new("m-invite"), meta::Summary { files: 0, invite: true });
+    mirror_parts(&parts, &mut mb);
+    assert_eq!(mb.attachments.get(&MessageId::new("m-pdf")), Some(&2));
+    assert!(!mb.attachments.contains_key(&MessageId::new("m-invite")), "an invite is not counted");
+    assert!(mb.invites.contains(&MessageId::new("m-invite")));
+}

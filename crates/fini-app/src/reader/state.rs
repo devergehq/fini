@@ -133,6 +133,14 @@ pub fn shared() -> Rc<RefCell<ReaderShared>> {
     SHARED.with(Rc::clone)
 }
 
+/// A message's raw source as the reader has it in memory (stored, or a
+/// search result's), without asking the provider.
+pub fn raw_in_memory(account: &fini_core::ids::AccountId, id: &MessageId) -> Option<Vec<u8>> {
+    let sh = shared();
+    let s = sh.try_borrow().ok()?;
+    s.source.raw_for(account, id).or_else(|| s.remote.raw.get(&(account.clone(), id.clone())).cloned())
+}
+
 /// One card of the open thread.
 pub struct Card {
     pub id: MessageId,
@@ -154,6 +162,11 @@ pub struct Card {
     pub text: Option<String>,
     /// The body's sideways scroll in a column narrower than [`MIN_BODY_WIDTH`].
     pub scroll_x: gpui::ScrollHandle,
+    /// What the mouse is over in the HTML body: it picks the cursor (REQ-RDR-36).
+    pub hover: fini_render::render::Hover,
+    /// The attachment chips as drawn (label, size, invite), worked out once
+    /// from the raw source rather than on every frame.
+    pub chips: Option<Vec<(String, u64, bool)>>,
 }
 
 /// The raw source view (REQ-RDR-25).
@@ -477,6 +490,8 @@ impl ReaderState {
                     bitmap: None,
                     text: None,
                     scroll_x: Default::default(),
+                    hover: Default::default(),
+                    chips: None,
                 });
             }
         }
@@ -584,6 +599,21 @@ impl ReaderState {
         let Some(Body::Html(r)) = c.body.as_mut().map(|b| &mut b.body) else { return Effect::None };
         let Some(hit) = r.link_at(x, y) else { return Effect::None };
         self.link(i, &hit.href, &hit.text)
+    }
+
+    /// The mouse moved to a logical point inside card `i`'s HTML body: hit
+    /// test it, with no layout or paint (REQ-RDR-36). True when what is
+    /// under the mouse changed, so the cursor must be drawn again.
+    pub fn hover(&mut self, i: usize, x: f32, y: f32) -> bool {
+        let Some(c) = self.cards.get_mut(i) else { return false };
+        let Some(Body::Html(r)) = c.body.as_mut().map(|b| &mut b.body) else { return false };
+        let h = r.hover_at(x, y);
+        std::mem::replace(&mut c.hover, h) != h
+    }
+
+    /// The mouse left card `i`'s body. True when that changed its cursor.
+    pub fn unhover(&mut self, i: usize) -> bool {
+        self.cards.get_mut(i).is_some_and(|c| std::mem::take(&mut c.hover) != fini_render::render::Hover::Empty)
     }
 
     /// Route a link through the link handler; the renderer never navigates.

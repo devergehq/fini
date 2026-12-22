@@ -1197,3 +1197,221 @@ fn rdr_from_row_full_addresses_in_its_label(cx: &mut TestAppContext) {
 
 /// The window width that gives a ~420 pt reading pane.
 const NARROW_WINDOW: f32 = 1072.;
+
+// ---- REQ-RDR-36 (D181): the cursor says what is under it --------------------------------------
+
+/// A link, a line of text, then an empty block, each 60 pt tall.
+const HOVER: &str = "<a href=\"https://example.org/join\" style=\"display:block;height:60px;font-size:20px\">Join the meeting</a><p style=\"margin:0;height:60px;font-size:20px\">Meeting options and help</p><div style=\"height:120px\"></div>";
+
+fn hover_at(o: &mut Opened, p: gpui::Point<Pixels>) -> fini_render::render::Hover {
+    o.vcx.simulate_mouse_move(p, None, Modifiers::none());
+    o.vcx.run_until_parked();
+    state().borrow().cards[0].hover
+}
+
+#[gpui::test]
+fn rdr_36_cursor_is_a_hand_only_over_links_an_ibeam_over_text_an_arrow_elsewhere(cx: &mut TestAppContext) {
+    use fini_render::render::Hover;
+    let raws = vec![html("Org <org@example.com>", "Invite", "", HOVER)];
+    let mut o = open(cx, &raws, "rdr36");
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let (paints, gen) = { let s = state(); let s = s.borrow(); (s.paints, s.cards[0].generation) };
+    assert_eq!(hover_at(&mut o, at(body, 30., 30.)), Hover::Link, "over the link");
+    assert_eq!(hover_at(&mut o, at(body, 30., 90.)), Hover::Text, "over text");
+    assert_eq!(hover_at(&mut o, at(body, 600., 90.)), Hover::Empty, "beside the text, on the same line");
+    assert_eq!(hover_at(&mut o, at(body, 30., 200.)), Hover::Empty, "over the empty block");
+    assert_eq!(hover_at(&mut o, at(body, 30., 31.)), Hover::Link, "back over the link");
+    // Moving never lays the email out again or repaints it.
+    for y in 0..40 {
+        o.vcx.simulate_mouse_move(at(body, 30. + y as f32, 30. + y as f32 * 4.), None, Modifiers::none());
+    }
+    o.vcx.run_until_parked();
+    let s = state();
+    let s = s.borrow();
+    assert_eq!((s.paints, s.cards[0].generation), (paints, gen), "no paint or relayout on mouse move");
+}
+
+#[gpui::test]
+fn rdr_36_hover_maps_through_the_shrink_of_a_wide_email(cx: &mut TestAppContext) {
+    use fini_render::render::Hover;
+    let raws = vec![html("Vendor <news@vendor.com>", "Fixed", "", FIXED_600)];
+    let mut o = open_retina(cx, &raws, "rdr36-zoom", 1440.);
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let zoom = f32::from(body.size.width) / 616.;
+    assert!(zoom < 0.99, "the test needs a shrunk email: {zoom}");
+    // The button at laid-out x 400..580, drawn shrunk.
+    assert_eq!(hover_at(&mut o, at(body, (8. + 490.) * zoom, (8. + 230.) * zoom)), Hover::Link);
+    // Unshrunk coordinates of the button land left of it after the shrink: not a link.
+    assert_ne!(hover_at(&mut o, at(body, (8. + 300.) * zoom, (8. + 230.) * zoom)), Hover::Link);
+}
+
+#[gpui::test]
+fn rdr_36_hover_follows_the_sideways_scroll(cx: &mut TestAppContext) {
+    use fini_render::render::Hover;
+    let raws = vec![html("Vendor <news@vendor.com>", "Fixed", "", FIXED_600)];
+    let mut o = open_retina(cx, &raws, "rdr36-sideways", NARROW_WINDOW);
+    let p = over_body(&mut o);
+    scroll(&mut o, p, ScrollDelta::Pixels(point(px(-5000.), px(0.))), Modifiers::none());
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    assert_eq!(hover_at(&mut o, at(body, 8. + 490., 8. + 230.)), Hover::Link, "the button where it is drawn after scrolling");
+}
+
+// ---- REQ-ATT-39 (D181): a chip opens; Space is Quick Look; right-click is its menu --------------
+
+/// A made-up Teams-style invite: HTML with a `cid:` logo, an unnamed
+/// `text/calendar` part, and a PDF.
+fn teams_invite(extra: &str) -> Vec<u8> {
+    format!(
+        "From: Organiser <org@example.com>\r\nTo: me@example.com\r\nSubject: Design sync\r\nMessage-ID: <invite@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n--r\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<img src=\"cid:logo@x\" width=\"20\" height=\"20\"><p>Join on your computer</p><a href=\"https://example.org/join\">Join the meeting now</a>\r\n--a\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:fixture-1\r\nSUMMARY:Design sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--a--\r\n--r\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\r\n--r--\r\n{extra}--m--\r\n"
+    )
+    .into_bytes()
+}
+
+const PDF_PART: &str = "--m\r\nContent-Type: application/pdf; name=\"agenda.pdf\"\r\nContent-Disposition: attachment; filename=\"agenda.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n";
+const APP_PART: &str = "--m\r\nContent-Type: application/octet-stream; name=\"setup.command\"\r\nContent-Disposition: attachment; filename=\"setup.command\"\r\n\r\necho hi\r\n";
+
+/// The window's attachments area wired to a recording desktop and a temp store.
+fn recording_desktop(o: &mut Opened, name: &str) -> Arc<fini_app::attachments::desktop::RecordingDesktop> {
+    use fini_app::attachments::{cache::Cache, handoff::Handoff, Services};
+    let root = dir(&format!("{name}-att"));
+    let paths = fini_store::StorePaths { data_dir: root.join("data"), cache_dir: root.join("cache") };
+    let store = Arc::new(fini_store::Store::open(paths.clone(), &fini_core::secret::MemorySecretStore::new()).unwrap());
+    let desktop = Arc::new(fini_app::attachments::desktop::RecordingDesktop::default());
+    desktop.apps.lock().unwrap().push(("pdf".into(), vec!["Preview".into(), "Acrobat".into()]));
+    let downloads = root.join("Downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let handoff = Handoff::new(fini_store::DecryptDir::start_session(paths.decrypt_parent()).unwrap(), Box::new(desktop.clone()), downloads);
+    o.view.update(o.vcx, |v, _| {
+        fini_app::attachments::area(&mut v.model, |a, _| a.services = Some(Services { cache: Cache::new(store, 1 << 30), handoff }));
+    });
+    desktop
+}
+
+fn chip_labels(o: &mut Opened) -> Vec<String> {
+    let tree = a11y_nodes(o);
+    let mut out = vec![];
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        if let Some(l) = v.get("label").and_then(|l| l.as_str()) {
+            if l.contains(" KB") || l.contains(" bytes") || l.contains(" B") {
+                out.push(l.to_string());
+            }
+        }
+        for (_, c) in v.as_object().into_iter().flatten() {
+            if c.is_array() || c.is_object() {
+                walk(c, out);
+            }
+        }
+        for c in v.as_array().into_iter().flatten() {
+            walk(c, out);
+        }
+    }
+    walk(&tree, &mut out);
+    out
+}
+
+#[gpui::test]
+fn att_39_invite_chip_is_a_calendar_invite_and_the_cid_logo_is_not_a_chip(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[teams_invite(PDF_PART)], "att39-label");
+    assert!(o.vcx.debug_bounds("attachment-0-0").is_some() && o.vcx.debug_bounds("attachment-0-1").is_some());
+    assert!(o.vcx.debug_bounds("attachment-0-2").is_none(), "the cid: logo is drawn in the body, not a chip");
+    let labels = chip_labels(&mut o);
+    assert!(labels.iter().any(|l| l.starts_with("Calendar invite,")), "invite chip labelled: {labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("attachment,")), "never just 'attachment': {labels:?}");
+    assert!(labels.iter().any(|l| l.starts_with("agenda.pdf,")), "{labels:?}");
+    let r = fini_app::attachments::meta::from_raw(&"a1".into(), &MessageId::new("m"), &ThreadId::new("t"), "", 0, &teams_invite(""));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0.filename, "invite.ics", "handed off as an .ics file");
+    assert!(fini_app::attachments::meta::is_invite(&r[0].0), "drawn with the calendar icon");
+}
+
+#[gpui::test]
+fn att_39_click_opens_the_chip_from_the_raw_message_and_space_is_quick_look(cx: &mut TestAppContext) {
+    use fini_app::attachments::desktop::Call;
+    let mut o = open(cx, &[teams_invite(PDF_PART)], "att39-open");
+    let desk = recording_desktop(&mut o, "att39-open");
+    let chip = o.vcx.debug_bounds("attachment-0-1").expect("pdf chip");
+    o.vcx.simulate_click(chip.center(), Modifiers::none());
+    redraw(&mut o);
+    let calls = desk.calls();
+    let opened = calls.iter().find_map(|c| if let Call::Open(p) = c { Some(p.clone()) } else { None }).expect("opened");
+    assert_eq!(opened.file_name().unwrap(), "agenda.pdf");
+    assert_eq!(std::fs::read(&opened).unwrap(), b"%PDF-1.4\n", "the bytes of the raw message's part, no download");
+    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.context()), "AttachmentStrip", "the clicked chip keeps focus");
+    // Space: Quick Look on the focused chip. Enter: open again (D166).
+    let ran = ran_after(&mut o, "space");
+    assert_eq!(ran, vec!["fini.attachment.quick_look".to_string()]);
+    assert!(desk.calls().iter().any(|c| matches!(c, Call::QuickLook(..))), "Quick Look shown: {:?}", desk.calls());
+    let ran = ran_after(&mut o, "space");
+    assert_eq!(ran, vec!["fini.attachment.quick_look".to_string()], "space again closes it");
+    let opens = |d: &fini_app::attachments::desktop::RecordingDesktop| d.calls().iter().filter(|c| matches!(c, Call::Open(_))).count();
+    let before = opens(&desk);
+    let ran = ran_after(&mut o, "enter");
+    assert_eq!(ran, vec!["fini.attachment.open".to_string()], "Enter on a focused chip opens it, not reply");
+    assert_eq!(opens(&desk), before + 1);
+}
+
+#[gpui::test]
+fn att_39_click_on_a_dangerous_chip_asks_first(cx: &mut TestAppContext) {
+    use fini_app::attachments::desktop::Call;
+    let mut o = open(cx, &[teams_invite(APP_PART)], "att39-danger");
+    let desk = recording_desktop(&mut o, "att39-danger");
+    let chip = o.vcx.debug_bounds("attachment-0-1").expect("script chip");
+    o.vcx.simulate_click(chip.center(), Modifiers::none());
+    redraw(&mut o);
+    assert!(!desk.calls().iter().any(|c| matches!(c, Call::Open(_))), "nothing opened before confirming");
+    let confirm = o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.confirm.clone()).flatten());
+    assert!(confirm.expect("confirmation").text.contains("setup.command"));
+    assert!(o.vcx.debug_bounds("attachment-confirm-open").is_some(), "the confirmation is drawn");
+    let ok = o.vcx.debug_bounds("attachment-confirm-open").unwrap();
+    o.vcx.simulate_click(ok.center(), Modifiers::none());
+    redraw(&mut o);
+    assert!(desk.calls().iter().any(|c| matches!(c, Call::Open(p) if p.file_name().unwrap() == "setup.command")), "opens once confirmed");
+}
+
+#[gpui::test]
+fn att_39_right_click_opens_the_attachment_menu(cx: &mut TestAppContext) {
+    use fini_app::attachments::desktop::Call;
+    let mut o = open(cx, &[teams_invite(PDF_PART)], "att39-menu");
+    let desk = recording_desktop(&mut o, "att39-menu");
+    let chip = o.vcx.debug_bounds("attachment-0-1").expect("pdf chip");
+    o.vcx.simulate_mouse_down(chip.center(), gpui::MouseButton::Right, Modifiers::none());
+    o.vcx.simulate_mouse_up(chip.center(), gpui::MouseButton::Right, Modifiers::none());
+    redraw(&mut o);
+    let titles: Vec<Option<String>> = o.view.read_with(o.vcx, |v, _| v.model.row_menu.as_ref().expect("menu open").items.iter().map(|i| i.as_ref().map(|i| i.title.clone())).collect());
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(titles, vec![some("Quick Look"), some("Open"), some("Open With"), None, some("Save to Downloads"), some("Save As…"), some("Save All Attachments…"), some("Copy")]);
+    assert!(o.vcx.debug_bounds("row-menu").is_some(), "drawn");
+    // Copy puts the file on the pasteboard.
+    let copy = o.vcx.debug_bounds("row-menu-item-7").unwrap();
+    o.vcx.simulate_click(copy.center(), Modifiers::none());
+    redraw(&mut o);
+    assert!(desk.calls().iter().any(|c| matches!(c, Call::Copy(p) if p.file_name().unwrap() == "agenda.pdf")), "{:?}", desk.calls());
+    assert!(o.view.read_with(o.vcx, |v, _| v.model.row_menu.is_none()));
+}
+
+// ---- REQ-ATT-40 (D181): the list's paperclip is for real files only -----------------------------
+
+#[gpui::test]
+fn att_40_list_row_paperclip_for_files_calendar_for_an_invite(cx: &mut TestAppContext) {
+    let (mut mb, src) = mailbox(&[teams_invite(""), teams_invite(PDF_PART), html("A <a@example.com>", "Plain", "", "<p>hi</p>")]);
+    // The same rule sync applies, from each message's source.
+    for (i, raw) in [teams_invite(""), teams_invite(PDF_PART), html("A <a@example.com>", "Plain", "", "<p>hi</p>")].iter().enumerate() {
+        let id = MessageId::new(format!("t{}-m1", i + 1));
+        let s = fini_app::attachments::meta::summary(raw);
+        if s.files > 0 {
+            mb.attachments.insert(id.clone(), s.files);
+        }
+        if s.invite {
+            mb.invites.insert(id);
+        }
+    }
+    let mut o = open_with(cx, mb, src, "att40", false);
+    redraw(&mut o);
+    let row_of = |o: &mut Opened, t: &str| o.view.read_with(o.vcx, |v, _| v.model.rows().iter().position(|r| r.thread.as_str() == t)).unwrap();
+    let (inv, pdf, plain) = (row_of(&mut o, "t1"), row_of(&mut o, "t2"), row_of(&mut o, "t3"));
+    let has = |o: &mut Opened, s: String| o.vcx.debug_bounds(Box::leak(s.into_boxed_str())).is_some();
+    assert!(!has(&mut o, format!("row-paperclip-{inv}")), "an invite alone earns no paperclip");
+    assert!(has(&mut o, format!("row-invite-{inv}")), "it shows the small calendar instead");
+    assert!(has(&mut o, format!("row-paperclip-{pdf}")), "a real file does");
+    assert!(!has(&mut o, format!("row-paperclip-{plain}")) && !has(&mut o, format!("row-invite-{plain}")));
+}
