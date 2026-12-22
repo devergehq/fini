@@ -137,9 +137,9 @@ Later is a named bucket with a trigger per item, not a parking lot. An item move
 | Item | Requirements | Why it waits | Trigger that brings it back |
 |---|---|---|---|
 | Send-later | REQ-CMP-32, REQ-CMP-33 | VISION lists it as Later. Gmail needs the `fini-sendd` login-item helper (D22, D33), which is a second process with its own threat surface | M2 has shipped and Patrick asks for scheduled sends on more than 3 days in a month |
-| Calendar invite cards and iTIP replies | REQ-ATT-22, REQ-ATT-23 | VISION lists "calendar invites inline" as Later. Accept, Tentative and Decline are a send path, which needs its own review against the never-send rule | M2 has shipped. The `.ics` attachment still previews through Quick Look from M1 |
+| Calendar: invite cards and answers (Stage 3), then the read-only Calendar view, agenda first (Stage 4a) and Week and Month (Stage 4b), with invite notifications and meeting reminders | REQ-ATT-22, REQ-ATT-23, REQ-WIN-27 to REQ-WIN-32, REQ-SET-27, REQ-SET-28, REQ-PRV-31 | Patrick decided to build it (D178 to D180, 2026-12-22), designs first: answering is through Google Calendar with one extra consent per account, never a send path of Fini's own (D179) | Patrick approves the calendar frames; Stages 1 and 2 of the reading plan (cursor, attachments, selection) have shipped |
 | JMAP (Fastmail, Tier 3b) | REQ-PRV-18 | `02` marks it "Later, opportunistic". No account of Patrick's uses it | M3 has shipped and one real user with a Fastmail account asks for it |
-| Incremental Google scopes for optional features | REQ-PRV-31 | The only optional scope in view, `gmail.settings.basic` for filter mirroring, is deferred by D7 | A feature that needs an extra scope is accepted into a milestone |
+| Incremental Google scopes for optional features | REQ-PRV-31 | `gmail.settings.basic` for filter mirroring is deferred by D7; `calendar.events` arrives with the calendar row above (D179) | A feature that needs an extra scope is accepted into a milestone, as the calendar has been |
 | OAUTHBEARER and XOAUTH2 for generic IMAP | REQ-PRV-33 | D8 and D42: no host Tier 3a can reach offers OAuth to Fini today | `draft-ietf-mailmaint-oauth-public` is published as an RFC, or a self-hosted user asks for it |
 
 ## Milestone requirement tables
@@ -270,7 +270,8 @@ These are not in any milestone and not in Later. Bringing one in needs a new spe
 - **Cloud AI as a dependency.** Fini ships no model and requires no cloud AI (REQ-USR-10). A cloud endpoint stays an opt-in per account.
 - **A Fini-operated server.** No hosted sync, relay, push service or shared OAuth client for Google. Every token stays on the user's machine.
 - **Mobile clients.** The Gmail iOS app is the mobile client, which is why every triage state is a Gmail label (VISION).
-- **Chat, calendar, CRM and shared inboxes** (REQ-USR-20).
+- **Chat, CRM and shared inboxes** (REQ-USR-20).
+- **Creating or editing calendar events.** The calendar is read-only (D178): it reads events and answers invites only.
 - **A rich-text (WYSIWYG) editor.** Compose is Markdown and plain text (`05`, D2). Revisit only if dogfooding shows Markdown blocks real mail.
 - **Mac App Store distribution and sandboxing** (D26).
 - **Linux.** GPUI supports it, but no milestone targets it. The platform trait keeps it possible.
@@ -284,7 +285,7 @@ These are not in any milestone and not in Later. Bringing one in needs a new spe
 | D49 | M1 is multi-account Google with the unified inbox, so Patrick can cancel Superhuman at M1 exit; MCP and agents stay in M2. Supersedes D100 | D100's single-account M1: Deverge and client mail would go back to Gmail on the web until M2, so the M1 exit could not honestly include the cancellation |
 | D102 | "Per provider" in REQ-PRV-20 and REQ-PRV-34 means the providers shipped by that milestone. JMAP is Later and its case is re-run when it ships | Holding both in Later until JMAP ships: it would leave M3's core mapping uncounted |
 | D104 | The attachment library ships in M2 with the local index | Library in M1: its search needs the index, and its value grows with account count |
-| D105 | Calendar invite cards and iTIP replies are Later, per VISION | M1: an iTIP reply is a send path and needs its own never-send review |
+| D105 | Calendar invite cards and iTIP replies are Later, per VISION. Superseded by D178 to D180: invites are answered through Google Calendar, not by iTIP mail | M1: an iTIP reply is a send path and needs its own never-send review |
 | D106 | The Windows CI build (REQ-PLT-02) and stub platform traits (REQ-USR-17) are required from M1 | Starting Windows work in M4: macOS-only assumptions would accumulate unchecked |
 | D107 | M0 is time-boxed to five working days plus the OAuth day-8 wait, and closes by working day 9 | Open-ended spikes: the renderer question could absorb weeks |
 | D108 | A spike that hits its kill criterion takes its pivot at once and records a decisions row, without waiting for Patrick | Blocking on an answer: contradicts GOAL-BRIEF "never block on him" |

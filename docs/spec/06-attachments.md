@@ -152,15 +152,26 @@ Text from PDF and Office attachments feeds library search, local search (`07-sea
 
 ## Calendar invites (`.ics`)
 
-**Milestone: Later**, as VISION lists "calendar invites inline" under Later (D65). In the MVP a `text/calendar` part or `.ics` file is an ordinary attachment chip: Quick Look previews it and Open hands it to the default calendar app.
+**Milestone: the calendar stages (D178, D179).** Until they ship, a `text/calendar` part or `.ics` file is an ordinary attachment chip, labelled "Calendar invite" with a calendar icon (or its own file name when it has one; an unnamed part hands off as `invite.ics`, REQ-ATT-39): Quick Look previews it and Open hands it to the default calendar app. An invite does not earn the message a paperclip in the list; it gets a calendar icon instead.
 
 `text/calendar` parts and `.ics` attachments are parsed (RFC 5545 with iTIP methods from RFC 5546). The Rust options are [icalendar](https://github.com/hoodie/icalendar) for general parsing and [mailrs-ical](https://docs.rs/crate/mailrs-ical/2.0.0), which models iTIP methods such as `REQUEST`, `REPLY` and `CANCEL` directly.
 
-A message with an invite shows an invite card above the body: title, organiser, time in the local time zone (with the original zone shown when it differs), location, video link, attendee count, and whether it is new, updated or cancelled. Actions:
+**The invite card** sits above the body of any message with an invite (frame reader-invite-card-states, L+D): a date badge, title, time in the local zone (with the original zone when it differs), location or meeting link, organiser, guest count, and a status chip. Its states:
 
-- **Add to Calendar** opens the `.ics` with the default calendar app.
-- **Accept / Tentative / Decline** send an iTIP `REPLY`. That is sending mail, so it is a human action only: it goes through the same send path and undo window as any reply, and it is not available to agents over MCP.
-- **Google-organised invites** are recognised by the iCalendar `PRODID` `-//Google Inc//Google Calendar…`. For them the card says "Google usually adds Google Calendar invites to your calendar automatically", because Fini has no Calendar scope (REQ-PRV-04) and cannot check. The default action on these cards is **Respond in Google Calendar**, which opens the event's Google Calendar link from the invite in the browser; Accept/Tentative/Decline by mail stay available as secondary actions, with the divergence warning below.
+| State | Chip | Actions | Note line |
+|---|---|---|---|
+| New (`METHOD:REQUEST`, no answer yet) | New invite | Yes, Maybe, No; Join when there is a meeting link | Your answer updates the event in Google Calendar, and Google tells the organiser |
+| Updated (same `UID`, higher `SEQUENCE`) | Time changed (or what changed) | Yes, Maybe, No, with the earlier answer outlined; the old time shown beside the new | You said Yes before the time changed |
+| Cancelled (`METHOD:CANCEL`) | Cancelled | Open in Google Calendar | The organiser cancelled it; Google Calendar has removed it |
+| First answer on this account | New invite | Yes, Maybe, No | First answer on this account: Fini explains, then Google asks once for calendar permission |
+| Not in your calendar | Not in your calendar | Add to Google Calendar, with an account picker | It went to an address Google Calendar does not see; add it first, then answer. Fini never replies by email on its own |
+| Answered | Going, Maybe or Not going | Change answer; Join | You answered Yes on (date); Google told the organiser |
+
+**How an answer is sent (D179).** Fini looks the event up in the account's primary calendar by the invite's `UID` (`events.list` with `iCalUID`) and sets the user's own attendee `responseStatus` with `events.patch` and `sendUpdates=all`. Google then tells the organiser, exactly as when answering in Google Calendar, so Fini, Google Calendar and the organiser agree. This covers Outlook and Teams invites that Gmail has added to the calendar. When the lookup finds nothing, the card is in the Not in your calendar state: Add to Google Calendar imports the invite into the chosen account's calendar (`events.import`) and the card then answers as usual and states whether the organiser was told. Fini never sends an iTIP `REPLY` email on its own.
+
+**Who can answer.** Only a human click: the card, the Calendar view (`10-window-layout.md`) or a Mac notification's action (`12-settings.md`, Calendar pane). No MCP tool reads calendars or answers invites (D179), in keeping with the rule that agents never send.
+
+**Permission.** The first answer on an account (or turning its calendar on) opens Fini's explanation sheet (frame calendar-google-consent), then Google's consent for `calendar.events` (REQ-PRV-31). The pending answer is sent as soon as the grant returns; if the user declines, nothing is sent and the card offers Open in Google Calendar.
 
 ## `winmail.dat` (TNEF)
 
@@ -200,12 +211,12 @@ Command-line tools and archive extractors often fail to set this flag ([Eclectic
 | Drag out | File promises plus file URL when cached | File URL only: drag start blocks on download. Promises only: some targets ignore promises. |
 | Library storage | Same local store as mail, de-duplicated by SHA-256 | Separate database: duplicate sync logic. No de-duplication: a contract that bounced five times clutters the library. |
 | TNEF | Pure-Rust `tnef` crate plus Fini's extraction layer | `ytnef` C bindings: a C parser on untrusted input. Ignoring `winmail.dat`: Outlook users' files become unreachable. |
-| RSVP | Human-only, through the normal send path | Agent RSVP over MCP: an RSVP is outbound mail, and agents never send. |
+| RSVP | Human-only; sets the user's answer on the event through the Google Calendar API (D179), so Google tells the organiser | Agent RSVP over MCP: an answer reaches the organiser, and agents never send. An iTIP `REPLY` by mail: the attendee's own Google Calendar keeps the old answer. |
 | Cloud files | Link chips from file-share URL patterns; no download | Downloading Drive and OneDrive files: needs extra scopes and conflicts with Fini's minimal-scope stance. Matching on domain alone: turns newsletter footers into chips. |
 | Cache hand-off | Decrypt to the `0700` per-session directory (or the user's destination); never hand out a cache path | Plaintext cache: defeats SEC D2. Handing out cache paths: gives other apps ciphertext. |
 | HTML/SVG preview | Fini's sanitised renderer, remote blocked | Quick Look: may fetch remote resources, bypassing REQ-RDR-10. |
 | Text extraction (D64) | Owned here; sandboxed `fini-extract` helper; PDFKit plus pure-Rust OOXML; Later milestone | In-process extraction: a PDF parser bug becomes a Fini compromise. A Rust PDF crate on untrusted input with no isolation: same risk, less mature than PDFKit. |
-| Calendar invites (D65) | Later, as VISION says; ordinary `.ics` chip in MVP | Invite cards in MVP: contradicts VISION and needs an RSVP path that disagrees with Google Calendar. |
+| Calendar invites (D178, D179) | Invite card in the calendar stages, answered through Google Calendar; an ordinary `.ics` chip until then. Supersedes D65 | Mail RSVP: disagrees with the attendee's own Google Calendar. "Respond in Google Calendar" only: sends the user to a browser for every invite. |
 | Library command (D66) | Go to attachment library (`fini.go_to.attachments`); its key is set in 09 per D29 and D66 | A key assigned here: 09 owns every binding (D29). |
 | Gmail resume | Restart from zero with progress and cancel | Promising ranged resume: Gmail's attachment API returns the whole file in one JSON body. |
 
@@ -214,7 +225,8 @@ Command-line tools and archive extractors often fail to set this flag ([Eclectic
 - **Quick Look is macOS-only, and GPUI does not host it.** Mitigation: runtime methods on GPUI's window class (or a GPUI patch), proved by the week-one spike. On Windows, preview handlers cover common types later; Fini's own image, PDF and text preview covers the rest.
 - **GPUI has no outbound drag.** Mitigation: Fini starts the AppKit dragging session on GPUI's own `NSView`, proved by the same spike.
 - **Gmail downloads cannot resume.** A dropped download restarts. Mitigation: progress, cancel, automatic restart, and Gmail's 50 MB inbound limit keeps the worst case to about 35 MB.
-- **An RSVP sent by mail does not update the attendee's own Google Calendar.** An iTIP `REPLY` goes to the organiser; the attendee's Google Calendar entry keeps its old response, so Fini and Google Calendar would disagree. Mitigation: for Google-organised invites the default action is "Respond in Google Calendar"; the mail RSVP is secondary and its confirmation says "Your Google Calendar will not show this response".
+- **An answer needs the event to be in a Google Calendar.** An invite sent to an alias that Gmail did not add to a calendar has no event to update. Mitigation: the card says so and offers Add to Google Calendar for a chosen account, then answers; it never falls back to a silent email reply (D179).
+- **Answering needs one more Google permission per account.** Mitigation: it is asked only on first use, after Fini's explanation, and declining leaves mail untouched and offers Open in Google Calendar (REQ-PRV-31).
 - **Files opened in other apps are temporary.** They are deleted on quit. Mitigation: they are written read-only so the app warns before editing, and Save keeps a permanent copy.
 - **Extracted text is Later.** Until the local-index milestone, library search does not look inside documents; the library says so in its search placeholder.
 - **Some drop targets ignore file promises.** Background download of recent small files means a file URL is usually available; for the rest, Fini shows "Downloading…" on the chip and the user drags again once it is ready.
@@ -238,13 +250,13 @@ This file depends on statements in files being revised elsewhere. They must say 
 
 1. The `Provider` trait exposes a ranged-attachment-download capability: Gmail `false` (`users.messages.attachments.get` returns the whole attachment as base64url JSON); IMAP `true` (partial `FETCH BODY[<part>]<<offset>.<length>>`); Graph and JMAP decided per account by a `Range: bytes=0-` probe answered `206`.
 2. Gmail's limits as used here: 25 MB of attachments per sent message, 50 MB per received message.
-3. REQ-PRV-04 keeps Google scopes at `gmail.modify`, `openid` and `email`; Fini has no Calendar scope, which is why invite cards use heuristic wording.
+3. REQ-PRV-04 keeps the base Google scopes at `gmail.modify`, `openid` and `email`; REQ-PRV-31 adds `calendar.events` per account on first answer (D179), which the invite card relies on.
 
 **Other files (not under revision now)**
 
 - `09-keyboard-commands.md`: owns every key for the commands named in this file (D29): an `AttachmentStrip` context for `fini.attachment.focus_strip`, `next`, `previous`, `quick_look`, `open`, `save`, `copy`, `reveal` and `leave`; `fini.attachment.quick_look_all` and `fini.attachment.save_all` in the Reader; `fini.go_to.attachments` (D66); an `AttachmentLibrary` context for `fini.attachment.toggle_layout`, `show_duplicates`, `show_source`, `quick_look`, `open`, `save` and `copy`. This file states no keys, so 09's conflict check is the only place they are checked.
 - `11-menus.md`: Save Attachments… runs `fini.attachment.save_all` and Quick Look Attachments runs `fini.attachment.quick_look_all`, each showing the key 09 assigns; the attachment context menu's Save As… is the only route to a Save As panel for one attachment.
-- `16-roadmap.md`: week-one spike "Quick Look and outbound drag from GPUI" with the REQ-ATT-32 pass bar; calendar invite cards and RSVP (REQ-ATT-22, REQ-ATT-23) and text extraction (REQ-ATT-37, the text part of REQ-ATT-26) in the Later local-index / calendar milestones; Windows `IPreviewHandler` and `DoDragDrop` as later work.
+- `16-roadmap.md`: week-one spike "Quick Look and outbound drag from GPUI" with the REQ-ATT-32 pass bar; calendar invite cards and answers (REQ-ATT-22, REQ-ATT-23) in the calendar stages (D178 to D180) and text extraction (REQ-ATT-37, the text part of REQ-ATT-26) in the Later local-index milestone; Windows `IPreviewHandler` and `DoDragDrop` as later work.
 - `08-agents-mcp.md`: the attachment text tool appears only from the Later local-index milestone and needs `read:body`.
 - `07-search.md`: indexes the extractor's output (already stated there).
 
@@ -310,10 +322,10 @@ This file depends on statements in files being revised elsewhere. They must say 
   Acceptance: A test message containing one file-share link for each of the seven services shows seven cloud chips, each opening its URL in the default browser; a message whose only links are `https://www.dropbox.com/` and `https://drive.google.com/` in a footer shows no chip.
 - **REQ-ATT-21** Attachment downloads over 5 MB show progress and can be cancelled on every provider; after a network drop they resume from the last offset on providers with ranged download (IMAP partial `FETCH`; Graph and JMAP only when the `206` probe succeeds) and restart from zero, automatically, on Gmail.
   Acceptance: Gmail: interrupting a 30 MB download shows "Restarted", the download completes with matching SHA-256, and cancel mid-download leaves no partial file. IMAP (Dovecot test server): interrupting a 100 MB download resumes without re-fetching the received bytes (request log shows a partial `FETCH` from the offset) and the SHA-256 matches.
-- **REQ-ATT-22** (Milestone: Later, per VISION and D65.) A calendar invite shows an invite card with title, organiser, local time (and original zone when different), location, and new/updated/cancelled state; a Google-organised invite says "Google usually adds Google Calendar invites to your calendar automatically" and offers "Respond in Google Calendar" as its default action.
-  Acceptance: In the Later build, an invite sent in `America/New_York` shows the Sydney local time and the New York time, a `METHOD:CANCEL` message shows the cancelled state, and an invite with `PRODID:-//Google Inc//Google Calendar` shows the heuristic wording and "Respond in Google Calendar" as the default button.
-- **REQ-ATT-23** (Milestone: Later, per VISION and D65.) Accept, Tentative and Decline on an invite send an iTIP reply through the normal send path with undo, warn on Google-organised invites that Google Calendar will not show the response, and are not exposed to agents over MCP.
-  Acceptance: In the Later build, accepting a test invite shows the undo bar and then delivers a `METHOD:REPLY` with `PARTSTAT=ACCEPTED`; accepting a Google-organised invite by mail first shows the Google Calendar warning; the MCP tool list contains no RSVP tool.
+- **REQ-ATT-22** (Milestone: calendar stages, D178 and D179.) A message with a calendar invite shows the invite card above the body as frame reader-invite-card-states draws it: title, organiser, local time (and the original zone when different), location or meeting link, guest count, and one of the states new, updated, cancelled, first answer on this account, not in your calendar, or answered, with that state's chip, actions and note line.
+  Acceptance: Fixture invites show: one sent in `Asia/Tokyo` shows the Melbourne local time and the Tokyo time; a `METHOD:CANCEL` shows the Cancelled chip and no answer buttons; a second `REQUEST` with a higher `SEQUENCE` and a new time shows the old time beside the new and the earlier answer outlined; an invite whose `UID` the fake Calendar API does not know shows Add to Google Calendar and no answer buttons; an answered invite shows its answer and Change answer.
+- **REQ-ATT-23** (Milestone: calendar stages, D179.) Yes, Maybe and No on an invite set the user's own attendee `responseStatus` on the event found by the invite's `UID` through the Google Calendar API with `sendUpdates=all`; they send no email themselves, act only on a human click, and are not exposed to agents over MCP.
+  Acceptance: Against a fake Calendar API, Yes on a fixture invite makes exactly one `events.list` by `iCalUID` and one `events.patch` setting only the user's attendee to `accepted` with `sendUpdates=all`, and the outbox and SMTP log stay empty; Maybe and No set `tentative` and `declined`; an invite unknown to the API offers Add to Google Calendar and patches nothing until it is added; the MCP tool list contains no calendar or RSVP tool.
 - **REQ-ATT-24** A `winmail.dat` attachment is decoded and the files inside are shown as ordinary attachments marked "from winmail.dat", with the original still available.
   Acceptance: The libytnef sample `winmail.dat` shows each embedded file as a chip, each saving with correct bytes, and "Show original" saves the `.dat` file.
 - **REQ-ATT-25** The TNEF decoder rejects malformed input without crashing and has a fuzz target run in CI.
