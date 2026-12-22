@@ -1817,7 +1817,7 @@ impl WindowModel {
         self.row_menu = None;
         match item.command {
             Some(c) => {
-                self.run(&c);
+                self.run_arg(&c, item.arg.as_deref());
                 true
             }
             None => false,

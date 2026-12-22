@@ -184,6 +184,19 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             );
             v.push(l);
         }
+        "invite" => {
+            // A made-up Teams-style invite (an unnamed text/calendar part) and
+            // a contract with a PDF: the invite chip, the list's calendar
+            // icon and its paperclip (D181).
+            let from = ("Organiser", "organiser@client.example");
+            let mut l = letter("client", "t-invite", from, "Design sync — Thursday 10:00", 0, Important, m);
+            l.raw = Some(invite_raw(from, "Design sync — Thursday 10:00", true, ""));
+            v.push(l);
+            let from = ("Harbour Legal", "contracts@harbourlegal.example");
+            let mut l = letter("deverge", "t-agreement", from, "Agreement for your records", 3, Important, m);
+            l.raw = Some(invite_raw(from, "Agreement for your records", false, "--m\r\nContent-Type: application/pdf; name=\"Agreement_signed.pdf\"\r\nContent-Disposition: attachment; filename=\"Agreement_signed.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n"));
+            v.push(l);
+        }
         "reader-table" => {
             // A GitHub-style table notification (name | comment | time), whose
             // comment a narrow pane squashed to a few characters a line (D176).
@@ -360,6 +373,20 @@ pub fn harbour_raw() -> Vec<u8> {
 /// remote logo), delivered as Harbour Legal's message through the offline
 /// provider, for capturing how the reader draws HTML mail.
 /// A single-part HTML message's raw source (the dogfood-reader scene).
+/// A Teams-style invite: HTML with a join link, an unnamed `text/calendar`
+/// part when `calendar`, then `extra` parts. Made up; no real invite.
+fn invite_raw(from: (&str, &str), subject: &str, calendar: bool, extra: &str) -> Vec<u8> {
+    let cal = if calendar { "--a\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:fixture-invite\r\nSUMMARY:Design sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n" } else { "" };
+    let html = "<p style=\"font-size:15px\">You have been invited to a meeting.</p><p><a href=\"https://meet.example/join\">Join the meeting now</a></p><p style=\"color:#666\">Meeting ID: 123 456 789</p><p><a href=\"https://meet.example/help\">Need help?</a> | <a href=\"https://meet.example/options\">Meeting options</a></p>";
+    format!(
+        "From: {} <{}>\r\nTo: patrick@client.example\r\nSubject: {subject}\r\nDate: Fri, 11 Dec 2026 09:00:00 +1100\r\nMessage-ID: <{}@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n{cal}--a--\r\n{extra}--m--\r\n",
+        from.0,
+        from.1,
+        subject.len()
+    )
+    .into_bytes()
+}
+
 fn html_raw(from: (&str, &str), subject: &str, html: &str, id: &str) -> Vec<u8> {
     format!(
         "From: {} <{}>\r\nTo: patrick@client.example\r\nSubject: {subject}\r\nDate: Fri, 11 Dec 2026 09:00:00 +1100\r\nMessage-ID: <{id}@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n",
@@ -630,6 +657,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         "html-mail" | "html-reading" => "t-digest",
         "reader-header" => "t-run-failed",
         "reader-table" => "t-gh-table",
+        "invite" => "t-invite",
         _ => "t-harbour",
     };
     if matches!(scene, "reading" | "reply" | "html-reading") {
@@ -639,7 +667,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         model.stacked_open = true;
         model.focus = crate::views::main::model::Pane::Reader;
     }
-    if matches!(scene, "html-mail" | "reader-header" | "reader-table") {
+    if matches!(scene, "html-mail" | "reader-header" | "reader-table" | "invite") {
         model.cursor = model.rows().iter().position(|r| r.thread.as_str() == open).unwrap_or(0);
     }
     if scene == "search" {
@@ -676,7 +704,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
 pub fn prepare_reader(scene: &str) -> bool {
     let raw = scene == "raw";
     // The html-mail scenes show the body with no metadata panel over it.
-    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table");
+    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table" | "invite");
     crate::reader::configure(|s| if raw { s.raw_on_open = true } else if !html { s.metadata_on_open = true });
     raw || html
 }

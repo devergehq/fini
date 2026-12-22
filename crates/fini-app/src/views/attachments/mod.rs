@@ -110,7 +110,7 @@ pub fn overlay(a: &AttachmentsArea, w: &WindowModel, cx: &mut Context<MainView>)
                             .aria_label("Open anyway")
                             .px(px(SPACING[3]))
                             .rounded(px(RADIUS_CHIP))
-                            .bg(t.hsla("button.destructive"))
+                            .bg(t.hsla("danger.fill"))
                             .child(label(&t, "Open anyway", "danger.on", "font.ui"))
                             .on_click(cx.listener(|this, _, window, cx| this.run("fini.attachment.confirm", None, window, cx))),
                     ),

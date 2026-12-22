@@ -108,3 +108,110 @@ pub fn cloud_records(account: &AccountId, m: &MessageParts) -> Vec<AttachmentRec
         })
         .collect()
 }
+
+/// What a message's list row shows for its parts (REQ-ATT-40): how many files
+/// earn the paperclip, and whether it carries a calendar invite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub files: u8,
+    pub invite: bool,
+}
+
+/// An inline part the body draws or that is an inline image (logos,
+/// signatures): never a chip of its own in the count.
+fn inline_image(p: &fini_mime::message::AttachmentPart, refs: &[String]) -> bool {
+    let referenced = p.content_id.as_ref().is_some_and(|c| refs.contains(&c.to_ascii_lowercase()));
+    referenced || (p.inline && p.mime_type.starts_with("image/"))
+}
+
+/// The paperclip rule (REQ-ATT-40, D181): real files only. A calendar invite
+/// (`text/calendar`, `.ics`) sets `invite` instead; inline and `cid:` images
+/// do not count; a `winmail.dat` counts the files inside it, by the same rule;
+/// cloud links are not parts and never count.
+pub fn summary(raw: &[u8]) -> Summary {
+    let (parts, html) = fini_mime::message::parts_and_html(raw);
+    let refs = html.iter().flat_map(|h| cid_refs(h)).collect::<Vec<_>>();
+    let mut out = Summary::default();
+    let mut files = 0usize;
+    for p in parts {
+        if p.kind == fini_mime::message::PartKind::Invite {
+            out.invite = true;
+            continue;
+        }
+        if inline_image(&p, &refs) {
+            continue;
+        }
+        if super::tnef::is_tnef(&p.file_name, &p.mime_type) {
+            for f in super::tnef::decode(&p.bytes).unwrap_or_default() {
+                if risk::extension(&f.name).as_deref() == Some("ics") {
+                    out.invite = true;
+                } else {
+                    files += 1;
+                }
+            }
+            continue;
+        }
+        files += 1;
+    }
+    out.files = files.min(u8::MAX as usize) as u8;
+    out
+}
+
+/// The reader's attachment strip for one message, built from its raw source
+/// already in memory, with each chip's bytes (REQ-ATT-39): no download.
+/// Parts the HTML draws by `cid:` stay in the body (REQ-ATT-05).
+pub fn from_raw(account: &AccountId, message: &MessageId, thread: &ThreadId, sender: &str, date_ms: i64, raw: &[u8]) -> Vec<(AttachmentRecord, Vec<u8>)> {
+    let (parts, html) = fini_mime::message::parts_and_html(raw);
+    let refs = html.iter().flat_map(|h| cid_refs(h)).collect::<Vec<_>>();
+    let subject = crate::attachments::meta::subject_of(raw);
+    parts
+        .into_iter()
+        .filter(|p| !p.content_id.as_ref().is_some_and(|c| refs.contains(&c.to_ascii_lowercase())))
+        .enumerate()
+        .map(|(k, p)| {
+            let name = sanitise(&p.file_name);
+            let a = risk::assess(&name, &p.mime_type, Some(&p.bytes));
+            let r = AttachmentRecord {
+                id: format!("{account}:{message}:raw{k}"),
+                account: account.clone(),
+                message: message.clone(),
+                thread: thread.clone(),
+                part_id: format!("raw{k}"),
+                filename: name,
+                declared_type: p.mime_type.clone(),
+                sniffed_type: risk::sniff(&p.bytes).map(str::to_string),
+                size: p.bytes.len() as u64,
+                sha256: None,
+                disposition: if p.inline { Disposition::Inline } else { Disposition::Attachment },
+                content_id: p.content_id.clone(),
+                sender: sender.to_string(),
+                date_ms,
+                subject: subject.clone(),
+                state: AttachmentState::Cached,
+                risk: a.level,
+                pinned: false,
+                last_used_ms: None,
+            };
+            (r, p.bytes)
+        })
+        .collect()
+}
+
+/// The label a chip shows: the invite's "Calendar invite", else the file name.
+pub fn chip_label(r: &AttachmentRecord) -> String {
+    if r.filename == "invite.ics" && r.declared_type == "text/calendar" {
+        fini_mime::message::INVITE_LABEL.to_string()
+    } else {
+        r.filename.clone()
+    }
+}
+
+/// Whether a chip is a calendar invite: drawn with the calendar icon.
+pub fn is_invite(r: &AttachmentRecord) -> bool {
+    r.declared_type == "text/calendar" || r.declared_type == "application/ics" || risk::extension(&r.filename).as_deref() == Some("ics")
+}
+
+fn subject_of(raw: &[u8]) -> String {
+    let headers = fini_mime::headers::parse_header_section(raw);
+    headers.iter().find(|h| h.name.eq_ignore_ascii_case("subject")).map(|h| h.value.trim().to_string()).unwrap_or_default()
+}

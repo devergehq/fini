@@ -150,6 +150,12 @@ impl Builder {
         self
     }
 
+    /// The thread's first message carries a calendar invite (REQ-ATT-40).
+    pub fn invite(mut self, thread: &str) -> Self {
+        self.mb.invites.insert(MessageId::new(format!("{thread}-m1")));
+        self
+    }
+
     pub fn recipients(mut self, thread: &str, n: usize) -> Self {
         if let Some(m) = self.mb.messages.get_mut(&MessageId::new(format!("{thread}-m1"))) {
             m.to = (0..n).map(|i| Address::new(None, &format!("r{i}@example.com"))).collect();

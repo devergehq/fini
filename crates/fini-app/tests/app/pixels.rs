@@ -377,3 +377,13 @@ fn shots_reader_table() {
         }
     }
 }
+
+/// A Teams-style invite and a PDF in the list and reader, light and dark,
+/// offscreen for the PR (fixture data only, D181).
+#[test]
+fn shots_invite_chip_and_paperclip() {
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        assert!(shot(&format!("invite-{mode}"), "invite", dark, "main", 1440., 900.).exists());
+    }
+}

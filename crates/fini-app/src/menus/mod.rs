@@ -415,11 +415,13 @@ pub struct ContextItem {
     pub hint: Option<String>,
     /// Items of a ▸ submenu (Classify, From Sender); empty for a plain item.
     pub submenu: Vec<ContextItem>,
+    /// The command's argument (Open With's app).
+    pub arg: Option<String>,
 }
 
 impl ContextItem {
     fn new(title: impl Into<String>, command: Option<String>, hint: Option<String>) -> Self {
-        ContextItem { title: title.into(), command, hint, submenu: vec![] }
+        ContextItem { title: title.into(), command, hint, submenu: vec![], arg: None }
     }
 }
 
@@ -504,6 +506,46 @@ pub fn attachment_menu(attachments_in_message: usize) -> Vec<Option<String>> {
             continue;
         }
         out.push(Some(item.trim_end_matches(" ▸").to_string()));
+    }
+    out
+}
+
+/// The reader chip's context menu (REQ-MNU-11, REQ-ATT-39): the items of
+/// [`attachment_menu`] that run a command today, in its order, each with its
+/// key. Open With lists `apps` (the remembered one first) and is left out
+/// when there are none. Items with nothing behind them yet (Share, Forward
+/// Attachment, Show in Attachment Library, Show File Details) are left out
+/// rather than drawn dead.
+pub fn attachment_chip_menu(keymap: &Keymap, attachments_in_message: usize, apps: &[String]) -> Vec<Option<ContextItem>> {
+    let mut out: Vec<Option<ContextItem>> = Vec::new();
+    for item in attachment_menu(attachments_in_message) {
+        let Some(item) = item else {
+            if out.last().is_some_and(|x| x.is_some()) {
+                out.push(None);
+            }
+            continue;
+        };
+        let cmd = match item.as_str() {
+            "Quick Look" => "fini.attachment.quick_look",
+            "Open" => "fini.attachment.open",
+            "Open With" => {
+                if !apps.is_empty() {
+                    let sub = apps.iter().map(|a| ContextItem { arg: Some(a.clone()), ..ContextItem::new(a.clone(), Some("fini.attachment.open_with".into()), None) }).collect();
+                    out.push(Some(ContextItem { submenu: sub, ..ContextItem::new("Open With", None, None) }));
+                }
+                continue;
+            }
+            "Save to Downloads" => "fini.attachment.save",
+            "Save As…" => "fini.attachment.save_as",
+            "Save All Attachments…" => "fini.attachment.save_all",
+            "Copy" => "fini.attachment.copy",
+            _ => continue,
+        };
+        let hint = keymap.bindings_for(cmd).into_iter().find(|b| b.context == "AttachmentStrip").map(|b| b.keys.display(keymap.platform));
+        out.push(Some(ContextItem::new(item, Some(cmd.into()), hint)));
+    }
+    while out.last().is_some_and(|x| x.is_none()) {
+        out.pop();
     }
     out
 }

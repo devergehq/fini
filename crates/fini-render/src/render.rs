@@ -102,6 +102,16 @@ pub struct LinkHit {
     pub text: String,
 }
 
+/// What lies under a point of the body, for the cursor (REQ-RDR-36): a
+/// link (pointing hand), text (I-beam) or neither (arrow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hover {
+    Link,
+    Text,
+    #[default]
+    Empty,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {
     Failed(String),
@@ -116,6 +126,15 @@ pub trait RenderedBody: Send {
     fn paint(&mut self, y: f32, h: f32) -> Result<Bitmap, RenderError>;
     /// The link under a logical point, if any: its href and visible text.
     fn link_at(&mut self, x: f32, y: f32) -> Option<LinkHit>;
+    /// What is under a logical point, from one hit test and no layout
+    /// (REQ-RDR-36). Engines that cannot tell text apart say link or empty.
+    fn hover_at(&mut self, x: f32, y: f32) -> Hover {
+        if self.link_at(x, y).is_some() {
+            Hover::Link
+        } else {
+            Hover::Empty
+        }
+    }
     /// Lay the body out again at a new width in logical px, in place: no
     /// resource is asked for again. False if this body cannot, and the caller
     /// must render it afresh.
@@ -146,6 +165,7 @@ pub struct BlitzEngine;
 enum Cmd {
     Paint(f32, f32, mpsc::Sender<Result<Bitmap, RenderError>>),
     Link(f32, f32, mpsc::Sender<Option<LinkHit>>),
+    Hover(f32, f32, mpsc::Sender<Hover>),
     Text(mpsc::Sender<String>),
     Resize(u32, mpsc::Sender<(f32, u32)>),
 }
@@ -326,6 +346,24 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 }
                 let _ = reply.send(found);
             }
+            Cmd::Hover(x, y, reply) => {
+                // The same hit test as a click, without collecting link text.
+                let mut found = Hover::Empty;
+                if let Some(hit) = doc.hit(x, y) {
+                    let mut id = Some(hit.node_id);
+                    while let Some(n) = id.and_then(|i| doc.get_node(i)) {
+                        if n.data.is_element_with_tag_name(&local_name!("a")) && n.attr(local_name!("href")).is_some() {
+                            found = Hover::Link;
+                            break;
+                        }
+                        id = n.parent;
+                    }
+                    if found == Hover::Empty && hit.is_text {
+                        found = Hover::Text;
+                    }
+                }
+                let _ = reply.send(found);
+            }
             Cmd::Resize(w, reply) => {
                 width = fit(&mut doc, w, scale, req.scheme);
                 let _ = reply.send((content_height(&doc), width));
@@ -358,6 +396,14 @@ impl RenderedBody for RenderSession {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Cmd::Link(x, y, tx)).ok()?;
         rx.recv().ok()?
+    }
+
+    fn hover_at(&mut self, x: f32, y: f32) -> Hover {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::Hover(x, y, tx)).is_err() {
+            return Hover::Empty;
+        }
+        rx.recv().unwrap_or_default()
     }
 
     fn resize(&mut self, width: u32) -> bool {

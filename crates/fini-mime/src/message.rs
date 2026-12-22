@@ -130,10 +130,93 @@ impl ParsedMessage {
     }
 }
 
-/// The message's attachments: file name and decoded size in bytes.
+/// What an attachment part is, for the strip and the list's paperclip
+/// (REQ-ATT-39, REQ-ATT-40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    /// A file you would open or save.
+    File,
+    /// A calendar invite (`text/calendar`, `.ics`).
+    Invite,
+}
+
+/// One attachment part of a message, with its decoded bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentPart {
+    /// What the chip shows: the file name, or "Calendar invite" for an
+    /// unnamed `text/calendar` part.
+    pub label: String,
+    /// The name the file is handed off under (`invite.ics` for an unnamed invite).
+    pub file_name: String,
+    /// `type/subtype`, lower case.
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    /// Content-ID without angle brackets, for the `cid:` rule (REQ-ATT-05).
+    pub content_id: Option<String>,
+    /// Sent `Content-Disposition: inline`, or with no disposition and a Content-ID.
+    pub inline: bool,
+    pub kind: PartKind,
+}
+
+/// Label shown for an unnamed `text/calendar` part.
+pub const INVITE_LABEL: &str = "Calendar invite";
+
+/// The message's attachment parts, in order, with their bytes.
+pub fn attachment_parts(raw: &[u8]) -> Vec<AttachmentPart> {
+    parts_and_html(raw).0
+}
+
+/// [`attachment_parts`] and the HTML bodies (for the `cid:` rule), from one parse.
+pub fn parts_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
+    let Some(m) = MessageParser::new().parse(raw) else { return (vec![], vec![]) };
+    let html = m.root().html_body().filter(|p| p.is_content_type("text", "html")).filter_map(|p| p.text().map(|t| t.into_owned())).collect();
+    let parts = m.attachments()
+        .map(|p| {
+            let mime_type = p
+                .content_type()
+                .map(|c| format!("{}/{}", c.ctype().to_ascii_lowercase(), c.subtype().unwrap_or("octet-stream").to_ascii_lowercase()))
+                .unwrap_or_else(|| "application/octet-stream".into());
+            let name = p.attachment_name().map(str::trim).filter(|n| !n.is_empty());
+            let invite = mime_type == "text/calendar" || mime_type == "application/ics" || name.is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
+            let (label, file_name) = match (name, invite) {
+                (Some(n), _) => (n.to_string(), n.to_string()),
+                (None, true) => (INVITE_LABEL.to_string(), "invite.ics".to_string()),
+                (None, false) => ("attachment".to_string(), "attachment".to_string()),
+            };
+            let content_id = p.content_id().map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_string());
+            let disposition = p.content_disposition().map(|d| d.ctype().to_ascii_lowercase());
+            let inline = match disposition.as_deref() {
+                Some("inline") => true,
+                Some(_) => false,
+                None => content_id.is_some(),
+            };
+            AttachmentPart { label, file_name, mime_type, bytes: p.decoded().into_owned(), content_id, inline, kind: if invite { PartKind::Invite } else { PartKind::File } }
+        })
+        .collect();
+    (parts, html)
+}
+
+/// The message's attachments: label and decoded size in bytes.
 pub fn attachments(raw: &[u8]) -> Vec<(String, usize)> {
-    MessageParser::new()
-        .parse(raw)
-        .map(|m| m.attachments().map(|p| (p.attachment_name().unwrap_or("attachment").to_string(), p.decoded_len())).collect())
-        .unwrap_or_default()
+    attachment_parts(raw).into_iter().map(|p| (p.label, p.bytes.len())).collect()
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    /// A made-up Teams-style invite: HTML, an unnamed `text/calendar` part, and a PDF.
+    const INVITE: &str = "From: Org <org@example.com>\r\nTo: me@example.com\r\nSubject: Sync\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Join</p>\r\n--a\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n--a--\r\n--m\r\nContent-Type: application/pdf; name=\"agenda.pdf\"\r\nContent-Disposition: attachment; filename=\"agenda.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--m--\r\n";
+
+    #[test]
+    fn unnamed_calendar_part_is_a_calendar_invite_with_an_ics_name() {
+        let parts = attachment_parts(INVITE.as_bytes());
+        let inv = parts.iter().find(|p| p.kind == PartKind::Invite).expect("invite part");
+        assert_eq!(inv.label, INVITE_LABEL);
+        assert_eq!(inv.file_name, "invite.ics");
+        assert!(String::from_utf8_lossy(&inv.bytes).contains("BEGIN:VCALENDAR"));
+        let pdf = parts.iter().find(|p| p.kind == PartKind::File).expect("pdf");
+        assert_eq!((pdf.label.as_str(), pdf.bytes.as_slice()), ("agenda.pdf", b"%PDF-".as_slice()));
+        assert!(!pdf.inline);
+    }
 }

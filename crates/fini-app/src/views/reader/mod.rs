@@ -17,7 +17,7 @@ use crate::views::main::model::{Placement, WindowModel};
 use crate::views::main::MainView;
 use accesskit::Role;
 use gpui::prelude::*;
-use gpui::{canvas, div, img, px, AnyElement, Hsla, Bounds, ClickEvent, Context, ImageSource, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
+use gpui::{canvas, div, img, px, AnyElement, Hsla, Bounds, ClickEvent, Context, ImageSource, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::Method;
 use fini_mime::raw::RawMode;
@@ -26,7 +26,7 @@ use fini_render::export::BROWSER_WARNING;
 use fini_render::links::LinkAction;
 use fini_render::reader::Body;
 use fini_render::readstate::{MarkRead, MARK_READ_DELAY};
-use fini_render::render::Bitmap;
+use fini_render::render::{Bitmap, Hover};
 use fini_render::simplified::SIMPLIFIED_CHIP;
 use fini_render::thread::CardState;
 use std::cell::Cell;
@@ -479,6 +479,7 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let mut s = area.state.borrow_mut();
     let focus = s.focus;
     let multi = s.cards.len() > 1;
+    let s_thread = s.thread.clone();
     let c = &mut s.cards[i];
     if c.state == CardState::Collapsed {
         // The thread-reading frame's "Collapsed Message": a bordered row of
@@ -610,7 +611,19 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
             cx.notify();
         })));
     }
-    let atts = fini_mime::message::attachments(&c.parsed.raw);
+    // The strip from the raw source in memory, in the order the area holds
+    // it, so chip k here is chip k of the attachments area (REQ-ATT-39).
+    let thread_id = s_thread.clone().unwrap_or_else(|| ThreadId::new(""));
+    let atts = c
+        .chips
+        .get_or_insert_with(|| {
+            crate::attachments::meta::from_raw(&c.account, &c.id, &thread_id, "", c.date_ms, &c.parsed.raw)
+                .into_iter()
+                .map(|(r, _)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r)))
+                .collect()
+        })
+        .clone();
+    let msg_id = c.id.clone();
     // Flat on the pane as the frame draws one message; in a longer thread
     // the focused message carries a focus-ring rule at its left.
     let mut card = div()
@@ -673,13 +686,15 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let mut body_col = div().flex().flex_col().gap(px(14.)).child(body);
     if !atts.is_empty() {
         let mut row = div().flex().flex_wrap().gap(px(8.));
-        for (k, (name, size)) in atts.into_iter().enumerate() {
-            let size = size_label(size);
+        for (k, (name, size, invite)) in atts.into_iter().enumerate() {
+            let size = size_label(size as usize);
+            let icon = if invite { "calendar" } else { "file-text" };
+            let (t1, m1, t2, m2) = (thread_id.clone(), msg_id.clone(), thread_id.clone(), msg_id.clone());
             row = row.child(
                 div()
                     .id(("attachment", i * 100 + k))
                     .debug_selector(move || format!("attachment-{i}-{k}"))
-                    .role(Role::Group)
+                    .role(Role::Button)
                     .aria_label(format!("{name}, {size}"))
                     .flex()
                     .items_center()
@@ -691,15 +706,57 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
                     .rounded(px(8.))
                     .border_1()
                     .border_color(t.hsla("border.subtle"))
-                    .child(crate::icons::icon("file-text", 16., t.hsla("text.secondary")))
+                    .cursor_pointer()
+                    .child(crate::icons::icon(icon, 16., t.hsla("text.secondary")))
                     .child(tx(name, 12., 15., 400., t.hsla("text.primary"), false))
-                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false)),
+                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false))
+                    // A click opens the file, through the risk check (REQ-ATT-12,
+                    // REQ-ATT-39); the chip keeps focus, so Space is Quick Look
+                    // and Enter opens again (D166).
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if focus_chip(this, &t1, &m1, k) {
+                            this.run("fini.attachment.open", None, window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if focus_chip(this, &t2, &m2, k) {
+                                let apps = crate::attachments::area(&mut this.model, |a, _| a.open_with_apps()).unwrap_or_default();
+                                let n = crate::attachments::area(&mut this.model, |a, _| a.strip.chips().len()).unwrap_or(0);
+                                let items = crate::menus::attachment_chip_menu(&this.model.shared.borrow().keymap, n, &apps);
+                                this.model.row_menu = (!items.is_empty()).then(|| crate::views::main::model::RowMenu { items, at: (f32::from(e.position.x), f32::from(e.position.y)), highlight: None, submenu: None });
+                            }
+                            cx.notify();
+                        }),
+                    ),
             );
         }
         body_col = body_col.child(row);
     }
     card = card.child(body_col);
     card.into_any_element()
+}
+
+/// Put chip `k` of message `message` in focus, the strip built from the raw
+/// source in memory; key focus moves to the reader so the strip's keys apply.
+fn focus_chip(this: &mut MainView, thread: &ThreadId, message: &MessageId, k: usize) -> bool {
+    let ok = crate::attachments::area(&mut this.model, |a, w| {
+        let shown = a.strip.records.first().is_some_and(|r| &r.message == message) || a.show_message(w, thread, message);
+        if shown && k < a.strip.chips().len() {
+            a.strip.focused = Some(k);
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if ok {
+        this.model.focus = crate::views::main::model::Pane::Reader;
+    }
+    ok
 }
 
 fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_text: String, widths: (f32, f32), cx: &mut Context<MainView>) -> AnyElement {
@@ -714,7 +771,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         s.fit_width(i, html_w);
     }
     let c: &Card = &s.cards[i];
-    let (id, gen, scroll_x) = (c.id.clone(), c.generation, c.scroll_x.clone());
+    let (id, gen, scroll_x, hover) = (c.id.clone(), c.generation, c.scroll_x.clone(), c.hover);
     // The column the body was laid out for; an email wider than it was laid
     // out at its own width and is drawn shrunk to this.
     let fit_w = c.body.as_ref().map(|b| b.width() as f32).unwrap_or(f32::MAX);
@@ -744,15 +801,38 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             }
             let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
             let b2 = bounds.clone();
+            let b3 = bounds.clone();
             let st = area.state.clone();
+            let (hv, hv_out) = (area.state.clone(), area.state.clone());
+            // The cursor says what is under it (REQ-RDR-36): a pointing hand
+            // only over a link, an I-beam over text, an arrow elsewhere.
+            let cursor = match hover {
+                Hover::Link => CursorStyle::PointingHand,
+                Hover::Text => CursorStyle::IBeam,
+                Hover::Empty => CursorStyle::Arrow,
+            };
             let body = base
                 .relative()
                 .flex_none()
                 .w(px(w_px))
                 .h(px(h_px))
-                .cursor_pointer()
+                .cursor(cursor)
                 .child(column)
                 .child(canvas(move |b, _, _| b2.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                // A hit test per move on the render thread; no layout or paint.
+                // Drawn again only when what is under the mouse changes.
+                .on_mouse_move(cx.listener(move |_, e: &MouseMoveEvent, _, cx| {
+                    let b = b3.get();
+                    let (x, y) = (f32::from(e.position.x - b.origin.x) / zoom, f32::from(e.position.y - b.origin.y) / zoom);
+                    if hv.borrow_mut().hover(i, x, y) {
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(move |_, over: &bool, _, cx| {
+                    if !*over && hv_out.borrow_mut().unhover(i) {
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, window, cx| {

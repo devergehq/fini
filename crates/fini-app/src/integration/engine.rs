@@ -183,6 +183,9 @@ pub struct Hub {
     pub account_order: Mutex<Vec<(AccountId, u8)>>,
     /// Sources `Cmd::FetchBodies` brought in, for the UI to reload readers showing them.
     pub bodies_arrived: Mutex<Vec<(AccountId, MessageId)>>,
+    /// Each message's paperclip and invite facts, from its source (REQ-ATT-40);
+    /// the mirror copies them into the list.
+    pub parts: Mutex<BTreeMap<MessageId, crate::attachments::meta::Summary>>,
 }
 
 impl Hub {
@@ -206,6 +209,7 @@ impl Hub {
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),
             bodies_arrived: Mutex::default(),
+            parts: Mutex::default(),
         })
     }
 
@@ -538,7 +542,10 @@ impl Integration {
             let pid = fini_provider::AccountId::new(account.as_str());
             if !self.hub.raw.contains(&pid, id.as_str()) {
                 match l.provider.get_raw(id.as_str()).await {
-                    Ok(raw) => self.hub.raw.put(&pid, id.as_str(), &raw),
+                    Ok(raw) => {
+                        self.hub.parts.lock().unwrap().insert(id.clone(), crate::attachments::meta::summary(&raw));
+                        self.hub.raw.put(&pid, id.as_str(), &raw)
+                    }
                     Err(e) => {
                         tracing::warn!(account = %account.as_str(), error = ?e, "reader: source fetch failed");
                         continue;
@@ -688,6 +695,9 @@ impl Integration {
                 // Sync verified DKIM/DMARC when it fetched the message and
                 // stored the verdict; ingest reads it rather than looking up again.
                 let local = l.store.local_auth(id, &m.provider_message_id);
+                if let Some(r) = raw.as_deref() {
+                    self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), crate::attachments::meta::summary(r));
+                }
                 items.push((is_new, stored, mail_item_verified(id, m, &names, raw.as_deref(), local)));
                 l.seen.insert(m.provider_message_id.clone(), labels);
             }

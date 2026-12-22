@@ -290,8 +290,11 @@ pub struct Mailbox {
     pub accounts: Vec<AccountEntry>,
     pub threads: Vec<Thread>,
     pub messages: BTreeMap<MessageId, Message>,
-    /// Messages with attachments: count per message.
+    /// Messages with attachments: count per message of real files only
+    /// (REQ-ATT-40): no invites, inline images or cloud links.
     pub attachments: BTreeMap<MessageId, u8>,
+    /// Messages carrying a calendar invite (`text/calendar`, `.ics`).
+    pub invites: std::collections::BTreeSet<MessageId>,
     pub saved_searches: Vec<String>,
     pub online: bool,
     pub queue: Vec<(AccountId, LabelDelta)>,
@@ -474,6 +477,16 @@ impl Mailbox {
 
     pub fn attachment_count(&self, id: &ThreadId) -> u8 {
         self.latest(id).and_then(|m| self.attachments.get(&m.id)).copied().unwrap_or(0)
+    }
+
+    /// Whether any message of the thread carries a file: the row's paperclip (REQ-ATT-40).
+    pub fn thread_has_files(&self, id: &ThreadId) -> bool {
+        self.thread(id).is_some_and(|t| t.messages.iter().any(|m| self.attachments.get(m).is_some_and(|n| *n > 0)))
+    }
+
+    /// Whether any message of the thread carries a calendar invite: the row's calendar icon.
+    pub fn thread_has_invite(&self, id: &ThreadId) -> bool {
+        self.thread(id).is_some_and(|t| t.messages.iter().any(|m| self.invites.contains(m)))
     }
 
     pub fn recipient_count(&self, id: &ThreadId) -> usize {
