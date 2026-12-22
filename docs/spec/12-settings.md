@@ -16,7 +16,7 @@ Fini adds two things a developer wants:
 ### The window
 
 - Opened by `fini.settings` (`Cmd-,` in 09; Fini › Settings…). It is a single window: opening it again focuses the existing one.
-- 900 pt fixed width, with the height fitted to the pane (D159; every settings frame is 900 pt). A toolbar row holds the ten pane icons with labels. The last pane is remembered.
+- 900 pt fixed width, with the height fitted to the pane (D159; every settings frame is 900 pt). A toolbar row holds the pane icons with labels: ten, and eleven once the calendar ships with its Calendar pane between Signatures & Compose and Notifications (D180). The last pane is remembered.
 - A search field at the top of the window (focused when Settings opens) filters controls across all panes and highlights matches, as macOS System Settings does.
 - Changes apply immediately and are written to `~/Library/Application Support/Fini/settings.json` (Windows: `%APPDATA%\Fini\settings.json`).
 - A **Restore Defaults** button at the bottom of each pane resets that pane only.
@@ -203,7 +203,29 @@ Built from 08's model (clients made by a human, 08's nine scope names, per-clien
 | Warn before sending outside the client's domain | Toggle | on | `compose.warn_external_client`; only for Client's Workspace accounts |
 | Suggest a link instead of attaching files above | Popup: 10 MB / 25 MB / Never | 25 MB | `compose.large_file_mb` (Gmail's limit is 25 MB) |
 
+### 7a. Calendar
+
+Added with the calendar stages (D178 to D180), between Signatures & Compose and Notifications. Frame: settings-calendar (L+D).
+
+| Control | Type | Default | Key / notes |
+|---|---|---|---|
+| Show Calendar in the sidebar | Toggle | on | `calendar.show_in_sidebar` |
+| Week starts on | Popup: Monday / Sunday / Saturday | Monday (from macOS) | `calendar.week_start`; used by Week and Month when they ship |
+| Show events you declined | Toggle | off | `calendar.show_declined` |
+| Time zone | Info | the Mac's zone | events are shown in it; the original zone appears in the detail when it differs |
+| Accounts | One row per Google account: colour dot, "primary calendar", state (Connected, or Asks Google when turned on), Toggle | on for accounts already granted, off otherwise | `calendar.accounts[]`; turning one on asks for `calendar.events` after the explanation sheet (D179) |
+| Calendar permission | Popup: Remove for an account… | none | removes `calendar.events` for the chosen account (REQ-PRV-31) and turns its calendar off |
+| New invite | Popup: Banner with Yes, Maybe, No / Banner / Badge only / None | Banner with Yes, Maybe, No | `calendar.notify.new_invite` (D180) |
+| Updated or cancelled invite | Popup: Banner / Badge only / None | Banner | `calendar.notify.changed_invite` |
+| Remind me before meetings | Toggle | on | `calendar.reminders.enabled` |
+| How long before | Popup: 5, 10, 15, 20, 30 minutes, 1 hour | 15 minutes | `calendar.reminders.lead_minutes` (D180) |
+| Also remind when it starts | Toggle | on | `calendar.reminders.at_start` |
+| Remind for | Popup: Events I accepted or haven't answered / Only events I accepted | Events I accepted or haven't answered | `calendar.reminders.scope`; declined and all-day events never remind |
+| Sound | Popup (system sounds) | Glass | `calendar.reminders.sound` |
+
 ### 8. Notifications
+
+Invite and meeting-reminder notifications are set in the Calendar pane (D180); this pane's Allow notifications row covers them too.
 
 One row per class in 03's vocabulary, so every message matches exactly one class row. Defaults follow D37.
 
@@ -293,8 +315,8 @@ One row per class in 03's vocabulary, so every message matches exactly one class
 
 ## Requirements
 
-- **REQ-SET-01** Settings opens with ⌘, as a single 900 pt fixed-width window with ten toolbar panes in this order: General, Accounts, Inbox & Triage, Agents & MCP, Keyboard, Appearance, Signatures & Compose, Notifications, Privacy & Security, Advanced.
-  Acceptance: Pressing ⌘, twice shows one Settings window whose toolbar lists those ten panes in that order.
+- **REQ-SET-01** Settings opens with ⌘, as a single 900 pt fixed-width window with ten toolbar panes in this order: General, Accounts, Inbox & Triage, Agents & MCP, Keyboard, Appearance, Signatures & Compose, Notifications, Privacy & Security, Advanced; from the calendar stages (D180) an eleventh, Calendar, sits between Signatures & Compose and Notifications.
+  Acceptance: Pressing ⌘, twice shows one Settings window whose toolbar lists those ten panes in that order, and in a calendar build the eleven panes with Calendar eighth.
 - **REQ-SET-02** Every control applies immediately with no Save button and persists to `settings.json` under the key listed in this file.
   Acceptance: Changing Density to Compact updates open windows within one frame, and `settings.json` contains `"appearance": {"density": "compact"}` within 1 s.
 - **REQ-SET-03** On first launch, every control shows the default value listed in this file.
@@ -344,6 +366,10 @@ One row per class in 03's vocabulary, so every message matches exactly one class
   Acceptance: On a fresh install a new client shows 60, 600, 120 and 2,000, and Max messages per tool call shows 50 and cannot be set above 100; with defaults, `bob`'s 121st `get_thread` in one minute returns `-32012` `read_rate_limited` while a `mark_done` in the same minute succeeds, and its 601st message change in an hour pauses its writes with `-32011`; the scope checkboxes read `read:meta`, `read:body`, `read:headers`, `read:raw`, `read:rules`, `write:labels`, `write:triage`, `write:drafts`, `write:summaries`.
 - **REQ-SET-26** *Remote content in messages* offers Ask (default), Always and Never, and the choice persists. Always loads every remote image that is not a tracker, from every sender, with no remote-content banner; Never blocks remote content and offers no Load choice; trackers stay blocked in all three (D167).
   Acceptance: Choosing Always writes `"remote_content": "always"` to `settings.json`, and a fresh load reads it back. Under Always a fixture from an unknown sender with one normal image and one 1 × 1 pixel requests only the normal image, shows no remote-content banner and shows "1 tracker blocked". Under Never a fixture from an allow-listed sender makes no request and its banner offers no Load choice.
+- **REQ-SET-27** (Milestone: calendar stages, D180.) The Calendar pane shows the controls and defaults in its table, as frame settings-calendar draws them; an account's calendar toggle that is turned on without the `calendar.events` grant opens the explanation sheet before Google's consent, and a declined consent leaves the toggle off.
+  Acceptance: With no `settings.json`, the Calendar pane shows Show Calendar on, Monday, declined events off, New invite "Banner with Yes, Maybe, No", reminders on at 15 minutes with the start-time reminder on; turning on an ungranted account shows the explanation sheet, and cancelling Google's consent leaves the toggle off and the scope ungranted.
+- **REQ-SET-28** (Milestone: calendar stages, D180.) For every timed event on an enabled account that the user accepted or has not answered, Fini posts a Mac notification at the chosen lead time (5, 10, 15, 20, 30 minutes or 1 hour; default 15) with Join when the event has a meeting link and Snooze 5 min, and a second at the start time when that option is on; declined and all-day events post none; each new invite posts one banner with Yes, Maybe, No and Open in Fini, whose answers follow REQ-ATT-23 and are never triggered by an agent.
+  Acceptance: With a fake clock and a fixture event at 10:30 with a Meet link, a notification with Join and Snooze 5 min is posted at 10:15 and another at 10:30; setting the lead time to 30 minutes moves the first to 10:00; a declined event and an all-day event post nothing; a new fixture invite posts one banner whose Yes makes the REQ-ATT-23 patch, and on an ungranted account opens Fini at the explanation sheet with no API call.
 - **REQ-SET-24** Undo history accepts 50–500 actions (default 50) and the undo toast defaults to five seconds.
   Acceptance: The Undo history stepper cannot go below 50 or above 500; with defaults, running Done shows the toast for 5 s.
 

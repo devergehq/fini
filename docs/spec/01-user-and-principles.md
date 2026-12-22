@@ -50,7 +50,7 @@ Person-to-person mail from someone he has screened in falls into class 2 unless 
 
 ### Non-goals
 
-Fini is not a chat app, a calendar, a CRM, a shared team inbox, a mobile app (the Gmail mobile app is the mobile client) or a mail server. It does not train or host a model.
+Fini is not a chat app, a calendar editor, a CRM, a shared team inbox, a mobile app (the Gmail mobile app is the mobile client) or a mail server. It does not train or host a model. It shows your calendars and answers invites, read-only (D178): it never creates or edits an event.
 
 ## Design principles
 
@@ -133,8 +133,8 @@ Each principle below is restated as a testable requirement in the Requirements s
   Acceptance: Each default named in this file has a corresponding control listed in `12-settings.md` with its default value.
 - **REQ-USR-19** Fini is usable as a daily client for Patrick's three account types (personal Gmail, an administered Workspace and a client Workspace) at MVP.
   Acceptance: Patrick uses Fini as his only desktop mail client for five consecutive working days with his personal Gmail, the Deverge Workspace and the client Google Workspace account labelled "Client A" in Settings › Accounts connected, where Client A is a Google Workspace client whose admin has marked the BYO OAuth client Trusted and given written consent (D4); the test record names that client, and he records no blocking defect.
-- **REQ-USR-20** Fini states its non-goals in the product: it offers no chat, calendar, CRM or shared-inbox features, and the Help menu links to the Gmail mobile app as the mobile companion.
-  Acceptance: The command palette has no chat, calendar or assignment commands, and the Help menu contains a "Use Fini with your phone" item explaining the Gmail app pairing.
+- **REQ-USR-20** Fini states its non-goals in the product: it offers no chat, CRM or shared-inbox features and no way to create, edit, move or delete a calendar event (its calendar is read-only, D178), and the Help menu links to the Gmail mobile app as the mobile companion.
+  Acceptance: The command palette has no chat, assignment, new-event or edit-event commands, the Calendar view offers no create or edit control and does not accept a drag on its day grid, and the Help menu contains a "Use Fini with your phone" item explaining the Gmail app pairing.
 - **REQ-USR-21** Fini is a complete mail client: it can view any message and thread, including HTML mail, in every connected account.
   Acceptance: `04-reading-rendering.md` contains at least one REQ-RDR requirement for viewing threads and HTML mail, and every function listed in the GOAL-BRIEF must-haves has at least one REQ in its owning file (checked across 02, 04, 05, 06 and 13).
 - **REQ-USR-22** Fini composes new mail, replies, replies to all, forwards, keeps drafts synced with the provider, appends each send-as alias's signature, held by Fini as HTML (logo included) and seeded from the account's Gmail signature (D174, D175), and sends with an undo-send delay.

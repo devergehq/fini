@@ -37,3 +37,10 @@ Every frame below must exist in `~/Documents/email-client.pen`, with exactly thi
 - Settings — Privacy & Security
 - Settings — Advanced
 - Design Tokens — Light & Dark
+- Calendar — Agenda (L+D)
+- Calendar — Event Detail (L+D)
+- Calendar — States (L+D)
+- Calendar — Google Consent (L+D)
+- Reader — Invite Card States (L+D)
+- Notifications — Calendar (L+D)
+- Settings — Calendar (L+D)
