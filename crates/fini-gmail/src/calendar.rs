@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use fini_core::HumanCaller;
-use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, EventTime, NewEvent, Response};
+use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, EventTime, NewEvent, Response, Upcoming};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -51,6 +51,46 @@ fn event(v: &Value) -> Option<CalendarEvent> {
     })
 }
 
+/// `None` for an all-day or cancelled event.
+fn upcoming(v: &Value) -> Option<Upcoming> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    if v["status"] == "cancelled" {
+        return None;
+    }
+    let time = |k: &str| v[k]["dateTime"].as_str().and_then(rfc3339_ms);
+    let guests = v["attendees"].as_array();
+    let me = guests.and_then(|a| a.iter().find(|a| a["self"] == true)).and_then(|a| a["responseStatus"].as_str());
+    let video = v["conferenceData"]["entryPoints"].as_array().and_then(|e| e.iter().find(|e| e["entryPointType"] == "video")).map(|e| s(&e["uri"])).unwrap_or_default();
+    let organizer = [&v["organizer"]["displayName"], &v["organizer"]["email"]].into_iter().map(s).find(|x| !x.is_empty()).unwrap_or_default();
+    Some(Upcoming {
+        id: s(&v["id"]),
+        title: s(&v["summary"]),
+        start_ms: time("start")?,
+        end_ms: time("end")?,
+        organizer,
+        guests: guests.map_or(0, Vec::len),
+        location: s(&v["location"]),
+        declined: me == Some("declined"),
+        accepted: me.map_or(true, |r| r == "accepted"),
+        join: fini_mime::invite::join_link(&[&s(&v["hangoutLink"]), &video, &s(&v["location"]), &s(&v["description"])]).map(|j| (j.service.to_string(), j.url)),
+    })
+}
+
+/// Unix ms as RFC 3339, UTC, to the second.
+fn rfc3339(ms: i64) -> String {
+    let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    // Howard Hinnant's algorithm, the inverse of `rfc3339_ms`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
 /// `2026-12-22T15:00:00+11:00` or `…Z` as Unix ms.
 fn rfc3339_ms(s: &str) -> Option<i64> {
     let n = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
@@ -74,9 +114,35 @@ fn rfc3339_ms(s: &str) -> Option<i64> {
 }
 
 impl GoogleCalendar {
+    /// On the primary calendar.
     async fn call(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, CalendarError> {
+        self.send(method, &[&["calendars", "primary"], path].concat(), query, body).await
+    }
+
+    /// Every page's items.
+    async fn all(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Vec<Value>, CalendarError> {
+        let (mut out, mut page) = (vec![], String::new());
+        // A bound, so a server that never ends its pages cannot hold the loop.
+        for _ in 0..20 {
+            let mut q = query.to_vec();
+            if !page.is_empty() {
+                q.push(("pageToken", &page));
+            }
+            let mut v = self.send(Method::GET, path, &q, None).await?;
+            if let Value::Array(items) = v["items"].take() {
+                out.extend(items);
+            }
+            match v["nextPageToken"].as_str() {
+                Some(n) => page = n.to_string(),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn send(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, CalendarError> {
         let mut url = self.endpoints.calendar.clone();
-        url.path_segments_mut().expect("https url").pop_if_empty().extend(["calendar", "v3", "calendars", "primary"]).extend(path);
+        url.path_segments_mut().expect("https url").pop_if_empty().extend(["calendar", "v3"]).extend(path);
         for retried in [false, true] {
             let token = self.creds.access_token(&self.http, &self.endpoints).await.map_err(|e| match e {
                 TokenError::Offline(e) => CalendarError::Offline(e),
@@ -159,6 +225,21 @@ impl CalendarApi for GoogleCalendar {
         Ok(v["items"].as_array().map(|a| a.iter().filter_map(event).collect()).unwrap_or_default())
     }
 
+    async fn upcoming(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Upcoming>, CalendarError> {
+        let (from, to) = (rfc3339(from_ms), rfc3339(to_ms));
+        let owned = self.all(&["users", "me", "calendarList"], &[("minAccessRole", "owner")]).await?;
+        let mut out: Vec<Upcoming> = vec![];
+        for c in owned.iter().filter(|c| c["accessRole"] == "owner") {
+            let Some(id) = c["id"].as_str() else { continue };
+            let q = [("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
+            out.extend(self.all(&["calendars", id, "events"], &q).await?.iter().filter_map(upcoming));
+        }
+        out.sort_by(|a, b| (a.start_ms, &a.id).cmp(&(b.start_ms, &b.id)));
+        // One meeting on two of the user's calendars reminds once.
+        out.dedup_by(|a, b| a.id == b.id && a.start_ms == b.start_ms);
+        Ok(out)
+    }
+
     async fn answer(&self, _human: &HumanCaller, id: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError> {
         // `attendeesOmitted`: "used to only update the participant's response" (D182).
         let body = json!({ "attendeesOmitted": true, "attendees": [{ "email": me, "responseStatus": response.as_str() }] });
@@ -191,6 +272,9 @@ impl CalendarApi for GoogleCalendar {
 mod tests {
     #[test]
     fn rfc3339_times_are_instants() {
+        for s in ["1970-01-01T00:00:00Z", "2028-02-29T23:59:59Z", "2026-12-31T13:00:00Z", "2027-01-01T00:00:00Z"] {
+            assert_eq!(super::rfc3339(super::rfc3339_ms(s).unwrap()), s);
+        }
         assert_eq!(super::rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(super::rfc3339_ms("2026-12-22T15:00:00+11:00"), super::rfc3339_ms("2026-12-22T04:00:00.000Z"));
         assert_eq!(super::rfc3339_ms("2026-12-22T04:00:00Z"), Some(1_797_912_000_000));

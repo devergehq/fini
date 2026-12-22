@@ -116,6 +116,7 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     crate::search::live::install(cx, std::rc::Rc::new(super::search::HubBackend::new(hub.clone())));
     start(integration);
     let ui_hub = hub.clone();
+    let mut calendar = CalendarLoop::new(&hub, fini_platform::host());
     cx.spawn(async move |cx| {
         let mut seen = 0;
         let mut applied = shared.borrow().settings.clone();
@@ -133,6 +134,7 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
             }
             let arrived = std::mem::take(&mut *ui_hub.bodies_arrived.lock().unwrap());
             crate::reader::bodies_arrived(&arrived);
+            let _ = cx.update(|cx| calendar.tick(&ui_hub, &shared, now_ms(), cx));
             let g = mirror_if_changed(&ui_hub, &shared, seen);
             let opens = take_open_requests(&ui_hub);
             if g != seen || !opens.is_empty() {
@@ -146,6 +148,111 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     })
     .detach();
     Boot { hub, human, writer_lock, login_launch }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Invite banners and meeting reminders (REQ-SET-28), a step of the UI loop,
+/// so they run with the window closed too. The clock is given, for tests.
+pub struct CalendarLoop {
+    center: crate::calendar::Center,
+    platform: Arc<dyn fini_platform::PlatformServices>,
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Vec<fini_provider::calendar::Upcoming>)>>>,
+    /// Answers given on a banner, until Google has taken them.
+    answering: Vec<(crate::reader::invite::Key, String)>,
+}
+
+impl CalendarLoop {
+    pub fn new(hub: &Hub, platform: Arc<dyn fini_platform::PlatformServices>) -> CalendarLoop {
+        hub.wants_invites.store(true, std::sync::atomic::Ordering::SeqCst);
+        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![] }
+    }
+
+    pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
+        use crate::calendar::{Click, Post};
+        let settings = shared.borrow().settings.clone();
+        let zone = crate::reader::invite::desk().borrow().zone();
+        for (account, events) in std::mem::take(&mut *self.loaded.lock().unwrap()) {
+            self.center.loaded(&account, events);
+        }
+        for (account, from, to) in self.center.refresh(now, &settings) {
+            let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
+            let slot = self.loaded.clone();
+            spawn(async move {
+                match api.upcoming(from, to).await {
+                    Ok(e) => slot.lock().unwrap().push((account, e)),
+                    Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
+                }
+            });
+        }
+        let arrived = std::mem::take(&mut *hub.invites_arrived.lock().unwrap());
+        for a in arrived {
+            match self.center.arrived(a, &settings, now, &zone) {
+                Post::Banner(n) => drop(self.platform.post_notification(&n)),
+                Post::AsMail(m) => super::engine::Notifier::post(&mut super::engine::PlatformNotifier(self.platform.clone()), &m),
+                Post::Nothing => {}
+            }
+        }
+        for n in self.center.due(now, &settings, &zone) {
+            let _ = self.platform.post_notification(&n);
+        }
+        let clicks = std::mem::take(&mut *hub.calendar_clicks.lock().unwrap());
+        for (id, action) in clicks {
+            match self.center.click(&id, action.as_deref(), now) {
+                Click::Answer { account, thread, invite, answer } => self.answer(shared, account, thread, invite, answer, cx),
+                Click::OpenThread(k) => open_threads(cx, &[k]),
+                Click::Join(url) => cx.open_url(&url),
+                Click::OpenFini => cx.activate(true),
+                Click::Snoozed => {}
+            }
+        }
+        // A banner's answer has no card in view, so a failure says so itself.
+        let desk = crate::reader::invite::desk();
+        let mut failed = vec![];
+        self.answering.retain(|(key, title)| {
+            let mut d = desk.borrow_mut();
+            let e = d.entry(key);
+            if e.busy {
+                return true;
+            }
+            failed.extend(e.error.clone().map(|why| (key.clone(), title.clone(), why)));
+            false
+        });
+        for (key, title, why) in failed {
+            let id = format!("fini-invite\u{1f}{}\u{1f}\u{1f}{}\u{1f}failed", key.account.as_str(), key.uid);
+            let _ = self.platform.post_notification(&fini_platform::UserNotification { id, title, subtitle: Some("Your answer wasn't sent".into()), body: why, sound: false, actions: vec![] });
+        }
+    }
+
+    /// Yes, Maybe or No on a banner: the card's own path (REQ-ATT-23). Without
+    /// the permission nothing is sent and Fini opens at the explanation sheet.
+    fn answer(&mut self, shared: &SharedRef, account: fini_core::AccountId, thread: fini_core::ids::ThreadId, i: std::rc::Rc<fini_mime::invite::Invite>, answer: fini_mime::invite::Answer, cx: &mut gpui::App) {
+        use crate::reader::invite::{desk, Act, Key};
+        use crate::views::reader::invite as card;
+        let key = Key::new(&account, &i);
+        let who = card::accounts(shared, &account);
+        desk().borrow_mut().click(&key, &i, &who, Act::Answer(answer));
+        let asks = desk().borrow().sheet.as_ref().is_some_and(|s| s.key == key);
+        if asks {
+            open_threads(cx, &[fini_triage::ThreadKey { account, thread }]);
+            for w in cx.windows() {
+                let Some(h) = w.downcast::<crate::views::main::MainView>() else { continue };
+                let shown = h.update(cx, |v, _, cx| {
+                    card::show_sheet(&mut v.model, true);
+                    cx.notify();
+                });
+                if shown.is_ok() {
+                    break;
+                }
+            }
+        } else {
+            self.answering.push((key, i.summary.clone()));
+        }
+        card::kick(shared, cx);
+        cx.refresh_windows();
+    }
 }
 
 /// Run the sync loop: one tick a second (each account syncs on its own

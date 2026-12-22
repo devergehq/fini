@@ -140,3 +140,31 @@ async fn a_disabled_calendar_api_is_named() {
     assert_eq!(a.calendar.events_by_uid("u-1").await, Err(CalendarError::ApiDisabled));
     assert!(a.calendar.granted(), "the permission itself is fine");
 }
+
+#[tokio::test]
+async fn upcoming_reads_owned_calendars_and_timed_events_only() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let ev = |id: &str, extra: serde_json::Value| {
+        let mut e = json!({"id": id, "summary": id, "start": {"dateTime": "2026-12-22T10:30:00+11:00"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}, "organizer": {"email": "kenji@example.com"}});
+        e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e
+    };
+    mock.with(|s| {
+        s.events = vec![
+            ev("own", json!({"hangoutLink": "https://meet.google.com/abc-defg-hij"})),
+            ev("said-no", json!({"attendees": [{"email": ME, "self": true, "responseStatus": "declined"}]})),
+            ev("unanswered", json!({"attendees": [{"email": ME, "self": true, "responseStatus": "needsAction"}], "location": "https://evil.example/zoom.us"})),
+            ev("day", json!({"start": {"date": "2026-12-22"}, "end": {"date": "2026-12-23"}})),
+            ev("off", json!({"status": "cancelled"})),
+        ]
+    });
+    mock.clear_requests();
+    let from = 1_797_890_400_000;
+    let got = a.calendar.upcoming(from, from + 3_600_000).await.unwrap();
+    let row = |e: &fini_provider::calendar::Upcoming| (e.id.clone(), e.declined, e.accepted, e.join.is_some());
+    assert_eq!(got.iter().map(row).collect::<Vec<_>>(), [("own".into(), false, true, true), ("said-no".into(), true, false, false), ("unanswered".into(), false, false, false)]);
+    let asked: Vec<String> = mock.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(asked, ["/calendar/v3/users/me/calendarList", "/calendar/v3/calendars/primary/events"], "a colleague's calendar is not read");
+    assert!(mock.requests()[1].query.contains("singleEvents=true"));
+}

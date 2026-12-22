@@ -54,6 +54,24 @@ pub struct CalendarEvent {
     pub original_start_ms: Option<i64>,
 }
 
+/// A timed event ahead, as far as a reminder needs it (REQ-SET-28).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Upcoming {
+    pub id: String,
+    pub title: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub organizer: String,
+    pub guests: usize,
+    pub location: String,
+    /// The user declined it.
+    pub declined: bool,
+    /// The user said yes, or it is their own event.
+    pub accepted: bool,
+    /// The meeting service and its https link.
+    pub join: Option<(String, String)>,
+}
+
 /// A start or end in the shape the API takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventTime {
@@ -112,6 +130,11 @@ pub trait CalendarApi: Send + Sync {
     /// The primary calendar's events with this iCalendar `UID`: the event, or
     /// a series and its changed instances. Empty when the calendar has none.
     async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError>;
+    /// The timed events that overlap `from_ms..to_ms` on the calendars the
+    /// account owns, each date of a series on its own, earliest first. A
+    /// calendar someone else shares is left out: its events are theirs, and one
+    /// the user is invited to is on their own calendar too.
+    async fn upcoming(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Upcoming>, CalendarError>;
     /// Set the account's own answer on an event; Google tells the guests it tells.
     async fn answer(&self, human: &HumanCaller, event: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError>;
     /// Add an invite to the primary calendar.

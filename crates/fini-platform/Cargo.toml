@@ -22,7 +22,7 @@ objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSBundle", "NSProcessInfo", "NSTimeZone", "NSError", "NSArray", "NSRange", "NSThread", "NSAppleEventManager", "NSAppleEventDescriptor", "NSObject", "objc2-core-services", "block2", "NSURLResponse", "NSURLRequest", "NSData", "NSRunLoop", "NSDate", "NSGeometry", "NSDictionary", "NSValue", "NSError"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSWorkspace", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSSpellChecker", "NSPanel", "NSWindow", "objc2-core-foundation", "block2", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSAppearance", "NSColor", "NSEvent", "NSRunningApplication", "NSWindow"] }
-objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationSettings", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
+objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationSettings", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationAction", "UNNotificationCategory", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 # The signature editor (D175): a contenteditable WKWebView.
 objc2-web-kit = "0.3"

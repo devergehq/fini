@@ -1,0 +1,292 @@
+//! Invite banners and meeting reminders (D180, D182; REQ-SET-28), without
+//! GPUI: what to post and when, and what a click on it means. The UI loop
+//! (`integration::runtime`) drives it with the window open or closed.
+//!
+//! Nothing here answers an invite: a click on a banner's Yes, Maybe or No
+//! goes to the invite card's own `Desk`, which needs the human caller.
+
+use crate::reader::invite;
+use crate::settings::Settings;
+use fini_core::ids::{AccountId, ThreadId};
+use fini_mime::invite::{Answer, Invite};
+use fini_mime::ParsedMessage;
+use fini_platform::{NotificationAction, UserNotification};
+use fini_provider::calendar::Upcoming;
+use jiff::tz::TimeZone;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+const SEP: char = '\u{1f}';
+const INVITE: &str = "fini-invite";
+const REMINDER: &str = "fini-reminder";
+const MIN: i64 = 60_000;
+/// How often the events ahead are read again.
+const REFRESH: i64 = 5 * MIN;
+/// The events kept: enough to remind through a day without a connection.
+const AHEAD: i64 = 24 * 60 * MIN;
+/// How late a start reminder may still be posted (the Mac was asleep).
+const LATE: i64 = 2 * MIN;
+const SNOOZE: i64 = 5 * MIN;
+
+/// New mail that holds a `text/calendar` part, as sync found it.
+#[derive(Clone, Debug)]
+pub struct Arrived {
+    pub account: AccountId,
+    pub thread: ThreadId,
+    pub raw: Vec<u8>,
+    /// What the mail rules would post for it. An invite's banner replaces it.
+    pub mail: Option<fini_triage::NotificationRequest>,
+}
+
+/// Whether raw mail may hold an invite; [`Center::arrived`] parses it.
+pub fn may_hold_invite(raw: &[u8]) -> bool {
+    raw.windows(13).any(|w| w.eq_ignore_ascii_case(b"text/calendar"))
+}
+
+pub fn is_calendar_notification(id: &str) -> bool {
+    id.split(SEP).next().is_some_and(|k| k == INVITE || k == REMINDER)
+}
+
+/// What new mail posts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Post {
+    Banner(UserNotification),
+    /// Not an invite after all, or its account's calendar is off: as other mail.
+    AsMail(fini_triage::NotificationRequest),
+    Nothing,
+}
+
+/// What a click on a banner asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Click {
+    Answer { account: AccountId, thread: ThreadId, invite: Rc<Invite>, answer: Answer },
+    OpenThread(fini_triage::ThreadKey),
+    Join(String),
+    Snoozed,
+    OpenFini,
+}
+
+#[derive(Clone, Debug)]
+struct Snooze {
+    account: AccountId,
+    event: Upcoming,
+    at: i64,
+}
+
+#[derive(Default)]
+pub struct Center {
+    events: BTreeMap<AccountId, Vec<Upcoming>>,
+    /// When each account's events were last asked for.
+    asked: BTreeMap<AccountId, i64>,
+    /// Reminders already posted, with the event's start.
+    reminded: BTreeMap<AccountId, BTreeMap<String, i64>>,
+    snoozed: Vec<Snooze>,
+    /// Invites whose banner may still be clicked, by notification id.
+    invites: BTreeMap<String, (AccountId, ThreadId, Rc<Invite>)>,
+}
+
+/// Whether the account's calendar is on (12 §7a): permission given, and not turned off.
+pub fn calendar_on(s: &Settings, id: &str) -> bool {
+    s.account(id).is_some_and(|a| a.calendar_access) && s.calendar.accounts.get(id) != Some(&false)
+}
+
+fn read<T: serde::de::DeserializeOwned + Default>(a: &AccountId, key: &str) -> T {
+    crate::storage::installed().and_then(|s| s.store.get_state(a, key).ok().flatten()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write<T: serde::Serialize>(a: &AccountId, key: &str, v: &T) {
+    if let (Some(s), Ok(b)) = (crate::storage::installed(), serde_json::to_vec(v)) {
+        if let Err(e) = s.store.put_state(a, key, &b) {
+            tracing::warn!(error = %e, key, "calendar: not stored");
+        }
+    }
+}
+
+fn label(s: &Settings, id: &AccountId) -> String {
+    s.account(id.as_str()).map_or_else(|| id.to_string(), |a| a.name.clone())
+}
+
+fn button(id: &'static str, label: impl Into<String>, opens_app: bool) -> NotificationAction {
+    NotificationAction { id, label: label.into(), opens_app }
+}
+
+impl Center {
+    /// The accounts whose events should be read now, marked as asked.
+    pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, i64, i64)> {
+        let on: BTreeSet<AccountId> = s.accounts.iter().filter(|a| s.calendar.reminders.enabled && calendar_on(s, &a.id)).map(|a| a.account_id()).collect();
+        self.events.retain(|a, _| on.contains(a));
+        self.asked.retain(|a, _| on.contains(a));
+        self.snoozed.retain(|z| on.contains(&z.account));
+        let mut out = vec![];
+        for a in on {
+            // A clock set back must not stop the reads.
+            if self.asked.get(&a).is_some_and(|t| (0..REFRESH).contains(&(now - t))) {
+                continue;
+            }
+            if !self.asked.contains_key(&a) {
+                // The last read, so a launch without a connection still reminds.
+                self.events.insert(a.clone(), read(&a, "calendar:upcoming"));
+                self.reminded.insert(a.clone(), read(&a, "calendar:reminded"));
+            }
+            self.asked.insert(a.clone(), now);
+            out.push((a, now - LATE, now + AHEAD));
+        }
+        out
+    }
+
+    /// A read finished. One that failed leaves the events as they were.
+    pub fn loaded(&mut self, account: &AccountId, events: Vec<Upcoming>) {
+        // Turned off while the read was out.
+        if !self.asked.contains_key(account) {
+            return;
+        }
+        write(account, "calendar:upcoming", &events);
+        self.events.insert(account.clone(), events);
+    }
+
+    /// The reminders to post now.
+    pub fn due(&mut self, now: i64, s: &Settings, zone: &TimeZone) -> Vec<UserNotification> {
+        let r = &s.calendar.reminders;
+        if !r.enabled {
+            return vec![];
+        }
+        let lead = i64::from(r.lead_minutes) * MIN;
+        let mut out = vec![];
+        for (account, events) in &self.events {
+            let done = self.reminded.entry(account.clone()).or_default();
+            let before = done.len();
+            done.retain(|_, start| *start > now - AHEAD);
+            let mut changed = done.len() != before;
+            for e in events.iter().filter(|e| !e.declined && (e.accepted || r.scope != "accepted")) {
+                let kind = if (e.start_ms - lead..e.start_ms).contains(&now) {
+                    "lead"
+                } else if r.at_start && (e.start_ms..e.start_ms + LATE).contains(&now) {
+                    "start"
+                } else {
+                    continue;
+                };
+                // The start is in the key: a meeting that moved reminds again.
+                if done.insert(format!("{kind}|{}|{}", e.id, e.start_ms), e.start_ms).is_none() {
+                    changed = true;
+                    out.push(reminder(account, e, now, s, zone));
+                }
+            }
+            if changed {
+                write(account, "calendar:reminded", done);
+            }
+        }
+        let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snoozed).into_iter().partition(|z| z.at <= now);
+        self.snoozed = wait;
+        for z in ready {
+            // Moved, cancelled or declined since, or the start reminder has it.
+            let current = self.events.get(&z.account).is_some_and(|v| v.iter().any(|e| e.id == z.event.id && e.start_ms == z.event.start_ms && !e.declined));
+            if current && (now < z.event.start_ms || !r.at_start) && now < z.event.end_ms {
+                out.push(reminder(&z.account, &z.event, now, s, zone));
+            }
+        }
+        out
+    }
+
+    /// What newly arrived mail with a calendar part posts.
+    pub fn arrived(&mut self, a: Arrived, s: &Settings, now: i64, zone: &TimeZone) -> Post {
+        let mail = a.mail.map_or(Post::Nothing, Post::AsMail);
+        if s.calendar.accounts.get(a.account.as_str()) == Some(&false) {
+            return mail;
+        }
+        let Some(i) = invite::of_message(&ParsedMessage::parse(&a.raw), zone) else { return mail };
+        let key = invite::Key::new(&a.account, &i);
+        let seen_key = format!("invite-seen:{}|{}", key.uid, key.instance);
+        let seen: bool = read(&a.account, &seen_key);
+        write(&a.account, &seen_key, &true);
+        let changed = i.cancelled || seen;
+        let how = if changed { &s.calendar.notify.changed_invite } else { &s.calendar.notify.new_invite };
+        if !s.notify.enabled || !how.starts_with("banner") || invite::is_over(&i, now, zone) {
+            return Post::Nothing;
+        }
+        let id = [INVITE, a.account.as_str(), a.thread.as_str(), &key.uid, &key.instance].join(&SEP.to_string());
+        let who = i.organizer.as_ref().map_or("Someone".to_string(), |o| o.display().to_string());
+        let did = if i.cancelled { "cancelled" } else if changed { "updated the invite" } else { "invited you" };
+        let mut body = vec![format!("{who} {did}"), invite::when_short(&i.start, i.end.as_ref(), now, zone)];
+        body.extend(i.join.as_ref().map(|j| short(j.service)));
+        let actions = if !changed && how == "banner_actions" {
+            vec![button("yes", "Yes", false), button("maybe", "Maybe", false), button("no", "No", false), button("open", "Open in Fini", true)]
+        } else {
+            vec![]
+        };
+        let kind = if i.cancelled { "Cancelled" } else if changed { "Updated invite" } else { "Invite" };
+        let title = if i.summary.trim().is_empty() { "(No title)".into() } else { i.summary.trim().to_string() };
+        self.invites.insert(id.clone(), (a.account.clone(), a.thread, i));
+        Post::Banner(UserNotification { id, title, subtitle: Some(format!("{kind} · {}", label(s, &a.account))), body: body.join(" · "), sound: false, actions })
+    }
+
+    /// What a click means. A banner from before a relaunch opens its message:
+    /// its answer buttons need the invite, which is read again there.
+    pub fn click(&mut self, id: &str, action: Option<&str>, now: i64) -> Click {
+        let p: Vec<&str> = id.split(SEP).collect();
+        match p.as_slice() {
+            [k, account, thread, ..] if *k == INVITE => {
+                let answer = match action {
+                    Some("yes") => Some(Answer::Yes),
+                    Some("maybe") => Some(Answer::Maybe),
+                    Some("no") => Some(Answer::No),
+                    _ => None,
+                };
+                match (answer, self.invites.get(id)) {
+                    (Some(answer), Some((account, thread, invite))) => Click::Answer { account: account.clone(), thread: thread.clone(), invite: invite.clone(), answer },
+                    _ => Click::OpenThread(fini_triage::ThreadKey { account: AccountId::new(*account), thread: ThreadId::new(*thread) }),
+                }
+            }
+            [k, account, event, start] if *k == REMINDER => {
+                let account = AccountId::new(*account);
+                let known = self.events.get(&account).cloned().unwrap_or_else(|| read(&account, "calendar:upcoming"));
+                let Some(e) = known.into_iter().find(|e| e.id == *event && e.start_ms.to_string() == *start) else { return Click::OpenFini };
+                match (action, &e.join) {
+                    (Some("join"), Some((_, url))) => Click::Join(url.clone()),
+                    (Some("snooze"), _) => {
+                        self.snoozed.push(Snooze { account, event: e, at: now + SNOOZE });
+                        Click::Snoozed
+                    }
+                    _ => Click::OpenFini,
+                }
+            }
+            _ => Click::OpenFini,
+        }
+    }
+}
+
+/// `Teams meeting` → `Teams`, as the banner has little room.
+fn short(service: &str) -> String {
+    service.trim_end_matches(" meeting").to_string()
+}
+
+fn reminder(account: &AccountId, e: &Upcoming, now: i64, s: &Settings, zone: &TimeZone) -> UserNotification {
+    let mins = (e.start_ms - now + MIN - 1).div_euclid(MIN);
+    let started = mins <= 0;
+    let when = match mins {
+        i64::MIN..=0 => "Starting now".to_string(),
+        60 => "In 1 hour".into(),
+        m => format!("In {m} min"),
+    };
+    let mut body = vec![invite::clock_span(e.start_ms, e.end_ms, zone)];
+    match &e.join {
+        Some((service, _)) => body.push(short(service)),
+        None if !e.location.trim().is_empty() => body.push(e.location.trim().replace('\n', ", ")),
+        None => {}
+    }
+    if !e.organizer.is_empty() && e.guests > 0 {
+        body.push(if e.guests > 1 { format!("{} + {}", e.organizer, e.guests - 1) } else { e.organizer.clone() });
+    }
+    let mut actions: Vec<_> = e.join.iter().map(|(service, _)| button("join", format!("Join {service}"), false)).collect();
+    if !started {
+        actions.push(button("snooze", "Snooze 5 min", false));
+    }
+    UserNotification {
+        // One id per meeting: the start reminder takes the earlier one's place.
+        id: [REMINDER, account.as_str(), &e.id, &e.start_ms.to_string()].join(&SEP.to_string()),
+        title: if e.title.trim().is_empty() { "(No title)".into() } else { e.title.trim().into() },
+        subtitle: Some(format!("{when} · {}", label(s, account))),
+        body: body.join(" · "),
+        sound: s.calendar.reminders.sound != "none",
+        actions,
+    }
+}

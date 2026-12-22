@@ -9,6 +9,7 @@ mod attachments;
 mod compose;
 mod compose_ui;
 mod invites;
+mod reminders;
 mod keymap;
 mod menus;
 mod nav_unread;

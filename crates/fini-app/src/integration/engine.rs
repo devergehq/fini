@@ -55,6 +55,7 @@ impl Notifier for PlatformNotifier {
             subtitle: Some(n.account.clone()),
             body: n.subject.clone(),
             sound: n.sound,
+            actions: vec![],
         };
         // Refused (permission off, Focus) is not an error to surface here:
         // Settings › Notifications shows `notification_status`.
@@ -66,7 +67,11 @@ impl Notifier for PlatformNotifier {
 /// `Hub::open_requests` for the UI to open (REQ-TRI-42).
 pub fn route_notification_clicks(platform: &dyn fini_platform::PlatformServices, hub: &Arc<Hub>) {
     let weak = Arc::downgrade(hub);
-    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str| {
+    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str, action: Option<&str>| {
+        if let Some(hub) = weak.upgrade().filter(|_| crate::calendar::is_calendar_notification(id)) {
+            hub.calendar_clicks.lock().unwrap().push((id.to_string(), action.map(String::from)));
+            return;
+        }
         if let (Some(hub), Some(k)) = (weak.upgrade(), thread_of_notification(id)) {
             hub.open_requests.lock().unwrap().push(k);
             hub.bump();
@@ -161,6 +166,12 @@ pub struct Hub {
     pub reauth_log: Mutex<Vec<(AccountId, ReauthOutcome)>>,
     /// Threads to open, from notification clicks (REQ-TRI-42).
     pub open_requests: Mutex<Vec<ThreadKey>>,
+    /// New mail with a calendar part, for the UI loop to post (REQ-SET-28).
+    pub invites_arrived: Mutex<Vec<crate::calendar::Arrived>>,
+    /// Set once a UI loop takes `invites_arrived`; until then such mail notifies as mail.
+    pub wants_invites: std::sync::atomic::AtomicBool,
+    /// Clicks on invite banners and reminders (id, button), for the UI loop (REQ-SET-28).
+    pub calendar_clicks: Mutex<Vec<(String, Option<String>)>>,
     /// Accounts the UI connected, for the next tick to add.
     pub adds: Mutex<Vec<NewAccount>>,
     /// Accounts the UI removed, for the next tick to drop.
@@ -201,6 +212,9 @@ impl Hub {
             cmds: Mutex::default(),
             reauth_log: Mutex::default(),
             open_requests: Mutex::default(),
+            invites_arrived: Mutex::default(),
+            wants_invites: Default::default(),
+            calendar_clicks: Mutex::default(),
             adds: Mutex::default(),
             removes: Mutex::default(),
             mirrored: Default::default(),
@@ -736,8 +750,14 @@ impl Integration {
                     t.hydrate(it);
                 }
                 for it in new {
+                    let mid = it.message.id.clone();
                     let out = t.ingest(it, now_ms);
-                    posted.extend(out.notification);
+                    // An invite posts its own banner in place of the mail's (D180).
+                    let raw = raw_cache.get(&pid, mid.as_str()).filter(|r| crate::calendar::may_hold_invite(r));
+                    match raw.filter(|_| self.hub.wants_invites.load(std::sync::atomic::Ordering::SeqCst)) {
+                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, mail: out.notification }),
+                        None => posted.extend(out.notification),
+                    }
                 }
             }
             loaded += chunk.len();

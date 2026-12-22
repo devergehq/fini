@@ -22,6 +22,7 @@ pub mod views;
 pub mod accounts;
 pub mod storage;
 pub mod attachments;
+pub mod calendar;
 pub mod compose;
 pub mod help;
 pub mod inbox;

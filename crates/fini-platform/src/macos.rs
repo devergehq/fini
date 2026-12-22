@@ -19,12 +19,14 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSSpellChecker, NSStatusBar, NSStatusItem, NSWorkspace};
 use objc2_foundation::{
-    NSActivityOptions, NSAppleEventManager, NSBundle, NSError, NSObjectProtocol, NSProcessInfo,
+    NSActivityOptions, NSAppleEventManager, NSArray, NSSet, NSBundle, NSError, NSObjectProtocol, NSProcessInfo,
     NSString, NSURL,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+    UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSettings,
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
@@ -39,7 +41,7 @@ use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, Sec
 use crate::ipc::unix;
 use crate::secrets::{parse_item_account, KeychainAttr, KeychainSpec, SecretKey, SecretStore, SecretStoreError, SecretValue};
 use crate::{
-    identity, ActivityGuard, IpcListener, IpcStream, NotificationClickHandler, NotificationStatus, PlatformError,
+    identity, ActivityGuard, IpcListener, IpcStream, NotificationAction, NotificationClickHandler, NotificationStatus, PlatformError,
     PlatformServices, PowerState, Result, ServiceStatus, StatusCounts, UserNotification,
 };
 
@@ -344,6 +346,9 @@ impl PlatformServices for MacPlatform {
         if n.sound {
             content.setSound(Some(&UNNotificationSound::defaultSound()));
         }
+        if !n.actions.is_empty() {
+            content.setCategoryIdentifier(&NSString::from_str(&register_category(&n.actions)));
+        }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&n.id), &content, None);
         let id = n.id.clone();
         let done = RcBlock::new(move |err: *mut NSError| {
@@ -387,9 +392,12 @@ objc2::define_class!(
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, completion: &block2::DynBlock<dyn Fn()>) {
             let id = response.notification().request().identifier().to_string();
+            let action = response.actionIdentifier().to_string();
+            // SAFETY: constant strings of the framework.
+            let (default, dismiss) = unsafe { (UNNotificationDefaultActionIdentifier.to_string(), UNNotificationDismissActionIdentifier.to_string()) };
             let handler = CLICK_HANDLER.lock().unwrap().clone();
-            if let Some(h) = handler {
-                h(&id);
+            if let Some(h) = handler.filter(|_| action != dismiss) {
+                h(&id, (action != default).then_some(action.as_str()));
             }
             completion.call(());
         }
@@ -411,6 +419,38 @@ fn install_notification_delegate() {
         UNUserNotificationCenter::currentNotificationCenter().setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         std::mem::forget(delegate);
     });
+}
+
+/// Registers the set of buttons with the system once and returns its category.
+/// The call replaces every category, so the ones already registered go with it.
+fn register_category(actions: &[NotificationAction]) -> String {
+    static KNOWN: std::sync::Mutex<Vec<(String, Vec<NotificationAction>)>> = std::sync::Mutex::new(Vec::new());
+    let name = actions.iter().map(|a| format!("{}={}", a.id, a.label)).collect::<Vec<_>>().join("|");
+    let mut known = KNOWN.lock().unwrap();
+    if known.iter().any(|(n, _)| *n == name) {
+        return name;
+    }
+    known.push((name.clone(), actions.to_vec()));
+    let all: Vec<Retained<UNNotificationCategory>> = known
+        .iter()
+        .map(|(n, actions)| {
+            let buttons: Vec<Retained<UNNotificationAction>> = actions
+                .iter()
+                .map(|a| {
+                    let o = if a.opens_app { UNNotificationActionOptions::Foreground } else { UNNotificationActionOptions::empty() };
+                    UNNotificationAction::actionWithIdentifier_title_options(&NSString::from_str(a.id), &NSString::from_str(&a.label), o)
+                })
+                .collect();
+            UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                &NSString::from_str(n),
+                &NSArray::from_retained_slice(&buttons),
+                &NSArray::new(),
+                UNNotificationCategoryOptions::empty(),
+            )
+        })
+        .collect();
+    UNUserNotificationCenter::currentNotificationCenter().setNotificationCategories(&NSSet::from_retained_slice(&all));
+    name
 }
 
 fn utf16_to_byte(text: &str, utf16_index: usize) -> usize {
