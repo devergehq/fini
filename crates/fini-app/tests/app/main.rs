@@ -22,6 +22,7 @@ mod search_live;
 mod search_ui;
 mod search_ux;
 mod selection;
+mod settings_calendar;
 mod settings_ui;
 mod settings;
 mod shell;

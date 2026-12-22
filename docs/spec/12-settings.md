@@ -209,19 +209,19 @@ Added with the calendar stages (D178 to D180), between Signatures & Compose and 
 
 | Control | Type | Default | Key / notes |
 |---|---|---|---|
-| Show Calendar in the sidebar | Toggle | on | `calendar.show_in_sidebar` |
+| Show Calendar in the sidebar | Toggle | on | `calendar.show_in_sidebar`. This row, Week starts on and Show events you declined only shape the calendar view, so they are drawn dimmed and cannot be changed until that view ships (stage 4) |
 | Week starts on | Popup: Monday / Sunday / Saturday | Monday (from macOS) | `calendar.week_start`; used by Week and Month when they ship |
 | Show events you declined | Toggle | off | `calendar.show_declined` |
 | Time zone | Info | the Mac's zone | events are shown in it; the original zone appears in the detail when it differs |
 | Accounts | One row per Google account: colour dot, "primary calendar" (its shared and subscribed calendars come with it, D182), state (Connected, or Asks Google when turned on), Toggle | on for accounts already granted, off otherwise | `calendar.accounts[]`; turning one on asks for the calendar scopes after the explanation sheet, unless an invite answer already did (D179, D182) |
-| Calendar permission | Popup: Remove for an account… | none | removes the calendar scopes for the chosen account (REQ-PRV-31) and turns its calendar off |
-| New invite | Popup: Banner with Yes, Maybe, No / Banner / Badge only / None | Banner with Yes, Maybe, No | `calendar.notify.new_invite` (D180) |
-| Updated or cancelled invite | Popup: Banner / Badge only / None | Banner | `calendar.notify.changed_invite` |
+| Calendar permission | Popup: Remove for an account… | none | lists the accounts that have it. Fini stops using the calendar at once and turns it off, then signs that account in again in the browser for mail alone (REQ-PRV-31) |
+| New invite | Popup: Banner with Yes, Maybe, No / Banner / Badge only / None | Banner with Yes, Maybe, No | `calendar.notify.new_invite` (D180). An invite's banner replaces the new-mail banner of the message that carries it; Badge only and None post none. An invite on an account whose calendar is off is ordinary mail |
+| Updated or cancelled invite | Popup: Banner / Badge only / None | Banner | `calendar.notify.changed_invite`; a cancellation, or an invite for an event Fini has already seen one for |
 | Remind me before meetings | Toggle | on | `calendar.reminders.enabled` |
 | How long before | Popup: 5, 10, 15, 20, 30 minutes, 1 hour | 15 minutes | `calendar.reminders.lead_minutes` (D180, D182) |
 | Also remind when it starts | Toggle | on | `calendar.reminders.at_start` |
-| Remind for | Popup: Events I accepted or haven't answered / Only events I accepted | Events I accepted or haven't answered | `calendar.reminders.scope`; declined and all-day events never remind |
-| Sound | Popup (system sounds) | Glass | `calendar.reminders.sound` |
+| Remind for | Popup: Events I accepted or haven't answered / Only events I accepted | Events I accepted or haven't answered | `calendar.reminders.scope`; declined and all-day events never remind. Only calendars the user owns remind: a shared or subscribed calendar holds other people's meetings |
+| Sound | Popup: Glass / None | Glass | `calendar.reminders.sound`; None is silent, anything else plays the Mac's notification sound, as `notify.sound` does today |
 
 ### 8. Notifications
 
@@ -368,7 +368,7 @@ One row per class in 03's vocabulary, so every message matches exactly one class
   Acceptance: Choosing Always writes `"remote_content": "always"` to `settings.json`, and a fresh load reads it back. Under Always a fixture from an unknown sender with one normal image and one 1 × 1 pixel requests only the normal image, shows no remote-content banner and shows "1 tracker blocked". Under Never a fixture from an allow-listed sender makes no request and its banner offers no Load choice.
 - **REQ-SET-27** (Milestone: calendar stages, D180.) The Calendar pane shows the controls and defaults in its table, as frame settings-calendar draws them; an account's calendar toggle that is turned on without the calendar grant (REQ-PRV-31) opens the explanation sheet before Google's consent, and a declined consent leaves the toggle off.
   Acceptance: With no `settings.json`, the Calendar pane shows Show Calendar on, Monday, declined events off, New invite "Banner with Yes, Maybe, No", reminders on at 15 minutes with the start-time reminder on; turning on an ungranted account shows the explanation sheet, and cancelling Google's consent leaves the toggle off and the scope ungranted.
-- **REQ-SET-28** (Milestone: calendar stages, D180.) For every timed event on an enabled account that the user accepted or has not answered, Fini posts a Mac notification at the chosen lead time (5, 10, 15, 20, 30 minutes or 1 hour; default 15) with Join when the event has a meeting link and Snooze 5 min, and a second at the start time when that option is on; declined and all-day events post none; each new invite posts one banner with Yes, Maybe, No and Open in Fini, whose answers follow REQ-ATT-23 and are never triggered by an agent.
+- **REQ-SET-28** (Milestone: calendar stages, D180.) For every timed event on a calendar the user owns, on an enabled account, that the user accepted or has not answered, Fini posts a Mac notification at the chosen lead time (5, 10, 15, 20, 30 minutes or 1 hour; default 15) with Join when the event has a meeting link and Snooze 5 min, and a second at the start time when that option is on; declined and all-day events post none; each new invite posts one banner with Yes, Maybe, No and Open in Fini, whose answers follow REQ-ATT-23 and are never triggered by an agent.
   Acceptance: With a fake clock and a fixture event at 10:30 with a Meet link, a notification with Join and Snooze 5 min is posted at 10:15 and another at 10:30; setting the lead time to 30 minutes moves the first to 10:00; a declined event and an all-day event post nothing; a new fixture invite posts one banner whose Yes makes the REQ-ATT-23 patch, and on an ungranted account opens Fini at the explanation sheet with no API call.
 - **REQ-SET-24** Undo history accepts 50–500 actions (default 50) and the undo toast defaults to five seconds.
   Acceptance: The Undo history stepper cannot go below 50 or above 500; with defaults, running Done shows the toast for 5 s.

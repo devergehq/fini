@@ -74,7 +74,7 @@ fn file(h: &Harness) -> Value {
 }
 
 #[gpui::test]
-fn set_01_cmd_comma_twice_shows_one_900pt_window_with_ten_panes(cx: &mut TestAppContext) {
+fn set_01_cmd_comma_twice_shows_one_900pt_window_with_eleven_panes(cx: &mut TestAppContext) {
     let _h = setup(cx, "set01", |_| {});
     cx.update(sv::open);
     cx.update(sv::open); // the second ⌘, before the first window is up
@@ -89,7 +89,7 @@ fn set_01_cmd_comma_twice_shows_one_900pt_window_with_ten_panes(cx: &mut TestApp
     let (_h, mut vcx) = open(cx);
     let xs: Vec<f32> = Pane::ALL.iter().map(|p| f32::from(vcx.debug_bounds(sel(format!("pane-{}", p.id()))).unwrap().origin.x)).collect();
     assert!(xs.windows(2).all(|w| w[0] < w[1]), "toolbar order: {xs:?}");
-    assert_eq!(xs.len(), 10);
+    assert_eq!(xs.len(), 11);
 }
 
 #[gpui::test]

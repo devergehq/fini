@@ -220,6 +220,10 @@ impl CalendarApi for GoogleCalendar {
         Consent::Granted
     }
 
+    fn forget(&self) {
+        self.creds.set_calendar_granted(false);
+    }
+
     async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError> {
         let v = self.call(Method::GET, &["events"], &[("iCalUID", uid)], None).await?;
         Ok(v["items"].as_array().map(|a| a.iter().filter_map(event).collect()).unwrap_or_default())

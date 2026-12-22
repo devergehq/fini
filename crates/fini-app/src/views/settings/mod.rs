@@ -5,6 +5,7 @@
 //! The shell calls [`init`] once after `app::init` (it starts the live reload
 //! of `settings.json`) and [`open`] for `Request::Settings` (⌘,).
 
+mod calendar;
 pub mod sig_editor;
 
 use gpui::Focusable as _;
@@ -54,6 +55,7 @@ pub fn pane_icon(p: Pane) -> &'static str {
         Pane::Keyboard => "keyboard",
         Pane::Appearance => "palette",
         Pane::SignaturesCompose => "pen-line",
+        Pane::Calendar => "calendar",
         Pane::Notifications => "bell",
         Pane::PrivacySecurity => "shield",
         Pane::Advanced => "sliders-horizontal",
@@ -365,6 +367,10 @@ pub fn window_height(pane: Pane) -> f32 {
     if pane == Pane::Accounts {
         return ACCOUNTS_H;
     }
+    if pane == Pane::Calendar {
+        // The settings-calendar frame, and Restore Defaults under it.
+        return 831.0 + 36.0;
+    }
     let rows = schema::controls(pane).count() as f32;
     (TOOLBAR_H + rows * ROW_H + FOOTER_H + SPACING[5] * 2.0).min(900.0)
 }
@@ -427,6 +433,8 @@ pub struct SettingsView {
     pub account_note: Option<String>,
     /// The signature editor, while one From address's signature is open (D175).
     pub sig_editor: Option<sig_editor::SigEditor>,
+    /// Google's calendar consent, while its sheet is open (REQ-SET-27).
+    pub asking: Option<calendar::Asking>,
 }
 
 /// A control the generic form edits that the keyboard can change.
@@ -436,7 +444,10 @@ fn kb_editable(c: &Control) -> bool {
 
 /// Controls drawn but not settable now (their dependency is off).
 fn control_disabled(key: &str, s: &Settings) -> bool {
-    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || key == "privacy.block_trackers"
+    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled()
+        || key == "privacy.block_trackers"
+        // They shape the calendar view, which this build does not have yet (stage 4).
+        || matches!(key, "calendar.show_in_sidebar" | "calendar.week_start" | "calendar.show_declined")
 }
 
 impl SettingsView {
@@ -465,6 +476,7 @@ impl SettingsView {
             removing: None,
             account_note: None,
             sig_editor: None,
+            asking: None,
         }
     }
 
@@ -789,6 +801,13 @@ impl SettingsView {
             }
             return;
         }
+        if self.asking.is_some() {
+            if k.key == "escape" {
+                self.asking = None;
+                cx.notify();
+            }
+            return;
+        }
         // The add-account picker (D151): 1–4 pick a row, ↑ ↓ move, Return
         // continues, Escape cancels.
         if let Some(a) = self.adding.as_mut().filter(|a| matches!(a.step, crate::accounts::Step::Picker | crate::accounts::Step::Failed(_))) {
@@ -1034,9 +1053,9 @@ impl SettingsView {
                     .debug_selector(move || sel.clone())
                     .role(Role::Tab)
                     .aria_label(p.title())
-                    // The frame's Pane Tab: 78 × 43, 5 × 7 pt padding, an 18 pt
+                    // The frame's Pane Tab: 74 × 43 with eleven panes (D180), an 18 pt
                     // icon over a 10/12 label, raised when chosen.
-                    .w(px(78.))
+                    .w(px(74.))
                     .h(px(43.))
                     .flex()
                     .flex_col()
@@ -1307,6 +1326,8 @@ impl SettingsView {
             (Pane::PrivacySecurity, "Usage analytics") => info("Fini collects no usage analytics.".into()),
             (Pane::Advanced, "Data folder") => info(tilde(&Self::store(cx).borrow().dir())),
             (Pane::Advanced, "Settings file") => info(tilde(&Self::store(cx).borrow().path())),
+            // Search results name them; the pane itself has the rows.
+            (Pane::Calendar, _) => info("In the Calendar pane".into()),
             (Pane::Notifications, "Allow notifications") => info(if s.accounts.is_empty() { "Not asked until the first account is added".into() } else { "See System Settings".into() }),
             (Pane::InboxTriage, "Views in the sidebar") => self.views_table(t, s, cx),
             (Pane::InboxTriage, "Screener") => self.per_account_toggles(t, s, "screener", |s, id| s.screener_on(id), |s, id, on| s.set_screener(id, on), cx),
@@ -2033,6 +2054,8 @@ impl SettingsView {
         }
         if self.pane == Pane::Accounts {
             col = col.child(self.accounts_pane(t, &s, cx));
+        } else if self.pane == Pane::Calendar {
+            col = col.child(self.calendar_pane(t, &s, cx));
         } else {
             for c in schema::controls(self.pane) {
                 let ctl = self.control(t, c, &s, cx);
@@ -2390,6 +2413,19 @@ impl SettingsView {
     }
 }
 
+fn restore_link(t: &Theme, cx: &mut Context<SettingsView>) -> impl IntoElement {
+    div()
+        .id("restore-defaults")
+        .debug_selector(|| "restore-defaults".into())
+        .role(Role::Button)
+        .aria_label("Restore Defaults")
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(t.hsla("text.secondary"))
+        .child("Restore Defaults")
+        .on_click(cx.listener(|this, _, _, cx| this.restore_defaults(cx)))
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.shared.borrow().theme();
@@ -2413,21 +2449,13 @@ impl Render for SettingsView {
             })
             .when_some(self.error.clone(), |d, e| d.child(div().px(px(SPACING[4])).child(text(&t, e, "critical.text", "font.footer"))))
             .child(self.body(&t, cx))
-            .when(self.pane != Pane::Accounts || !self.query.text.trim().is_empty(), |d| d.child(
+            .when(!matches!(self.pane, Pane::Accounts | Pane::Calendar) || !self.query.text.trim().is_empty(), |d| d.child(
                 // Restore Defaults (REQ-SET-06), quiet at the pane's foot.
                 div().flex_none().flex().flex_row().justify_end().px(px(32.)).py(px(10.)).child(
-                    div()
-                        .id("restore-defaults")
-                        .debug_selector(|| "restore-defaults".into())
-                        .role(Role::Button)
-                        .aria_label("Restore Defaults")
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(t.hsla("text.secondary"))
-                        .child("Restore Defaults")
-                        .on_click(cx.listener(|this, _, _, cx| this.restore_defaults(cx))),
+                    restore_link(&t, cx),
                 ),
             ))
+            .children(self.consent_sheet(&t, cx))
     }
 }
 

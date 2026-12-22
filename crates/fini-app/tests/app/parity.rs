@@ -119,6 +119,10 @@ fn run(cx: &mut TestAppContext, frame: &str) {
             cx.update(fini_app::views::settings::open);
             cx.run_until_parked();
             let handle = cx.update(|cx| fini_app::views::settings::window(cx)).expect("settings window");
+            if scene == "settings-calendar" {
+                // The frame draws the lead-time menu open.
+                handle.update(cx, |v, _, cx| { v.open_popup = Some("calendar.reminders.lead_minutes".into()); cx.notify() }).unwrap();
+            }
             VisualTestContext::from_window(handle.into(), cx)
         }
         "invites" => {
@@ -256,6 +260,18 @@ fn parity_calendar_consent_light() {
 #[test]
 fn parity_calendar_consent_dark() {
     real_text("calendar-consent-dark");
+}
+
+
+#[test]
+fn parity_settings_calendar_light() {
+    real_text("settings-calendar-light");
+}
+
+
+#[test]
+fn parity_settings_calendar_dark() {
+    real_text("settings-calendar-dark");
 }
 
 /// Lays the frame out with the macOS text system, so every text run has

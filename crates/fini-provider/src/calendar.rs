@@ -127,6 +127,8 @@ pub trait CalendarApi: Send + Sync {
     fn granted(&self) -> bool;
     /// Google's consent for the calendar scopes, in the browser.
     async fn request_access(&self) -> Consent;
+    /// Stop using the permission: no more calls, and later sign-ins ask for mail alone.
+    fn forget(&self);
     /// The primary calendar's events with this iCalendar `UID`: the event, or
     /// a series and its changed instances. Empty when the calendar has none.
     async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError>;

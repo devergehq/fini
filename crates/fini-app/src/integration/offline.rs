@@ -453,6 +453,10 @@ impl CalendarApi for OfflineCalendar {
         }
         c
     }
+    fn forget(&self) {
+        self.calls.lock().unwrap().push("forget".into());
+        self.granted.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError> {
         self.call(format!("list {uid}"))?;
         Ok(self.events.lock().unwrap().iter().filter(|e| e.ical_uid == uid).cloned().collect())

@@ -8,7 +8,7 @@
 //! (`appearance.density`, `keyboard.preset`, `view.footer`, …). Everything
 //! else lives in one section struct per pane ([`model`]).
 //!
-//! - [`schema`]: the ten panes and every control, with its key (search, Restore Defaults).
+//! - [`schema`]: the eleven panes and every control, with its key (search, Restore Defaults).
 //! - [`store`]: the file: instant save, live reload, the invalid-file banner.
 //! - [`accounts`]: the Accounts pane over `fini_provider::accounts::AccountRegistry`.
 //! - [`apply`]: what other crates read from settings (triage, notifications, remote content).

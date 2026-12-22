@@ -25,21 +25,30 @@ impl BrowserOpener for Browser {
 
 const ME: &str = "pat@client.example";
 
-async fn account() -> (Arc<MockGmail>, GoogleAccount) {
-    let mock = MockGmail::start_empty().await;
-    mock.register_client("client-1", "secret");
-    let a = google_account_parts(GoogleAccountSpec {
+/// The account as a launch composes it: `granted` is what Settings remembers.
+fn compose(mock: &MockGmail, secrets: Arc<MemorySecretStore>, granted: bool) -> GoogleAccount {
+    google_account_parts(GoogleAccountSpec {
         account: AccountId::new("client"),
         address: ME.into(),
         client_id: "client-1".into(),
         client_secret: "secret".into(),
         origin: GoogleOrigin::Local(mock.origin()),
-        secrets: Arc::new(MemorySecretStore::default()),
+        secrets,
         opener: Arc::new(Browser),
         clock: Arc::new(SystemClock),
-        calendar_granted: false,
+        calendar_granted: granted,
     })
-    .unwrap();
+    .unwrap()
+}
+
+async fn account() -> (Arc<MockGmail>, GoogleAccount) {
+    account_in(Arc::new(MemorySecretStore::default())).await
+}
+
+async fn account_in(secrets: Arc<MemorySecretStore>) -> (Arc<MockGmail>, GoogleAccount) {
+    let mock = MockGmail::start_empty().await;
+    mock.register_client("client-1", "secret");
+    let a = compose(&mock, secrets, false);
     a.auth.reauthenticate().await.unwrap();
     mock.with(|s| {
         s.events.push(json!({"id":"ev1","iCalUID":"u-1","htmlLink":"https://www.google.com/calendar/event?eid=1","attendees":[
@@ -69,6 +78,26 @@ async fn consent_asks_for_every_scope_and_reauthentication_keeps_them() {
     mock.clear_requests();
     a.auth.reauthenticate().await.unwrap();
     assert_eq!(asked(&mock), all, "signing in again keeps the calendar");
+}
+
+#[tokio::test]
+async fn removing_the_permission_signs_in_for_mail_alone() {
+    let secrets = Arc::new(MemorySecretStore::default());
+    let (mock, a) = account_in(secrets.clone()).await;
+    assert_eq!(a.calendar.request_access().await, Consent::Granted);
+    a.calendar.forget();
+    assert!(!a.calendar.granted());
+    // The next launch, before the new sign-in finished: its first token refresh
+    // names the scopes Google still has, which must not undo the removal.
+    let next = compose(&mock, secrets, false);
+    next.tokens.access_token().await.unwrap();
+    assert!(!next.calendar.granted());
+    mock.clear_requests();
+    assert_eq!(a.calendar.events_by_uid("u-1").await, Err(CalendarError::NotGranted));
+    assert_eq!(mock.count_prefix("GET", "/calendar/"), 0);
+    a.auth.reauthenticate().await.unwrap();
+    assert_eq!(asked(&mock), BASE_SCOPES);
+    assert!(!a.calendar.granted());
 }
 
 #[tokio::test]

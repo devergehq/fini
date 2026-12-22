@@ -1,6 +1,13 @@
 {
  "_about": "Divergences from the design that wait on a product decision. One entry per node, or per aspect of a node: frame -> \"node name\" (every check) or \"node name | aspect\" (bounds, size, weight, colour or drawn) -> the decision it waits on and when it expires. A waived node is still reported; a waived node that matches the design fails the gate until its waiver is removed. Every change to this file is flagged for review in the PR template.",
- "settings-accounts": {},
+ "settings-accounts": {
+  "Pane Icons | bounds": "D180 (expires when the frame is redrawn): the settings-calendar frames add an eleventh pane and narrow the tabs from 78 to 74 pt; this older frame still draws ten.",
+  "General Pane Tab | bounds": "D180 (expires when the frame is redrawn): the settings-calendar frames add an eleventh pane and narrow the tabs from 78 to 74 pt; this older frame still draws ten.",
+  "Accounts Pane Tab | bounds": "D180 (expires when the frame is redrawn): the settings-calendar frames add an eleventh pane and narrow the tabs from 78 to 74 pt; this older frame still draws ten.",
+  "Accounts Pane Label | bounds": "D180 (expires when the frame is redrawn): the settings-calendar frames add an eleventh pane and narrow the tabs from 78 to 74 pt; this older frame still draws ten.",
+  "General Pane Label | bounds": "D180 (expires when the frame is redrawn): the settings-calendar frames add an eleventh pane and narrow the tabs from 78 to 74 pt; this older frame still draws ten.",
+  "Advanced Pane Tab | bounds": "D180 (expires when the frame is redrawn): the settings-calendar frames add an eleventh pane and narrow the tabs from 78 to 74 pt; this older frame still draws ten."
+ },
  "window-thread-reading-dark": {
   "Agent Summary Card": "M2 (expires with M2): MCP agents, agent summaries, agent stars and the Agent Drafts queue are M2 features (16-roadmap) with no live source yet. Remove when M2 draws them; the gate fails this waiver as stale the moment the node matches.",
   "Agents Heading": "M2 (expires with M2): MCP agents, agent summaries, agent stars and the Agent Drafts queue are M2 features (16-roadmap) with no live source yet. Remove when M2 draws them; the gate fails this waiver as stale the moment the node matches.",
