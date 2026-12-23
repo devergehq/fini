@@ -765,6 +765,31 @@ impl Provider for GmailProvider {
             .collect())
     }
 
+    /// Newest sent mail from `address` first, headers only: the first From
+    /// with a name. Mail Fini sent before D183 has none, so more than the
+    /// newest message is looked at, a few at a time.
+    async fn sent_name(&self, address: &str) -> ProviderResult<Option<String>> {
+        const LOOK_AT: usize = 25;
+        const AT_A_TIME: usize = 5;
+        let q = [("labelIds", "SENT".to_string()), ("q", format!("from:{address}")), ("maxResults", LOOK_AT.to_string())];
+        let r: ListMessagesResponse = self.get_json("messages", &q).await?;
+        for ids in r.messages.chunks(AT_A_TIME) {
+            for x in ids {
+                let q = [("format", "metadata".to_string()), ("metadataHeaders", "From".into())];
+                let msg: Message = match self.get_json(&format!("messages/{}", x.id), &q).await {
+                    Ok(m) => m,
+                    Err(ProviderError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                let from = msg.payload.iter().flat_map(|p| &p.headers).find(|h| h.name.eq_ignore_ascii_case("From"));
+                if let Some(n) = from.and_then(|h| fini_mime::headers::display_name_of(&h.value, address)) {
+                    return Ok(Some(n));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn read_state_record(&self) -> ProviderResult<Option<serde_json::Value>> {
         let Some(label) = self.state_label_id(false).await? else { return Ok(None) };
         let Some(id) = self.state_record_ids(&label).await?.into_iter().next() else { return Ok(None) };

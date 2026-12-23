@@ -140,6 +140,8 @@ pub struct ComposeEngine {
     pub fetched: HashMap<AccountId, Vec<SendAsAlias>>,
     /// Fini's signature per From address, sanitised HTML, from Settings (D175).
     pub signatures: Vec<(String, String)>,
+    /// Settings' name per From address (D183); `None` sends the address alone.
+    pub from_names: Vec<(String, Option<String>)>,
     /// Where signature images are kept (`<settings dir>/signature-images`);
     /// `None` until Settings starts, when `fini-sig:` images have no bytes.
     pub signature_images: Option<super::sig_images::SigImages>,
@@ -212,6 +214,7 @@ impl ComposeEngine {
             notices: vec![],
             fetched: HashMap::new(),
             signatures: vec![],
+            from_names: vec![],
             signature_images: None,
             seeds: vec![],
             signature_failures: BTreeMap::new(),
@@ -356,6 +359,29 @@ impl ComposeEngine {
         self.refresh_open_signatures(None);
     }
 
+    /// Take the names Settings gives the From addresses (D183). Open
+    /// composers show and send the new one.
+    pub fn set_from_names(&mut self, names: Vec<(String, Option<String>)>) {
+        if names == self.from_names {
+            return;
+        }
+        self.from_names = names;
+        for c in self.composers.values_mut() {
+            if let Some((_, n)) = self.from_names.iter().find(|(a, _)| a.eq_ignore_ascii_case(&c.from)) {
+                c.from_name = n.clone();
+            }
+        }
+    }
+
+    /// The name `al` is sent under: Settings' (D183), else, for an address
+    /// Settings doesn't list, the provider's.
+    fn name_for(&self, al: &SendAsAlias) -> Option<String> {
+        match self.from_names.iter().find(|(a, _)| a.eq_ignore_ascii_case(&al.email)) {
+            Some((_, n)) => n.clone(),
+            None => al.display_name.clone().filter(|n| !n.is_empty()),
+        }
+    }
+
     fn refresh_open_signatures(&mut self, account: Option<&AccountId>) {
         let ids: Vec<ComposerId> = self.composers.keys().copied().collect();
         for id in ids {
@@ -382,7 +408,7 @@ impl ComposeEngine {
 
     fn apply_alias(&self, c: &mut Composer, al: &SendAsAlias) {
         c.from = al.email.clone();
-        c.from_name = al.display_name.clone().filter(|n| !n.is_empty());
+        c.from_name = self.name_for(al);
         (c.signature_html, c.signature_parts) = self.signature_with_parts(&al.email);
     }
 
@@ -472,9 +498,10 @@ impl ComposeEngine {
         let Some((acc, alias)) = self.identities.owner(email).map(|(a, al)| (a.clone(), al)) else { return false };
         let now = self.now();
         let (sig, parts) = self.signature_with_parts(&alias.email);
+        let from_name = self.name_for(&alias);
         let Some(c) = self.composers.get_mut(&id) else { return false };
         c.from = alias.email.clone();
-        c.from_name = alias.display_name.clone().filter(|n| !n.is_empty());
+        c.from_name = from_name;
         c.signature_html = sig;
         c.signature_parts = parts;
         if acc.account != c.account {
@@ -1278,7 +1305,23 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
         Job::ListSendAs { account } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
-                Some(b) => b.drafts.list_send_as().await,
+                Some(b) => match b.drafts.list_send_as().await {
+                    Ok(mut list) => {
+                        // An address with no name in the provider's settings
+                        // takes the one it was last sent under (D183).
+                        for al in list.iter_mut().filter(|a| a.display_name.as_deref().unwrap_or("").trim().is_empty()) {
+                            al.display_name = match b.drafts.sent_name(&al.email).await {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    tracing::warn!(account = %account.as_str(), "from name: sent mail not read; the name stays as it was");
+                                    None
+                                }
+                            };
+                        }
+                        Ok(list)
+                    }
+                    e => e,
+                },
             };
             Done::SendAs { account, result }
         }

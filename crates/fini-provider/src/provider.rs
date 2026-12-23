@@ -92,6 +92,12 @@ pub trait Provider: Send + Sync {
 
     // ---- identities ----
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>>;
+    /// The display name mail from `address` was last sent under, read from
+    /// the From headers of recent sent mail (D183): for an address the
+    /// provider's settings give no name. `None` when none had one.
+    async fn sent_name(&self, _address: &str) -> ProviderResult<Option<String>> {
+        Ok(None)
+    }
 
     // ---- triage state record (02 D6, REQ-PRV-34) ----
     /// The JSON body of the account's hidden state record, if one exists.
