@@ -587,3 +587,37 @@ fn tri_49_a_change_looks_only_at_its_own_thread_for_the_senders() {
     t.inbox.apply_delta(&PERSONAL.into(), &fini_core::LabelDelta { message: "m70".into(), add: [Label::Sent].into(), remove: Default::default() });
     assert_eq!(looked(&t), start + 1, "the older of two threads");
 }
+
+/// The name shown is the one on the latest mail they sent, so an older one
+/// counts again when that mail is gone from it. A list has a name too.
+#[test]
+fn tri_49_an_older_name_counts_again_and_a_list_has_one() {
+    let mut t = triage();
+    let a: fini_core::AccountId = PERSONAL.into();
+    let list = SenderKey::ListId("news.studio.example".into());
+    let own = SenderKey::Address("ann@studio.example".into());
+    for k in [&list, &own] {
+        t.screener.account_mut(&a).screened_in.insert(k.clone());
+    }
+    let mail = |t: &mut Triage, i: i64, name: &str, headers: &[(&str, &str)]| {
+        let mut it = msg(PERSONAL, &format!("t{i}"), &format!("m{i}"), "ann@studio.example", "Hello", NOW + i);
+        it.message.from.name = Some(name.into());
+        it.headers.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        t.ingest(it, NOW);
+    };
+    let name = |t: &Triage, k: &SenderKey| t.allowed_senders(&AccountFilter::All).into_iter().find(|s| s.key == *k).unwrap().name;
+    mail(&mut t, 1, "Ann", &[]);
+    mail(&mut t, 2, "Ann Lee", &[]);
+    assert_eq!((name(&t, &own).as_deref(), name(&t, &list)), (Some("Ann Lee"), None));
+    let sent = |t: &mut Triage, on: bool| {
+        let label = || [Label::Sent].into();
+        let d = fini_core::LabelDelta { message: "m2".into(), add: if on { label() } else { Default::default() }, remove: if on { Default::default() } else { label() } };
+        t.inbox.apply_delta(&PERSONAL.into(), &d);
+    };
+    sent(&mut t, true);
+    assert_eq!(name(&t, &own).as_deref(), Some("Ann"), "the later mail is the user's own");
+    sent(&mut t, false);
+    assert_eq!(name(&t, &own).as_deref(), Some("Ann Lee"));
+    mail(&mut t, 3, "Studio News", &[("List-Id", "Studio <news.studio.example>")]);
+    assert_eq!(name(&t, &list).as_deref(), Some("Studio News"));
+}
