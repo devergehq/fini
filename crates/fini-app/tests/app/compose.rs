@@ -284,6 +284,37 @@ fn send_and_release(env: &Env, w: &mut WindowModel) {
 
 // ---------------------------------------------------------------- surfaces
 
+/// A received subject can decode to several lines. What Fini sends from it has
+/// one subject line and only the recipients the composer shows.
+#[test]
+fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
+    use fini_app::compose::composer::{Composer, Kind};
+    use fini_app::compose::{mime, original::{Attachment, Original}};
+    use fini_core::ids::{AccountId, MessageId, ThreadId};
+    let env = env();
+    let raw = b"From: Kate <kate@client.example>\r\nTo: pat@example.com\r\nMessage-ID: <a@client.example>\r\nSubject: =?utf-8?Q?Hi=0D=0ABcc:_other@example.net?=\r\n\r\nHello\r\n";
+    let o = Original::parse(AccountId::new("me"), MessageId::new("m"), ThreadId::new("t"), raw);
+    assert!(o.subject.contains('\n'), "the fixture has a line break: {:?}", o.subject);
+    let check = |c: &Composer, what: &str| {
+        let sent = mime::build(c, 1_765_700_000);
+        let m = mail_parser::MessageParser::new().parse(&sent).unwrap();
+        assert!(m.bcc().is_none(), "{what}: {}", String::from_utf8_lossy(&sent));
+        assert!(m.subject().unwrap().ends_with("Hi Bcc: other@example.net"), "{what}: {:?}", m.subject());
+    };
+    for kind in [Kind::Reply, Kind::ReplyAll, Kind::Forward] {
+        let id = env.eng.borrow_mut().respond(kind, &o, None);
+        let c = env.eng.borrow().get(id).unwrap().clone();
+        check(&c, &format!("{kind:?}"));
+        // However the text got there, and whichever line break it uses.
+        for brk in ["\n", "\r", "\r\n", "\u{2028}", "\u{85}", "\n\r\n "] {
+            let mut c = c.clone();
+            c.subject = format!("Hi{brk}Bcc: other@example.net");
+            c.attachments.push(Attachment { name: format!("a{brk}Bcc: other@example.net"), mime: "text/plain".into(), bytes: b"x".to_vec(), inline_cid: None });
+            check(&c, brk);
+        }
+    }
+}
+
 #[test]
 fn cmp_01_r_opens_inline_reply_with_body_focus() {
     let env = env();

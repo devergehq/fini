@@ -68,12 +68,23 @@ pub fn signature_parts(c: &Composer) -> Vec<&sig_images::SigPart> {
     names.iter().filter_map(|n| c.signature_parts.iter().find(|p| &p.name == n)).collect()
 }
 
+/// A header value on one line: control characters and the line breaks Unicode
+/// adds become one space. Every header that holds text or an id that can come
+/// from received mail goes through it.
+fn one_line(s: &str) -> String {
+    let brk = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !s.contains(brk) {
+        return s.to_string();
+    }
+    s.split(brk).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// The whole message.
 pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
     let mut b = MessageBuilder::new()
         .from(MbAddress::new_address(c.from_name.clone(), c.from.clone()))
-        .subject(c.subject.clone())
-        .message_id(c.message_id.trim_matches(['<', '>']).to_string())
+        .subject(one_line(&c.subject))
+        .message_id(one_line(c.message_id.trim_matches(['<', '>'])))
         .date(date_secs);
     if let Some(a) = mb_addrs(&c.to) {
         b = b.to(a);
@@ -85,10 +96,10 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         b = b.bcc(a);
     }
     if let Some(irt) = &c.in_reply_to {
-        b = b.in_reply_to(irt.trim_matches(['<', '>']).to_string());
+        b = b.in_reply_to(one_line(irt.trim_matches(['<', '>'])));
     }
     if !c.references.is_empty() {
-        b = b.references(c.references.iter().map(|r| r.trim_matches(['<', '>']).to_string()).collect::<Vec<_>>());
+        b = b.references(c.references.iter().map(|r| one_line(r.trim_matches(['<', '>']))).collect::<Vec<_>>());
     }
     let text = MimePart::new("text/plain; charset=utf-8", plain_part(c));
     let mut body = if c.plain_only {
@@ -99,14 +110,14 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         let mut inline: Vec<MimePart> = vec![];
         if let Some(q) = c.live_quote() {
             for p in &q.cids {
-                inline.push(MimePart::new(p.mime_type.clone(), p.bytes.clone()).inline().cid(p.content_id.clone()));
+                inline.push(MimePart::new(one_line(&p.mime_type), p.bytes.clone()).inline().cid(one_line(&p.content_id)));
             }
         }
         for p in signature_parts(c) {
             inline.push(MimePart::new(p.mime.clone(), p.bytes.clone()).inline().cid(p.content_id()));
         }
         for a in c.attachments.iter().filter(|a| a.inline_cid.is_some()) {
-            inline.push(MimePart::new(a.mime.clone(), a.bytes.clone()).inline().cid(a.inline_cid.clone().unwrap()));
+            inline.push(MimePart::new(one_line(&a.mime), a.bytes.clone()).inline().cid(one_line(a.inline_cid.as_deref().unwrap_or_default())));
         }
         if inline.is_empty() {
             alt
@@ -120,7 +131,7 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         .attachments
         .iter()
         .filter(|a| a.inline_cid.is_none())
-        .map(|a| MimePart::new(a.mime.clone(), a.bytes.clone()).attachment(a.name.clone()))
+        .map(|a| MimePart::new(one_line(&a.mime), a.bytes.clone()).attachment(one_line(&a.name)))
         .collect();
     if !files.is_empty() {
         let mut parts = vec![body];
