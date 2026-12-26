@@ -541,7 +541,7 @@ impl InviteBoard {
                 let i = f.invite();
                 let account = fini_core::ids::AccountId::new(f.account);
                 let key = Key::new(&account, &i);
-                let event = |r| CalendarEvent { id: f.name.into(), ical_uid: i.uid.clone(), cancelled: false, me: Some((f.to.into(), r)), link: None, imported: false, original_start_ms: None };
+                let event = |r| CalendarEvent { id: f.name.into(), ical_uid: i.uid.clone(), cancelled: false, me: Some((f.to.into(), r)), mine: false, link: None, imported: false, original_start_ms: None };
                 let mut done = |d| desk.done(d, |_| String::new(), monday);
                 let mut earlier = None;
                 match f.name {

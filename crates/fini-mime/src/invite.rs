@@ -110,7 +110,18 @@ impl Line {
     }
 }
 
-/// Unfolded content lines (RFC 5545 §3.1).
+/// Without control characters. Tabs stay: they are legal in a value.
+fn printable(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() || *c == '\t').collect()
+}
+
+/// A stranger's title or name on one line, for a subject, a card and a banner.
+fn one_line(s: &str) -> String {
+    s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Unfolded content lines (RFC 5545 §3.1), without control characters: a lone
+/// CR in one would start a new line for whoever reads our reply.
 fn lines(text: &str) -> Vec<Line> {
     let mut out: Vec<String> = vec![];
     for l in text.split('\n') {
@@ -120,7 +131,7 @@ fn lines(text: &str) -> Vec<Line> {
             _ => out.push(l.to_string()),
         }
     }
-    out.into_iter().filter_map(parse_line).collect()
+    out.into_iter().map(|l| printable(&l)).filter_map(parse_line).collect()
 }
 
 fn parse_line(raw: String) -> Option<Line> {
@@ -165,10 +176,18 @@ fn unescape(v: &str) -> String {
     out.trim().to_string()
 }
 
+/// Exactly one plain address. "Email my answer" sends to it, so a list, a
+/// `?cc=`, a display name or an escape is refused rather than guessed at.
+fn is_one_address(v: &str) -> bool {
+    let Some((local, domain)) = v.split_once('@') else { return false };
+    let dotted = |s: &str, ok: fn(char) -> bool| s.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || ok(c)));
+    v.len() <= 254 && dotted(local, |c| "!#$&'*+-/=^_`{|}~".contains(c)) && domain.contains('.') && dotted(domain, |c| c == '-')
+}
+
 fn person(l: &Line) -> Option<Person> {
     let v = l.value.trim();
     let email = v.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).map(|_| &v[7..]).unwrap_or(v).trim().to_lowercase();
-    email.contains('@').then(|| Person { name: l.param("CN").map(unescape).filter(|n| !n.eq_ignore_ascii_case(&email)).unwrap_or_default(), email })
+    is_one_address(&email).then(|| Person { name: l.param("CN").map(|n| one_line(&unescape(n))).filter(|n| !n.eq_ignore_ascii_case(&email)).unwrap_or_default(), email })
 }
 
 /// `20261222T150000` (a trailing `Z` is handled by the caller) or `20261222`.
@@ -423,7 +442,7 @@ pub fn parse(bytes: &[u8], local: &TimeZone) -> Option<Invite> {
     Some(Invite {
         method,
         sequence: text_of("SEQUENCE").parse().unwrap_or(0),
-        summary: text_of("SUMMARY"),
+        summary: one_line(&text_of("SUMMARY")),
         organizer: find("ORGANIZER").and_then(person),
         attendees: e.iter().filter(|l| l.name == "ATTENDEE").filter_map(|l| person(l)).collect(),
         cancelled: method == Method::Cancel || text_of("STATUS").eq_ignore_ascii_case("CANCELLED"),
@@ -474,12 +493,13 @@ pub fn reply(inv: &Invite, me: &Person, answer: Answer, now_ms: i64) -> String {
     ls.extend(inv.end.as_ref().map(|e| time("DTEND", e)));
     ls.extend(inv.recurrence_id.as_ref().map(|r| time("RECURRENCE-ID", r)));
     ls.push(format!("SUMMARY:{}", escape(&inv.summary)));
-    let cn = me.name.replace(['"', '\r', '\n'], "");
+    let cn = me.name.replace('"', "");
     let cn = if cn.is_empty() { String::new() } else { format!(";CN=\"{cn}\"") };
     ls.push(format!("ATTENDEE;PARTSTAT={}{cn}:mailto:{}", answer.partstat(), me.email));
     ls.extend(["END:VEVENT", "END:VCALENDAR"].map(String::from));
     let mut out = String::new();
-    ls.iter().for_each(|l| fold(l, &mut out));
+    // Whatever a line was made from, it stays one line.
+    ls.iter().for_each(|l| fold(&printable(l), &mut out));
     out
 }
 
@@ -547,6 +567,44 @@ mod tests {
             assert_eq!(parse(ics("REQUEST", &format!("DTSTART:{d}")).as_bytes(), &mel()), None, "{d}");
         }
         assert!(parse(ics("REQUEST", "DTSTART:20261222T100000Z\r\nDURATION:P99999999999999999D").as_bytes(), &mel()).unwrap().end.is_none());
+    }
+
+    #[test]
+    fn a_title_and_names_are_one_line() {
+        let i = parse(ics("REQUEST", "DTSTART:20261222T100000Z\r\nSUMMARY:Lunch\\nBcc: x@evil.example\\N\\n \u{2028}now\u{7}\r\nORGANIZER;CN=\"Omar\\nHaddad\":mailto:omar@vendor.example\r\nATTENDEE;CN=Pat\\n\\nLee:mailto:pat@example.com").as_bytes(), &mel()).unwrap();
+        assert_eq!(i.summary, "Lunch Bcc: x@evil.example now");
+        assert_eq!((i.organizer.unwrap().name.as_str(), i.attendees[0].name.as_str()), ("Omar Haddad", "Pat Lee"));
+    }
+
+    #[test]
+    fn no_control_character_reaches_the_reply() {
+        // A lone CR does not end a line here, but it may for the organiser's reader.
+        let bad = "\rATTENDEE;PARTSTAT=ACCEPTED:mailto:sam@example.com\u{b}\u{0}\u{85}";
+        let s = format!("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u{bad}\r\nDTSTART:20261222T100000Z\r\nSUMMARY:t{bad}\r\nORGANIZER;CN=\"Omar{bad}\":mailto:omar@vendor.example\r\nEND:VEVENT\r\nEND:VCALENDAR");
+        let mut i = parse(s.as_bytes(), &mel()).unwrap();
+        assert!(!i.uid.contains(char::is_control), "the UID is also a key and a query: {:?}", i.uid);
+        let clean = |r: String| r.replace("\r\n", "").chars().all(|c| !c.is_control());
+        let me = |name: &str| Person { name: name.into(), email: "pat@example.com".into() };
+        let r = reply(&i, &me("Pat"), Answer::Yes, 0);
+        assert!(r.contains("ORGANIZER") && clean(r.clone()), "{r:?}");
+        // Nor from what did not come from the file.
+        i.uid.push_str(bad);
+        assert!(clean(reply(&i, &me(&format!("Pat{bad}")), Answer::Yes, 0)));
+    }
+
+    #[test]
+    fn an_organiser_is_exactly_one_address() {
+        let org = |v: &str| parse(ics("REQUEST", &format!("DTSTART:20261222T100000Z\r\nORGANIZER;CN=Omar:{v}")).as_bytes(), &mel()).unwrap().organizer.map(|o| o.email);
+        for (v, want) in [("mailto:Omar.O'Neil+x@vendor.example", "omar.o'neil+x@vendor.example"), ("omar@vendor.example", "omar@vendor.example")] {
+            assert_eq!(org(v).as_deref(), Some(want));
+        }
+        for v in [
+            "mailto:a@x.example,b@y.example", "mailto:a@x.example;b@y.example", "mailto:a@x.example b@y.example", "mailto:a@x.example?cc=b@y.example",
+            "mailto:Omar <a@x.example>", "mailto:a@b@x.example", "mailto:@x.example", "mailto:a@", "mailto:a@x..example", "mailto:a@localhost",
+            "mailto:a%2Cb@x.example", "mailto:\"a\"@x.example", "invalid:nomail",
+        ] {
+            assert_eq!(org(v), None, "{v}");
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! network, no real account, no real send.
 
 use fini_app::design_capture::{self as dc, INVITES};
+use fini_app::compose::store::MemoryStore;
 use fini_app::integration::offline::OfflineCalendar;
 use fini_app::reader::invite::{self, desk, face, Act, Button, Entry, Face, Facts, Lookup, Who};
 use fini_app::views::main::model::SharedRef;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn event(uid: &str, me: &str, r: Response) -> CalendarEvent {
-    CalendarEvent { id: format!("e-{uid}"), ical_uid: uid.into(), cancelled: false, me: Some((me.into(), r)), link: None, imported: false, original_start_ms: None }
+    CalendarEvent { id: format!("e-{uid}"), ical_uid: uid.into(), cancelled: false, me: Some((me.into(), r)), mine: false, link: None, imported: false, original_start_ms: None }
 }
 
 struct Rig<'a> {
@@ -174,6 +175,70 @@ fn att_41_add_then_answer_then_email_only_on_a_click_and_undo_takes_it_back(cx: 
     assert!(r.drawn("invite-0-button-1"), "Email my answer is offered again");
 }
 
+/// The vendor invite added, answered Yes and emailed, with the Outbox in a
+/// store that outlives a relaunch. Returns the send's key.
+fn emailed(r: &mut Rig, outbox: &MemoryStore) -> String {
+    let eng = fini_app::compose::engine(&r.shared);
+    eng.borrow_mut().set_store(Box::new(outbox.clone()));
+    r.click("invite-0-button-0");
+    r.click("invite-0-button-0");
+    r.click("invite-0-button-1");
+    let key = eng.borrow().sends[0].key.clone();
+    assert!(!r.drawn("invite-0-button-1"), "not offered while it waits");
+    key
+}
+
+fn accepted(r: &Rig, key: &str) {
+    let done = fini_app::compose::engine::Done::Sent { key: key.into(), result: Ok(fini_core::SendReceipt { message: "m".into(), thread: "t".into() }) };
+    fini_app::compose::engine(&r.shared).borrow_mut().apply(done);
+}
+
+#[gpui::test]
+fn att_41_an_answer_that_goes_out_after_a_relaunch_is_not_offered_again(cx: &mut TestAppContext) {
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    let outbox = MemoryStore::default();
+    let key = emailed(&mut r, &outbox);
+    // Relaunched: the desk starts empty, the Outbox and the store do not.
+    *desk().borrow_mut() = invite::Desk::default();
+    desk().borrow_mut().set_zone(dc::melbourne());
+    fini_app::compose::engine(&r.shared).borrow_mut().set_store(Box::new(outbox));
+    accepted(&r, &key);
+    assert_eq!(r.sends(), 0);
+    r.settle();
+    assert_eq!(r.calls().last().unwrap(), "list vendor", "the card was read afresh");
+    assert!(r.drawn("invite-0-button-0") && !r.drawn("invite-0-button-1"), "Email my answer is not offered twice");
+}
+
+#[gpui::test]
+fn att_41_an_answer_that_goes_out_while_the_desk_is_in_use_is_recorded(cx: &mut TestAppContext) {
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    let key = emailed(&mut r, &MemoryStore::default());
+    let d = desk();
+    let busy = d.borrow_mut();
+    accepted(&r, &key);
+    drop(busy);
+    r.settle();
+    assert!(r.drawn("invite-0-button-0") && !r.drawn("invite-0-button-1"));
+}
+
+#[gpui::test]
+fn att_23_an_event_the_account_organises_is_never_patched(cx: &mut TestAppContext) {
+    let mut own = event("quarterly", "patrick@client.example", Response::NeedsAction);
+    own.mine = true;
+    // Without the permission the card cannot know yet, so Yes is there to click.
+    let mut r = open(cx, 0, OfflineCalendar::new(false, vec![own]));
+    r.click("invite-0-button-0");
+    r.click("consent-continue");
+    assert_eq!(r.calls(), ["consent", "list quarterly"], "looked up, not answered");
+    let e = r.entry(0);
+    assert!(e.error.as_ref().unwrap().contains("You organise this event, so your Yes wasn't sent"), "{:?}", e.error);
+    assert_eq!(e.remembered.answer(), None);
+    assert!(r.drawn("invite-0-button-0") && !r.drawn("invite-0-button-1"));
+    let f = shown(0, e.lookup, &[who("client", true)]);
+    assert_eq!(labels(&f), ["Open in Google Calendar"]);
+    assert!(f.note.1.contains("You organise this event"), "{}", f.note.1);
+}
+
 #[gpui::test]
 fn att_22_a_narrow_pane_keeps_the_card_readable(cx: &mut TestAppContext) {
     let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
@@ -215,6 +280,7 @@ fn att_23_the_card_never_claims_more_than_google_said() {
     let f = shown(0, Lookup::Found(added), &ok);
     assert!(f.note.1.contains("Google doesn't tell Ava") && !f.note.1.contains("told"), "{}", f.note.1);
     assert_eq!(labels(&f), ["Change answer", "Email my answer"]);
+    assert!(f.note.1.contains("goes to ava@northwind.example"), "the address, before the click: {}", f.note.1);
     // An ordinary answer offers no email.
     assert_eq!(labels(&shown(0, Lookup::Found(event("quarterly", me, Response::Accepted)), &ok)), ["Change answer"]);
     // Not a guest, or one date of a series that cannot be told: no answer buttons.
@@ -229,6 +295,18 @@ fn att_23_the_card_never_claims_more_than_google_said() {
     // The API switched off is named, and offline does not lose the buttons.
     assert!(shown(0, Lookup::Failed(CalendarError::ApiDisabled), &ok).note.1.contains("Google Calendar API is off"));
     assert_eq!(labels(&shown(0, Lookup::Failed(CalendarError::Offline(String::new())), &ok)), ["Yes", "Maybe", "No"]);
+}
+
+#[test]
+fn att_41_an_organiser_that_is_not_one_address_gets_no_email() {
+    let raw = String::from_utf8(INVITES[0].raw()).unwrap().replace("mailto:ava@northwind.example", "mailto:ava@northwind.example,x@evil.example");
+    let i = invite::of_message(&fini_mime::ParsedMessage::parse(raw.as_bytes()), &dc::melbourne()).unwrap();
+    let mut added = event("quarterly", "patrick@client.example", Response::Accepted);
+    added.imported = true;
+    let e = Entry { lookup: Lookup::Found(added), ..Entry::default() };
+    let f = face(&e, &Facts { invite: &i, accounts: &[who("client", true)], sent_to: "", earlier: None, now_ms: 0, zone: &dc::melbourne(), email: None });
+    assert_eq!(labels(&f), ["Change answer"]);
+    assert!(invite::letter(&i, &Default::default(), fini_mime::invite::Answer::Yes, 0, &dc::melbourne()).is_none());
 }
 
 #[test]
