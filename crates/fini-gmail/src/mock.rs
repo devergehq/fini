@@ -122,6 +122,10 @@ pub struct MockState {
     counter: u64,
     /// "Now" for `newer_than:` searches; the system clock when unset.
     pub now_ms: Option<i64>,
+    /// Messages that `messages.list` leaves out, though each answers by its id.
+    pub unlisted: BTreeSet<String>,
+    /// `messages.list` of this label answers 500.
+    pub label_list_fails: Option<String>,
     /// The list of drafts is behind: it has none, though each draft answers.
     pub drafts_list_lags: bool,
 }
@@ -721,12 +725,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
         ("GET", ["messages"]) => {
             let label = q.get("labelIds").cloned();
+            if label.is_some() && label == s.label_list_fails {
+                return json(500, "{}");
+            }
             let max: usize = q.get("maxResults").and_then(|v| v.parse().ok()).unwrap_or(100);
             let start: usize = q.get("pageToken").and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut all: Vec<&MockMessage> = s
                 .messages
                 .values()
-                .filter(|m| !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| q.get("includeSpamTrash").is_some_and(|v| v == "true") || !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| !s.unlisted.contains(&m.id))
                 .filter(|m| label.as_ref().is_none_or(|l| m.labels.contains(l)))
                 .filter(|m| q.get("q").is_none_or(|query| matches_query(m, query, s.now_ms)))
                 .collect();
