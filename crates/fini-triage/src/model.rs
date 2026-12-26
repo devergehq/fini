@@ -9,7 +9,7 @@
 use fini_core::rev::Rev;
 use fini_core::{Account, AccountId, Label, MailClass, Message, MessageId, ThreadId};
 use fini_rules::{Classification, KeywordHit, SenderKey};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -122,6 +122,7 @@ pub struct Inbox {
     /// Changes with the messages, their metadata and the threads.
     mail: Rev,
     pub(crate) counted: Cell<usize>,
+    pub(crate) counts: RefCell<crate::counts::KeptCounts>,
 }
 
 impl Inbox {
