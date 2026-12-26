@@ -383,12 +383,11 @@ pub fn open_accounts(cx: &mut App) {
     open(cx);
 }
 
-/// A launch with no accounts (10 "No accounts"): Settings › Accounts with the
+/// File › Add Account…, and a launch with no accounts (10 "No accounts"): Settings › Accounts with the
 /// add-account picker open, the onboarding frame (D151). The window opens on a
 /// later turn of the loop, so the sheet is opened once it exists.
 pub fn open_add_account(cx: &mut App) {
-    remember_pane(cx, Pane::Accounts);
-    open(cx);
+    open_accounts(cx);
     cx.spawn(async move |cx| {
         for _ in 0..80 {
             cx.background_executor().timer(std::time::Duration::from_millis(25)).await;

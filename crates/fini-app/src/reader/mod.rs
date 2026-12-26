@@ -89,6 +89,41 @@ impl ReaderArea {
     }
 }
 
+fn area(w: &WindowModel) -> Option<&ReaderArea> {
+    w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<ReaderArea>())
+}
+
+/// The message in focus in this window's reader, while it shows `thread`.
+pub fn focused_in(w: &WindowModel, thread: &fini_core::ids::ThreadId) -> Option<fini_core::ids::MessageId> {
+    let s = area(w)?.state.borrow();
+    if s.thread.as_ref() != Some(thread) {
+        return None;
+    }
+    s.cards.get(s.focus).map(|c| c.id.clone())
+}
+
+/// The Message-ID the source of that message has: a search result that never
+/// synced has no message in the mailbox.
+pub fn message_id_in(w: &WindowModel, thread: &fini_core::ids::ThreadId) -> Option<String> {
+    let s = area(w)?.state.borrow();
+    if s.thread.as_ref() != Some(thread) {
+        return None;
+    }
+    s.cards.get(s.focus)?.parsed.header("Message-ID").map(|h| h.value.trim().to_string())
+}
+
+/// Whether a message is drawn in its original colours, given whether the user
+/// switched it from what Settings opens mail in (REQ-RDR-14).
+pub fn shows_original(switched: bool) -> bool {
+    (shared().borrow().dark_default == fini_render::darkmode::DarkToggle::Original) != switched
+}
+
+/// What the menus take from the reader: when it changes, they are built again.
+pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool)> {
+    let s = area(w)?.state.borrow();
+    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote()))
+}
+
 impl Area for ReaderArea {
     fn name(&self) -> &'static str {
         "reader"
@@ -104,6 +139,16 @@ impl Area for ReaderArea {
 
     fn menu_state(&self, w: &WindowModel, state: &mut MenuState) {
         state.text_selection |= self.text_to_copy(w).is_some();
+        let s = self.state.borrow();
+        if s.thread.is_none() || s.thread != w.focused_thread() || s.cards.is_empty() {
+            return;
+        }
+        // The cards are what the commands move through: a search result that
+        // never synced has them, and no message in the mailbox.
+        state.thread_messages = s.cards.len();
+        state.first_message = s.focus == 0;
+        state.last_message = s.focus + 1 >= s.cards.len();
+        state.blocked_remote = s.can_load_remote();
     }
 
     fn run(&mut self, w: &mut WindowModel, cmd: &str, _arg: Option<&str>) -> bool {
@@ -123,6 +168,26 @@ impl Area for ReaderArea {
             LOAD_IMAGES => {
                 let i = s.focus;
                 s.choose(i, RemoteChoice::LoadOnce);
+                true
+            }
+            "fini.next_message" => {
+                s.step(true);
+                true
+            }
+            "fini.previous_message" => {
+                s.step(false);
+                true
+            }
+            "fini.expand_all" => {
+                s.expand_all();
+                true
+            }
+            "fini.collapse_all" => {
+                s.collapse_all();
+                true
+            }
+            "fini.page_down" | "fini.page_up" => {
+                s.page(cmd == "fini.page_down");
                 true
             }
             // The shell keeps the per-message toggle (`WindowModel::original`);

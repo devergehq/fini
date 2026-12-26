@@ -1,9 +1,11 @@
 //! Copy on conversations (REQ-MNU-24): subject, sender and Gmail link, a line
 //! each, with a blank line between conversations.
 
-use super::model::WindowModel;
+use super::model::{Pane, WindowModel};
+use crate::state::layout::WindowKind;
+use crate::state::mailbox::Row;
 use fini_core::account::{Account, ProviderKind};
-use fini_core::ids::ThreadId;
+use fini_core::ids::{MessageId, ThreadId};
 use fini_core::mail::Address;
 
 /// The text Copy puts on the clipboard for `threads`, in the order the list
@@ -14,13 +16,8 @@ pub fn conversations(w: &mut WindowModel, threads: &[ThreadId]) -> Option<String
     let hits = crate::search::view_hits(w);
     let s = w.shared.borrow();
     let mb = &s.mailbox;
-    let mut ordered: Vec<&ThreadId> = rows.iter().map(|r| &r.thread).filter(|t| threads.contains(t)).collect();
-    // Selected, but the list has changed since and no longer shows it.
-    ordered.extend(threads.iter().filter(|t| !rows.iter().any(|r| &r.thread == *t)));
-    let mut seen = std::collections::BTreeSet::new();
-    let blocks: Vec<String> = ordered
+    let blocks: Vec<String> = in_list_order(&rows, threads)
         .into_iter()
-        .filter(|t| seen.insert(*t))
         .filter_map(|id| {
             let (account, subject, sender) = match (mb.thread(id), hits.get(id)) {
                 (Some(t), _) => (&t.account_id, &t.subject, mb.latest(id).map(|m| name_and_address(&m.from)).unwrap_or_default()),
@@ -33,6 +30,61 @@ pub fn conversations(w: &mut WindowModel, threads: &[ThreadId]) -> Option<String
         })
         .collect();
     (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+}
+
+/// `threads` once each, in the order the list shows them, then those the list
+/// has changed since and no longer shows.
+fn in_list_order<'a>(rows: &'a [Row], threads: &'a [ThreadId]) -> Vec<&'a ThreadId> {
+    let mut out: Vec<&ThreadId> = rows.iter().map(|r| &r.thread).filter(|t| threads.contains(t)).collect();
+    out.extend(threads.iter().filter(|t| !rows.iter().any(|r| &r.thread == *t)));
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|t| seen.insert(*t));
+    out
+}
+
+/// The Gmail links of `threads`; a conversation in another kind of account has none.
+pub fn gmail_links(w: &mut WindowModel, threads: &[ThreadId]) -> Vec<String> {
+    let rows = w.list();
+    let hits = crate::search::view_hits(w);
+    let s = w.shared.borrow();
+    let mb = &s.mailbox;
+    in_list_order(&rows, threads)
+        .into_iter()
+        .filter_map(|id| {
+            let account = mb.thread(id).map(|t| &t.account_id).or_else(|| hits.get(id).map(|h| &h.account))?;
+            gmail_link(&mb.account(account)?.account, id)
+        })
+        .collect()
+}
+
+/// The message a command on `thread` means: the one in focus while the reading
+/// pane has the keys, else the newest, which is the one the list shows.
+fn message_of(w: &WindowModel, thread: &ThreadId) -> Option<MessageId> {
+    let reading = w.focus == Pane::Reader || w.kind == WindowKind::Thread;
+    reading.then(|| crate::reader::focused_in(w, thread)).flatten().or_else(|| w.shared.borrow().mailbox.latest(thread).map(|m| m.id.clone()))
+}
+
+/// The sender's address in each of `threads`, each address once.
+pub fn senders(w: &mut WindowModel, threads: &[ThreadId]) -> Vec<String> {
+    let rows = w.list();
+    let hits = crate::search::view_hits(w);
+    let mut out: Vec<String> = vec![];
+    for id in in_list_order(&rows, threads) {
+        let known = message_of(w, id).and_then(|m| w.shared.borrow().mailbox.messages.get(&m).map(|m| m.from.email.clone()));
+        let email = known.or_else(|| hits.get(id).map(|h| h.from.rsplit_once('<').map_or(h.from.as_str(), |(_, a)| a.trim_end().trim_end_matches('>')).to_string()));
+        if let Some(e) = email.map(|e| one_line(&e)).filter(|e| !e.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(e))) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The Message-ID header of the message in hand, in its angle brackets.
+pub fn message_id(w: &WindowModel, thread: &ThreadId) -> Option<String> {
+    let known = message_of(w, thread).and_then(|m| w.shared.borrow().mailbox.messages.get(&m).and_then(|m| m.rfc822_id.clone()));
+    let id = one_line(&known.or_else(|| crate::reader::message_id_in(w, thread))?);
+    let bare = id.trim_matches(['<', '>']);
+    (!bare.is_empty()).then(|| format!("<{bare}>"))
 }
 
 /// The conversation in Gmail on the web, opened in the account that holds it

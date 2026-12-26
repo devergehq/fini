@@ -528,7 +528,7 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: Adding a fourth account makes Go › Account list it with ⌘4 within 1 s, without relaunch.
 - **REQ-MNU-14** On Windows, a `≡` titlebar button and a press of `Alt` alone open the same menu tree, with the App menu folded in and every shortcut produced by 09's Windows mapping.
   Acceptance: On Windows 11, pressing `Alt` then `M` opens the Message menu, which shows Reply as Ctrl+R and Send as Ctrl+Enter, and View shows Show Sidebar as Ctrl+Shift+E; a test over the Windows menu tree finds every shortcut equal to 09's Windows column, no `Ctrl+Alt` or `Win+` shortcut and no use of `F10`.
-- **REQ-MNU-15** Every menu command is reachable from the command palette (⌘K or Ctrl+K), which shows each command's current shortcut on the active platform.
+- **REQ-MNU-15** Every menu command is reachable from the command palette (⌘K or Ctrl+K), which shows each command's current shortcut on the active platform. Density, Appearance and Reader, which the menu bar offers as choices, take the next choice when run from the palette, and the window says which.
   Acceptance: Typing "raw" in the palette lists "Raw Source ⌥⌘U" on macOS and "Raw Source Ctrl+U" on Windows.
 - **REQ-MNU-16** Help › Keyboard Shortcuts (⌘/ or `?`) opens the Keyboard Shortcuts Overlay, listing every binding grouped as in REQ-KEY-14.
   Acceptance: Pressing `?` in the list opens the overlay, and its section headings match REQ-KEY-14's categories (Navigation, Triage, Classify, Compose, View, Search, Go to, Accounts, Attachments, Agents), with the focused context's section first.
