@@ -12,9 +12,8 @@
 use crate::css::{inline_style_facts, is_raster_data_url, px, rewrite_css, rewrite_url, UrlFate};
 use crate::resources::{Collector, RemoteResource, ResourceKind};
 use html5ever::serialize::{serialize, SerializeOpts, TraversalScope};
-use html5ever::tendril::TendrilSink;
-use html5ever::{local_name, ns, parse_document, Attribute, LocalName, QualName};
-use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
+use html5ever::{local_name, ns, Attribute, LocalName, QualName};
+use markup5ever_rcdom::{Handle, NodeData, SerializableHandle};
 use std::collections::HashSet;
 
 /// What the walk learned about colours, for dark mode (REQ-RDR-13).
@@ -55,14 +54,22 @@ const REMOVED_WHOLE: &[&str] = &[
 ];
 
 pub fn sanitize(html: &str) -> Sanitized {
-    let dom = parse_document(RcDom::default(), Default::default()).one(html);
+    let dom = crate::nesting::parse(html);
     let mut c = Collector::default();
     let mut colours = ColourFacts::default();
     let mut quotes: Vec<Handle> = Vec::new();
     let mut head_styles: Vec<String> = Vec::new();
     let mut body: Option<Handle> = None;
     let mut own_styles = false;
-    walk(&dom.document, false, false, &mut c, &mut colours, &mut quotes, &mut head_styles, &mut body, &mut own_styles);
+    // In document order.
+    let mut next = vec![(dom.document.clone(), false, false)];
+    while let Some((h, hidden, in_quote)) = next.pop() {
+        let (hidden, in_quote) = visit(&h, hidden, in_quote, &mut c, &mut colours, &mut quotes, &mut head_styles, &mut body, &mut own_styles);
+        if let NodeData::Element { template_contents, .. } = &h.data {
+            next.extend(template_contents.borrow().iter().map(|t| (t.clone(), hidden, in_quote)));
+        }
+        next.extend(h.children.borrow().iter().rev().map(|k| (k.clone(), hidden, in_quote)));
+    }
 
     let (body_open, body_node) = match &body {
         Some(b) => (body_wrapper(b), b.clone()),
@@ -153,8 +160,9 @@ fn css_sets_colours(css: &str) -> bool {
     })
 }
 
+/// Note and rewrite one element. Whether what is in it is hidden, and quoted.
 #[allow(clippy::too_many_arguments)]
-fn walk(
+fn visit(
     h: &Handle,
     hidden: bool,
     in_quote: bool,
@@ -164,7 +172,7 @@ fn walk(
     head_styles: &mut Vec<String>,
     body: &mut Option<Handle>,
     own_styles: &mut bool,
-) {
+) -> (bool, bool) {
     let tag = local(h);
     let mut hidden = hidden;
     let mut in_quote = in_quote;
@@ -277,15 +285,7 @@ fn walk(
             // Children of removed elements still get walked above for resource counts only.
         }
     }
-    let kids: Vec<Handle> = h.children.borrow().clone();
-    for k in kids {
-        walk(&k, hidden, in_quote, c, colours, quotes, head_styles, body, own_styles);
-    }
-    if let NodeData::Element { template_contents, .. } = &h.data {
-        if let Some(t) = template_contents.borrow().as_ref() {
-            walk(t, hidden, in_quote, c, colours, quotes, head_styles, body, own_styles);
-        }
-    }
+    (hidden, in_quote)
 }
 
 fn is_in_head(h: &Handle) -> bool {
@@ -539,5 +539,5 @@ pub fn sanitize_signature(html: &str) -> String {
             "style" => (!style_unsafe(value)).then(|| value.into()),
             _ => Some(value.into()),
         });
-    b.clean(html).to_string().trim().to_string()
+    b.clean(&crate::nesting::limited(html)).to_string().trim().to_string()
 }

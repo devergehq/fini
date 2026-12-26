@@ -4,9 +4,7 @@
 //! table rows) that the GPUI reader draws natively. It cannot fail on any
 //! input the sanitiser produced, which is why it is the fallback.
 
-use html5ever::tendril::TendrilSink;
-use html5ever::parse_document;
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use markup5ever_rcdom::{Handle, NodeData};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,7 +39,7 @@ const BLOCKS: &[&str] = &[
 
 impl SimplifiedDoc {
     pub fn from_html(html: &str) -> Self {
-        let dom = parse_document(RcDom::default(), Default::default()).one(html);
+        let dom = crate::nesting::parse(html);
         let mut b = Builder { blocks: vec![], cur: vec![], kind: None };
         b.walk(&dom.document, None);
         b.flush();

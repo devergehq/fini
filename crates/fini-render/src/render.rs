@@ -194,6 +194,10 @@ pub trait HtmlEngine: Send + Sync {
     fn render(&self, req: RenderRequest, deadline: Duration) -> Result<Box<dyn RenderedBody>, RenderError>;
 }
 
+/// The stack of a render thread. Style, layout and paint call themselves for
+/// each level of nesting; at [`crate::nesting::MOST`] a debug build needs 2 MB.
+const STACK: usize = 16 << 20;
+
 /// Blitz on the CPU rasteriser (vello_cpu).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BlitzEngine;
@@ -231,6 +235,7 @@ impl HtmlEngine for BlitzEngine {
         let (tx, rx) = mpsc::channel::<Cmd>();
         std::thread::Builder::new()
             .name("fini-render".into())
+            .stack_size(STACK)
             .spawn(move || run(req, ready_tx, rx))
             .map_err(|e| RenderError::Failed(e.to_string()))?;
         match ready_rx.recv_timeout(deadline) {
@@ -256,7 +261,7 @@ fn document_html(req: &RenderRequest) -> String {
         s.push_str("</style>");
     }
     s.push_str("</head><body>");
-    s.push_str(&req.html);
+    s.push_str(&crate::nesting::limited(&req.html));
     s.push_str("</body></html>");
     s
 }
