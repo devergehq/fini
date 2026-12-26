@@ -57,6 +57,26 @@ pub struct GmailProvider {
     migrated: tokio::sync::Mutex<bool>,
 }
 
+/// The server closed or reset the connection instead of answering: a connection
+/// kept from an earlier request may be closed by the time the next one uses it.
+/// Not a timeout, and not a connection that never came about.
+fn closed_before_answer(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    if e.is_timeout() || e.is_connect() {
+        return false;
+    }
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        if s.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message())
+            || s.downcast_ref::<std::io::Error>().is_some_and(|i| matches!(i.kind(), ConnectionReset | ConnectionAborted | BrokenPipe))
+        {
+            return true;
+        }
+        source = s.source();
+    }
+    false
+}
+
 impl GmailProvider {
     /// Label operations as `batchModify` calls (up to 1,000 ids each).
     async fn batch_modify(&self, ops: &[m::LabelOp]) -> ProviderResult<()> {
@@ -114,7 +134,8 @@ impl GmailProvider {
         self.creds.access_token(&self.http, &self.endpoints).await.map_err(token_err)
     }
 
-    /// Sends one request, refreshing once on `401`.
+    /// Sends one request, refreshing once on `401`. A read whose connection closed
+    /// before the answer is sent once more; a write never is, as Gmail may have done it.
     async fn call(
         &self,
         method: Method,
@@ -123,6 +144,7 @@ impl GmailProvider {
         body: Option<serde_json::Value>,
     ) -> ProviderResult<(StatusCode, String)> {
         let mut retried = false;
+        let mut resent = false;
         let units = crate::pace::units_for(method.as_str(), path);
         loop {
             self.pacer.acquire(units).await;
@@ -131,7 +153,17 @@ impl GmailProvider {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(|e| ProviderError::Offline(e.to_string()))?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if method == Method::GET && !resent && closed_before_answer(&e) => {
+                    resent = true;
+                    // Only the kind of request: the rest of the path names a message.
+                    let kind = path.split('/').next().unwrap_or_default();
+                    tracing::info!(kind, "gmail: connection closed before the answer; reading once more");
+                    continue;
+                }
+                Err(e) => return Err(ProviderError::Offline(e.to_string())),
+            };
             let status = resp.status();
             let retry_after = resp
                 .headers()
