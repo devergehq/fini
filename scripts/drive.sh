@@ -13,8 +13,9 @@
 #   scripts/drive.sh stop                stop it
 #
 # The copy shows the design's offline mail (FINI_STAY, see design_capture.rs):
-# no account, no Keychain, no Google. HOME is a folder of its own too, as the
-# cache and the logs go by HOME; the installed Fini's files are not touched.
+# no account, no Keychain, no Google. FINI_SUPPORT_DIR holds its store, cache and
+# logs. HOME is a folder of its own too, for what goes by HOME: attachments
+# saved to Downloads, and updates. The installed Fini's files are not touched.
 #
 # Clicks and keys need Accessibility for target/drive/FiniDriver.app (see
 # drive-helper.swift), screenshots need Screen Recording for the terminal.
