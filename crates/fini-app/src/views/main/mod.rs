@@ -1469,7 +1469,7 @@ impl MainView {
         };
         drop(s);
         let (hl_subject, hl_snippet) = m.row_highlights(i);
-        let cursor = i == m.cursor && !m.search_preview;
+        let cursor = i == m.cursor && !m.none_selected();
         let selected = cursor || m.selection.contains(&r.thread);
         let bg = if selected { Some(t.row_selected(focused_list)) } else { None };
         let metrics = t.metrics();
@@ -1579,7 +1579,7 @@ impl MainView {
         }
         // A hairline between unselected rows, from the text column to the right
         // padding; the selected card and the row just above it draw none.
-        let divider = !selected && (m.cursor != i + 1 || m.search_preview);
+        let divider = !selected && (m.cursor != i + 1 || m.none_selected());
         if !decisions.is_empty() {
             let mut chips = div().debug_selector(|| "screener-actions".into()).flex().flex_wrap().gap(px(8.)).pt(px(6.));
             for (k, key, cmd, text) in decisions {

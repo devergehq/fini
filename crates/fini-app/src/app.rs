@@ -543,6 +543,25 @@ fn to_frame(b: Bounds<gpui::Pixels>) -> Frame {
     Frame { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
 }
 
+/// The windows of the last quit, or one viewer (REQ-WIN-20). If the last
+/// start ended before its first conversation was drawn, with nothing selected.
+pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
+    let (saved, nothing_open) = crate::state::session::at_launch(dir);
+    if nothing_open {
+        tracing::warn!("the last start ended while opening a conversation: starting with none open");
+    } else {
+        crate::reader::shared().borrow_mut().opening = Some(dir.into());
+    }
+    let mut models: Vec<_> = saved.windows.iter().map(|w| (WindowModel::restore(shared.clone(), w), "launch, as at the last quit")).collect();
+    if models.is_empty() {
+        models.push((WindowModel::new(shared.clone(), WindowKind::Viewer), "launch"));
+    }
+    for (mut m, why) in models {
+        m.nothing_open = nothing_open;
+        open_main(cx, m, why).detach();
+    }
+}
+
 /// Save every open window for relaunch (REQ-WIN-20). With none open, the
 /// last viewer closed is saved, so the next launch opens it where it was.
 pub fn save_session(cx: &mut App) {
@@ -557,7 +576,9 @@ pub fn save_session(cx: &mut App) {
             session.windows.push(last);
         }
     }
-    let _ = session.save(&crate::settings::support_dir());
+    let dir = crate::settings::support_dir();
+    let _ = session.save(&dir);
+    crate::state::session::opened(&dir);
 }
 
 /// A viewer window is closing: keep what reopening it needs (D173).

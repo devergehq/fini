@@ -12,6 +12,7 @@ mod compose;
 mod compose_ui;
 mod failed_downloads;
 mod keymap;
+mod launch;
 mod menus;
 mod nav_unread;
 mod offered;
