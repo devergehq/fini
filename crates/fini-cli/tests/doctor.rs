@@ -9,7 +9,7 @@ use fini_mcp::status::{self, AccountStatus, StatusReport};
 fn doctor(dir: &std::path::Path, socket: &std::path::Path) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_fini"))
         .arg("doctor")
-        .env("FINI_STORE_DIR", dir)
+        .env("FINI_SUPPORT_DIR", dir)
         .env("FINI_SOCKET", socket)
         .output()
         .unwrap();

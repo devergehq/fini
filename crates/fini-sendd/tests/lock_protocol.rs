@@ -35,7 +35,7 @@ fn plt_25_sendd_binary_exits_within_1s_without_opening_store_while_app_holds_loc
     let _app = WriterLock::try_acquire(dir.path()).unwrap().expect("the app's lock");
     let launch = || {
         Command::new(env!("CARGO_BIN_EXE_fini-sendd"))
-            .env("FINI_STORE_DIR", dir.path())
+            .env("FINI_SUPPORT_DIR", dir.path())
             .env("HOME", dir.path())
             .output()
             .unwrap()

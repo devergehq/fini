@@ -91,9 +91,3 @@ impl SendStore for JsonFileStore {
         std::fs::rename(tmp, &self.path)
     }
 }
-
-/// Default location: `~/Library/Application Support/Fini/outbox.json`.
-pub fn default_path() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Application Support/Fini/outbox.json")
-}

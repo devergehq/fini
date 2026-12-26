@@ -21,6 +21,7 @@ pub mod badge;
 pub mod capture;
 pub mod clock;
 pub mod credsplit;
+pub mod dirs;
 pub mod fake;
 pub mod identity;
 pub mod ipc;
