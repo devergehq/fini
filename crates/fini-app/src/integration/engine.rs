@@ -647,7 +647,6 @@ impl Integration {
         // a message that is gone is not said to be refused.
         let removed: BTreeSet<String> = l.sync.take_removed().into_iter().collect();
         if !removed.is_empty() {
-            l.pending.retain(|p| !removed.contains(p.message.as_str()));
             let mut t = self.hub.triage.lock().unwrap();
             for m in removed {
                 l.seen.remove(&m);
@@ -657,8 +656,6 @@ impl Integration {
                     self.notifier.withdraw(&k);
                 }
             }
-            drop(t);
-            self.hub.bump();
         }
         // 1. Refused changes: revert locally and in the cache, raise a banner.
         let refused: Vec<RejectedOp> = l.sync.take_rejections();

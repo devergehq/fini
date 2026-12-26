@@ -2849,6 +2849,7 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
     }) });
     kind("a message's own fields", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.message_mut(&k).unwrap().subject = "Changed".into()) });
     kind("a possibly-critical mark", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.markers_mut(&k).unwrap().clear()) });
+    kind("a deleted message", { let k = extra.clone(); Box::new(move |h| { h.triage.lock().unwrap().inbox.remove_message(&k); }) });
     kind("a thread's class", { let k = thread.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.thread_mut(&k).unwrap().class_override = Some(MailClass::Marketing)) });
     kind("an allowed sender", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().screener.account_mut(&a).screened_in.insert(SenderKey::Address("new@a.example".into())); }) });
     kind("sender memory", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().pipeline.memory.remember(&a, SenderKey::Address("new@a.example".into()), MailClass::Marketing); }) });
@@ -4554,4 +4555,22 @@ fn a_snooze_ends_quietly_when_its_mail_is_deleted_for_good() {
     assert!(t.banners.is_empty(), "{:?}", t.banners);
     drop(t);
     assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+}
+
+/// Gmail's support can restore deleted mail, under the id it had.
+#[test]
+fn mail_that_was_deleted_and_restored_is_listed_again() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    world.gmail("dev").erase("a");
+    world.tick();
+    let hub = world.hub();
+    let held = || hub.triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == "a");
+    assert!(!held());
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    assert!(held());
 }
