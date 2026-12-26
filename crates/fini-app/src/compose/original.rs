@@ -54,11 +54,21 @@ fn decode_words(s: &str) -> String {
     ParsedMessage::parse(raw.as_bytes()).subject.unwrap_or_else(|| s.to_string())
 }
 
+fn decode_name(a: Address) -> Address {
+    Address { name: a.name.map(|n| decode_words(&n)), email: a.email }
+}
+
 fn addrs(h: &[RawHeader], name: &str) -> Vec<Address> {
-    all(h, name)
-        .flat_map(|x| addr::addresses(&x.value))
-        .map(|a| Address { name: a.name.map(|n| decode_words(&n)), email: a.email })
-        .collect()
+    all(h, name).flat_map(|x| addr::addresses(&x.value)).map(decode_name).collect()
+}
+
+/// An address header's value as the text of a recipient field: names decoded.
+pub fn field_text(value: &str) -> String {
+    let text = |t| match t {
+        addr::Token::Valid(a) => addr::display(&decode_name(a)),
+        addr::Token::Invalid(s) => s,
+    };
+    addr::parse_list(value).into_iter().map(text).collect::<Vec<_>>().join(", ")
 }
 
 fn ids(v: &str) -> Vec<String> {
