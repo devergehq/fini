@@ -117,6 +117,13 @@ fn label(s: &Settings, id: &AccountId) -> String {
     s.account(id.as_str()).map_or_else(|| id.to_string(), |a| a.name.clone())
 }
 
+/// The banner's line when Google took the permission away.
+pub fn withdrawn(s: &Settings, id: &AccountId) -> String {
+    let reminds = s.calendar.reminders.enabled && s.calendar.accounts.get(id.as_str()) != Some(&false);
+    let then = if reminds { "Reminders will stop until you allow it again in Settings." } else { "You can allow it again in Settings." };
+    format!("Calendar access for {} was withdrawn. {then}", label(s, id))
+}
+
 /// The invites "Badge only" counts on the Dock, kept for the next launch.
 pub fn badged(a: &AccountId) -> BTreeSet<ThreadKey> {
     read::<Vec<String>>(a, "calendar:badged").into_iter().map(|t| ThreadKey { account: a.clone(), thread: ThreadId::new(t) }).collect()

@@ -282,7 +282,12 @@ impl CalendarLoop {
             let desk = crate::reader::invite::desk();
             let mut desk = desk.borrow_mut();
             desk.lost.retain(|a| settings.account(a.as_str()).is_some_and(|x| !x.calendar_access));
+            let found: Vec<_> = desk.lost.difference(&self.center.lost).cloned().collect();
             self.center.lost = desk.lost.clone();
+            drop(desk);
+            for a in found {
+                crate::views::main::model::notice(shared, crate::calendar::withdrawn(&settings, &a));
+            }
         }
         for (account, from, to) in self.center.refresh(now, &settings) {
             let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };

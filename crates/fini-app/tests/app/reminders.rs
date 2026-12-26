@@ -569,6 +569,12 @@ fn connected(r: &Rig) -> bool {
     fini_app::calendar::calendar_on(&r.shared.borrow().settings, "client")
 }
 
+const WITHDRAWN: &str = "Calendar access for Client was withdrawn. Reminders will stop until you allow it again in Settings.";
+
+fn notices(r: &Rig) -> Vec<String> {
+    r.shared.borrow().mailbox.notices.clone()
+}
+
 fn reads(r: &Rig) -> usize {
     r.cal.calls.lock().unwrap().iter().filter(|c| *c == "upcoming").count()
 }
@@ -583,11 +589,14 @@ fn set_28_a_permission_google_dropped_shows_and_kept_reminders_still_come(cx: &m
     i.shared.borrow_mut().now_ms = clock("10:06");
     i.pass();
     assert!(!connected(&r), "Settings and the card ask Google again");
+    assert_eq!(notices(&r), [WITHDRAWN]);
+    assert!(i.vcx.debug_bounds("banner-0").is_some(), "drawn without a click");
     let asked = reads(&r);
     i.shared.borrow_mut().now_ms = clock("10:15");
     assert!(!i.pass());
     assert_eq!(r.posted().len(), 1, "the reminder already kept");
     assert_eq!(reads(&r), asked, "nothing more is read");
+    assert_eq!(notices(&r).len(), 1, "said once");
     // Given again, then removed by the user: that stops them at once.
     let access = |on: bool| r.shared.borrow_mut().settings.account_mut("client").unwrap().calendar_access = on;
     fini_app::integration::runtime::spawn({
@@ -604,6 +613,43 @@ fn set_28_a_permission_google_dropped_shows_and_kept_reminders_still_come(cx: &m
     assert_eq!(r.posted()[0].subtitle.as_deref(), Some("In 15 min · Client"), "no start reminder after Remove");
 }
 
+/// Withdrawn while Fini was not running: the first read after the launch finds
+/// it and says so, and what the last run had read still reminds.
+#[gpui::test]
+fn set_28_a_permission_withdrawn_while_fini_was_closed_is_said_at_launch(cx: &mut TestAppContext) {
+    let (r, mut i) = waiting_for_a_meeting(cx);
+    r.cal.forget();
+    let hub = fini_app::integration::hub().unwrap();
+    *fini_app::reader::invite::desk().borrow_mut() = Default::default();
+    fini_app::reader::invite::desk().borrow_mut().set_zone(dc::melbourne());
+    i.ui = UiLoop::new(hub.clone(), r.shared.clone()).with_calendar(CalendarLoop::new(&hub, r.platform.clone()));
+    i.pass();
+    assert!(!connected(&r));
+    assert_eq!(notices(&r), [WITHDRAWN]);
+    i.shared.borrow_mut().now_ms = clock("10:15");
+    i.pass();
+    assert_eq!((r.posted().len(), notices(&r).len()), (1, 1));
+}
+
+/// A card that finds the loss says the same, once.
+#[gpui::test]
+fn set_28_a_loss_a_card_finds_is_said_in_the_banner(cx: &mut TestAppContext) {
+    let (r, mut i) = waiting_for_a_meeting(cx);
+    r.cal.forget();
+    let shared = r.shared.clone();
+    let client = AccountId::new("client");
+    let found = fini_app::reader::invite::Lookup::Failed(CalendarError::NotGranted);
+    let key = fini_app::reader::invite::Key::new(&client, &INVITES[0].invite());
+    fini_app::views::reader::invite::finish(&shared, fini_app::reader::invite::Done::Lookup { key, found });
+    i.pass();
+    i.pass();
+    assert_eq!(notices(&r), [WITHDRAWN]);
+    // With reminders off there is none to stop.
+    let mut s = r.shared.borrow().settings.clone();
+    s.calendar.reminders.enabled = false;
+    assert_eq!(fini_app::calendar::withdrawn(&s, &client), "Calendar access for Client was withdrawn. You can allow it again in Settings.");
+}
+
 /// No network, or Google in trouble, is not a lost permission.
 #[gpui::test]
 fn set_28_a_read_that_failed_otherwise_keeps_the_calendar_connected(cx: &mut TestAppContext) {
@@ -614,7 +660,7 @@ fn set_28_a_read_that_failed_otherwise_keeps_the_calendar_connected(cx: &mut Tes
         i.shared.borrow_mut().now_ms = clock(at);
         assert!(!i.pass());
         assert_eq!(reads(&r), before + 1, "{at}: asked and failed");
-        assert!(connected(&r), "{at}");
+        assert!(connected(&r) && notices(&r).is_empty(), "{at}");
     }
     assert_eq!(r.posted().len(), 1, "and the reminder came");
 }
