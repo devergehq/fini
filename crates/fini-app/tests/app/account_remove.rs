@@ -52,6 +52,7 @@ struct Rig<'a> {
     view: gpui::Entity<MainView>,
     vcx: &'a mut VisualTestContext,
     seen: u64,
+    clock: Arc<ManualClock>,
     dir: tempfile::TempDir,
 }
 
@@ -64,11 +65,12 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
     fini_sync::set_google_shared_client(secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") }, secrets.as_ref()).unwrap());
+    let clock = ManualClock::new(NOW);
     accounts::install(Connector {
         origin: GoogleOrigin::Local(mock.origin()),
         secrets: secrets.clone(),
         opener: Arc::new(Allow),
-        clock: ManualClock::new(NOW),
+        clock: clock.clone(),
         store: store.clone() as Arc<dyn SyncStore>,
         wipe: Some(store.clone()),
     });
@@ -96,7 +98,7 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
     let s3 = shared.clone();
     let (view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(s3, WindowKind::Viewer), None, window, cx));
     vcx.simulate_resize(size(px(1300.), px(900.)));
-    let mut r = Rig { mock, secrets, store, integ, shared, account, view, vcx, seen: 0, dir };
+    let mut r = Rig { mock, secrets, store, integ, shared, account, view, vcx, seen: 0, clock, dir };
     for _ in 0..20 {
         r.tick();
         if accounts::has_row(&r.shared.borrow().mailbox, &r.account) {
@@ -298,4 +300,25 @@ fn cmp_04_the_draft_marker_goes_when_the_reply_is_sent_and_comes_back_on_undo(cx
     assert!(!marked(&mut r, &t), "a held send is no draft");
     r.run("fini.undo_send", None);
     assert!(marked(&mut r, &t), "cancelled: it is a draft again");
+}
+
+/// Gmail's own copy of the draft carries the Draft label. Once the draft is
+/// discarded here that copy is no longer marked, before Gmail's next sync.
+#[gpui::test]
+fn cmp_04_a_synced_copy_of_a_discarded_draft_is_not_marked(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.close", None);
+    pump(&r);
+    let copy = |r: &Rig| r.shared.borrow().mailbox.thread_messages(&t).iter().filter(|m| m.labels.contains(&Label::Draft)).count();
+    r.clock.advance(120_000);
+    assert!(marked(&mut r, &t));
+    assert_eq!(copy(&r), 1, "the copy is the thread's last message");
+    let synced = r.store.messages(&r.account).iter().filter(|m| m.provider_thread_id == t.as_str() && m.mailboxes.iter().any(|l| l == "DRAFT")).count();
+    assert_eq!(synced, 1, "Gmail's copy has synced");
+    r.run("fini.reply", None);
+    r.run("fini.compose.discard", None);
+    assert!(!marked(&mut r, &t), "discarded, the provider not yet told");
+    pump(&r);
+    assert!(!marked(&mut r, &t), "deleted there, not yet synced");
 }
