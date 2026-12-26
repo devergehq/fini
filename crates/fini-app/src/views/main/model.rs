@@ -1081,7 +1081,7 @@ impl WindowModel {
             KeyOutcome::Run { command, keys, .. } => {
                 // ⇧R is one slip from R (Reply): it opens nothing by surprise (REQ-KEY-30).
                 if command == "fini.reauth_account" && !self.sign_in_expired() {
-                    self.hint = Some("No account needs to sign in again".into());
+                    self.toast = Some("No account needs to sign in again".into());
                     return true;
                 }
                 let arg = if command == "fini.account.n" { keys.last().map(|s| s.key.clone()) } else { None };

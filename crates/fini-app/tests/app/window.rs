@@ -390,7 +390,7 @@ fn key_30_shift_r_opens_nothing_when_no_sign_in_has_expired() {
         m.filter = shows(filter);
         keys(&mut m, "shift-r");
         assert_eq!(m.requests, [], "{filter:?}");
-        assert_eq!(m.hint.as_deref(), Some(NONE), "{filter:?}");
+        assert_eq!(m.toast.as_deref(), Some(NONE), "{filter:?}");
     }
     for filter in [&[][..], &["dev"]] {
         let mut m = viewer(healthy().health("dev", Health::AuthExpired).build());
