@@ -39,3 +39,7 @@ Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = 
 - `settings-privacy-and-security.png`: Settings — Privacy & Security [Z9zCwK]
 - `settings-advanced.png`: Settings — Advanced [b9inpX]
 - `design-tokens-light-and-dark.png`: Design Tokens — Light & Dark [p7Qzgf]
+- `reader-invite-cards-light.png`: Reader — Invite Card States — Light [bLLF7]
+- `reader-invite-cards-dark.png`: Reader — Invite Card States — Dark [ql1Zk]
+- `calendar-consent-light.png`: Calendar — Google Consent — Light [ZD0Mx]
+- `calendar-consent-dark.png`: Calendar — Google Consent — Dark [Bwu8P]

@@ -184,6 +184,13 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             );
             v.push(l);
         }
+        "consent" | "consent-waiting" | "consent-declined" => {
+            // The consent frame's pending answer: Quarterly numbers review on Client.
+            let f = &INVITES[0];
+            let mut l = letter("client", "t-invite", f.from, f.subject, 0, Important, m);
+            l.raw = Some(f.raw());
+            v.push(l);
+        }
         "invite" => {
             // A made-up Teams-style invite (an unnamed text/calendar part) and
             // a contract with a PDF: the invite chip, the list's calendar
@@ -294,15 +301,31 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
 /// mail synced through the offline provider, the hub installed, its model
 /// mirrored. The integration lives for the rest of the thread.
 pub fn shared(scene: &str, dark: bool) -> SharedRef {
+    shared_holding(scene, dark, &mail(scene))
+}
+
+fn shared_holding(scene: &str, dark: bool, mail: &OfflineMail) -> SharedRef {
     use crate::keymap::{Keymap, Platform, Preset};
     use crate::views::main::model::Shared;
     let mut s = Shared::new(crate::state::mailbox::Mailbox::empty(), Keymap::defaults(Platform::Mac, Preset::Fini));
     s.settings = settings(scene, dark);
     s.now_ms = NOW;
     s.tz_offset_min = TZ;
+    crate::reader::invite::desk().borrow_mut().set_zone(melbourne());
     let shared: SharedRef = std::rc::Rc::new(std::cell::RefCell::new(s));
-    sync_offline(&shared, &mail(scene));
+    sync_offline(&shared, mail);
     shared
+}
+
+/// The app with fixture invite `n` in Client's mail as thread `t-invite`,
+/// for tests that click its card.
+pub fn shared_with_invite(n: usize) -> SharedRef {
+    let mut m = mail("inbox");
+    let f = &INVITES[n];
+    let mut l = letter("client", "t-invite", f.from, f.subject, 0, MailClass::Important, &mut m);
+    l.raw = Some(f.raw());
+    m.letters.push(l);
+    shared_holding("inbox", false, &m)
 }
 
 thread_local! {
@@ -373,6 +396,222 @@ pub fn harbour_raw() -> Vec<u8> {
 /// remote logo), delivered as Harbour Legal's message through the offline
 /// provider, for capturing how the reader draws HTML mail.
 /// A single-part HTML message's raw source (the dogfood-reader scene).
+/// A made-up invite of the invite card frames, as it would arrive.
+pub struct InviteFixture {
+    /// The panel's name in the frame, lower case.
+    pub name: &'static str,
+    pub account: &'static str,
+    pub from: (&'static str, &'static str),
+    pub subject: &'static str,
+    /// The event's lines, with `{me}` for the invited address.
+    pub event: &'static str,
+    pub cancel: bool,
+    pub to: &'static str,
+    pub guests: usize,
+}
+
+pub const INVITES: [InviteFixture; 6] = [
+    InviteFixture {
+        name: "new",
+        account: "client",
+        from: ("Ava Lindqvist", "ava@northwind.example"),
+        subject: "Invitation: Quarterly numbers review",
+        event: "UID:quarterly\r\nSUMMARY:Quarterly numbers review\r\nDTSTART;TZID=Australia/Melbourne:20261222T150000\r\nDTEND;TZID=Australia/Melbourne:20261222T153000\r\nLOCATION:https://teams.microsoft.com/l/meetup-join/fixture",
+        cancel: false,
+        to: "patrick@client.example",
+        guests: 5,
+    },
+    InviteFixture {
+        name: "updated",
+        account: "deverge",
+        from: ("Theo Marsh", "theo@deverge.example"),
+        subject: "Updated invitation: Team dinner",
+        event: "UID:dinner\r\nSEQUENCE:1\r\nSUMMARY:Team dinner\r\nDTSTART;TZID=Australia/Melbourne:20261224T183000\r\nDTEND;TZID=Australia/Melbourne:20261224T210000\r\nLOCATION:Lygon St",
+        cancel: false,
+        to: "patrick@deverge.example",
+        guests: 8,
+    },
+    InviteFixture {
+        name: "cancelled",
+        account: "client",
+        from: ("Lena Okoye", "lena@harbourview.example"),
+        subject: "Cancelled: Contract walkthrough",
+        event: "UID:contract\r\nSEQUENCE:1\r\nSUMMARY:Contract walkthrough\r\nDTSTART;TZID=Australia/Melbourne:20261223T140000\r\nDTEND;TZID=Australia/Melbourne:20261223T150000\r\nLOCATION:https://zoom.us/j/123456789",
+        cancel: true,
+        to: "patrick@client.example",
+        guests: 2,
+    },
+    InviteFixture {
+        name: "consent",
+        account: "personal",
+        from: ("Priya Natarajan", "priya@fieldnotes.example"),
+        subject: "Invitation: Roadmap planning",
+        event: "UID:roadmap\r\nSUMMARY:Roadmap planning\r\nDTSTART;TZID=Australia/Melbourne:20261229T100000\r\nDTEND;TZID=Australia/Melbourne:20261229T113000\r\nX-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij",
+        cancel: false,
+        to: "patrick@personal.example",
+        guests: 4,
+    },
+    InviteFixture {
+        name: "missing",
+        account: "deverge",
+        from: ("Omar Haddad", "omar@suppliers.example"),
+        subject: "Vendor onboarding",
+        event: "UID:vendor\r\nSUMMARY:Vendor onboarding\r\nDTSTART;TZID=Australia/Melbourne:20261230T090000\r\nDTEND;TZID=Australia/Melbourne:20261230T094500\r\nLOCATION:https://teams.microsoft.com/l/meetup-join/fixture",
+        cancel: false,
+        to: "billing@deverge.example",
+        guests: 3,
+    },
+    InviteFixture {
+        name: "answered",
+        account: "deverge",
+        from: ("Kenji Abe", "kenji@studio-abe.example"),
+        subject: "Invitation: Design review: onboarding",
+        event: "UID:review\r\nSUMMARY:Design review: onboarding\r\nDTSTART;TZID=Australia/Melbourne:20261222T103000\r\nDTEND;TZID=Australia/Melbourne:20261222T113000\r\nX-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij",
+        cancel: false,
+        to: "patrick@deverge.example",
+        guests: 6,
+    },
+];
+
+impl InviteFixture {
+    pub fn raw(&self) -> Vec<u8> {
+        let method = if self.cancel { "CANCEL" } else { "REQUEST" };
+        let guests: String = (1..self.guests).map(|n| format!("ATTENDEE;CN=Guest {n}:mailto:guest{n}@example.com\r\n")).collect();
+        format!(
+            "From: {0} <{1}>\r\nTo: {2}\r\nSubject: {3}\r\nDate: Fri, 11 Dec 2026 09:41:00 +1100\r\nMessage-ID: <{4}@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{0} has invited you to a meeting.\r\n--a\r\nContent-Type: text/calendar; charset=utf-8; method={method}\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\n{5}\r\nORGANIZER;CN={0}:mailto:{1}\r\nATTENDEE;CN=Patrick:mailto:{2}\r\n{guests}END:VEVENT\r\nEND:VCALENDAR\r\n--a--\r\n",
+            self.from.0, self.from.1, self.to, self.subject, self.name, self.event
+        )
+        .into_bytes()
+    }
+
+    pub fn invite(&self) -> std::rc::Rc<fini_mime::invite::Invite> {
+        crate::reader::invite::of_message(&fini_mime::ParsedMessage::parse(&self.raw()), &melbourne()).expect("an invite")
+    }
+}
+
+/// The frames' time zone.
+pub fn melbourne() -> jiff::tz::TimeZone {
+    jiff::tz::TimeZone::get("Australia/Melbourne").expect("bundled or system zone")
+}
+
+/// The consent frame: Yes was clicked on an account without the permission.
+/// `step` is `-waiting` or `-declined` for what follows Continue to Google.
+fn ask_consent(model: &mut WindowModel, step: &str) {
+    use crate::reader::invite::{desk, Act, Key};
+    let (account, i) = (fini_core::ids::AccountId::new("client"), INVITES[0].invite());
+    let who = crate::views::reader::invite::accounts(&model.shared, &account);
+    desk().borrow_mut().click(&Key::new(&account, &i), &i, &who, Act::Answer(fini_mime::invite::Answer::Yes));
+    if let Some(s) = desk().borrow_mut().sheet.as_mut() {
+        s.step = match step {
+            "-waiting" => crate::reader::invite::Step::Waiting,
+            "-declined" => crate::reader::invite::Step::Declined,
+            _ => s.step,
+        };
+    }
+    crate::views::reader::invite::show_sheet(model, true);
+}
+
+/// The "Invite Card States" frame: the app's own cards ([`views::reader::invite::card`]),
+/// each brought to its state through the desk, on the frame's board.
+pub struct InviteBoard {
+    theme: crate::theme::Theme,
+    cards: Vec<(usize, crate::reader::invite::Face)>,
+    accounts: Vec<crate::reader::invite::Who>,
+}
+
+impl InviteBoard {
+    pub fn new(dark: bool) -> InviteBoard {
+        use crate::reader::invite::{face, Desk, Done, Facts, Key, Lookup, Who};
+        use fini_mime::invite::{Answer, When};
+        use fini_provider::calendar::{CalendarEvent, Response};
+        let zone = melbourne();
+        let s = settings("inbox", dark);
+        let mut sh = crate::views::main::model::Shared::new(crate::state::mailbox::Mailbox::empty(), crate::keymap::Keymap::defaults(crate::keymap::Platform::Mac, crate::keymap::Preset::Fini));
+        sh.settings = s.clone();
+        // Personal has not given the permission.
+        let all: Vec<Who> = s.accounts.iter().map(|a| Who { id: a.account_id(), label: a.name.clone(), address: a.address.clone(), colour: a.color, granted: a.id != "personal" }).collect();
+        let at = |t: &str| t.parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+        // Mon 21 Dec, and the morning of the 22nd for the answered card.
+        let (monday, tuesday) = (at("2026-12-21T00:00:00Z"), at("2026-12-21T23:05:00Z"));
+        let mut desk = Desk::default();
+        let cards = INVITES
+            .iter()
+            .enumerate()
+            .map(|(n, f)| {
+                let i = f.invite();
+                let account = fini_core::ids::AccountId::new(f.account);
+                let key = Key::new(&account, &i);
+                let event = |r| CalendarEvent { id: f.name.into(), ical_uid: i.uid.clone(), cancelled: false, me: Some((f.to.into(), r)), mine: false, link: None, imported: false, original_start_ms: None };
+                let mut done = |d| desk.done(d, |_| String::new(), monday);
+                let mut earlier = None;
+                match f.name {
+                    "new" => done(Done::Lookup { key: key.clone(), found: Lookup::Found(event(Response::NeedsAction)) }),
+                    "updated" => {
+                        let (s, e) = (at("2026-12-24T08:00:00Z"), at("2026-12-24T10:30:00Z"));
+                        earlier = Some((When::At { ms: s, zone: None }, Some(When::At { ms: e, zone: None })));
+                        done(Done::Answered { key: key.clone(), answer: Answer::Yes, start: s.to_string(), result: Ok(event(Response::Accepted)) });
+                        done(Done::Lookup { key: key.clone(), found: Lookup::Found(event(Response::NeedsAction)) });
+                    }
+                    "cancelled" | "missing" => done(Done::Lookup { key: key.clone(), found: Lookup::Missing }),
+                    "answered" => done(Done::Answered { key: key.clone(), answer: Answer::Yes, start: String::new(), result: Ok(event(Response::Accepted)) }),
+                    _ => {}
+                }
+                let mut accounts = all.clone();
+                accounts.sort_by_key(|w| w.id != account);
+                let now_ms = if f.name == "answered" { tuesday } else { monday };
+                let face = face(desk.entry(&key), &Facts { invite: &i, accounts: &accounts, sent_to: f.to, earlier, now_ms, zone: &zone, email: None });
+                (n, face)
+            })
+            .collect();
+        InviteBoard { theme: sh.theme(), cards, accounts: all }
+    }
+}
+
+impl gpui::Render for InviteBoard {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::views::reader::tx;
+        use gpui::{div, px, IntoElement, ParentElement, Styled};
+        let t = self.theme.clone();
+        let faint = t.hsla("text.tertiary");
+        let put = |x: f32, y: f32, e: gpui::AnyElement| div().absolute().left(px(x)).top(px(y)).child(e).into_any_element();
+        let mut out = vec![
+            put(48., 48., tx("Invite card in the reader", 20., 24., 600., t.hsla("text.primary"), false).into_any_element()),
+            put(48., 78., tx("Above the body of any message with a text/calendar part. Answers go to Google Calendar, never as a silent email. Fixture data.", 13., 16., 400., t.hsla("text.secondary"), false).into_any_element()),
+        ];
+        let labels = ["NEW INVITE", "UPDATED", "CANCELLED", "FIRST ANSWER ON THIS ACCOUNT", "NOT IN YOUR CALENDAR", "ANSWERED"];
+        for (n, face) in &self.cards {
+            let f = &INVITES[*n];
+            let (x, y) = ([48., 732.][n % 2], [118., 460., 802.][n / 2]);
+            let h = if f.name == "missing" { 333. } else { 318. };
+            let colour = self.accounts.iter().find(|a| a.id.as_str() == f.account).map_or(1, |a| a.colour);
+            let stripe = crate::views::reader::invite::account_colour(&t, colour);
+            let card = crate::views::reader::invite::card(&t, &format!("invite-{}", f.name), face, stripe, &self.accounts, cx, |_, _, _, _| {});
+            let line = |w: f32| div().w(px(w)).h(px(8.)).rounded(px(4.)).bg(t.hsla("bg.row.hover"));
+            out.push(put(
+                x,
+                y,
+                div()
+                    .w(px(660.))
+                    .h(px(h))
+                    .rounded(px(10.))
+                    .bg(t.hsla("bg.window"))
+                    .border_1()
+                    .border_color(t.hsla("border.subtle"))
+                    .p(px(23.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(tx(labels[*n], 11., 13., 600., faint, false))
+                    .child(div().flex().flex_col().gap(px(2.)).child(tx(f.subject, 15., 18., 600., t.hsla("text.primary"), false)).child(tx(format!("{} <{}>", f.from.0, f.from.1), 12., 15., 400., faint, false)))
+                    .child(card)
+                    .child(div().flex().flex_col().gap(px(6.)).child(line(612.)).child(line(420.)))
+                    .into_any_element(),
+            ));
+        }
+        div().relative().size_full().bg(t.hsla("bg.sidebar")).children(out)
+    }
+}
+
 /// A Teams-style invite: HTML with a join link, an unnamed `text/calendar`
 /// part when `calendar`, then `extra` parts. Made up; no real invite.
 fn invite_raw(from: (&str, &str), subject: &str, calendar: bool, extra: &str) -> Vec<u8> {
@@ -663,7 +902,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         "html-mail" | "html-reading" => "t-digest",
         "reader-header" => "t-run-failed",
         "reader-table" => "t-gh-table",
-        "invite" => "t-invite",
+        "invite" | "consent" | "consent-waiting" | "consent-declined" => "t-invite",
         _ => "t-harbour",
     };
     if matches!(scene, "reading" | "reply" | "html-reading") {
@@ -673,8 +912,11 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         model.stacked_open = true;
         model.focus = crate::views::main::model::Pane::Reader;
     }
-    if matches!(scene, "html-mail" | "reader-header" | "reader-table" | "invite") {
+    if matches!(scene, "html-mail" | "reader-header" | "reader-table" | "invite" | "consent" | "consent-waiting" | "consent-declined") {
         model.cursor = model.rows().iter().position(|r| r.thread.as_str() == open).unwrap_or(0);
+    }
+    if let Some(step) = scene.strip_prefix("consent") {
+        ask_consent(&mut model, step);
     }
     if scene == "search" {
         search_results(&mut model);
@@ -710,7 +952,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
 pub fn prepare_reader(scene: &str) -> bool {
     let raw = scene == "raw";
     // The html-mail scenes show the body with no metadata panel over it.
-    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table" | "invite");
+    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table" | "invite" | "consent" | "consent-waiting" | "consent-declined");
     crate::reader::configure(|s| if raw { s.raw_on_open = true } else if !html { s.metadata_on_open = true });
     raw || html
 }

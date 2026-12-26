@@ -176,6 +176,8 @@ pub struct Hub {
     pub generation: AtomicU64,
     /// Each connected account's provider, for live search (`search::live`).
     pub providers: Mutex<BTreeMap<AccountId, Arc<dyn Provider>>>,
+    /// Each connected account's calendar, for invites (D179).
+    pub calendars: Mutex<crate::reader::invite::Calendars>,
     /// Each account's send-as aliases, primary excluded, once fetched (REQ-SRC-22).
     pub aliases: Mutex<BTreeMap<AccountId, Vec<String>>>,
     /// Every fetched message source, fetched once (REQ-PRV-40).
@@ -233,6 +235,7 @@ impl Hub {
             removed: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
+            calendars: Mutex::default(),
             aliases: Mutex::default(),
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),

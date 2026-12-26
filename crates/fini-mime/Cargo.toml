@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
+# Invite times: the IANA zones, with daylight saving (already linked by gpui).
+jiff = "0.2"
 linkify = "0.12.0"
 mail-auth = { version = "0.17", default-features = false, features = ["dns-hickory", "rust-crypto"] }
 mail-parser = "1"

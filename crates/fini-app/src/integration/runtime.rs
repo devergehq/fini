@@ -88,6 +88,8 @@ pub struct UiLoop {
     applied: crate::settings::Settings,
     /// The local date and UTC offset last drawn.
     day: (i64, i32),
+    /// The time zone invites were last drawn in.
+    zone: jiff::tz::TimeZone,
 }
 
 pub const UI_TICK: Duration = Duration::from_millis(250);
@@ -98,7 +100,8 @@ impl UiLoop {
             let s = shared.borrow();
             (s.settings.clone(), s.local_day())
         };
-        UiLoop { hub, shared, seen: 0, applied, day }
+        let zone = crate::reader::invite::desk().borrow().zone();
+        UiLoop { hub, shared, seen: 0, applied, day, zone }
     }
 
     /// One pass, with the Mac's UTC offset as it is now. Returns whether it
@@ -126,10 +129,16 @@ impl UiLoop {
             }
             s.local_day()
         };
+        // An invite's times are in the Mac's zone by name. jiff keeps the one it
+        // read for five minutes, so a new offset has it read again.
+        if day.1 != self.day.1 {
+            jiff::tz::reset_system_time_zone_cache();
+        }
+        let zone = crate::reader::invite::desk().borrow().zone();
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
-        let redraw = g != self.seen || !opens.is_empty() || !arrived.is_empty() || day != self.day;
-        (self.seen, self.day) = (g, day);
+        let redraw = g != self.seen || !opens.is_empty() || !arrived.is_empty() || day != self.day || zone != self.zone;
+        (self.seen, self.day, self.zone) = (g, day, zone);
         if redraw {
             open_threads(cx, &opens);
             cx.refresh_windows();

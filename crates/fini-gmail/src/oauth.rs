@@ -13,8 +13,19 @@ use tokio::net::TcpListener;
 use url::Url;
 
 /// The base grant: exactly these three scopes (REQ-PRV-04). Optional scopes are added
-/// later through incremental authorization (REQ-PRV-31), never here.
+/// later in a second consent (REQ-PRV-31), never here.
 pub const BASE_SCOPES: [&str; 3] = ["https://www.googleapis.com/auth/gmail.modify", "openid", "email"];
+
+/// Read events and set the user's own answer (D179).
+pub const CALENDAR_EVENTS: &str = "https://www.googleapis.com/auth/calendar.events";
+/// The calendar's scopes, asked for together, once per account (D182): events,
+/// and the list of shared and subscribed calendars.
+pub const CALENDAR_SCOPES: [&str; 2] = [CALENDAR_EVENTS, "https://www.googleapis.com/auth/calendar.calendarlist.readonly"];
+
+/// Whether a token response's space-separated `scope` holds `scope`.
+pub fn has_scope(granted: &str, scope: &str) -> bool {
+    granted.split_whitespace().any(|s| s == scope)
+}
 
 /// How long the loopback listener waits for the redirect (REQ-SEC-35).
 pub const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -25,6 +36,8 @@ pub struct GoogleEndpoints {
     pub token: Url,
     /// Gmail API origin; requests go to `{api}/gmail/v1/users/me/...`.
     pub api: Url,
+    /// Calendar API origin; requests go to `{calendar}/calendar/v3/...`.
+    pub calendar: Url,
     /// Token revocation (REQ-SEC-28).
     pub revoke: Url,
     /// The quota units a second each account's calls are paced to (REQ-PRV-39). Google's
@@ -38,6 +51,7 @@ impl Default for GoogleEndpoints {
             authorization: Url::parse("https://accounts.google.com/o/oauth2/v2/auth").expect("static url"),
             token: Url::parse("https://oauth2.googleapis.com/token").expect("static url"),
             api: Url::parse("https://gmail.googleapis.com").expect("static url"),
+            calendar: Url::parse("https://www.googleapis.com").expect("static url"),
             revoke: Url::parse("https://oauth2.googleapis.com/revoke").expect("static url"),
             units_per_sec: crate::pace::DEFAULT_UNITS_PER_SEC,
         }
@@ -51,6 +65,7 @@ impl GoogleEndpoints {
             authorization: origin.join("/o/oauth2/v2/auth").expect("join"),
             token: origin.join("/token").expect("join"),
             api: origin.clone(),
+            calendar: origin.clone(),
             revoke: origin.join("/revoke").expect("join"),
             units_per_sec: 0,
         }
@@ -127,7 +142,9 @@ pub fn new_state() -> String {
 #[derive(Clone, Debug, Default)]
 pub struct AuthRequestOptions {
     pub login_hint: Option<String>,
-    /// Extra scopes for incremental authorization (REQ-PRV-31). Empty for a first sign-in.
+    /// Optional scopes on top of the base ones (REQ-PRV-31). Empty for a first sign-in.
+    /// The request always names the full set: Google does not support incremental
+    /// authorization (`include_granted_scopes`) for installed apps (D182).
     pub extra_scopes: Vec<String>,
 }
 
@@ -154,9 +171,6 @@ pub fn authorization_url(
             .append_pair("state", state)
             .append_pair("access_type", "offline")
             .append_pair("prompt", "consent");
-        if !opts.extra_scopes.is_empty() {
-            q.append_pair("include_granted_scopes", "true");
-        }
         if let Some(h) = &opts.login_hint {
             q.append_pair("login_hint", h);
         }

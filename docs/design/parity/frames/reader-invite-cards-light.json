@@ -1,0 +1,1640 @@
+{
+ "frame": "reader-invite-cards-light",
+ "pen_id": "bLLF7",
+ "scene": "inbox",
+ "appearance": "light",
+ "window": "invites",
+ "size": [
+  1440,
+  1183
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "New Invite Card",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card",
+   "role": "region",
+   "bounds": [
+    72,
+    218,
+    612,
+    158
+   ],
+   "selector": "invite-new",
+   "check": "xywh"
+  },
+  {
+   "name": "New Date Badge",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Date Badge",
+   "role": "region",
+   "bounds": [
+    86,
+    232,
+    44,
+    46
+   ],
+   "selector": "invite-new-badge",
+   "check": "xywh"
+  },
+  {
+   "name": "New Badge Month",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Date Badge / New Badge Month",
+   "role": "text",
+   "bounds": [
+    97.5,
+    238.5,
+    21,
+    11
+   ],
+   "selector": "invite-new-month",
+   "check": "xyh",
+   "text": {
+    "content": "DEC",
+    "size": 9,
+    "weight": 700,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Badge Day",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Date Badge / New Badge Day",
+   "role": "text",
+   "bounds": [
+    96.5,
+    249.5,
+    23,
+    22
+   ],
+   "selector": "invite-new-day",
+   "check": "xyh",
+   "text": {
+    "content": "22",
+    "size": 18,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Card Title",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Card Text / New Card Title",
+   "role": "text",
+   "bounds": [
+    142,
+    232,
+    189,
+    18
+   ],
+   "selector": "invite-new-title",
+   "check": "xyh",
+   "text": {
+    "content": "Quarterly numbers review",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Card Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Card Text / New Time Line / New Card Time",
+   "role": "text",
+   "bounds": [
+    142,
+    253,
+    254,
+    16
+   ],
+   "selector": "invite-new-time",
+   "check": "xywh",
+   "text": {
+    "content": "Tue 22 Dec · 3:00 – 3:30 pm (Melbourne)",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Card Sub",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Card Text / New Card Sub",
+   "role": "text",
+   "bounds": [
+    142,
+    272,
+    299,
+    15
+   ],
+   "selector": "invite-new-sub",
+   "check": "xywh",
+   "text": {
+    "content": "Microsoft Teams · Ava Lindqvist organised · 5 guests",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Status Chip",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Status Chip",
+   "role": "region",
+   "bounds": [
+    576,
+    232,
+    94,
+    21
+   ],
+   "selector": "invite-new-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "New Status Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Top / New Status Chip / New Status Label",
+   "role": "text",
+   "bounds": [
+    601,
+    235,
+    61,
+    15
+   ],
+   "selector": "invite-new-chip-label",
+   "check": "xyh",
+   "text": {
+    "content": "New invite",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Note Text",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Note / New Note Text",
+   "role": "text",
+   "bounds": [
+    107,
+    347,
+    563,
+    15
+   ],
+   "selector": "invite-new-note",
+   "check": "xyh",
+   "text": {
+    "content": "Your answer updates the event in Google Calendar, and Google",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Invite Card",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card",
+   "role": "region",
+   "bounds": [
+    756,
+    218,
+    612,
+    158
+   ],
+   "selector": "invite-updated",
+   "check": "xywh"
+  },
+  {
+   "name": "Updated Date Badge",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Date Badge",
+   "role": "region",
+   "bounds": [
+    770,
+    232,
+    44,
+    46
+   ],
+   "selector": "invite-updated-badge",
+   "check": "xywh"
+  },
+  {
+   "name": "Updated Badge Month",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Date Badge / Updated Badge Month",
+   "role": "text",
+   "bounds": [
+    781.5,
+    238.5,
+    21,
+    11
+   ],
+   "selector": "invite-updated-month",
+   "check": "xyh",
+   "text": {
+    "content": "DEC",
+    "size": 9,
+    "weight": 700,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Badge Day",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Date Badge / Updated Badge Day",
+   "role": "text",
+   "bounds": [
+    780.5,
+    249.5,
+    23,
+    22
+   ],
+   "selector": "invite-updated-day",
+   "check": "xyh",
+   "text": {
+    "content": "24",
+    "size": 18,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Card Title",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Card Text / Updated Card Title",
+   "role": "text",
+   "bounds": [
+    826,
+    232,
+    91,
+    18
+   ],
+   "selector": "invite-updated-title",
+   "check": "xyh",
+   "text": {
+    "content": "Team dinner",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Card Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Card Text / Updated Time Line / Updated Card Time",
+   "role": "text",
+   "bounds": [
+    826,
+    253,
+    255,
+    16
+   ],
+   "selector": "invite-updated-time",
+   "check": "xywh",
+   "text": {
+    "content": "Thu 24 Dec · 6:30 – 9:00 pm (Melbourne)",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Card Sub",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Card Text / Updated Card Sub",
+   "role": "text",
+   "bounds": [
+    826,
+    272,
+    246,
+    15
+   ],
+   "selector": "invite-updated-sub",
+   "check": "xywh",
+   "text": {
+    "content": "Lygon St · Theo Marsh organised · 8 guests",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Status Chip",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Status Chip",
+   "role": "region",
+   "bounds": [
+    1239,
+    232,
+    115,
+    21
+   ],
+   "selector": "invite-updated-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "Updated Status Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Status Chip / Updated Status Label",
+   "role": "text",
+   "bounds": [
+    1264,
+    235,
+    82,
+    15
+   ],
+   "selector": "invite-updated-chip-label",
+   "check": "xyh",
+   "text": {
+    "content": "Time changed",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "warn",
+    "colour": "#8A4B00"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Note Text",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Note / Updated Note Text",
+   "role": "text",
+   "bounds": [
+    791,
+    347,
+    563,
+    15
+   ],
+   "selector": "invite-updated-note",
+   "check": "xyh",
+   "text": {
+    "content": "You said Yes before the time changed. Tap Yes to confirm it.",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Invite Card",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card",
+   "role": "region",
+   "bounds": [
+    72,
+    560,
+    612,
+    158
+   ],
+   "selector": "invite-cancelled",
+   "check": "xywh"
+  },
+  {
+   "name": "Cancelled Date Badge",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Date Badge",
+   "role": "region",
+   "bounds": [
+    86,
+    574,
+    44,
+    46
+   ],
+   "selector": "invite-cancelled-badge",
+   "check": "xywh"
+  },
+  {
+   "name": "Cancelled Badge Month",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Date Badge / Cancelled Badge Month",
+   "role": "text",
+   "bounds": [
+    97.5,
+    580.5,
+    21,
+    11
+   ],
+   "selector": "invite-cancelled-month",
+   "check": "xyh",
+   "text": {
+    "content": "DEC",
+    "size": 9,
+    "weight": 700,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Badge Day",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Date Badge / Cancelled Badge Day",
+   "role": "text",
+   "bounds": [
+    96.5,
+    591.5,
+    23,
+    22
+   ],
+   "selector": "invite-cancelled-day",
+   "check": "xyh",
+   "text": {
+    "content": "23",
+    "size": 18,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Card Title",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Card Text / Cancelled Card Title",
+   "role": "text",
+   "bounds": [
+    142,
+    574,
+    158,
+    18
+   ],
+   "selector": "invite-cancelled-title",
+   "check": "xyh",
+   "text": {
+    "content": "Contract walkthrough",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Card Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Card Text / Cancelled Time Line / Cancelled Card Time",
+   "role": "text",
+   "bounds": [
+    142,
+    595,
+    259,
+    16
+   ],
+   "selector": "invite-cancelled-time",
+   "check": "xywh",
+   "text": {
+    "content": "Wed 23 Dec · 2:00 – 3:00 pm (Melbourne)",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Card Sub",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Card Text / Cancelled Card Sub",
+   "role": "text",
+   "bounds": [
+    142,
+    614,
+    170,
+    15
+   ],
+   "selector": "invite-cancelled-sub",
+   "check": "xywh",
+   "text": {
+    "content": "Zoom · Lena Okoye organised",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Status Chip",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Status Chip",
+   "role": "region",
+   "bounds": [
+    579,
+    574,
+    91,
+    21
+   ],
+   "selector": "invite-cancelled-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "Cancelled Status Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Top / Cancelled Status Chip / Cancelled Status Label",
+   "role": "text",
+   "bounds": [
+    604,
+    577,
+    58,
+    15
+   ],
+   "selector": "invite-cancelled-chip-label",
+   "check": "xyh",
+   "text": {
+    "content": "Cancelled",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Cancelled Note Text",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Note / Cancelled Note Text",
+   "role": "text",
+   "bounds": [
+    107,
+    689,
+    563,
+    15
+   ],
+   "selector": "invite-cancelled-note",
+   "check": "xyh",
+   "text": {
+    "content": "Lena cancelled it. Google Calendar has already removed it.",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Invite Card",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card",
+   "role": "region",
+   "bounds": [
+    756,
+    560,
+    612,
+    158
+   ],
+   "selector": "invite-consent",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Date Badge",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Date Badge",
+   "role": "region",
+   "bounds": [
+    770,
+    574,
+    44,
+    46
+   ],
+   "selector": "invite-consent-badge",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Badge Month",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Date Badge / Consent Badge Month",
+   "role": "text",
+   "bounds": [
+    781.5,
+    580.5,
+    21,
+    11
+   ],
+   "selector": "invite-consent-month",
+   "check": "xyh",
+   "text": {
+    "content": "DEC",
+    "size": 9,
+    "weight": 700,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Badge Day",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Date Badge / Consent Badge Day",
+   "role": "text",
+   "bounds": [
+    780.5,
+    591.5,
+    23,
+    22
+   ],
+   "selector": "invite-consent-day",
+   "check": "xyh",
+   "text": {
+    "content": "29",
+    "size": 18,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Card Title",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Card Text / Consent Card Title",
+   "role": "text",
+   "bounds": [
+    826,
+    574,
+    135,
+    18
+   ],
+   "selector": "invite-consent-title",
+   "check": "xyh",
+   "text": {
+    "content": "Roadmap planning",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Card Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Card Text / Consent Time Line / Consent Card Time",
+   "role": "text",
+   "bounds": [
+    826,
+    595,
+    262,
+    16
+   ],
+   "selector": "invite-consent-time",
+   "check": "xywh",
+   "text": {
+    "content": "Tue 29 Dec · 10:00 – 11:30 am (Melbourne)",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Card Sub",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Card Text / Consent Card Sub",
+   "role": "text",
+   "bounds": [
+    826,
+    614,
+    289,
+    15
+   ],
+   "selector": "invite-consent-sub",
+   "check": "xywh",
+   "text": {
+    "content": "Google Meet · Priya Natarajan organised · 4 guests",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Status Chip",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Status Chip",
+   "role": "region",
+   "bounds": [
+    1260,
+    574,
+    94,
+    21
+   ],
+   "selector": "invite-consent-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Status Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Top / Consent Status Chip / Consent Status Label",
+   "role": "text",
+   "bounds": [
+    1285,
+    577,
+    61,
+    15
+   ],
+   "selector": "invite-consent-chip-label",
+   "check": "xyh",
+   "text": {
+    "content": "New invite",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Note Text",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Note / Consent Note Text",
+   "role": "text",
+   "bounds": [
+    791,
+    689,
+    563,
+    15
+   ],
+   "selector": "invite-consent-note",
+   "check": "xyh",
+   "text": {
+    "content": "First answer on Personal: Fini explains, then Google asks on",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Invite Card",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card",
+   "role": "region",
+   "bounds": [
+    72,
+    902,
+    612,
+    173
+   ],
+   "selector": "invite-missing",
+   "check": "xywh"
+  },
+  {
+   "name": "Missing Date Badge",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Date Badge",
+   "role": "region",
+   "bounds": [
+    86,
+    916,
+    44,
+    46
+   ],
+   "selector": "invite-missing-badge",
+   "check": "xywh"
+  },
+  {
+   "name": "Missing Badge Month",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Date Badge / Missing Badge Month",
+   "role": "text",
+   "bounds": [
+    97.5,
+    922.5,
+    21,
+    11
+   ],
+   "selector": "invite-missing-month",
+   "check": "xyh",
+   "text": {
+    "content": "DEC",
+    "size": 9,
+    "weight": 700,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Badge Day",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Date Badge / Missing Badge Day",
+   "role": "text",
+   "bounds": [
+    96,
+    933.5,
+    24,
+    22
+   ],
+   "selector": "invite-missing-day",
+   "check": "xyh",
+   "text": {
+    "content": "30",
+    "size": 18,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Card Title",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Card Text / Missing Card Title",
+   "role": "text",
+   "bounds": [
+    142,
+    916,
+    140,
+    18
+   ],
+   "selector": "invite-missing-title",
+   "check": "xyh",
+   "text": {
+    "content": "Vendor onboarding",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Card Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Card Text / Missing Time Line / Missing Card Time",
+   "role": "text",
+   "bounds": [
+    142,
+    937,
+    259,
+    16
+   ],
+   "selector": "invite-missing-time",
+   "check": "xywh",
+   "text": {
+    "content": "Wed 30 Dec · 9:00 – 9:45 am (Melbourne)",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Card Sub",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Card Text / Missing Card Sub",
+   "role": "text",
+   "bounds": [
+    142,
+    956,
+    438,
+    15
+   ],
+   "selector": "invite-missing-sub",
+   "check": "xywh",
+   "text": {
+    "content": "Microsoft Teams · Omar Haddad organised · sent to billing@de",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Status Chip",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Status Chip",
+   "role": "region",
+   "bounds": [
+    520,
+    916,
+    150,
+    21
+   ],
+   "selector": "invite-missing-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "Missing Status Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Top / Missing Status Chip / Missing Status Label",
+   "role": "text",
+   "bounds": [
+    545,
+    919,
+    117,
+    15
+   ],
+   "selector": "invite-missing-chip-label",
+   "check": "xyh",
+   "text": {
+    "content": "Not in your calendar",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "warn",
+    "colour": "#8A4B00"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Note Text",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Note / Missing Note Text",
+   "role": "text",
+   "bounds": [
+    107,
+    1031,
+    563,
+    30
+   ],
+   "selector": "invite-missing-note",
+   "check": "xyh",
+   "text": {
+    "content": "This went to an alias Google Calendar doesn't see. Add it fi",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Invite Card",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card",
+   "role": "region",
+   "bounds": [
+    756,
+    902,
+    612,
+    158
+   ],
+   "selector": "invite-answered",
+   "check": "xywh"
+  },
+  {
+   "name": "Answered Date Badge",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Date Badge",
+   "role": "region",
+   "bounds": [
+    770,
+    916,
+    44,
+    46
+   ],
+   "selector": "invite-answered-badge",
+   "check": "xywh"
+  },
+  {
+   "name": "Answered Badge Month",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Date Badge / Answered Badge Month",
+   "role": "text",
+   "bounds": [
+    781.5,
+    922.5,
+    21,
+    11
+   ],
+   "selector": "invite-answered-month",
+   "check": "xyh",
+   "text": {
+    "content": "DEC",
+    "size": 9,
+    "weight": 700,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Badge Day",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Date Badge / Answered Badge Day",
+   "role": "text",
+   "bounds": [
+    780.5,
+    933.5,
+    23,
+    22
+   ],
+   "selector": "invite-answered-day",
+   "check": "xyh",
+   "text": {
+    "content": "22",
+    "size": 18,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Card Title",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Card Text / Answered Card Title",
+   "role": "text",
+   "bounds": [
+    826,
+    916,
+    194,
+    18
+   ],
+   "selector": "invite-answered-title",
+   "check": "xyh",
+   "text": {
+    "content": "Design review: onboarding",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Card Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Card Text / Answered Time Line / Answered Card Time",
+   "role": "text",
+   "bounds": [
+    826,
+    937,
+    229,
+    16
+   ],
+   "selector": "invite-answered-time",
+   "check": "xywh",
+   "text": {
+    "content": "Today · 10:30 – 11:30 am (Melbourne)",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Card Sub",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Card Text / Answered Card Sub",
+   "role": "text",
+   "bounds": [
+    826,
+    956,
+    256,
+    15
+   ],
+   "selector": "invite-answered-sub",
+   "check": "xywh",
+   "text": {
+    "content": "Google Meet · Kenji Abe organised · 6 guests",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Status Chip",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Status Chip",
+   "role": "region",
+   "bounds": [
+    1287,
+    916,
+    67,
+    21
+   ],
+   "selector": "invite-answered-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "Answered Status Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Top / Answered Status Chip / Answered Status Label",
+   "role": "text",
+   "bounds": [
+    1312,
+    919,
+    34,
+    15
+   ],
+   "selector": "invite-answered-chip-label",
+   "check": "xyh",
+   "text": {
+    "content": "Going",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "ok",
+    "colour": "#17693A"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Note Text",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Note / Answered Note Text",
+   "role": "text",
+   "bounds": [
+    791,
+    1031,
+    563,
+    15
+   ],
+   "selector": "invite-answered-note",
+   "check": "xyh",
+   "text": {
+    "content": "You answered Yes on Mon 21 Dec. Google told Kenji.",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Yes Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New Yes Button",
+   "role": "region",
+   "bounds": [
+    86,
+    299,
+    51,
+    26
+   ],
+   "selector": "invite-new-button-0",
+   "check": "xywh"
+  },
+  {
+   "name": "New Yes Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New Yes Button / New Yes Label",
+   "role": "text",
+   "bounds": [
+    100,
+    304,
+    23,
+    16
+   ],
+   "selector": "invite-new-button-0-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 13,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Maybe Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New Maybe Button",
+   "role": "region",
+   "bounds": [
+    143,
+    299,
+    71,
+    26
+   ],
+   "selector": "invite-new-button-1",
+   "check": "xywh"
+  },
+  {
+   "name": "New Maybe Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New Maybe Button / New Maybe Label",
+   "role": "text",
+   "bounds": [
+    157,
+    304,
+    43,
+    16
+   ],
+   "selector": "invite-new-button-1-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New No Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New No Button",
+   "role": "region",
+   "bounds": [
+    220,
+    299,
+    46,
+    26
+   ],
+   "selector": "invite-new-button-2",
+   "check": "xywh"
+  },
+  {
+   "name": "New No Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New No Button / New No Label",
+   "role": "text",
+   "bounds": [
+    234,
+    304,
+    18,
+    16
+   ],
+   "selector": "invite-new-button-2-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Yes Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Actions / Updated Yes Button",
+   "role": "region",
+   "bounds": [
+    770,
+    299,
+    51,
+    26
+   ],
+   "selector": "invite-updated-button-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Updated Yes Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Actions / Updated Yes Button / Updated Yes Label",
+   "role": "text",
+   "bounds": [
+    784,
+    304,
+    23,
+    16
+   ],
+   "selector": "invite-updated-button-0-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Maybe Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Actions / Updated Maybe Button",
+   "role": "region",
+   "bounds": [
+    827,
+    299,
+    71,
+    26
+   ],
+   "selector": "invite-updated-button-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Updated Maybe Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Actions / Updated Maybe Button / Updated Maybe Label",
+   "role": "text",
+   "bounds": [
+    841,
+    304,
+    43,
+    16
+   ],
+   "selector": "invite-updated-button-1-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated No Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Actions / Updated No Button",
+   "role": "region",
+   "bounds": [
+    904,
+    299,
+    46,
+    26
+   ],
+   "selector": "invite-updated-button-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Updated No Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Actions / Updated No Button / Updated No Label",
+   "role": "text",
+   "bounds": [
+    918,
+    304,
+    18,
+    16
+   ],
+   "selector": "invite-updated-button-2-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Yes Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Actions / Consent Yes Button",
+   "role": "region",
+   "bounds": [
+    770,
+    641,
+    51,
+    26
+   ],
+   "selector": "invite-consent-button-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Yes Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Actions / Consent Yes Button / Consent Yes Label",
+   "role": "text",
+   "bounds": [
+    784,
+    646,
+    23,
+    16
+   ],
+   "selector": "invite-consent-button-0-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 13,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Maybe Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Actions / Consent Maybe Button",
+   "role": "region",
+   "bounds": [
+    827,
+    641,
+    71,
+    26
+   ],
+   "selector": "invite-consent-button-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Maybe Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Actions / Consent Maybe Button / Consent Maybe Label",
+   "role": "text",
+   "bounds": [
+    841,
+    646,
+    43,
+    16
+   ],
+   "selector": "invite-consent-button-1-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent No Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Actions / Consent No Button",
+   "role": "region",
+   "bounds": [
+    904,
+    641,
+    46,
+    26
+   ],
+   "selector": "invite-consent-button-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent No Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Consent Panel / Consent Invite Card / Consent Card Actions / Consent No Button / Consent No Label",
+   "role": "text",
+   "bounds": [
+    918,
+    646,
+    18,
+    16
+   ],
+   "selector": "invite-consent-button-2-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Updated Was Time",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / Updated Panel / Updated Invite Card / Updated Card Top / Updated Card Text / Updated Time Line / Updated Was Time",
+   "role": "text",
+   "bounds": [
+    1089,
+    253.5,
+    112,
+    15
+   ],
+   "selector": "invite-updated-was",
+   "check": "xyh",
+   "text": {
+    "content": "was 7:00 – 9:30 pm",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Join Link",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New Join Link",
+   "role": "region",
+   "bounds": [
+    525,
+    304,
+    145,
+    16
+   ],
+   "selector": "invite-new-join",
+   "check": "xywh"
+  },
+  {
+   "name": "New Join Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 1 / New Panel / New Invite Card / New Card Actions / New Join Link / New Join Label",
+   "role": "text",
+   "bounds": [
+    545,
+    304,
+    125,
+    16
+   ],
+   "selector": "invite-new-join-label",
+   "check": "xyh",
+   "text": {
+    "content": "Join Teams meeting",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Join Link",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Actions / Answered Join Link",
+   "role": "region",
+   "bounds": [
+    1224,
+    988,
+    130,
+    16
+   ],
+   "selector": "invite-answered-join",
+   "check": "xywh"
+  },
+  {
+   "name": "Cancelled Open Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Actions / Cancelled Open Button",
+   "role": "region",
+   "bounds": [
+    86,
+    641,
+    180,
+    26
+   ],
+   "selector": "invite-cancelled-button-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Cancelled Open Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 2 / Cancelled Panel / Cancelled Invite Card / Cancelled Card Actions / Cancelled Open Button / Cancelled Open Label",
+   "role": "text",
+   "bounds": [
+    98,
+    646,
+    156,
+    16
+   ],
+   "selector": "invite-cancelled-button-0-label",
+   "check": "xyh",
+   "text": {
+    "content": "Open in Google Calendar",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Add Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Actions / Missing Add Button",
+   "role": "region",
+   "bounds": [
+    86,
+    983,
+    193,
+    26
+   ],
+   "selector": "invite-missing-button-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Missing Add Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Actions / Missing Add Button / Missing Add Label",
+   "role": "text",
+   "bounds": [
+    118,
+    988,
+    149,
+    16
+   ],
+   "selector": "invite-missing-button-0-label",
+   "check": "xyh",
+   "text": {
+    "content": "Add to Google Calendar",
+    "size": 13,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Missing Account Picker",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Actions / Missing Account Picker",
+   "role": "region",
+   "bounds": [
+    285,
+    983,
+    104,
+    26
+   ],
+   "selector": "invite-missing-picker",
+   "check": "xywh"
+  },
+  {
+   "name": "Missing Picker Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Missing Panel / Missing Invite Card / Missing Card Actions / Missing Account Picker / Missing Picker Label",
+   "role": "text",
+   "bounds": [
+    308,
+    988,
+    53,
+    16
+   ],
+   "selector": "invite-missing-picker-label",
+   "check": "xyh",
+   "text": {
+    "content": "Deverge",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Answered Change Button",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Actions / Answered Change Button",
+   "role": "region",
+   "bounds": [
+    770,
+    983,
+    140,
+    26
+   ],
+   "selector": "invite-answered-button-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Answered Change Label",
+   "path": "Reader — Invite Card States — Light / Invite Row 3 / Answered Panel / Answered Invite Card / Answered Card Actions / Answered Change Button / Answered Change Label",
+   "role": "text",
+   "bounds": [
+    782,
+    988,
+    98,
+    16
+   ],
+   "selector": "invite-answered-button-0-label",
+   "check": "xyh",
+   "text": {
+    "content": "Change answer",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  }
+ ]
+}

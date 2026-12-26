@@ -35,6 +35,8 @@ pub struct Snapshot {
     pub subject: String,
     pub body: String,
     pub reply_thread: Option<String>,
+    /// "Email my answer" (D182): its calendar part, so Undo knows it after a relaunch.
+    pub calendar_reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

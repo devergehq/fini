@@ -34,11 +34,11 @@ frames/<frame>.png ────────────────────�
    - Keys are design node **names**. Where a name repeats, use a ` / `-separated path suffix, with `[i]` for repeated siblings. Never use pen ids, which change when a designer rebuilds a node.
    - `check` picks the edges to compare: `x`, `y`, `w`, `h`, `b` (bottom) and `r` (right, for right-aligned text). The default is `xyh` for text and `xywh` for everything else.
    - `"extends": "<other frame>"` reuses another map. A dark frame extends its light one.
-   - `scene` is a `FINI_SCENE` name from `design_capture.rs`. `window` is `main` or `settings`.
+   - `scene` is a `FINI_SCENE` name from `design_capture.rs`. `window` is `main`, `settings`, `compose` or `invites` (the invite card states board, `design_capture::InviteBoard`, which draws the app's own card function in each state).
 4. **Give the app a selector.** Put `.probe("<selector>")` on the element that carries the text style. It sets the debug selector and records size, weight and colour in debug builds. Use `.debug_selector(...)` for boxes. A selector the app doesn't draw fails the test.
 5. **Generate the manifest.** Run `python3 scripts/parity-manifest.py`, which writes `parity/frames/<slug>.json`. CI runs `--check` and fails on a stale manifest.
 6. **Add the test.** Add `#[test] fn parity_<slug_with_underscores>() { real_text("<slug>"); }` to `tests/app/parity.rs`. `parity_every_manifest_has_a_test` fails until you do.
-7. **Add the pixel threshold.** Add an entry to `parity/thresholds.json` with `scene`, `appearance`, `window` and `size`, and the values `design-gate.sh <slug>` measures plus a small margin. Then add `#[test] fn pixels_<slug_with_underscores>() { gate("<slug>"); }` to `tests/app/pixels.rs`; `pixels_every_threshold_has_a_test` fails until you do. The render and a side-by-side land in `target/design-diff/`.
+7. **Add the pixel threshold.** Add an entry to `parity/thresholds.json` with `scene`, `appearance`, `window` and `size`, and the values `design-gate.sh <slug>` measures plus a small margin. Then add `#[test] fn pixels_<slug_with_underscores>() { gate("<slug>"); }` to `tests/app/pixels.rs`; `pixels_every_threshold_has_a_test` fails until you do. `"crop": [x, y, w, h]` compares only that part of the frame, for a sheet drawn over a view the build does not have yet (the consent sheet over the calendar). The render and a side-by-side land in `target/design-diff/`.
 
 When design and spec disagree, the design wins.
 

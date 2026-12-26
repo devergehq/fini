@@ -1,0 +1,407 @@
+{
+ "frame": "calendar-consent-light",
+ "pen_id": "ZD0Mx",
+ "scene": "consent",
+ "appearance": "light",
+ "window": "main",
+ "size": [
+  1440,
+  944
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "Consent Sheet",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet",
+   "role": "region",
+   "bounds": [
+    440,
+    60,
+    560,
+    507
+   ],
+   "selector": "calendar-consent",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Icon Tile",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Top / Consent Icon Tile",
+   "role": "region",
+   "bounds": [
+    468,
+    88,
+    44,
+    44
+   ],
+   "selector": "consent-tile",
+   "check": "xywh"
+  },
+  {
+   "name": "Consent Title",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Top / Consent Titles / Consent Title",
+   "role": "text",
+   "bounds": [
+    526,
+    90.5,
+    285,
+    21
+   ],
+   "selector": "consent-title",
+   "check": "xyh",
+   "text": {
+    "content": "Answer invites from Fini on Client?",
+    "size": 17,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Account Label",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Top / Consent Titles / Consent Account Line / Consent Account Label",
+   "role": "text",
+   "bounds": [
+    539,
+    114.5,
+    220,
+    15
+   ],
+   "selector": "consent-account",
+   "check": "xyh",
+   "text": {
+    "content": "Client · you@northwind-client.example",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Explain",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Explain",
+   "role": "text",
+   "bounds": [
+    468,
+    148,
+    504,
+    60
+   ],
+   "selector": "consent-explain",
+   "check": "xywh",
+   "text": {
+    "content": "Your answer is saved on the event in Google Calendar, and Go",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "body",
+    "colour": "#2A2A2E"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Scope Box",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Scope Box",
+   "role": "region",
+   "bounds": [
+    468,
+    224,
+    504,
+    92
+   ],
+   "selector": "consent-scopes",
+   "check": "xywh"
+  },
+  {
+   "name": "Scope Heading",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Scope Box / Scope Heading",
+   "role": "text",
+   "bounds": [
+    482,
+    238,
+    138,
+    13
+   ],
+   "selector": "consent-scopes-heading",
+   "check": "xyh",
+   "text": {
+    "content": "GOOGLE WILL ASK FOR",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Scope Google Wording",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Scope Box / Scope Google Wording",
+   "role": "text",
+   "bounds": [
+    482,
+    261,
+    265,
+    16
+   ],
+   "selector": "consent-scope",
+   "check": "xyh",
+   "text": {
+    "content": "View and edit events on all your calendars",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Scope Id",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Scope Box / Scope Id",
+   "role": "text",
+   "bounds": [
+    482,
+    287,
+    99,
+    15
+   ],
+   "selector": "consent-scope-id",
+   "check": "xyh",
+   "text": {
+    "content": "calendar.events",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Pending Answer",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Pending Answer",
+   "role": "region",
+   "bounds": [
+    468,
+    460,
+    504,
+    35
+   ],
+   "selector": "consent-pending",
+   "check": "xywh"
+  },
+  {
+   "name": "Pending Text",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Pending Answer / Pending Text",
+   "role": "text",
+   "bounds": [
+    501,
+    470,
+    459,
+    15
+   ],
+   "selector": "consent-pending-text",
+   "check": "xyh",
+   "text": {
+    "content": "Your Yes to Quarterly numbers review is sent as soon as you'",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Consent Footnote",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Buttons / Consent Footnote",
+   "role": "text",
+   "bounds": [
+    468,
+    517.5,
+    240,
+    15
+   ],
+   "selector": "consent-footnote",
+   "check": "xyh",
+   "text": {
+    "content": "One time per account",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Not Now Button",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Buttons / Not Now Button",
+   "role": "region",
+   "bounds": [
+    716,
+    511,
+    80,
+    28
+   ],
+   "selector": "consent-not-now",
+   "check": "xywh"
+  },
+  {
+   "name": "Not Now Label",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Buttons / Not Now Button / Not Now Label",
+   "role": "text",
+   "bounds": [
+    730,
+    517,
+    52,
+    16
+   ],
+   "selector": "consent-not-now-label",
+   "check": "xyh",
+   "text": {
+    "content": "Not now",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Continue Button",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Buttons / Continue Button",
+   "role": "region",
+   "bounds": [
+    804,
+    511,
+    168,
+    28
+   ],
+   "selector": "consent-continue",
+   "check": "xywh"
+  },
+  {
+   "name": "Continue Label",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Consent Buttons / Continue Button / Continue Label",
+   "role": "text",
+   "bounds": [
+    818,
+    517,
+    121,
+    16
+   ],
+   "selector": "consent-continue-label",
+   "check": "xyh",
+   "text": {
+    "content": "Continue to Google",
+    "size": 13,
+    "weight": 600,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Fini reads your even Promise Text",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Promise List / Fini reads your even Promise / Fini reads your even Promise Text",
+   "role": "text",
+   "bounds": [
+    492,
+    332,
+    317,
+    16
+   ],
+   "selector": "consent-promise-0",
+   "check": "xyh",
+   "text": {
+    "content": "Fini reads your events to show them in the calendar",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Fini sets only your  Promise Text",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Promise List / Fini sets only your  Promise / Fini sets only your  Promise Text",
+   "role": "text",
+   "bounds": [
+    492,
+    356,
+    306,
+    16
+   ],
+   "selector": "consent-promise-1",
+   "check": "xyh",
+   "text": {
+    "content": "Fini sets only your own answer: Yes, Maybe or No",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Fini never creates,  Promise Text",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Promise List / Fini never creates,  Promise / Fini never creates,  Promise Text",
+   "role": "text",
+   "bounds": [
+    492,
+    380,
+    279,
+    16
+   ],
+   "selector": "consent-promise-2",
+   "check": "xyh",
+   "text": {
+    "content": "Fini never creates, moves or deletes an event",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Agents over MCP can  Promise Text",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Promise List / Agents over MCP can  Promise / Agents over MCP can  Promise Text",
+   "role": "text",
+   "bounds": [
+    492,
+    404,
+    267,
+    16
+   ],
+   "selector": "consent-promise-3",
+   "check": "xyh",
+   "text": {
+    "content": "Agents over MCP can never answer for you",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Remove it any time i Promise Text",
+   "path": "Calendar — Google Consent — Light / Sheet Scrim / Consent Sheet / Promise List / Remove it any time i Promise / Remove it any time i Promise Text",
+   "role": "text",
+   "bounds": [
+    492,
+    428,
+    253,
+    16
+   ],
+   "selector": "consent-promise-4",
+   "check": "xyh",
+   "text": {
+    "content": "Remove it any time in Settings › Calendar",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  }
+ ]
+}
