@@ -111,6 +111,15 @@ pub fn undo_title(w: &WindowModel) -> String {
     w.shared.borrow().mailbox.undo_title()
 }
 
+/// The Edit menu's Redo title: what Redo does again, `None` when nothing. On
+/// live mail that is triage's to say, as it is triage that redoes.
+pub fn redo_title(w: &WindowModel) -> Option<String> {
+    match live_hub() {
+        Some(hub) => hub.triage.lock().unwrap().peek_redo().map(crate::state::mailbox::redo_title_of),
+        None => w.shared.borrow().mailbox.redo.last().map(crate::state::mailbox::redo_title_of),
+    }
+}
+
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
@@ -169,8 +178,10 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // On a blocked thread, Allow is Unblock: screen_in replaces the
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
-            let Some(k) = keys.first() else { return Some(true) };
-            let Some(sender) = sender_of(&t, k) else { return Some(true) };
+            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
+            if senders.is_empty() {
+                return Some(true);
+            }
             if cmd != "fini.screener.block" {
                 // The lane: P and M pick Notifications and Marketing (D138).
                 let lane = match cmd {
@@ -179,9 +190,9 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(t.screen_in(&k.account, &sender, class, now))
+                Some(t.screen_in_all(&senders, class, now))
             } else {
-                Some(t.screen_out(&k.account, &sender, now))
+                Some(t.screen_out_all(&senders, now))
             }
         }
         "fini.undo" => t.undo(now).map(|(toast, _)| toast),

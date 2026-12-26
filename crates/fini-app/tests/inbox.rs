@@ -3325,10 +3325,10 @@ const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam
 
 /// Runs `test` on live mail, and on the same mail with no hub, where the
 /// shell's own code runs the commands: both must behave the same.
-fn on_both_paths(test: impl Fn(&SharedRef, &str)) {
+fn on_both_paths(cmds: &[&str], test: impl Fn(&SharedRef, &str)) {
     let _shared = timing_shared();
     for live in [true, false] {
-        for cmd in TAKE_AWAY {
+        for cmd in cmds {
             let mut world = World::new(&[("dev", "DEV")]);
             world.deliver("dev", "a", MailClass::Important);
             world.deliver("dev", "b", MailClass::Important);
@@ -3354,7 +3354,7 @@ fn undo_steps(shared: &SharedRef) -> usize {
 /// and gives the focus back, whichever code runs it (REQ-WIN-10).
 #[test]
 fn win_10_what_takes_the_thread_away_closes_its_window_on_both_paths() {
-    on_both_paths(|shared, case| {
+    on_both_paths(&TAKE_AWAY, |shared, case| {
         let cmd = case.split(' ').next().unwrap();
         let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
         assert!(w.run(cmd));
@@ -3374,7 +3374,7 @@ fn win_10_what_takes_the_thread_away_closes_its_window_on_both_paths() {
 /// the selection as it was and the window open.
 #[test]
 fn tri_25_a_command_that_changes_nothing_leaves_no_trace_on_both_paths() {
-    on_both_paths(|shared, case| {
+    on_both_paths(&TAKE_AWAY, |shared, case| {
         let cmd = case.split(' ').next().unwrap();
         WindowModel::thread_window(shared.clone(), "th-a".into()).run(cmd);
         let steps = undo_steps(shared);
@@ -3389,6 +3389,157 @@ fn tri_25_a_command_that_changes_nothing_leaves_no_trace_on_both_paths() {
         assert_eq!(main.toast, None, "{case}");
         assert_eq!(main.selection.len(), 1, "{case}: still selected");
         assert_eq!(undo_steps(shared), steps, "{case}");
+    });
+}
+
+/// Allow and Block with several threads selected decide them all, as one
+/// undo step that brings them all back.
+#[test]
+fn tri_19_a_decision_on_a_selection_is_one_undo_step_on_both_paths() {
+    on_both_paths(&["fini.screener.allow", "fini.screener.block"], |shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let both = ["th-a", "th-b"];
+        for t in both {
+            let msgs: Vec<_> = shared.borrow().mailbox.thread_messages(&t.into()).iter().map(|m| m.id.clone()).collect();
+            for m in msgs {
+                shared.borrow_mut().mailbox.messages.get_mut(&m).unwrap().labels.insert(Label::Screener);
+            }
+        }
+        let labels = |t: &str| shared.borrow().mailbox.thread_messages(&t.into())[0].labels.clone();
+        let before = both.map(labels);
+        let mut w = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        w.selection.extend(both.map(Into::into));
+        w.run(cmd);
+        assert_eq!(undo_steps(shared), 1, "{case}");
+        assert!(w.selection.is_empty(), "{case}");
+        for t in both {
+            assert_eq!(labels(t).contains(&Label::ScreenedOut), cmd.ends_with("block"), "{case}: {t}");
+            assert_eq!(labels(t).contains(&Label::Inbox), cmd.ends_with("allow"), "{case}: {t}");
+        }
+        w.run("fini.undo");
+        assert_eq!(undo_steps(shared), 0, "{case}");
+        if fini_app::inbox::live_hub().is_none() {
+            assert_eq!(both.map(labels), before, "{case}: as they were");
+        }
+        assert!(both.iter().all(|t| labels(t).contains(&Label::Inbox)), "{case}");
+    });
+}
+
+/// Select `threads` in `view` and run `cmd` on them.
+fn on_selected(hub: &Arc<Hub>, view: View, threads: &[&str], cmd: &str) -> WindowModel {
+    let mut w = viewer(hub);
+    w.go(view);
+    w.selection.extend(threads.iter().map(|t| (*t).into()));
+    w.run(cmd);
+    w
+}
+
+/// In the Screener each selected sender is decided, once, with all their
+/// waiting mail; one U puts every one of them back.
+#[test]
+fn tri_19_several_selected_senders_are_decided_and_undone_together() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    // Two messages from the first sender, both selected.
+    let mail = [("a1", "ann@x.example"), ("a2", "ann@x.example"), ("b1", "bob@x.example"), ("c1", "cat@x.example")];
+    for (id, who) in mail {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    let picked = ["th-a1", "th-a2", "th-b1"];
+    let waiting = vec![View::Screener];
+    for (cmd, there, said) in [
+        ("fini.screener.allow", vec![View::Inbox, View::Important], "Screened in 2 senders as Important · U to undo"),
+        ("fini.screener.allow_notifications", vec![View::Other, View::Notifications], "Screened in 2 senders as Notifications · U to undo"),
+        ("fini.screener.allow_marketing", vec![View::Other, View::Marketing], "Screened in 2 senders as Marketing · U to undo"),
+        ("fini.screener.block", vec![View::ScreenedOut], "Screened out 2 senders · U to undo"),
+    ] {
+        let mut w = on_selected(&hub, View::Screener, &picked, cmd);
+        assert_eq!(w.toast.as_deref(), Some(said));
+        for t in picked {
+            assert_eq!(listed_in(&hub, t), there, "{cmd}: {t}");
+        }
+        assert_eq!(listed_in(&hub, "th-c1"), waiting, "{cmd}: not selected");
+        w.run("fini.undo");
+        for t in picked {
+            assert_eq!(listed_in(&hub, t), waiting, "{cmd} undone: {t}");
+        }
+        assert_eq!(hub.triage.lock().unwrap().undo_len(), 0, "{cmd}: one step");
+    }
+    // Decided once for good: later mail follows without asking.
+    on_selected(&hub, View::Screener, &picked, "fini.screener.block");
+    arrive(&mut world, "b2", "bob@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-b2"), vec![View::ScreenedOut]);
+    integration::runtime::uninstall();
+}
+
+/// Among several, a sender who has a decision keeps it. Where all of them
+/// have one, as on the Blocked tab, Allow unblocks every one.
+#[test]
+fn tri_19_a_mixed_selection_changes_only_the_undecided() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("a1", "ann@x.example"), ("b1", "bob@x.example"), ("c1", "cat@x.example"), ("d1", "dan@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    decide(&hub, "th-a1", &["fini.screener.allow_marketing"]);
+    decide(&hub, "th-b1", &["fini.screener.block"]);
+    let marketing = listed_in(&hub, "th-a1");
+    on_selected(&hub, View::Screener, &["th-a1", "th-b1", "th-c1"], "fini.screener.block");
+    assert_eq!(listed_in(&hub, "th-c1"), vec![View::ScreenedOut], "waited, now blocked");
+    assert_eq!(listed_in(&hub, "th-a1"), marketing, "still allowed");
+    on_selected(&hub, View::Screener, &["th-b1", "th-d1"], "fini.screener.allow_notifications");
+    assert_eq!(listed_in(&hub, "th-d1"), vec![View::Other, View::Notifications], "waited, now allowed");
+    assert_eq!(listed_in(&hub, "th-b1"), vec![View::ScreenedOut], "still blocked");
+    let w = on_selected(&hub, View::ScreenedOut, &["th-b1", "th-c1"], "fini.screener.allow");
+    assert_eq!(w.toast.as_deref(), Some("Unblocked 2 senders → Inbox · U to undo"));
+    for t in ["th-b1", "th-c1"] {
+        assert_eq!(listed_in(&hub, t), vec![View::Inbox, View::Important], "{t}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Edit > Redo can be chosen when there is something to redo, and names it.
+#[test]
+fn mnu_06_redo_is_enabled_and_named_on_both_paths() {
+    on_both_paths(&["fini.done", "fini.star", "fini.trash"], |shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let mut w = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        put_cursor_on(&mut w, "th-a");
+        // As the menu bar shows it.
+        let keymap = Keymap::defaults(Platform::Mac, Preset::Fini);
+        let redo = |w: &WindowModel| {
+            let built = fini_app::menus::build(&w.menu_state(), &w.dynamic(), &keymap);
+            let item = built.iter().flat_map(|m| m.flat()).find(|i| i.command.as_deref() == Some("fini.redo")).unwrap().clone();
+            (item.enabled, item.title)
+        };
+        let none = (false, "Redo".to_string());
+        assert_eq!(redo(&w), none, "{case}");
+        w.run(cmd);
+        assert_eq!(redo(&w), none, "{case}: nothing undone yet");
+        let named = w.dynamic().undo_title.replace("Undo ", "Redo ");
+        w.run("fini.undo");
+        assert_eq!(redo(&w), (true, named), "{case}");
+        w.run("fini.redo");
+        assert_eq!(redo(&w), none, "{case}: done again");
+        assert_eq!(undo_steps(shared), 1, "{case}");
+    });
+}
+
+/// A footer hint is for the moment: the next command takes it away, whoever
+/// runs that command. Compose's own tick is no command of the user's.
+#[test]
+fn win_13_the_next_command_clears_the_hint_on_both_paths() {
+    on_both_paths(&["fini.done", "fini.star", "fini.undo", "fini.next", "fini.reply", "fini.go_to.other"], |shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let mut w = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        put_cursor_on(&mut w, "th-a");
+        w.hint = Some("Add a recipient".into());
+        w.run("fini.compose.tick");
+        assert!(w.hint.is_some(), "{case}: the tick leaves it");
+        w.run(cmd);
+        assert_eq!(w.hint, None, "{case}");
     });
 }
 
