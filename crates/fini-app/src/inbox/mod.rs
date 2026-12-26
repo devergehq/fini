@@ -310,7 +310,7 @@ pub fn after_change(hub: &Hub, w: &mut WindowModel) {
     hub.save_triage();
     hub.bump();
     mirror_shared(hub, &w.shared);
-    let n = w.rows().len();
+    let n = w.list().len();
     if w.cursor >= n {
         w.cursor = n.saturating_sub(1);
     }
