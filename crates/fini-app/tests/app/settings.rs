@@ -275,6 +275,35 @@ fn set_07_send_as_orchid_and_imap_alias() {
 }
 
 #[test]
+fn set_07_from_names_prefilled_typed_and_kept() {
+    let mut s = Settings::default();
+    s.add_account("g", ProviderKind::Gmail, "pat@example.com", "Deverge", Ownership::Mine);
+    let name = |s: &Settings, a: &str| s.account("g").unwrap().from_name(a);
+    assert_eq!(name(&s, "pat@example.com"), None, "never the account's own label");
+    let list = |n: Option<&str>| {
+        let mut l = gmail_send_as(None);
+        l[0].display_name = n.map(str::to_string);
+        l
+    };
+    s.apply_send_as("g", &list(Some("Pat Example")));
+    assert_eq!(name(&s, "PAT@example.com").as_deref(), Some("Pat Example"));
+    // A read that found no name keeps the last one.
+    s.apply_send_as("g", &list(None));
+    assert_eq!(name(&s, "pat@example.com").as_deref(), Some("Pat Example"));
+    // Committing the field unchanged types nothing: the prefill keeps following the provider.
+    s.set_from_name("g", "pat@example.com", "Pat Example").unwrap();
+    assert!(s.account("g").unwrap().from_names.is_empty());
+    // Typed wins over the provider, through the file and back; empty means no name.
+    s.set_from_name("g", "pat@example.com", "  Pat D'Example ").unwrap();
+    s.apply_send_as("g", &list(Some("Google Name")));
+    let mut s = Settings::parse(&s.to_json()).unwrap();
+    assert_eq!(name(&s, "pat@example.com").as_deref(), Some("Pat D'Example"));
+    s.set_from_name("g", "pat@example.com", "").unwrap();
+    assert_eq!(name(&s, "pat@example.com"), None);
+    assert!(s.from_names().contains(&("pat@example.com".to_string(), None)));
+}
+
+#[test]
 fn set_13_gmail_signature_seeds_once_verbatim_then_the_row_is_finis() {
     let mut s = Settings::default();
     s.add_account("g", ProviderKind::Gmail, "pat@example.com", "Pat", Ownership::Mine);

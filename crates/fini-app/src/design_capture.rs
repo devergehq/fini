@@ -777,6 +777,12 @@ pub fn settings_pane(s: &mut crate::settings::Settings, id: &str) {
             alias("accounts@deverge.example", "<div><b>Deverge Accounts</b></div><div>Accounts · <a href=\"https://deverge.example\">deverge.example</a></div>", false),
         ],
     );
+    // The Accounts pane opens on the first account: two addresses with the
+    // names the frame shows (D183).
+    if id == "accounts" {
+        let named = |email: &str, name: &str, primary: bool| SendAsAlias { display_name: Some(name.into()), signature_html: None, ..alias(email, "", primary) };
+        s.apply_send_as("personal", &[named("patrick@personal.example", "Pat Example", true), named("accounts@personal.example", "Example Accounts", false)]);
+    }
     let ui = s.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
     if let Some(o) = ui.as_object_mut() {
         o.insert("settings_pane".into(), serde_json::Value::from(id));

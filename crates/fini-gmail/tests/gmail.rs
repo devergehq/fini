@@ -397,6 +397,36 @@ async fn prv_23_send_as_import_includes_verified_aliases_with_signatures() {
 }
 
 #[tokio::test]
+async fn prv_23_sent_name_reads_only_from_headers_of_recent_sent_mail() {
+    let mock = MockGmail::start_empty().await;
+    let (p, _) = provider(&mock).await;
+    let add = |id: &str, label: &str, at: i64, from: &str| {
+        mock.with(|s| {
+            s.insert_message(fini_gmail::mock::MockMessage {
+                id: id.into(),
+                thread_id: id.into(),
+                labels: [label.to_string()].into_iter().collect(),
+                raw: format!("From: {from}\r\nSubject: secret\r\n\r\nbody\r\n").into_bytes(),
+                internal_date: at,
+                snippet: String::new(),
+            })
+        })
+    };
+    assert_eq!(p.sent_name("pat@example.com").await.unwrap(), None);
+    add("m1", "SENT", 1, "Older <pat@example.com>");
+    add("m2", "SENT", 2, "=?UTF-8?Q?Zo=C3=AB_O'Example?= <pat@example.com>");
+    add("m3", "SENT", 3, "pat@example.com");
+    add("m4", "INBOX", 4, "Spoofed <pat@example.com>");
+    add("m5", "SENT", 5, "Alias <alias@example.com>");
+    mock.with(|s| s.requests.clear());
+    assert_eq!(p.sent_name("pat@example.com").await.unwrap().as_deref(), Some("Zoë O'Example"));
+    let reqs = mock.with(|s| s.requests.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>());
+    let gets: Vec<&String> = reqs.iter().filter(|r| r.contains("messages/")).collect();
+    assert_eq!(gets.len(), 2, "stops at the first name: {reqs:?}");
+    assert!(gets.iter().all(|r| r.contains("metadata") && !r.contains("Subject") && !r.contains("full")), "{gets:?}");
+}
+
+#[tokio::test]
 async fn prv_24_reply_from_is_the_alias_the_original_was_sent_to() {
     let mock = MockGmail::start().await;
     let (p, _) = provider(&mock).await;

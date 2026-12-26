@@ -17,6 +17,10 @@ The Acceptance line needs two published, signed, notarised releases, a real down
 Logic tests run in `cargo test -p fini-platform` and `cargo test -p fini-app`:
 - `plt_14_never_installs_with_unsaved_compose_or_pending_outbox`
 - `plt_14_updater_contacts_only_allowed_https_hosts`
+- `plt_14_a_github_shaped_release_download_arrives`
+- `plt_14_a_redirect_off_the_allowed_hosts_is_refused_and_nothing_is_staged`
+- `plt_14_redirects_are_limited`
+- `plt_14_the_users_curl_config_is_not_read`
 - `plt_14_picks_the_highest_newer_release_whatever_the_order`
 - `plt_14_a_newest_release_without_assets_waits_rather_than_falling_back`
 - `plt_14_a_matching_download_passes_and_a_tampered_one_fails`

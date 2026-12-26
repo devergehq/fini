@@ -3,7 +3,7 @@
  "appearance": "dark",
  "size": [
   900,
-  647
+  713
  ],
  "window": "settings",
  "nodes": {
@@ -52,39 +52,54 @@
   },
   "Setting Row[6] / Setting Label": "set-label-send-as-addresses",
   "Settings Body / Setting Row[7]": {
+   "selector": "set-row-name",
+   "check": "xyw"
+  },
+  "Setting Row[7] / Setting Label": "set-label-name",
+  "Name Line[0] / Control Box": "from-name-0",
+  "Name Line[1] / Control Box": "from-name-1",
+  "Name Line[0] / Name Address": {
+   "selector": "from-name-address-0",
+   "check": "yh"
+  },
+  "Name Line[1] / Name Address": {
+   "selector": "from-name-address-1",
+   "check": "yh"
+  },
+  "Settings Body / Setting Row[8]": {
    "selector": "set-row-screen-first-time-senders",
    "check": "xyw"
   },
-  "Setting Row[7] / Setting Label": "set-label-screen-first-time-senders",
-  "Settings Body / Setting Row[8]": {
+  "Setting Row[8] / Setting Label": "set-label-screen-first-time-senders",
+  "Settings Body / Setting Row[9]": {
    "selector": "set-row-default-from-address",
    "check": "xyw"
   },
-  "Setting Row[8] / Setting Label": "set-label-default-from-address",
-  "Settings Body / Setting Row[9]": {
+  "Setting Row[9] / Setting Label": "set-label-default-from-address",
+  "Settings Body / Setting Row[10]": {
    "selector": "set-row-oauth-client",
    "check": "xyw"
   },
-  "Setting Row[9] / Setting Label": "set-label-oauth-client",
-  "Settings Body / Setting Row[10]": {
+  "Setting Row[10] / Setting Label": "set-label-oauth-client",
+  "Settings Body / Setting Row[11]": {
    "selector": "set-row-status",
    "check": "xyw"
   },
-  "Setting Row[10] / Setting Label": "set-label-status",
-  "Settings Body / Setting Row[11]": {
+  "Setting Row[11] / Setting Label": "set-label-status",
+  "Settings Body / Setting Row[12]": {
    "selector": "set-row-re-authenticate-",
    "check": "xyw"
   },
-  "Setting Row[11] / Setting Label": "set-label-re-authenticate-",
-  "Settings Body / Setting Row[12]": {
+  "Setting Row[12] / Setting Label": "set-label-re-authenticate-",
+  "Settings Body / Setting Row[13]": {
    "selector": "set-row-full-resync-",
    "check": "xyw"
   },
-  "Setting Row[12] / Setting Label": "set-label-full-resync-",
-  "Settings Body / Setting Row[13]": {
+  "Setting Row[13] / Setting Label": "set-label-full-resync-",
+  "Settings Body / Setting Row[14]": {
    "selector": "set-row-revoke-access-and-remove-",
    "check": "xyw"
   },
-  "Setting Row[13] / Setting Label": "set-label-revoke-access-and-remove-"
+  "Setting Row[14] / Setting Label": "set-label-revoke-access-and-remove-"
  }
 }

@@ -5,10 +5,12 @@
 //! parts in the related part and files in the mixed part. Each level is left
 //! out when it would have one child. *Plain text only* sends a single
 //! `text/plain` part. The signature's own images (D175, `fini-sig:`) are
-//! inline `cid:` parts of the related part; its remote images stay URLs.
+//! inline `cid:` parts of the related part, a logo first linked from the
+//! web included (D183).
 
 use super::composer::Composer;
 use super::{addr, markdown, sig_images, signature};
+use base64::Engine as _;
 use mail_builder::headers::address::Address as MbAddress;
 use mail_builder::mime::MimePart;
 use mail_builder::MessageBuilder;
@@ -68,12 +70,50 @@ pub fn signature_parts(c: &Composer) -> Vec<&sig_images::SigPart> {
     names.iter().filter_map(|n| c.signature_parts.iter().find(|p| &p.name == n)).collect()
 }
 
+/// A header value on one line: control characters and the line breaks Unicode
+/// adds become one space. Every header that holds text or an id that can come
+/// from received mail goes through it.
+fn one_line(s: &str) -> String {
+    let brk = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !s.contains(brk) {
+        return s.to_string();
+    }
+    s.split(brk).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The From header's value (REQ-CMP-12, D183): `"Patrick D'Orival" <p@…>`.
+/// A printable ASCII name is a quoted string (RFC 5322); any other name is
+/// one or more RFC 2047 encoded words, which may not stand inside quotes
+/// (mail-builder writes them there). Control characters never reach it.
+pub fn from_header(name: Option<&str>, email: &str) -> String {
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+    let email = clean(email);
+    let name = clean(name.unwrap_or("")).trim().to_string();
+    if name.is_empty() {
+        return format!("<{email}>");
+    }
+    if name.is_ascii() {
+        return format!("\"{}\" <{email}>", name.replace('\\', "\\\\").replace('"', "\\\""));
+    }
+    // 42 bytes of UTF-8 are 56 of base64: with `=?utf-8?B?…?=` and `From: `,
+    // under the 76 characters a line holding an encoded word may have.
+    let mut words = vec![String::new()];
+    for ch in name.chars() {
+        if words.last().is_some_and(|w| w.len() + ch.len_utf8() > 42) {
+            words.push(String::new());
+        }
+        words.last_mut().expect("never empty").push(ch);
+    }
+    let words: Vec<String> = words.iter().map(|w| format!("=?utf-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(w))).collect();
+    // Fold between the parts: white space there is not part of the name.
+    format!("{}\r\n <{email}>", words.join("\r\n "))
+}
+
 /// The whole message.
 pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
     let mut b = MessageBuilder::new()
-        .from(MbAddress::new_address(c.from_name.clone(), c.from.clone()))
-        .subject(c.subject.clone())
-        .message_id(c.message_id.trim_matches(['<', '>']).to_string())
+        .subject(one_line(&c.subject))
+        .message_id(one_line(c.message_id.trim_matches(['<', '>'])))
         .date(date_secs);
     if let Some(a) = mb_addrs(&c.to) {
         b = b.to(a);
@@ -85,10 +125,10 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         b = b.bcc(a);
     }
     if let Some(irt) = &c.in_reply_to {
-        b = b.in_reply_to(irt.trim_matches(['<', '>']).to_string());
+        b = b.in_reply_to(one_line(irt.trim_matches(['<', '>'])));
     }
     if !c.references.is_empty() {
-        b = b.references(c.references.iter().map(|r| r.trim_matches(['<', '>']).to_string()).collect::<Vec<_>>());
+        b = b.references(c.references.iter().map(|r| one_line(r.trim_matches(['<', '>']))).collect::<Vec<_>>());
     }
     let text = MimePart::new("text/plain; charset=utf-8", plain_part(c));
     let mut body = if let Some(ics) = &c.calendar_reply {
@@ -102,14 +142,14 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         let mut inline: Vec<MimePart> = vec![];
         if let Some(q) = c.live_quote() {
             for p in &q.cids {
-                inline.push(MimePart::new(p.mime_type.clone(), p.bytes.clone()).inline().cid(p.content_id.clone()));
+                inline.push(MimePart::new(one_line(&p.mime_type), p.bytes.clone()).inline().cid(one_line(&p.content_id)));
             }
         }
         for p in signature_parts(c) {
             inline.push(MimePart::new(p.mime.clone(), p.bytes.clone()).inline().cid(p.content_id()));
         }
         for a in c.attachments.iter().filter(|a| a.inline_cid.is_some()) {
-            inline.push(MimePart::new(a.mime.clone(), a.bytes.clone()).inline().cid(a.inline_cid.clone().unwrap()));
+            inline.push(MimePart::new(one_line(&a.mime), a.bytes.clone()).inline().cid(one_line(a.inline_cid.as_deref().unwrap_or_default())));
         }
         if inline.is_empty() {
             alt
@@ -123,12 +163,15 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         .attachments
         .iter()
         .filter(|a| a.inline_cid.is_none())
-        .map(|a| MimePart::new(a.mime.clone(), a.bytes.clone()).attachment(a.name.clone()))
+        .map(|a| MimePart::new(one_line(&a.mime), a.bytes.clone()).attachment(one_line(&a.name)))
         .collect();
     if !files.is_empty() {
         let mut parts = vec![body];
         parts.extend(files);
         body = MimePart::new("multipart/mixed", parts);
     }
-    b.body(body).write_to_vec().unwrap_or_default()
+    let Ok(rest) = b.body(body).write_to_vec() else { return vec![] };
+    let mut out = format!("From: {}\r\n", from_header(c.from_name.as_deref(), &c.from)).into_bytes();
+    out.extend(rest);
+    out
 }

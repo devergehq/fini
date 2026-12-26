@@ -113,7 +113,7 @@ fn spelling_menu(t: &Theme, body: &str, m: SpellMenu, cx: &mut Context<MainView>
                 .aria_label(SharedString::from(format!("Replace with {s}")))
                 .px(px(10.))
                 .py(px(3.))
-                .hover(|d| d.bg(h(t, "bg.row.hover")))
+                .hover(|d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
                 .child(label(t, s.clone(), "text.primary", "font.ui"))
                 .on_click(cx.listener(move |v, _, window, cx| {
                     SPELL_MENU.with(|m| *m.borrow_mut() = None);
@@ -138,10 +138,10 @@ struct PreviewCache {
 
 /// The message as it will be sent, rendered by the reader's engine (Blitz)
 /// at the body's width, light: a picture of the `text/html` part, or the
-/// `text/plain` part when sending plain text only. Nothing is fetched but
-/// the signature's own remote images (D175), so its logo shows as
-/// recipients will see it; the quote's remote content stays unloaded.
-fn preview(t: &Theme, c: &Composer, tight: bool, cx: &mut Context<MainView>) -> AnyElement {
+/// `text/plain` part when sending plain text only. Nothing is fetched: the
+/// signature's logo is a stored image (D175, D183), and the quote's remote
+/// content stays unloaded.
+fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
     let html = if c.plain_only {
         format!("<pre style=\"white-space:pre-wrap;font:14px -apple-system,sans-serif;margin:0\">{}</pre>", html_escape(&mime::plain_part(c)))
     } else {
@@ -158,12 +158,7 @@ fn preview(t: &Theme, c: &Composer, tight: bool, cx: &mut Context<MainView>) -> 
             cids.insert(cid.clone(), a.bytes.clone());
         }
     }
-    // Only the signature's remote images load: the quote's follow the
-    // reader's policy, which this picture does not apply.
-    let sig_remote: Vec<String> = c.live_signature().map(crate::compose::sig_render::remote_urls).unwrap_or_default();
     let prepared = crate::compose::sig_render::prepare(&html, &c.signature_parts, cids);
-    let pending: Vec<String> = prepared.pending.iter().filter(|u| sig_remote.contains(u)).cloned().collect();
-    crate::compose::sig_render::fetch_for(&pending, cx);
     let key = prepared.html.clone();
     let measured = PREVIEW_WIDTH.with(|w| w.get());
     let width = if measured > 0.0 { measured.floor() as u32 } else { 600 };
@@ -643,8 +638,8 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                     .px(px(SPACING[2]))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(h(t, "bg.row.hover")))
-                    .when(sel, |d| d.bg(h(t, "bg.row.hover")))
+                    .hover(|d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
+                    .when(sel, |d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
                     .child(div().size(px(8.)).rounded_full().bg(dot))
                     .child(txt(t, text, 13.0, 400.0, h(t, "text.primary")))
                     .on_click(cx.listener(move |v, _, window, cx| {
@@ -820,7 +815,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     // rendered, read-only, drawn in place of the body and never written
     // back into it (D165).
     if c.preview {
-        col = col.child(preview(t, c, inline && !rows, cx));
+        col = col.child(preview(t, c, inline && !rows));
     } else {
         let body = host.map(|h| h.draft.body.text.clone()).unwrap_or_else(|| c.body.clone());
         let misspelt = spell::check(crate::platform::spelling::current().as_ref(), &body, e.settings.spellcheck && w.spellcheck);
@@ -932,7 +927,6 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
         let from = acc.map(|a| a.name.clone()).unwrap_or_default();
         let sig_text = crate::compose::signature::html_to_text(sig);
         let prepared = crate::compose::sig_render::prepare(&crate::compose::sig_images::to_cid(sig), &c.signature_parts, Default::default());
-        crate::compose::sig_render::fetch_for(&prepared.pending, cx);
         let measured = PREVIEW_WIDTH.with(|w| w.get());
         let width = (if measured > 0.0 { measured.floor() as u32 } else { 520 }).clamp(200, 560) - 24;
         let ink = crate::compose::sig_render::Ink { dark: t.dark(), bg: crate::views::probe::hex(h(t, "bg.window")), text: crate::views::probe::hex(h(t, "text.secondary")), link: crate::views::probe::hex(t.accent_hsla(crate::theme::AccentRole::Link)) };

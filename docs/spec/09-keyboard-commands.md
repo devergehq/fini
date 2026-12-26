@@ -550,7 +550,7 @@ The rule: `Cmd` → `Ctrl`, `Opt` → `Alt`, `Shift` → `Shift`. Keys with no m
 - **Aliases carry other clients' vocabulary:** `archive` → Done, `remind` / `later` → Snooze, `trash` / `delete` → Trash, `headers` / `source` → Metadata / Raw source, `inbox` / `important` → Inbox, `files` → Attachment library, `reclassify` / `class` → Classify.
 - **Unavailable commands** are hidden unless the query matches their title or alias exactly. Then they are shown dimmed with the reason ("Needs a selected thread").
 - **Every row shows its shortcut** on the active platform, so the palette teaches the keys (Superhuman and Linear do the same).
-- **Look (D143):** a 600 pt sheet near the top of the window over a dimmed window. The query sits in its own row after the command glyph, with "Acting on N threads" quiet at its right. Each row has an icon, the title, the command's group (its category, or Label, Account, Saved search) and its shortcut keycap. A hint row closes it: ↑↓ navigate, ⏎ run, Esc close.
+- **Look (D143):** a 600 pt sheet near the top of the window over a dimmed window. The query sits in its own row after the command glyph, with "Acting on N threads" quiet at its right. Each row has an icon, the title, the command's group (its category, or Label, Account, Saved search) and its shortcut keycap. The selected row is filled so that it stands out from the sheet in light and dark alike, as in the frame. A hint row closes it: ↑↓ navigate, ⏎ run, Esc close.
 
 ## Shortcut overlay (`?`)
 

@@ -14,6 +14,14 @@ pub trait Fetcher: Send + Sync {
 /// ureq without its cookie store; it sends no `Referer`.
 pub struct HttpFetcher {
     agent: ureq::Agent,
+    limit: u64,
+}
+
+impl HttpFetcher {
+    /// A client that refuses a body over `bytes`.
+    pub fn with_limit(bytes: u64) -> Self {
+        Self { limit: bytes, ..Self::default() }
+    }
 }
 
 impl Default for HttpFetcher {
@@ -26,6 +34,7 @@ impl Default for HttpFetcher {
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
+            limit: 25 * 1024 * 1024,
         }
     }
 }
@@ -36,7 +45,7 @@ impl Fetcher for HttpFetcher {
         let mut resp = self.agent.get(&u).header("Accept", "image/*,*/*;q=0.8").call().map_err(|e| e.to_string())?;
         resp.body_mut()
             .with_config()
-            .limit(25 * 1024 * 1024)
+            .limit(self.limit)
             .read_to_vec()
             .map_err(|e| e.to_string())
     }
