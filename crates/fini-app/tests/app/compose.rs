@@ -2630,6 +2630,39 @@ fn cmp_50_the_body_of_a_link_arrives_as_the_characters_themselves() {
     assert!(seen(&html).contains(&inside) && !html.contains("<img") && html.contains("<strong>mine</strong>"), "{html}");
 }
 
+/// Reopening a draft: only what its own HTML has, or what cannot load
+/// anything, may become a tag again.
+#[test]
+fn cmp_50_only_harmless_tags_come_back_from_the_text_of_a_draft() {
+    use compose::markdown::{adds_picture, to_html};
+    let loads = [
+        r#"<img src="https://t.example/x.png">"#,
+        r#"<img src="https:&#x2f;&#x2f;t.example/x.png">"#,
+        r#"<img src="https:\\t.example\x.png">"#,
+        r#"<img src="https:/t.example/x.png">"#,
+        r#"<a style="background:url(https://t.example/x.png)">x</a>"#,
+        r#"<a href="https://t.example" style="background:url(//t.example/x.png)">x</a>"#,
+        r#"<p style="background:url(https:\\t.example\x.png)">x</p>"#,
+        "<style>@import 'https://t.example/s.css';</style>",
+        "<style>\np { background: url(https://t.example/x.png) }\n</style>",
+        "<!-- x --><b>x</b>",
+        "![p](https:/t.example/x.png)",
+    ];
+    let missed: Vec<_> = loads.iter().filter(|md| !adds_picture(md, "<div>x</div>")).collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+    // The draft has a tag like it, with something else to load.
+    let near = [("<style>@import 'https://t.example/s.css';</style>", "<style>p{}</style>"), (r#"<img alt=">" src="https://t.example/x.png">"#, r#"<img alt=">" src="cid:a">"#)];
+    for (md, html) in near {
+        assert!(adds_picture(md, html), "{md}");
+    }
+    // All that Markdown writes is harmless, or stands in a draft Fini wrote.
+    let plain = "# H\n\n*a* **b** ~~c~~ `d` [e](https://x.example) https://y.example\n\n> q\n\n- l\n\n1. n\n\n---\n\n```\ncode\n```\n\n| t |\n|---|\n| u |\n\nx\\\ny";
+    assert!(!adds_picture(plain, ""));
+    for md in loads.iter().copied().chain([plain, "3. three", "```rust\nx\n```", "[t](https://x.example \"title\")"]) {
+        assert!(!adds_picture(md, &to_html(md).replace('\n', "\r\n")), "{md}");
+    }
+}
+
 #[test]
 fn cmp_50_the_sent_mail_holds_the_text_of_a_link_also_after_undo_and_a_restart() {
     let env = env();

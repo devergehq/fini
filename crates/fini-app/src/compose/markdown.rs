@@ -63,13 +63,28 @@ pub fn as_written(text: &str) -> String {
     out
 }
 
-/// Whether `md` would show a picture, or load anything else, that `html` does
-/// not have.
+/// What Markdown writes without attributes, and cannot load anything.
+const PLAIN: &[&str] = &[
+    "a", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul",
+];
+
+/// Whether `md` could show a picture, or load anything else, that `html` does
+/// not have. A tag is harmless when it is plain, has one of [`STYLES`] or is a
+/// link with nothing but its address. Any other must stand in `html` word for
+/// word, with the text up to the next tag: mail apps read far more than
+/// `<img src="https://…">` as something to load.
 pub fn adds_picture(md: &str, html: &str) -> bool {
-    to_html(md).split('<').skip(1).any(|t| {
-        let tag = &t[..t.find('>').map_or(t.len(), |i| i + 1)];
-        tag.contains("//") && !tag.starts_with("a ") && !tag.starts_with('/') && !html.contains(&format!("<{tag}"))
-    })
+    let html = html.replace("\r\n", "\n");
+    to_html(md).split('<').skip(1).any(|s| !harmless(s) && !html.contains(&format!("<{}", s.trim_end())))
+}
+
+/// `s` is a tag without its `<`, and what follows it.
+fn harmless(s: &str) -> bool {
+    let Some((tag, _)) = s.split_once('>') else { return false };
+    let tag = tag.strip_prefix('/').unwrap_or(tag).trim_end_matches(" /");
+    PLAIN.contains(&tag)
+        || STYLES.iter().any(|(_, styled)| styled[1..styled.len() - 1] == *tag)
+        || tag.strip_prefix("a href=\"").and_then(|t| t.strip_suffix('"')).is_some_and(|address| !address.contains('"'))
 }
 
 /// Markdown to the HTML part's body.
