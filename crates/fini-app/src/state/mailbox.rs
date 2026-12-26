@@ -913,12 +913,7 @@ impl Mailbox {
 
     /// The Edit menu's Undo title ("Undo Done"; REQ-MNU-06).
     pub fn undo_title(&self) -> String {
-        match self.undo.peek() {
-            Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-            Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-            Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-            None => "Undo".into(),
-        }
+        undo_title_of(self.undo.peek())
     }
 
     /// Reconnect: flush the offline queue to the provider in order.
@@ -931,6 +926,16 @@ impl Mailbox {
                 self.provider.apply(&a, &d);
             }
         }
+    }
+}
+
+/// The Edit menu's title for undoing `entry`.
+pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    match entry {
+        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
+        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
+        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
+        None => "Undo".into(),
     }
 }
 

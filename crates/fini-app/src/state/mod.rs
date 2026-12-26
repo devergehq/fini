@@ -8,3 +8,4 @@ pub mod mailbox;
 pub mod messages;
 pub mod session;
 pub mod text;
+pub mod toast;

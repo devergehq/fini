@@ -16,6 +16,7 @@ use crate::areas::Area;
 use crate::integration::engine::{key_for, Cmd, Hub};
 use crate::integration::mirror::{mark_drafts, mirror_shared};
 use crate::state::mailbox::View;
+use crate::state::toast::{Toast, Undoes};
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
 use fini_core::triage::TriageAction;
@@ -65,6 +66,43 @@ fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 
+/// Triage's toast, tied to the entry its action pushed on the undo stack.
+/// `before` is the newest entry's id from before the action.
+fn toast_naming(t: &Triage, before: Option<u64>, toast: fini_triage::Toast) -> Toast {
+    let pushed = t.peek_undo_id().filter(|id| Some(*id) > before);
+    Toast::new(toast.text, pushed.map(Undoes::Entry))
+}
+
+/// The newest entries of the two undo stacks a window has on live mail:
+/// triage's, and the window mailbox's own (sends in their hold and discarded
+/// drafts; without a live hub, everything).
+fn newest_ids(w: &WindowModel) -> (Option<u64>, Option<u64>) {
+    let triage = live_hub().and_then(|h| h.triage.lock().unwrap().peek_undo_id());
+    (triage, w.shared.borrow().mailbox.undo.peek_id())
+}
+
+/// The id of the entry `U` undoes: the newest of both stacks (REQ-TRI-25).
+pub fn newest_undo(w: &WindowModel) -> Option<u64> {
+    let (triage, own) = newest_ids(w);
+    triage.max(own)
+}
+
+/// Whether that entry is triage's to undo, not compose's.
+pub fn triage_is_newest(w: &WindowModel) -> bool {
+    let (triage, own) = newest_ids(w);
+    triage > own
+}
+
+/// The Edit menu's Undo title: what `U` undoes (REQ-MNU-06).
+pub fn undo_title(w: &WindowModel) -> String {
+    if triage_is_newest(w) {
+        if let Some(hub) = live_hub() {
+            return crate::state::mailbox::undo_title_of(hub.triage.lock().unwrap().peek_undo());
+        }
+    }
+    w.shared.borrow().mailbox.undo_title()
+}
+
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
@@ -88,6 +126,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // the queue and sync lines show what reached the provider.
         tracing::info!(command = cmd, threads = keys.len(), "triage: action");
     }
+    let before = t.peek_undo_id();
     let toast = match cmd {
         // E follows Settings › Inbox › Done does (REQ-SET-09).
         "fini.done" => {
@@ -141,9 +180,10 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         "fini.redo" => t.redo(now),
         _ => return None,
     };
+    let toast = toast.map(|x| toast_naming(&t, before, x));
     drop(t);
-    if let Some(toast) = toast {
-        w.toast = Some(toast.text);
+    if toast.is_some() {
+        w.toast = toast;
     }
     after_change(hub, w);
     if !matches!(cmd, "fini.undo" | "fini.redo") {
@@ -169,12 +209,14 @@ fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
     tracing::info!(command = cmd, "triage: allowed sender");
     let toast = {
         let mut t = hub.triage.lock().unwrap();
-        match class {
+        let before = t.peek_undo_id();
+        let toast = match class {
             Some(c) => t.move_sender(&sender.account, &sender.key, c, now),
             None => t.screen_out(&sender.account, &sender.key, now),
-        }
+        };
+        toast_naming(&t, before, toast)
     };
-    w.toast = Some(toast.text);
+    w.toast = Some(toast);
     after_change(hub, w);
     true
 }
@@ -197,9 +239,11 @@ pub fn act_live(w: &mut WindowModel, action: TriageAction, threads: &[fini_core:
             return Some(false);
         }
         tracing::info!(action = %action.toast_name(), threads = keys.len(), "triage: action");
-        t.act(action, &keys, now)
+        let before = t.peek_undo_id();
+        let toast = t.act(action, &keys, now);
+        toast_naming(&t, before, toast)
     };
-    w.toast = Some(toast.text);
+    w.toast = Some(toast);
     after_change(&hub, w);
     Some(true)
 }

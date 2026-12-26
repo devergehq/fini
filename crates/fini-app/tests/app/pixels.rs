@@ -543,6 +543,69 @@ fn shots_failed_downloads() {
     }
 }
 
+/// The toast in a main window, a narrow one and a thread window, light and
+/// dark, offscreen for the PR (fixture data only).
+#[test]
+fn shots_toast() {
+    use fini_app::state::toast::Toast;
+    use fini_app::views::main::model::WindowModel;
+    for dark in [false, true] {
+        for (name, w, cmd) in [("done", 1440., "fini.done"), ("sending", 1440., ""), ("saved", 1060., ""), ("thread", 820., "fini.star")] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("invite", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            fini_app::design_capture::prepare_reader("invite");
+            let mut model = fini_app::design_capture::scene_model(shared.clone(), "invite");
+            if name == "thread" {
+                let open = model.focused_thread().unwrap();
+                model = WindowModel::thread_window(shared.clone(), open);
+            }
+            let handle = cx.open_window(size(px(w), px(900.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |root, window, cx| {
+                root.downcast::<MainView>().unwrap().update(cx, |v, cx| {
+                    match name {
+                        "saved" => v.model.toast = Some("Saved to /Users/sam/Downloads/Quarterly plan and agenda (2).pdf".into()),
+                        "sending" => {
+                            // A held send, as the window shows it; nothing is sent.
+                            let held = fini_app::compose::store::StoredSend {
+                                key: "k".into(),
+                                account: "work".into(),
+                                draft: None,
+                                thread: None,
+                                rfc822: vec![],
+                                release_at_ms: i64::MAX,
+                                state: fini_app::compose::store::SendState::Held,
+                                done_thread: None,
+                                snapshot: Default::default(),
+                                attempts: 0,
+                                next_try_ms: i64::MAX,
+                            };
+                            fini_app::compose::engine(&v.model.shared).borrow_mut().sends.push(held);
+                            v.model.toast = Some(Toast::sending(8, "k"));
+                        }
+                        _ => v.run(cmd, None, window, cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle.into()).expect("headless render");
+            cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("toast-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
 /// Text selected in an HTML email, light and dark, narrow and wide (the same
 /// email with nothing selected is `shots_reader_table`), offscreen for the PR.
 /// The tint must change only pixels in the reader's body (REQ-RDR-37).
