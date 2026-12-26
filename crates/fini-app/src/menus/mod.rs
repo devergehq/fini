@@ -41,6 +41,8 @@ pub struct Dynamic {
     pub original_colours: bool,
     pub full_screen: bool,
     pub undo_title: String,
+    /// "Redo" when there is nothing to redo.
+    pub redo_title: String,
     pub spellcheck: bool,
     pub plain_text: bool,
     pub account_sync_paused: bool,
@@ -340,6 +342,8 @@ pub fn build(state: &MenuState, d: &Dynamic, keymap: &Keymap) -> Vec<BuiltMenu> 
         }
         let title = if si.command.as_deref() == Some("fini.undo") {
             d.undo_title.clone()
+        } else if si.command.as_deref() == Some("fini.redo") && !d.redo_title.is_empty() {
+            d.redo_title.clone()
         } else {
             // The menu-bar frames keep a title's parenthetical ("Save As…
             // (.eml or PDF)"), so only context menus drop it (D152).

@@ -940,11 +940,18 @@ impl Mailbox {
 
 /// The Edit menu's title for undoing `entry`.
 pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    entry.map_or("Undo".into(), |e| format!("Undo {}", entry_name(e)))
+}
+
+pub fn redo_title_of(entry: &UndoEntry) -> String {
+    format!("Redo {}", entry_name(entry))
+}
+
+fn entry_name(entry: &UndoEntry) -> String {
     match entry {
-        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-        None => "Undo".into(),
+        UndoEntry::Triage { action, .. } => action_name(action),
+        UndoEntry::SendHold { .. } => "Send".into(),
+        UndoEntry::DiscardedDraft { .. } => "Discard".into(),
     }
 }
 
