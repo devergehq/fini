@@ -463,6 +463,26 @@ fn set_15_one_row_per_class_and_quiet_hours() {
     assert_eq!(p.decide(&AccountId::new("a"), MailClass::Critical, false, false, false), Some(true));
 }
 
+/// Every choice offered is one the app acts on, not the default by accident.
+#[test]
+fn set_09_set_21_every_choice_offered_is_acted_on() {
+    use fini_render::readstate::MarkRead;
+    use fini_triage::BadgeSource;
+    let mut s = Settings::default();
+    let mut read = vec![];
+    for (v, _) in schema::control("inbox.mark_read").unwrap().options() {
+        s.set("inbox.mark_read", v).unwrap();
+        read.push(s.mark_read());
+    }
+    assert_eq!(read, [MarkRead::WhenOpened, MarkRead::After2s, MarkRead::Manually]);
+    let mut badge = vec![];
+    for (v, _) in schema::control("general.badge").unwrap().options() {
+        s.set("general.badge", v).unwrap();
+        badge.push(s.triage_settings().badge);
+    }
+    assert_eq!(badge, [BadgeSource::CriticalOnly, BadgeSource::CriticalAndImportant, BadgeSource::AllInbox, BadgeSource::None]);
+}
+
 // ---------------------------------------------------------------- SET-16
 
 #[test]

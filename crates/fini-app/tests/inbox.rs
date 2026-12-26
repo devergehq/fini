@@ -3839,6 +3839,21 @@ fn set_15_quiet_hours_hold_across_midnight_but_not_for_critical(cx: &mut TestApp
     idle.end();
 }
 
+/// Mail that a new sign-in brings is judged by the time it came, not midnight.
+#[gpui::test]
+fn set_15_quiet_hours_know_the_time_after_signing_in_again(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    idle.set("notify.quiet_hours.enabled", true.into());
+    w.sleep_until(12, 0);
+    w.deliver("dev", "i1", MailClass::Important);
+    let now = w.clock_ms();
+    w.rt.block_on(w.integ.reauthenticate(&AccountId::new("dev"), now));
+    assert_eq!(w.notes.0.lock().unwrap().len(), 1, "12:00 is not quiet");
+    idle.end();
+}
+
 /// The Mac moves to another time zone: quiet hours follow its clock at once.
 #[gpui::test]
 fn set_15_quiet_hours_follow_a_changed_time_zone(cx: &mut TestAppContext) {
