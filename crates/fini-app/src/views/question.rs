@@ -163,10 +163,11 @@ pub fn draws(w: &WindowModel, name: &str) -> bool {
 }
 
 /// `button` in the frame that shows the focus ring when `on`. The frame always
-/// takes its room, so nothing moves with the ring.
+/// takes its room, so nothing moves with the ring, and leaves a gap, so the
+/// ring shows round a button of its own colour too.
 pub fn framed(t: &Theme, on: bool, id: &'static str, button: impl IntoElement) -> gpui::Div {
     let ring = if on { t.accent_hsla(AccentRole::FocusRing) } else { gpui::transparent_black() };
-    gpui::div().rounded(px(RADIUS_INPUT + 2.)).border_2().border_color(ring).when(on, |d| d.debug_selector(move || format!("ring-{id}"))).child(button)
+    gpui::div().rounded(px(RADIUS_INPUT + 4.)).p(px(2.)).border_2().border_color(ring).when(on, |d| d.debug_selector(move || format!("ring-{id}"))).child(button)
 }
 
 /// [`framed`] for a button of a mail window's question.
