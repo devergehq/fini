@@ -45,6 +45,33 @@ pub(crate) fn autolink(md: &str) -> String {
     out
 }
 
+/// Markdown that shows `text` as it is: every sign that could mean something
+/// becomes a character reference, which CommonMark never reads as structure.
+pub fn as_written(text: &str) -> String {
+    let kept = text.trim_end_matches('\n');
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut line_start = true;
+    for c in kept.chars() {
+        match c {
+            '\n' => out.push_str("\\\n"),
+            c if c.is_ascii_punctuation() || c == '\t' || (c == ' ' && line_start) => out.push_str(&format!("&#{};", c as u32)),
+            c => out.push(c),
+        }
+        line_start = c == '\n' || (line_start && c == ' ');
+    }
+    out.push_str(&text[kept.len()..]);
+    out
+}
+
+/// Whether `md` would show a picture, or load anything else, that `html` does
+/// not have.
+pub fn adds_picture(md: &str, html: &str) -> bool {
+    to_html(md).split('<').skip(1).any(|t| {
+        let tag = &t[..t.find('>').map_or(t.len(), |i| i + 1)];
+        tag.contains("//") && !tag.starts_with("a ") && !tag.starts_with('/') && !html.contains(&format!("<{tag}"))
+    })
+}
+
 /// Markdown to the HTML part's body.
 pub fn to_html(md: &str) -> String {
     let mut opts = Options::empty();

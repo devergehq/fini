@@ -72,7 +72,7 @@ fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: St
 fn apply(this: &mut MainView, e: Effect, window: &mut Window, cx: &mut Context<MainView>) {
     match e {
         Effect::OpenUrl(u) => cx.open_url(&u),
-        Effect::Compose(m) => this.run("fini.compose", Some(&m), window, cx),
+        Effect::Compose(m) => this.run("fini.mailto", Some(&m), window, cx),
         Effect::Redraw => cx.notify(),
         Effect::None => {}
     }
