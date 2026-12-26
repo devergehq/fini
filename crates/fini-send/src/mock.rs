@@ -22,8 +22,9 @@ pub struct MockGmail {
     pub url: String,
     pub sent: Arc<Mutex<Vec<RecordedSend>>>,
     pub fail_status: Arc<Mutex<Option<u16>>>,
-    /// Conversations the account no longer has: a send into one is refused.
-    pub gone_threads: Arc<Mutex<Vec<String>>>,
+    /// Conversations the account no longer has: a send into one is refused
+    /// with this status.
+    pub gone_threads: Arc<Mutex<Vec<(String, u16)>>>,
     /// Accept the message, then break the connection instead of answering.
     pub drop_reply: Arc<Mutex<bool>>,
     server: Arc<tiny_http::Server>,
@@ -37,7 +38,7 @@ impl MockGmail {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let fail_status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
         let drop_reply = Arc::new(Mutex::new(false));
-        let gone_threads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let gone_threads: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
         let (s, rec, fail, dropping, gone) = (server.clone(), sent.clone(), fail_status.clone(), drop_reply.clone(), gone_threads.clone());
         let thread = std::thread::spawn(move || {
             for mut req in s.incoming_requests() {
@@ -62,8 +63,9 @@ impl MockGmail {
                     continue;
                 }
                 let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-                if json["threadId"].as_str().is_some_and(|t| gone.lock().unwrap().iter().any(|g| g == t)) {
-                    let _ = req.respond(tiny_http::Response::from_string(r#"{"error":{"message":"Requested entity was not found."}}"#).with_status_code(404));
+                let refused = gone.lock().unwrap().iter().find(|(t, _)| json["threadId"] == t.as_str()).map(|(_, status)| *status);
+                if let Some(status) = refused {
+                    let _ = req.respond(tiny_http::Response::from_string(r#"{"error":{"message":"Requested entity was not found."}}"#).with_status_code(status));
                     continue;
                 }
                 let n = {

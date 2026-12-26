@@ -559,7 +559,11 @@ fn a_reply_outlives_the_conversation_it_answers(cx: &mut TestAppContext) {
     assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "the conversation is gone");
     let text = r.view.update(r.vcx, |v, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone()));
     assert_eq!(text.as_deref(), Some("Half-written reply"));
-    for _ in 0..2 {
+    for status in [404, 400] {
+        // Google does not document which of the two it answers.
+        if status == 400 {
+            r.mock.script(None, "/drafts", 400, "{}", None, 1);
+        }
         r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
         r.run("fini.compose.tick", None);
         r.run("fini.compose.save", None);

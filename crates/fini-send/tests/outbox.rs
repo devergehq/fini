@@ -116,13 +116,16 @@ async fn plt_17_gmail_send_maps_draft_thread_and_errors() {
 #[tokio::test]
 async fn a_reply_is_sent_once_when_its_conversation_is_gone() {
     let human = HumanCaller::for_tests();
-    let gmail = MockGmail::start();
-    let p = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
-    gmail.gone_threads.lock().unwrap().push("thread-9".into());
-    let mut reply = msg("re");
-    reply.thread = Some("thread-9".into());
-    let bytes = reply.rfc822.clone();
-    fini_core::send(&human, &p, reply).await.unwrap();
-    assert_eq!(gmail.sent_raw(), vec![bytes]);
-    assert!(gmail.sent()[0].body.get("threadId").is_none());
+    // Google does not document which of the two it answers.
+    for status in [404, 400] {
+        let gmail = MockGmail::start();
+        let p = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+        gmail.gone_threads.lock().unwrap().push(("thread-9".into(), status));
+        let mut reply = msg("re");
+        reply.thread = Some("thread-9".into());
+        let bytes = reply.rfc822.clone();
+        fini_core::send(&human, &p, reply).await.unwrap();
+        assert_eq!(gmail.sent_raw(), vec![bytes], "{status}");
+        assert!(gmail.sent()[0].body.get("threadId").is_none());
+    }
 }

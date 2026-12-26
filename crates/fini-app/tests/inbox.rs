@@ -4530,3 +4530,28 @@ fn new_mail_deleted_for_good_at_once_leaves_no_trace() {
     drop(t);
     assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
 }
+
+/// A snoozed conversation deleted meanwhile does not come back when it is due.
+#[test]
+fn a_snooze_ends_quietly_when_its_mail_is_deleted_for_good() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    let hub = world.hub();
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: "th-a".into() };
+    let until_ms = world.clock_ms() + 600_000;
+    hub.triage.lock().unwrap().act(fini_core::triage::TriageAction::Snooze { until_ms }, std::slice::from_ref(&k), until_ms - 600_000);
+    world.tick();
+    world.gmail("dev").erase("a");
+    world.tick();
+    world.clock.advance(600_000);
+    world.tick();
+    world.tick();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.inbox.thread(&k).is_none());
+    assert!(t.banners.is_empty(), "{:?}", t.banners);
+    drop(t);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+}
