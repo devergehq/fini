@@ -19,8 +19,10 @@ use crate::compose::EngineRef;
 use crate::integration::engine::{Hub, NewAccount};
 use crate::settings::Settings;
 use crate::state::mailbox::Mailbox;
+use crate::views::main::model::SharedRef;
 use fini_core::account::Ownership;
 use fini_core::send::BoxFuture;
+use fini_core::wipe::{RevokeOutcome, WipeReport};
 use fini_core::{AccessToken, SecretStore, SendError};
 use fini_provider::catalog::{add_account_tiles, BuildProviders, ProviderTile};
 use fini_provider::{AccountId, ProviderKind};
@@ -348,7 +350,7 @@ pub fn remove(
     settings: &mut Settings,
     hub: &Hub,
     compose: &EngineRef,
-) -> impl std::future::Future<Output = Result<Option<fini_core::wipe::WipeReport>, String>> + Send + 'static {
+) -> impl std::future::Future<Output = Removal> + Send + 'static {
     settings.remove_account(account.as_str());
     compose.borrow_mut().unregister(account);
     hub.disconnect(account.clone());
@@ -363,6 +365,41 @@ pub fn remove(
                 Ok(None)
             }
         }
+    }
+}
+
+/// What a removal came to: the wipe's report, or why it did not finish.
+pub type Removal = Result<Option<WipeReport>, String>;
+
+/// Remove an account for good: what Settings' − and the main window's
+/// "Revoke Access and Remove…" both run once confirmed (REQ-MNU-12). `done`
+/// gets the result on the UI thread. When sync is not running nothing is
+/// removed, and this says so.
+pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &AccountId, done: impl FnOnce(Removal, &mut gpui::App) + 'static) -> Result<(), String> {
+    let (Some(c), Some(hub)) = (connector(), crate::integration::runtime::hub()) else {
+        return Err("Sync is not running".into());
+    };
+    let compose = crate::compose::engine(shared);
+    let mut wipe = None;
+    let saved = crate::views::settings::change(cx, shared, |s| {
+        wipe = Some(remove(account, &c, s, &hub, &compose));
+        Ok(())
+    });
+    let Some(wipe) = wipe else { return saved };
+    crate::integration::runtime::then(cx, wipe, move |r, cx| {
+        done(r.and_then(|rep| saved.map(|_| rep)), cx);
+        cx.refresh_windows();
+    });
+    cx.refresh_windows();
+    Ok(())
+}
+
+/// One line for a finished removal, for the main window's banner.
+pub fn removal_line(address: &str, r: &Removal) -> String {
+    match r {
+        Ok(Some(WipeReport { revoke: Some(RevokeOutcome::Failed(why)), .. })) => format!("Removed {address} from this Mac, but its access could not be revoked: {why}"),
+        Ok(_) => format!("Removed {address}."),
+        Err(e) => format!("Removed {address} from Fini; cleanup failed: {e}"),
     }
 }
 

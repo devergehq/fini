@@ -417,3 +417,105 @@ fn tri_11_aligned_alert_in_band_and_stripped_lookalike_flagged_in_row() {
     assert_eq!(row.class, Some(MailClass::Important));
     assert!(row.markers.auth_warning, "lookalike flag on the row");
 }
+
+/// The sidebar's counts as they were worked out before the single pass: one
+/// filtered list per view, by the rules written out here.
+fn counts_view_by_view(i: &Inbox, filter: &AccountFilter) -> SidebarCounts {
+    let shown = |k: &ThreadKey, v: &View| {
+        let (class, screener, starred) = (i.thread_class(k), i.in_screener(k), i.is_starred(k));
+        match v {
+            View::Important => !screener && (class == Some(MailClass::Important) || (starred && class.is_some_and(|c| c != MailClass::Critical))),
+            View::Other => !screener && !starred && matches!(class, Some(MailClass::Notification | MailClass::Marketing)),
+            View::OtherNotifications => !screener && !starred && class == Some(MailClass::Notification),
+            View::OtherMarketing => !screener && !starred && class == Some(MailClass::Marketing),
+            View::Screener => screener,
+            View::Starred => starred,
+            View::Snoozed => i.any_label(k, &Label::Snoozed),
+            View::Muted => i.any_label(k, &Label::Muted),
+            v => unreachable!("{v:?} has no count"),
+        }
+    };
+    let in_filter = || i.thread_keys().filter(|k| filter.allows(&k.account));
+    let views = [View::Important, View::Other, View::OtherNotifications, View::OtherMarketing, View::Screener, View::Starred, View::Snoozed, View::Muted];
+    SidebarCounts {
+        critical: in_filter().filter(|k| i.thread_class(k) == Some(MailClass::Critical) && i.is_unread(k)).count(),
+        views: views.into_iter().map(|v| (v.clone(), in_filter().filter(|k| shown(k, &v) && i.is_unread(k)).count())).collect(),
+        accounts: i
+            .accounts
+            .keys()
+            .map(|a| (a.clone(), i.thread_keys().filter(|k| &k.account == a && i.thread_class(k).is_some() && i.is_unread(k)).count()))
+            .collect(),
+        screener_senders: i.screener_senders(filter),
+        screener_possibly_critical: in_filter().filter(|k| i.in_screener(k) && i.possibly_critical(k)).count(),
+    }
+}
+
+#[test]
+fn tri_28_one_pass_counts_what_the_views_list_over_a_mixed_mailbox() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for a in [PERSONAL, DEVERGE] {
+        t.inbox.account_mut(&a.into()).unwrap().account.screener_on = true;
+    }
+    // A fixed sequence that looks random (xorshift), so every run is the same.
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut one_in = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) % n == 0
+    };
+    for n in 0..300 {
+        let acct = [PERSONAL, DEVERGE, CLIENT][n % 3];
+        let (thread, date) = (format!("t{n}"), NOW - n as i64 * MIN);
+        let first = match n / 3 % 5 {
+            0 => critical(acct, &thread, date),
+            1 => important(acct, &thread, date),
+            2 => notification(acct, &thread, date),
+            3 => marketing(acct, &thread, date),
+            // Strangers: some write twice, some look urgent.
+            _ => {
+                let m = msg(acct, &thread, &format!("{thread}-m"), &format!("s{}@new.example", n % 40), "hello", date);
+                if one_in(3) { m.attach("Services Agreement.pdf") } else { m }
+            }
+        };
+        deliver(&mut t, &mut g, first, NOW);
+        if one_in(3) {
+            deliver(&mut t, &mut g, msg(acct, &thread, &format!("{thread}-2"), &format!("s{}@new.example", n % 40), "Re: hello", date + 1), NOW);
+        }
+        let k = key(acct, &thread);
+        if one_in(12) {
+            t.act(TriageAction::Done, std::slice::from_ref(&k), NOW);
+        }
+        if one_in(12) {
+            t.act(TriageAction::Mute, std::slice::from_ref(&k), NOW);
+        }
+        if one_in(12) {
+            t.act(TriageAction::Snooze { until_ms: NOW + DAY }, std::slice::from_ref(&k), NOW);
+        }
+        if one_in(15) {
+            t.act(TriageAction::Reclassify(MailClass::Important), std::slice::from_ref(&k), NOW);
+        }
+        // Labels as another mail app may leave them, message by message.
+        for m in t.inbox.thread(&k).unwrap().messages.clone() {
+            let m = t.inbox.message_mut(&MessageKey { account: acct.into(), message: m }).unwrap();
+            for (l, n) in [(Label::Unread, 3), (Label::Starred, 6), (Label::Inbox, 12), (Label::Snoozed, 15), (Label::Muted, 15), (Label::Screener, 15)] {
+                if one_in(n) && !m.labels.remove(&l) {
+                    m.labels.insert(l);
+                }
+            }
+        }
+    }
+    t.screen_out(&PERSONAL.into(), &SenderKey::Address("s27@new.example".into()), NOW);
+
+    let one = AccountFilter::one;
+    let two = AccountFilter::Only([PERSONAL.into(), CLIENT.into()].into_iter().collect());
+    for f in [AccountFilter::All, one(PERSONAL), one(DEVERGE), one(CLIENT), two, one("nobody"), AccountFilter::Only(Default::default())] {
+        assert_eq!(t.inbox.sidebar_counts(&f), counts_view_by_view(&t.inbox, &f), "{f:?}");
+    }
+    // The mailbox holds some of everything, so no figure matched as 0 and 0.
+    let c = t.inbox.sidebar_counts(&AccountFilter::All);
+    assert!(c.critical > 0 && c.screener_senders > 0 && c.screener_possibly_critical > 0, "{c:?}");
+    assert!(c.views.values().chain(c.accounts.values()).all(|n| *n > 0), "{c:?}");
+    assert!(!t.inbox.view_threads(&View::ScreenedOut, &AccountFilter::All).is_empty(), "a blocked sender");
+}

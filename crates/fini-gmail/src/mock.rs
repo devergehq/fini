@@ -133,6 +133,8 @@ fn matches_query(m: &MockMessage, query: &str, now_ms: Option<i64>) -> bool {
             m.labels.contains(&l.to_ascii_uppercase())
         } else if let Some(d) = term.strip_prefix("newer_than:").and_then(|d| d.strip_suffix('d')).and_then(|d| d.parse::<i64>().ok()) {
             m.internal_date >= now - d * 24 * 3600 * 1000
+        } else if let Some(id) = term.strip_prefix("rfc822msgid:") {
+            headers_of(&m.raw).iter().any(|h| h.name.eq_ignore_ascii_case("Message-ID") && h.value.trim().trim_matches(['<', '>']) == id)
         } else if let Some(a) = term.strip_prefix("from:") {
             let raw = String::from_utf8_lossy(&m.raw).to_ascii_lowercase();
             raw.lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("from:") && l.contains(&a.to_ascii_lowercase()))

@@ -2,6 +2,7 @@
 //! and behaviour live in [`model::WindowModel`].
 
 pub mod a11y;
+pub mod copy;
 pub mod model;
 
 use crate::app::{self, RunCommand};
@@ -685,8 +686,7 @@ impl MainView {
             .py(px(20.))
             .overflow_hidden()
             .when(self.model.focus == Pane::Sidebar, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)));
-        let counts = self.model.sidebar_count_labels();
-        let critical = self.model.sidebar_critical();
+        let (counts, critical) = self.model.sidebar_figures();
         let entries = self.model.sidebar();
         let ui = t.font("font.ui").family;
         let mono = t.font("font.mono");
@@ -2318,6 +2318,7 @@ impl MainView {
                 .child(
                     div()
                         .id("dialog-confirm")
+                        .debug_selector(|| "dialog-confirm".into())
                         .role(Role::Button)
                         .aria_label(if destructive { "Remove" } else { "OK" })
                         .when(!enabled, |d| d.aria_description("disabled"))

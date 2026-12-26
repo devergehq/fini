@@ -99,6 +99,14 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// The copy of `rfc822` in Sent, if the provider has already accepted it.
+    /// Asked before a send is tried again, since a reply can be lost after the
+    /// message was taken (REQ-CMP-31). A provider that cannot tell says so,
+    /// and the send waits: it must never answer `None` for "unknown".
+    async fn find_sent(&self, _rfc822: &[u8]) -> ProviderResult<Option<MessageRef>> {
+        Err(ProviderError::unsupported("find_sent"))
+    }
+
     // ---- triage state record (02 D6, REQ-PRV-34) ----
     /// The JSON body of the account's hidden state record, if one exists.
     async fn read_state_record(&self) -> ProviderResult<Option<serde_json::Value>>;

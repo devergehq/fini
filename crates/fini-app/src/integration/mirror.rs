@@ -7,7 +7,10 @@ use super::engine::Hub;
 use crate::state::mailbox::{AccountEntry, Health, Mailbox};
 use fini_core::mail::Thread;
 use fini_sync::SyncState;
-use fini_triage::Triage;
+use fini_core::{Account, AccountId};
+use fini_sync::AccountStatus;
+use fini_triage::{AccountHealth, AccountInfo, Triage};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The shell's health for a sync state (10 "States", REQ-USR-14).
 pub fn shell_health(s: &SyncState) -> Health {
@@ -27,29 +30,139 @@ pub fn shell_health(s: &SyncState) -> Health {
     }
 }
 
+/// What the window shows of an account's sync status. The rest of it, such as
+/// when the last and next polls are, changes with every poll.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ShownStatus {
+    pub health: Health,
+    pub offline: bool,
+    /// Settings › Accounts' status line.
+    pub first_sync: Option<(u32, u32)>,
+    pub catching_up: bool,
+    pub synced: bool,
+    pub pending: usize,
+}
+
+impl ShownStatus {
+    pub fn of(s: &AccountStatus) -> ShownStatus {
+        ShownStatus {
+            health: match (s.first_sync, &s.state) {
+                // A first sync's progress line: "Deverge: syncing 1,240 of 8,000"
+                // (10 "First sync", REQ-PRV-42).
+                (Some((done, total)), SyncState::Ok | SyncState::Syncing) => Health::FirstSync { done, total },
+                (_, state) => shell_health(state),
+            },
+            offline: s.state == SyncState::Offline,
+            first_sync: s.first_sync,
+            catching_up: s.catching_up,
+            synced: s.last_ok_ms.is_some(),
+            pending: s.pending,
+        }
+    }
+}
+
+/// What the window shows of an account in the triage model.
+#[derive(Clone, PartialEq, Debug)]
+struct ShownAccount {
+    account: Account,
+    short_name: String,
+    needs_auth: bool,
+    synced: bool,
+}
+
+impl ShownAccount {
+    fn of(i: &AccountInfo) -> ShownAccount {
+        ShownAccount {
+            account: i.account.clone(),
+            short_name: i.short_name.clone(),
+            needs_auth: i.health == AccountHealth::AuthNeeded,
+            synced: i.last_sync_ms.is_some(),
+        }
+    }
+}
+
+/// Everything [`mirror`] reads: revisions for the mail, values for the rest.
+/// The window is out of date when this differs from what it was mirrored from,
+/// so a change shows whether or not whoever made it said so.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Shown {
+    pub(crate) mail: u64,
+    senders: [u64; 3],
+    parts: u64,
+    accounts: Vec<ShownAccount>,
+    status: BTreeMap<AccountId, ShownStatus>,
+    notices: Vec<String>,
+    removed: BTreeSet<AccountId>,
+    order: Vec<(AccountId, u8)>,
+}
+
+impl Shown {
+    pub fn of(hub: &Hub) -> Shown {
+        Shown::read(hub, &hub.triage.lock().unwrap())
+    }
+
+    fn read(hub: &Hub, t: &Triage) -> Shown {
+        Shown {
+            mail: t.inbox.mail_rev(),
+            senders: t.senders_rev(),
+            parts: hub.parts.lock().unwrap().rev(),
+            accounts: t.inbox.accounts.values().map(ShownAccount::of).collect(),
+            status: hub.status.lock().unwrap().iter().map(|(id, s)| (id.clone(), ShownStatus::of(s))).collect(),
+            notices: t.banners.clone(),
+            removed: hub.removed.lock().unwrap().clone(),
+            order: hub.account_order.lock().unwrap().clone(),
+        }
+    }
+}
+
 /// Rebuild the mailbox's accounts, threads and messages from the hub.
 pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
+    // Read before the model: a change made meanwhile bumps it past this.
+    mb.generation = Some(hub.generation());
     let t = hub.triage.lock().unwrap();
-    let status = hub.status.lock().unwrap().clone();
-    for id in hub.removed.lock().unwrap().iter() {
+    let shown = Shown::read(hub, &t);
+    for id in &shown.removed {
         mb.accounts.retain(|a| a.id() != id);
         let _ = mb.registry.remove(id);
     }
     mirror_triage(&t, mb);
-    mirror_parts(&hub.parts.lock().unwrap(), mb);
-    mb.notices = t.banners.clone();
-    order_accounts(&hub.account_order.lock().unwrap(), mb);
+    mirror_parts(hub.parts.lock().unwrap().all(), mb);
+    mb.notices = shown.notices.clone();
+    order_accounts(&shown.order, mb);
     for a in &mut mb.accounts {
-        if let Some(s) = status.get(a.id()) {
-            a.health = shell_health(&s.state);
-            // A first sync's progress line: "Deverge: syncing 1,240 of 8,000"
-            // (10 "First sync", REQ-PRV-42).
-            if let (Some((done, total)), SyncState::Ok | SyncState::Syncing) = (s.first_sync, &s.state) {
-                a.health = crate::state::mailbox::Health::FirstSync { done, total };
-            }
+        if let Some(s) = shown.status.get(a.id()) {
+            a.health = s.health.clone();
         }
     }
-    mb.online = status.is_empty() || status.values().any(|s| s.state != SyncState::Offline);
+    mb.online = !mb.offline_by_choice && (shown.status.is_empty() || shown.status.values().any(|s| !s.offline));
+    mb.mirrored(shown);
+}
+
+/// [`mirror`] into the windows' mailbox, with what compose knows on top: the
+/// Draft marker of replies saved here (REQ-CMP-04).
+pub fn mirror_shared(hub: &Hub, shared: &crate::views::main::model::SharedRef) {
+    let mb = &mut shared.borrow_mut().mailbox;
+    mirror(hub, mb);
+    mark_drafts(shared, mb);
+}
+
+/// Put compose's Draft markers on messages just taken from the sync side.
+pub fn mark_drafts(shared: &crate::views::main::model::SharedRef, mb: &mut Mailbox) {
+    let compose = crate::compose::engine(shared);
+    // Borrowed only while compose itself is running; the next mirror marks them.
+    let engine = compose.try_borrow();
+    if let Ok(e) = engine {
+        mb.mark_drafts(e.draft_marks());
+    }
+}
+
+/// The windows' mailbox is what [`mirror_shared`] would make it now.
+pub fn is_current(hub: &Hub, shared: &crate::views::main::model::SharedRef) -> bool {
+    let compose = crate::compose::engine(shared);
+    // Compose is running: the next pass asks again.
+    let Ok(e) = compose.try_borrow() else { return true };
+    let marks = e.draft_marks();
+    shared.borrow().mailbox.is_mirror_of(&Shown::of(hub), &marks)
 }
 
 /// A row's reason chip from what classed it (D139): a critical detector's
@@ -129,22 +242,22 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
         if mb.registry.get(id).is_none() {
             mb.registry.add(id.clone(), info.account.provider, info.account.email.clone(), info.short_name.clone());
         }
-        let last_sync = info.last_sync_ms.map(|_| "now".to_string());
+        let shown = ShownAccount::of(info);
+        let last_sync = shown.synced.then(|| "now".to_string());
         match mb.account_mut(id) {
             Some(e) => {
-                e.account = info.account.clone();
-                e.short_label = info.short_name.clone();
+                e.account = shown.account;
+                e.short_label = shown.short_name;
                 if last_sync.is_some() {
                     e.last_sync = last_sync;
                 }
-                e.health = match info.health {
-                    fini_triage::AccountHealth::AuthNeeded => Health::AuthExpired,
-                    _ => e.health.clone(),
-                };
+                if shown.needs_auth {
+                    e.health = Health::AuthExpired;
+                }
             }
             None => mb.accounts.push(AccountEntry {
-                account: info.account.clone(),
-                short_label: info.short_name.clone(),
+                account: shown.account,
+                short_label: shown.short_name,
                 color: 0,
                 health: Health::Ok,
                 last_sync,
@@ -154,9 +267,14 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
             }),
         }
     }
-    mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
-    mb.screener_waiting =
-        t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
+    // Both go through all the mail, and most changes (a Done, say) leave them as they are.
+    let senders = Some(t.senders_rev());
+    if mb.senders_rev != senders {
+        mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
+        mb.screener_waiting =
+            t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
+        mb.senders_rev = senders;
+    }
     mb.threads.clear();
     mb.messages.clear();
     mb.possibly_critical.clear();
@@ -219,5 +337,51 @@ mod tests {
         w.auth_warning = true;
         assert_eq!(row_tag(&w), None);
         assert_eq!(row_tag(&c(Stage::Default, None, "")), None);
+    }
+
+    /// A Done reads neither the Allowed list nor the Screener's count again:
+    /// both go through all the mail. A Block, an Allow and new mail do.
+    #[test]
+    fn a_done_leaves_the_allowed_list_and_the_screener_count_alone() {
+        use super::{mirror_triage, Mailbox};
+        use fini_core::{Account, AccountId, Address, Message, Ownership, ProviderKind, TriageAction};
+        use fini_rules::{MailItem, SenderKey};
+        use fini_triage::{AccountInfo, ThreadKey, Triage};
+        const NOW: i64 = 1_800_000_000_000;
+        let me = AccountId::new("me");
+        let mut t = Triage::with_defaults();
+        t.add_account(AccountInfo::new(Account::new(me.clone(), "me@personal.example", ProviderKind::Gmail, Ownership::Mine), "ME", "blue"));
+        let mail = |t: &mut Triage, id: &str, from: &str| {
+            let mut m = Message::fixture(id, id, "me");
+            m.from = Address::new(None, from);
+            m.date_ms = NOW;
+            t.ingest(MailItem::new(m), NOW);
+        };
+        let addr = |a: &str| SenderKey::Address(a.into());
+        let mut mb = Mailbox::default();
+        let shown = |mb: &Mailbox| (mb.allowed.iter().map(|a| a.address()).collect::<Vec<_>>(), mb.screener_senders(&[]));
+
+        for from in ["ann@a.example", "bob@b.example", "cat@c.example"] {
+            mail(&mut t, from, from);
+        }
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec![], 3), "three strangers wait");
+        t.screen_in(&me, &addr("ann@a.example"), MailClass::Important, NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "Allow");
+
+        // Emptied by hand, so that reading them again would show.
+        mb.allowed.clear();
+        mb.screener_waiting.clear();
+        t.act(TriageAction::Done, &[ThreadKey::new("me", "ann@a.example")], NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec![], 0), "a Done reads neither again");
+
+        t.screen_out(&me, &addr("bob@b.example"), NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 1), "Block");
+        mail(&mut t, "d", "dan@d.example");
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "new mail");
     }
 }

@@ -6,6 +6,7 @@
 //! class is assigned (REQ-TRI-08). [`Inbox::render_before_classify`] is the
 //! instrument that would count a violation.
 
+use fini_core::rev::Rev;
 use fini_core::{Account, AccountId, Label, MailClass, Message, MessageId, ThreadId};
 use fini_rules::{Classification, KeywordHit, SenderKey};
 use std::cell::Cell;
@@ -113,15 +114,24 @@ pub struct Inbox {
     meta: HashMap<MessageKey, MessageMeta>,
     threads: BTreeMap<ThreadKey, ThreadState>,
     render_violations: Cell<usize>,
+    /// Changes whenever who sent the mail, or who waits in the Screener, may have.
+    senders: Rev,
+    /// Changes with the messages, their metadata and the threads.
+    mail: Rev,
+    pub(crate) counted: Cell<usize>,
 }
 
 impl Inbox {
     pub fn add_account(&mut self, info: AccountInfo) {
+        self.senders.bump();
+        self.mail.bump();
         self.accounts.insert(info.account.id.clone(), info);
     }
 
     /// Forget an account and every message and thread it brought (Remove Account).
     pub fn remove_account(&mut self, id: &AccountId) -> Option<AccountInfo> {
+        self.senders.bump();
+        self.mail.bump();
         self.messages.retain(|k, _| &k.account != id);
         self.meta.retain(|k, _| &k.account != id);
         self.threads.retain(|k, _| &k.account != id);
@@ -138,6 +148,8 @@ impl Inbox {
 
     /// The only way a message enters the inbox: with its classification.
     pub fn insert_classified(&mut self, message: Message, meta: MessageMeta) {
+        self.senders.bump();
+        self.mail.bump();
         let id = message.id.clone();
         let tk = ThreadKey { account: message.account_id.clone(), thread: message.thread_id.clone() };
         let mk = MessageKey { account: tk.account.clone(), message: id.clone() };
@@ -160,6 +172,11 @@ impl Inbox {
     }
 
     pub fn thread_mut(&mut self, k: &ThreadKey) -> Option<&mut ThreadState> {
+        // Reclassified as Critical, a thread leaves the Screener.
+        if self.any_label(k, &Label::Screener) {
+            self.senders.bump();
+        }
+        self.mail.bump();
         self.threads.get_mut(k)
     }
 
@@ -171,6 +188,23 @@ impl Inbox {
             .unwrap_or_default()
     }
 
+    /// Every thread with its state and its messages, oldest first, in one pass.
+    /// The slice is reused from thread to thread.
+    pub(crate) fn each_thread<'a>(&'a self, mut f: impl FnMut(&'a ThreadKey, &'a ThreadState, &[&'a Message])) {
+        let mut key = MessageKey { account: AccountId::new(""), message: MessageId::new("") };
+        let mut messages = Vec::new();
+        for (k, t) in &self.threads {
+            // One key for all the lookups: a new one per message costs two allocations.
+            key.account.0.clone_from(&k.account.0);
+            messages.clear();
+            for id in &t.messages {
+                key.message.0.clone_from(&id.0);
+                messages.extend(self.messages.get(&key));
+            }
+            f(k, t, &messages);
+        }
+    }
+
     pub fn thread_messages_cloned(&self, k: &ThreadKey) -> Vec<Message> {
         self.thread_messages(k).into_iter().cloned().collect()
     }
@@ -180,6 +214,8 @@ impl Inbox {
     }
 
     pub fn message_mut(&mut self, k: &MessageKey) -> Option<&mut Message> {
+        self.senders.bump();
+        self.mail.bump();
         self.messages.get_mut(k)
     }
 
@@ -187,8 +223,11 @@ impl Inbox {
         self.meta.get(k)
     }
 
-    pub fn meta_mut(&mut self, k: &MessageKey) -> Option<&mut MessageMeta> {
-        self.meta.get_mut(k)
+    /// The message's possibly-critical hits, the only part of its metadata that
+    /// changes after it came in.
+    pub fn markers_mut(&mut self, k: &MessageKey) -> Option<&mut Vec<KeywordHit>> {
+        self.mail.bump();
+        self.meta.get_mut(k).map(|m| &mut m.possibly_critical)
     }
 
     pub fn messages(&self) -> impl Iterator<Item = (&MessageKey, &Message)> {
@@ -197,9 +236,29 @@ impl Inbox {
 
     /// Apply a label delta to a message locally.
     pub fn apply_delta(&mut self, account: &AccountId, d: &fini_core::LabelDelta) {
-        if let Some(m) = self.messages.get_mut(&MessageKey { account: account.clone(), message: d.message.clone() }) {
-            d.apply(&mut m.labels);
+        let k = MessageKey { account: account.clone(), message: d.message.clone() };
+        let Some(m) = self.messages.get_mut(&k) else { return };
+        let sent = m.labels.contains(&Label::Sent);
+        let thread = ThreadKey { account: k.account, thread: m.thread_id.clone() };
+        d.apply(&mut m.labels);
+        self.mail.bump();
+        // Any change to a thread with mail in the Screener may let it in or out.
+        if sent != m.labels.contains(&Label::Sent) || d.remove.contains(&Label::Screener) || self.any_label(&thread, &Label::Screener) {
+            self.senders.bump();
         }
+    }
+
+    /// Changes whenever a message, its metadata or a thread may have, so that
+    /// whoever keeps a copy of the mail knows when to take a new one.
+    /// [`Self::account_mut`] is not counted: sync notes the time of every poll
+    /// there, so whoever shows an account compares what it shows.
+    pub fn mail_rev(&self) -> u64 {
+        self.mail.id()
+    }
+
+    /// See [`crate::Triage::senders_rev`].
+    pub(crate) fn senders_rev(&self) -> u64 {
+        self.senders.id()
     }
 
     /// Instrumented check used by every list render: a message without a
