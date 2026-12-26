@@ -1027,3 +1027,62 @@ fn set_05_a_search_draws_account_settings_as_a_pointer_to_their_pane(cx: &mut Te
     assert!(!has(&mut vcx, "btn-set-row-full-resync-"), "no button that does nothing");
     assert!(has(&mut vcx, "greyed-set-row-full-resync-all-accounts-"), "the greyed one stays greyed");
 }
+
+/// "Show shortcut bar" reaches the windows that are already open. One whose
+/// bar was switched with its own command keeps that until the setting changes.
+#[gpui::test]
+fn set_02_the_shortcut_bar_follows_its_setting_in_open_windows(cx: &mut TestAppContext) {
+    let h = setup(cx, "shortcut-bar", |_| {});
+    let main: Vec<WindowHandle<MainView>> = (0..2)
+        .map(|_| {
+            let s = h.shared.clone();
+            cx.add_window(move |window, cx| MainView::new(WindowModel::new(s, WindowKind::Viewer), None, window, cx))
+        })
+        .collect();
+    let bars = |cx: &mut TestAppContext| -> Vec<bool> {
+        cx.run_until_parked();
+        main.iter().map(|w| has(&mut VisualTestContext::from_window((*w).into(), cx), "footer")).collect()
+    };
+    // Settings' own loop reads the file: what a person edits by hand arrives there.
+    let by_hand = |cx: &mut TestAppContext, on: bool| {
+        let mut v = file(&h);
+        v["view"]["footer"] = json!(on);
+        std::fs::write(h.dir.join("settings.json"), v.to_string()).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(600));
+    };
+    let menu_shows_bar = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let bar = cx.global::<app::FiniGlobal>().last_menus.as_ref().unwrap();
+            let v = format!("{bar:?}");
+            v.contains("Hide Shortcut Bar")
+        })
+    };
+    assert_eq!(bars(cx), [true, true]);
+
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Keyboard);
+    click(&mut vcx, "ctl-view.footer");
+    assert_eq!(file(&h)["view"]["footer"], json!(false));
+    assert_eq!(bars(cx), [false, false], "switched off in Settings");
+
+    main[0].update(cx, |v, window, cx| {
+        window.activate_window();
+        v.run("fini.view.shortcut_bar", None, window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    assert_eq!(bars(cx), [true, false], "the command is for its own window");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.update(|cx| cx.refresh_windows());
+    assert_eq!(bars(cx), [true, false], "and it lasts while the setting stays");
+    h.shared.borrow_mut().settings.density = Density::Compact;
+    cx.executor().advance_clock(Duration::from_millis(600));
+    assert_eq!(bars(cx), [true, false], "also when another setting changes");
+
+    by_hand(cx, true);
+    assert_eq!(bars(cx), [true, true]);
+    assert!(menu_shows_bar(cx), "the View menu agrees");
+    by_hand(cx, false);
+    assert_eq!(bars(cx), [false, false], "the setting changed, so it wins in both");
+    assert!(!menu_shows_bar(cx), "the View menu follows without a command");
+}

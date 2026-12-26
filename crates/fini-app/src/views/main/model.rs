@@ -289,6 +289,8 @@ pub struct WindowModel {
     anchor: Option<(usize, ThreadId)>,
     pub selection: BTreeSet<ThreadId>,
     pub layout: Layout,
+    /// "Show shortcut bar" in Settings as this window last followed it.
+    footer_setting: bool,
     pub width: f32,
     pub height: f32,
     /// Stacked mode with the thread open full width.
@@ -365,6 +367,7 @@ impl WindowModel {
             cursor: 0,
             selection: BTreeSet::new(),
             layout: Layout { footer_visible: footer, ..Layout::default() },
+            footer_setting: footer,
             width: w,
             height: h,
             stacked_open: false,
@@ -1006,6 +1009,19 @@ impl WindowModel {
         }
     }
 
+    /// Show or hide the shortcut bar when its setting changed since this window
+    /// last looked. Until then the window keeps what its own command chose.
+    /// Whether it changed.
+    pub fn follow_shortcut_bar(&mut self) -> bool {
+        let on = self.shared.borrow().settings.footer;
+        let changed = on != self.footer_setting;
+        if changed {
+            self.footer_setting = on;
+            self.layout.footer_visible = on;
+        }
+        changed
+    }
+
     /// Refresh what the frame draws from the areas: search highlight terms
     /// (also handed to the reader, REQ-SRC-12) and saved-search counts (REQ-SRC-20).
     pub fn refresh_derived(&mut self) {
@@ -1437,7 +1453,10 @@ impl WindowModel {
                 self.focus = Pane::List;
             }
             "fini.view.sidebar" => self.layout.sidebar_hidden = !self.layout.sidebar_hidden,
-            "fini.view.shortcut_bar" => self.layout.footer_visible = !self.layout.footer_visible,
+            "fini.view.shortcut_bar" => {
+                self.follow_shortcut_bar();
+                self.layout.footer_visible = !self.layout.footer_visible;
+            }
             "fini.view.reader_position" => {
                 self.layout.reader = match arg {
                     Some("Below") => ReaderPosition::Below,
