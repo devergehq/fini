@@ -320,7 +320,7 @@ fn win_26_notification_click_with_only_a_compose_window_leaves_it_alone(cx: &mut
 }
 
 /// This thread's log from now until the second value is dropped.
-fn log_ring(dir: &std::path::Path) -> (ActivityRing, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
+pub(crate) fn log_ring(dir: &std::path::Path) -> (ActivityRing, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
     let subscriber = |ring: &ActivityRing| fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir).unwrap(), ring.clone());
     let ring = ActivityRing::new(500);
     // With a single subscriber, tracing settles a callsite's interest from
@@ -330,7 +330,7 @@ fn log_ring(dir: &std::path::Path) -> (ActivityRing, (tracing::subscriber::Defau
     (ring, (on, second))
 }
 
-fn window_lines(ring: &ActivityRing) -> Vec<String> {
+pub(crate) fn window_lines(ring: &ActivityRing) -> Vec<String> {
     ring.lines().into_iter().map(|l| l.text).filter(|t| t.contains("window")).collect()
 }
 

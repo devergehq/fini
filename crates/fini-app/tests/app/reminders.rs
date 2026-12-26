@@ -321,10 +321,15 @@ fn sheet_open() -> bool {
 #[gpui::test]
 fn set_28_with_no_window_the_permission_is_asked_in_a_new_one(cx: &mut TestAppContext) {
     let mut r = Rig::new(cx, false);
+    let dir = tempfile::tempdir().unwrap();
+    let (ring, _on) = crate::reopen::log_ring(dir.path());
     r.answer(cx, "yes");
     r.tick(cx, clock("09:00"));
     let w = cx.update(fini_app::app::viewer_windows);
     assert_eq!(w.len(), 1, "a window opened for the question");
+    assert_eq!(w[0].update(cx, |v, _, _| v.model.focused_thread()).unwrap(), Some(ThreadId::new("t-invite")), "on its message");
+    let lines = crate::reopen::window_lines(&ring);
+    assert!(lines[0].contains("main window: opened") && lines[0].contains("calendar permission to ask for"), "{lines:#?}");
     let mut v = gpui::VisualTestContext::from_window(w[0].into(), cx);
     v.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
     v.run_until_parked();
@@ -335,6 +340,28 @@ fn set_28_with_no_window_the_permission_is_asked_in_a_new_one(cx: &mut TestAppCo
     r.tick(cx, clock("09:00"));
     assert_eq!(r.failures(), ["Fini needs your permission to use this calendar, so your Yes wasn't sent. Answer in the message to give it."]);
     assert!(!sheet_open());
+}
+
+/// The invite's mail banner or message was clicked too, with no window open.
+#[gpui::test]
+fn set_28_the_question_and_a_clicked_thread_share_one_new_window(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    r.answer(cx, "yes");
+    let thread = fini_triage::ThreadKey { account: AccountId::new("client"), thread: ThreadId::new("t-invite") };
+    let hub = fini_app::integration::hub().unwrap();
+    // One turn of the UI loop: both ask for a window before either has opened.
+    cx.update(|cx| {
+        fini_app::integration::runtime::open_threads(cx, &[thread.clone()]);
+        r.calendar.tick(&hub, &r.shared, clock("09:00"), cx);
+    });
+    r.tick(cx, clock("09:00"));
+    let w = cx.update(fini_app::app::viewer_windows);
+    assert_eq!(w.len(), 1, "one window for both");
+    let mut v = gpui::VisualTestContext::from_window(w[0].into(), cx);
+    v.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("calendar-consent").is_some(), "the question is up");
+    assert_eq!(w[0].update(cx, |v, _, _| v.model.focused_thread()).unwrap(), Some(thread.thread), "over the clicked message");
 }
 
 #[gpui::test]
@@ -407,7 +434,8 @@ fn set_28_an_answer_on_a_banner_from_before_a_relaunch_is_told(cx: &mut TestAppC
     r.platform.click_action(&id, Some("maybe"));
     r.tick(cx, clock("09:00"));
     assert_eq!(r.failures(), ["Fini restarted after this notification, so your Maybe wasn't sent. Answer in the message."]);
-    assert!(r.cal.calls.lock().unwrap().is_empty());
+    // The message opens in a new window, whose card looks the event up.
+    assert_eq!(*r.cal.calls.lock().unwrap(), ["list quarterly"], "nothing is answered");
 }
 
 #[gpui::test]

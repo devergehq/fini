@@ -353,7 +353,7 @@ impl CalendarLoop {
             }
         } else if !show.reopened {
             show.reopened = true;
-            crate::app::reopen_main(cx);
+            crate::app::show_main(cx, "calendar permission to ask for");
         }
         self.show = Some(show);
     }
