@@ -631,6 +631,33 @@ fn set_28_a_permission_withdrawn_while_fini_was_closed_is_said_at_launch(cx: &mu
     assert_eq!((r.posted().len(), notices(&r).len()), (1, 1));
 }
 
+/// Said in the last run: the next one does not ask Google again, so the banner
+/// is not repeated and nothing reminds. Settings shows the account as not connected.
+#[gpui::test]
+fn set_28_a_loss_said_before_a_relaunch_is_not_said_again(cx: &mut TestAppContext) {
+    let (r, mut i) = waiting_for_a_meeting(cx);
+    r.cal.forget();
+    i.shared.borrow_mut().now_ms = clock("10:06");
+    i.pass();
+    i.pass();
+    assert_eq!(notices(&r), [WITHDRAWN]);
+    let asked = reads(&r);
+    // A relaunch: what only memory held is gone.
+    let hub = fini_app::integration::hub().unwrap();
+    hub.triage.lock().unwrap().banners.clear();
+    r.shared.borrow_mut().mailbox.notices.clear();
+    *fini_app::reader::invite::desk().borrow_mut() = Default::default();
+    fini_app::reader::invite::desk().borrow_mut().set_zone(dc::melbourne());
+    i.ui = UiLoop::new(hub.clone(), r.shared.clone()).with_calendar(CalendarLoop::new(&hub, r.platform.clone()));
+    i.pass();
+    i.shared.borrow_mut().now_ms = clock("10:15");
+    i.pass();
+    i.pass();
+    assert!(!connected(&r), "Settings shows it as not connected");
+    assert_eq!(reads(&r), asked, "Google is not asked");
+    assert!(notices(&r).is_empty() && r.posted().is_empty());
+}
+
 /// A card that finds the loss says the same, once.
 #[gpui::test]
 fn set_28_a_loss_a_card_finds_is_said_in_the_banner(cx: &mut TestAppContext) {
