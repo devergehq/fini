@@ -56,6 +56,9 @@ impl Mac {
             handover::when_free_on(cx, &self.platform, dir.clone(), move |cx, lock| {
                 let mail = MailSource::Offline(fini_app::design_capture::mail("inbox"));
                 let s = launch::start(cx, Launch { lock, dir: dir.clone(), mail, clock: Some(fini_app::design_capture::CLOCK) });
+                // Provider calls stay queued: their answers come from another
+                // thread, which GPUI's test scheduler does not take.
+                fini_app::views::compose::set_driver(Rc::new(|_| {}));
                 fini_app::app::open_windows(cx, &s.shared, &dir);
                 *started.borrow_mut() = Some(s.shared);
             })
