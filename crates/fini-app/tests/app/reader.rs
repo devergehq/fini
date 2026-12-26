@@ -2067,7 +2067,7 @@ fn has(o: &mut Opened, id: &'static str) -> bool {
 fn with_parts<'a>(cx: &'a mut TestAppContext, parts: &str, name: &str) -> (Opened<'a>, Arc<fini_app::attachments::desktop::RecordingDesktop>) {
     let mut o = open(cx, &[teams_invite(parts)], name);
     let desk = recording_desktop(&mut o, name);
-    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.program = Some(env!("CARGO_BIN_EXE_fini-app").into())));
+    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.program = Some(crate::drawing::program().into())));
     (o, desk)
 }
 
@@ -2176,7 +2176,7 @@ fn att_36_the_sheet_scrolls_and_goes_with_its_conversation(cx: &mut TestAppConte
     let raws = [html("Vendor <billing@vendor.com>", "Next", "", &body_html("next")), teams_invite(PAGE_PART)];
     let mut o = open(cx, &raws, "att36-leave");
     let _desk = recording_desktop(&mut o, "att36-leave");
-    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.program = Some(env!("CARGO_BIN_EXE_fini-app").into())));
+    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.program = Some(crate::drawing::program().into())));
     click(&mut o, "attachment-0-1");
     let s = sheet_of(&mut o).unwrap();
     let first: Vec<u32> = s.borrow().strips.keys().copied().collect();

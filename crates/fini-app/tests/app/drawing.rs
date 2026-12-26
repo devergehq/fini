@@ -6,8 +6,20 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Fini's program, started once before: macOS looks at a newly built one on its
+/// first start, which can take longer than the app waits for an answer.
+pub fn program() -> &'static Path {
+    static KNOWN: std::sync::Once = std::sync::Once::new();
+    let p = Path::new(env!("CARGO_BIN_EXE_fini-app"));
+    KNOWN.call_once(|| {
+        let ended = std::process::Command::new(p).arg(fini_app::attachments::drawing::ARGUMENT).env_clear().stdin(std::process::Stdio::null()).status().unwrap();
+        assert!(ended.success(), "{ended}");
+    });
+    p
+}
+
 fn open(kind: Kind, file: &[u8]) -> Option<Drawing> {
-    Drawing::open(Path::new(env!("CARGO_BIN_EXE_fini-app")), kind, file, 400, 1.0, |_| {})
+    Drawing::open(crate::drawing::program(), kind, file, 400, 1.0, |_| {})
 }
 
 fn alive(pid: u32) -> bool {
@@ -149,7 +161,7 @@ fn att_36_closing_the_sheet_ends_a_drawing_under_way() {
         // Takes a second or more to draw.
         let file = svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000)));
         let work = std::thread::spawn(move || {
-            Drawing::open(Path::new(env!("CARGO_BIN_EXE_fini-app")), Kind::Svg, file.as_bytes(), 400, 1.0, |stop| {
+            Drawing::open(crate::drawing::program(), Kind::Svg, file.as_bytes(), 400, 1.0, |stop| {
                 if closed_first {
                     wait.recv().unwrap();
                 }
@@ -224,7 +236,7 @@ fn att_36_a_wrong_answer_or_none_is_the_end_of_it() {
 
 /// The process without the app's side of it, asked to open `file`.
 fn bare(what: &[u8], file: &[u8]) -> (std::process::Child, std::process::ChildStdin) {
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fini-app"))
+    let mut c = std::process::Command::new(crate::drawing::program())
         .arg(fini_app::attachments::drawing::ARGUMENT)
         .env_clear()
         .stdin(std::process::Stdio::piped())
@@ -285,7 +297,7 @@ fn att_36_a_drawing_under_way_ends_when_the_app_is_gone() {
 /// The app may be killed: its end of the pipe closes, nothing else is said.
 #[test]
 fn att_36_the_process_ends_when_the_app_is_gone() {
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fini-app"))
+    let mut c = std::process::Command::new(crate::drawing::program())
         .arg(fini_app::attachments::drawing::ARGUMENT)
         .env_clear()
         .stdin(std::process::Stdio::piped())

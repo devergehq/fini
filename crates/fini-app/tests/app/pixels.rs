@@ -720,7 +720,7 @@ fn shots_attachment_sheet() {
             let thread = model.focused_thread().unwrap();
             let raw = format!("From: a@client.example\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: application/octet-stream; name=\"{file}\"\r\nContent-Disposition: attachment; filename=\"{file}\"\r\n\r\n{body}\r\n--m--\r\n");
             let (record, bytes) = att::meta::from_raw(&"client".into(), &fini_core::ids::MessageId::new("m"), &thread, "", 0, raw.as_bytes()).remove(0);
-            let sheet = att::sheet::Sheet::new(record, thread, bytes, env!("CARGO_BIN_EXE_fini-app").into());
+            let sheet = att::sheet::Sheet::new(record, thread, bytes, crate::drawing::program().into());
             att::area(&mut model, |a, _| a.sheet = Some(std::rc::Rc::new(std::cell::RefCell::new(sheet))));
             let handle = cx.open_window(size(px(1440.), px(900.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap();
             for _ in 0..4 {

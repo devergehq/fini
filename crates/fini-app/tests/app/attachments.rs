@@ -988,7 +988,7 @@ fn att_36_html_and_svg_preview_without_network_or_quick_look() {
     s_rec.declared_type = "image/svg+xml".into();
     for (r, b) in [(&h_rec, html.as_bytes()), (&s_rec, svg.as_bytes())] {
         assert_eq!(preview::route(r), preview::Route::FiniSheet, "{}", r.filename);
-        let mut d = drawing::Drawing::open(Path::new(env!("CARGO_BIN_EXE_fini-app")), preview::kind(r), b, 600, 1.0, |_| {}).expect("drawn");
+        let mut d = drawing::Drawing::open(crate::drawing::program(), preview::kind(r), b, 600, 1.0, |_| {}).expect("drawn");
         let p = d.paint(0, d.rows).expect("painted");
         assert!(p.rgba.chunks(4).any(|c| c != &p.rgba[p.rgba.len() - 4..]), "{}: not an empty page", r.filename);
         assert!(d.blocked, "{}: says that content was blocked", r.filename);
