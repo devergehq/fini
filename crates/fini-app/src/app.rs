@@ -304,6 +304,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
                 }
             }
             Request::ToggleFullScreen => window.toggle_fullscreen(),
+            Request::Copy(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
             Request::Minimize => window.minimize_window(),
             Request::Hide => cx.hide(),
             Request::HideOthers => cx.hide_other_apps(),

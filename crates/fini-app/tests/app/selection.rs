@@ -276,3 +276,71 @@ fn sel_05_snippet_entities_are_decoded_once_at_ingest() {
     assert_eq!(decode_entities("&amp;#39;"), "&#39;");
     assert_eq!(decode_entities("plain text"), "plain text");
 }
+
+/// What a window asks to put on the clipboard for Copy on `threads`.
+fn copied(w: &mut WindowModel, threads: &[&str]) -> Option<String> {
+    w.selection = threads.iter().map(|t| ThreadId::new(*t)).collect();
+    w.requests.clear();
+    w.run("fini.copy_thread");
+    w.requests.iter().find_map(|r| if let Request::Copy(t) = r { Some(t.clone()) } else { None })
+}
+
+/// Copy on a conversation: subject, sender and Gmail link, a line each
+/// (REQ-MNU-24). The link names the conversation's own account.
+#[test]
+fn mnu_24_copy_puts_subject_sender_and_gmail_link_on_three_lines() {
+    let env = env();
+    let mut w = env.window();
+    w.go(View::AllMail);
+    let from = env.shared.borrow().mailbox.latest(&ThreadId::new("t-sam")).unwrap().from.email.clone();
+    w.cursor = row_ids(&w).iter().position(|t| t.as_str() == "t-sam").unwrap();
+    let want = format!("Contract\nSam Vendor <{from}>\nhttps://mail.google.com/mail/?authuser=pat%40deverge.example#all/t-sam");
+    assert_eq!(copied(&mut w, &[]), Some(want), "the cursor's conversation");
+}
+
+/// Several selected: in the order the list shows them, a blank line between.
+#[test]
+fn mnu_24_copy_of_several_keeps_the_lists_order_with_a_blank_line_between() {
+    let env = env();
+    let mut w = env.window();
+    w.go(View::AllMail);
+    let picked = ["t-apple", "t-kate", "t-sam"];
+    let shown: Vec<String> = row_ids(&w).iter().map(|t| t.to_string()).filter(|t| picked.contains(&t.as_str())).collect();
+    assert_ne!(shown, picked, "the list's order is not the ids' order");
+    let text = copied(&mut w, &picked).unwrap();
+    let blocks: Vec<&str> = text.split("\n\n").collect();
+    assert_eq!(blocks.len(), 3, "{text}");
+    for (b, id) in blocks.iter().zip(&shown) {
+        assert_eq!(b.lines().count(), 3, "{b}");
+        assert!(b.ends_with(&format!("#all/{id}")), "{id}: {b}");
+    }
+}
+
+/// A subject or name with line breaks stays on its line; a missing name is the
+/// address alone; no subject says so; an account that is not Gmail has no link.
+#[test]
+fn mnu_24_copy_keeps_each_part_on_its_own_line() {
+    let env = env();
+    let id = ThreadId::new("t-sam");
+    {
+        let mut s = env.shared.borrow_mut();
+        let m = s.mailbox.latest(&id).unwrap().id.clone();
+        s.mailbox.messages.get_mut(&m).unwrap().from = fini_core::Address::new(Some("Sam\r\nVendor"), "sam@vendor.example");
+        s.mailbox.threads.iter_mut().find(|t| t.id == id).unwrap().subject = " Contract\n\tdraft ".into();
+        s.mailbox.account_mut(&AccountId::new("dev")).unwrap().account.email = "pat+work@deverge.example".into();
+    }
+    let mut w = env.window();
+    w.go(View::AllMail);
+    assert_eq!(
+        copied(&mut w, &["t-sam"]).as_deref(),
+        Some("Contract draft\nSam Vendor <sam@vendor.example>\nhttps://mail.google.com/mail/?authuser=pat%2Bwork%40deverge.example#all/t-sam")
+    );
+    {
+        let mut s = env.shared.borrow_mut();
+        let m = s.mailbox.latest(&id).unwrap().id.clone();
+        s.mailbox.messages.get_mut(&m).unwrap().from = fini_core::Address::new(None, "sam@vendor.example");
+        s.mailbox.threads.iter_mut().find(|t| t.id == id).unwrap().subject = "".into();
+        s.mailbox.account_mut(&AccountId::new("dev")).unwrap().account.provider = fini_core::account::ProviderKind::Imap;
+    }
+    assert_eq!(copied(&mut w, &["t-sam"]).as_deref(), Some("(no subject)\nsam@vendor.example"));
+}

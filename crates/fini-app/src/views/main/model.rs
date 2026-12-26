@@ -141,6 +141,8 @@ pub enum Request {
     CheckForUpdates,
     /// About Fini: name and version, as a native alert.
     About,
+    /// Put text on the clipboard.
+    Copy(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1509,6 +1511,11 @@ impl WindowModel {
             "fini.window.new_viewer" => self.requests.push(Request::OpenViewer),
             "fini.window.agent_activity" => self.requests.push(Request::AgentActivity),
             "fini.window.sync_activity" => self.requests.push(Request::SyncActivity),
+            "fini.copy_thread" => {
+                if let Some(text) = super::copy::conversations(self, &targets) {
+                    self.requests.push(Request::Copy(text));
+                }
+            }
             "fini.settings" => self.requests.push(Request::Settings),
             "fini.check_updates" => self.requests.push(Request::CheckForUpdates),
             "fini.about" => self.requests.push(Request::About),
