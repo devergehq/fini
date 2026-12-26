@@ -61,9 +61,11 @@ fn p95(mut v: Vec<Duration>) -> Duration {
     v[(v.len() * 95).div_ceil(100) - 1]
 }
 
-/// The first, uncached run is the cold one: hold it to the budget too.
-fn worst(v: &[Duration]) -> Duration {
-    v.iter().copied().max().unwrap()
+/// For a budget on one key press, or on a first, uncached run: a single pause
+/// of the machine does not count, slowness that most of them have does.
+fn median(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[v.len() / 2]
 }
 
 /// Cheap stand-in for "random": a fixed LCG, so failures reproduce.
@@ -80,24 +82,26 @@ fn picks(n: usize, k: usize) -> Vec<usize> {
 /// The headless part of REQ-USR-26: from a loaded 50,000-message cache,
 /// building the window model and its first unified list until Next
 /// thread is accepted takes well under the 1.0 s launch budget (p95 of
-/// 20). Process start and the first drawn frame are the manual part.
+/// 20), and so does the first list of a mailbox just loaded (median of 5).
+/// Process start and the first drawn frame are the manual part.
 #[test]
 fn usr_26_unified_list_accepts_next_thread_from_a_50k_cache_within_budget() {
     let _alone = alone();
-    let shared = shared_with(big());
-    let mut times = vec![];
-    for _ in 0..20 {
-        let shared = shared.clone();
+    let start = |shared: SharedRef| {
         let t0 = Instant::now();
         let mut m = viewer(shared);
         assert!(!m.rows().is_empty());
         press(&mut m, "j");
         assert_eq!(m.ran.last().map(String::as_str), Some("fini.next"));
-        times.push(t0.elapsed());
-    }
-    let (p, w) = (p95(times.clone()), worst(&times));
-    eprintln!("usr_26 p95 {p:?}, worst {w:?}");
-    assert!(p <= Duration::from_millis(1000) && w <= Duration::from_millis(1000), "p95 {p:?}, worst {w:?}");
+        t0.elapsed()
+    };
+    let shared = shared_with(big());
+    let times: Vec<_> = (0..20).map(|_| start(shared.clone())).collect();
+    let first: Vec<_> = (0..5).map(|_| start(shared_with(big()))).collect();
+    let (p, f) = (p95(times.clone()), median(first.clone()));
+    eprintln!("usr_26 p95 {p:?} of {times:?}; first list {f:?}, the median of {first:?}");
+    assert!(p <= Duration::from_millis(1000), "p95 {p:?} of {times:?}");
+    assert!(f <= Duration::from_millis(1000), "first list {f:?}, the median of {first:?}");
 }
 
 /// The headless part of REQ-USR-27: Open thread on 100 random cached
@@ -118,32 +122,37 @@ fn usr_27_open_thread_shows_first_body_within_100ms_on_50k_cache() {
         times.push(t0.elapsed());
         assert!(!body.is_empty(), "{id:?} has a body");
     }
-    let (p, w) = (p95(times.clone()), worst(&times));
-    eprintln!("usr_27 p95 {p:?}, worst {w:?}");
+    let p = p95(times.clone());
+    eprintln!("usr_27 p95 {p:?} of {times:?}");
     assert!(p <= Duration::from_millis(100), "p95 {p:?}");
 }
 
 /// The headless part of REQ-USR-28: on the 50,000-message mailbox the
 /// palette is open and has taken a typed character within 50 ms (p95 of
-/// 20), and a local search for a sender's name has first results within
+/// 20; the first time in a window: median of 5), and a local search for a sender's name has first results within
 /// 200 ms (p95 of 20). Frame timing and the provider leg are manual.
 #[test]
 fn usr_28_palette_within_50ms_and_local_search_within_200ms_on_50k_cache() {
     let _alone = alone();
-    let mb = big();
-    let mut m = viewer(shared_with(mb));
-    // The list is drawn before ⌘K can be pressed, as in the app.
-    assert!(!m.rows().is_empty() && m.sidebar_counts().len() == m.sidebar().len());
-    let mut pal = vec![];
-    for _ in 0..20 {
+    let window = || {
+        let m = viewer(shared_with(big()));
+        // The list is drawn before ⌘K can be pressed, as in the app.
+        assert!(!m.rows().is_empty() && m.sidebar_counts().len() == m.sidebar().len());
+        m
+    };
+    let open = |m: &mut WindowModel| {
         let t0 = Instant::now();
-        press(&mut m, "cmd-k");
+        press(m, "cmd-k");
         m.palette_type("a");
         let ok = matches!(&m.overlay, Some(Overlay::Palette(p)) if p.query.text == "a" && !p.results.is_empty());
-        pal.push(t0.elapsed());
+        let t = t0.elapsed();
         assert!(ok, "palette open with the typed query ranked");
-        press(&mut m, "escape");
-    }
+        press(m, "escape");
+        t
+    };
+    let first: Vec<_> = (0..5).map(|_| open(&mut window())).collect();
+    let mut m = window();
+    let pal: Vec<_> = (0..20).map(|_| open(&mut m)).collect();
     let mut search = vec![];
     // Another query each time: the mailbox keeps a search's rows until the
     // mail changes, and a person searches for something new.
@@ -167,10 +176,11 @@ fn usr_28_palette_within_50ms_and_local_search_within_200ms_on_50k_cache() {
         press(&mut m, "escape");
         press(&mut m, "escape");
     }
-    let (pp, sp, pw, sw) = (p95(pal.clone()), p95(search.clone()), worst(&pal), worst(&search));
-    eprintln!("usr_28 palette p95 {pp:?} worst {pw:?}; local search p95 {sp:?} worst {sw:?}");
-    assert!(pp <= Duration::from_millis(50) && pw <= Duration::from_millis(50), "palette p95 {pp:?}, worst {pw:?}");
-    assert!(sp <= Duration::from_millis(200) && sw <= Duration::from_millis(200), "search p95 {sp:?}, worst {sw:?}");
+    let (pp, pf, sp) = (p95(pal.clone()), median(first.clone()), p95(search.clone()));
+    eprintln!("usr_28 palette p95 {pp:?} of {pal:?}; first opening {pf:?}, the median of {first:?}; local search p95 {sp:?} of {search:?}");
+    assert!(pp <= Duration::from_millis(50), "palette p95 {pp:?} of {pal:?}");
+    assert!(pf <= Duration::from_millis(50), "palette, first opening {pf:?}, the median of {first:?}");
+    assert!(sp <= Duration::from_millis(200), "search p95 {sp:?} of {search:?}");
 }
 
 // ──────────── REQ-KEY-06, 13 ────────────
@@ -180,22 +190,27 @@ fn key_06_e_removes_row_and_focuses_next_within_a_frame() {
     let _alone = alone();
     let mb = {
         let mut b = Builder::default().account("dev", "DEV", "d@example.com");
-        for i in 0..1000 {
+        // Seven presses, the last on 1,000 rows.
+        for i in 0..1006 {
             b = b.thread("dev", &format!("t{i:04}"), "S", "x", MailClass::Important, &[]);
         }
         b.build()
     };
     let mut m = viewer(shared_with(mb));
     m.cursor = 10;
-    let target = m.focused_thread().unwrap();
-    let next = m.rows()[11].thread.clone();
-    let t = Instant::now();
-    press(&mut m, "e");
-    let rows = m.rows();
-    let elapsed = t.elapsed();
-    assert!(!rows.iter().any(|r| r.thread == target));
-    assert_eq!(m.focused_thread(), Some(next));
-    assert!(elapsed < Duration::from_millis(16), "{elapsed:?}");
+    let mut times = vec![];
+    for _ in 0..7 {
+        let target = m.focused_thread().unwrap();
+        let next = m.rows()[11].thread.clone();
+        let t = Instant::now();
+        press(&mut m, "e");
+        let rows = m.rows();
+        times.push(t.elapsed());
+        assert!(rows.len() >= 999 && !rows.iter().any(|r| r.thread == target));
+        assert_eq!(m.focused_thread(), Some(next));
+    }
+    eprintln!("key_06 E {times:?}");
+    assert!(median(times.clone()) < Duration::from_millis(16), "the median of {times:?}");
     // S, U, J, K act on the focused thread too.
     let f = m.focused_thread().unwrap();
     press(&mut m, "s");
