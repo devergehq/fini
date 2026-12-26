@@ -440,7 +440,7 @@ mod tests {
         use fini_core::{Label, LabelDelta, Message};
         use fini_triage::{MessageKey, ThreadKey};
         let labels = [Label::Inbox, Label::Unread, Label::Starred, Label::Draft, Label::Sent, Label::Screener, Label::Muted, Label::Trash, Label::User("Work".into())];
-        let subjects = ["Lunch", "Payment overdue: final notice", "Completed: please sign the agreement", "Security alert: new sign-in", "Deployment failed", "Your weekly digest", ""];
+        let subjects = ["Lunch", "Invoice 12", "Weekly report", ""];
         let mut seen = [0usize; 5];
         for seed in 1..=12u64 {
             let mut d = Dice(seed * 0x9E37_79B9);
@@ -470,7 +470,18 @@ mod tests {
                             m.from = fini_core::Address::new(Some("Sender"), &format!("s{}@mail.example", d.to(12)));
                             m.subject = subjects[d.to(subjects.len())].into();
                             m.date_ms = 1_700_000_000_000 + d.to(40) as i64 * 60_000;
+                            let k = MessageKey { account: a.clone(), message: m.id.clone() };
                             t.ingest(fini_rules::MailItem::new(m), 1_700_000_000_000);
+                            // Named by a detector or a pack, which gives the row its chip.
+                            let named = match d.to(5) {
+                                0 => c(Stage::CriticalDetector, Some("DocuSign envelope to sign"), ""),
+                                1 => c(Stage::NotificationPack, None, "Vercel pack: Vercel deployment failed"),
+                                2 => c(Stage::NotificationPack, None, "Slack pack: Slack digest or notice"),
+                                _ => continue,
+                            };
+                            let (m, mut meta) = (t.inbox.message(&k).unwrap().clone(), t.inbox.meta(&k).unwrap().clone());
+                            meta.classification = named;
+                            t.inbox.insert_classified(m, meta);
                         }
                         4 | 5 => {
                             let (add, remove) = (labels[d.to(labels.len())].clone(), labels[d.to(labels.len())].clone());
