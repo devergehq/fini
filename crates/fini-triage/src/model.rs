@@ -116,6 +116,7 @@ pub struct Inbox {
     render_violations: Cell<usize>,
     /// Changes whenever who sent the mail, or who waits in the Screener, may have.
     senders: Rev,
+    pub(crate) counted: Cell<usize>,
 }
 
 impl Inbox {
@@ -179,6 +180,23 @@ impl Inbox {
             .get(k)
             .map(|t| t.messages.iter().filter_map(|id| self.messages.get(&MessageKey { account: k.account.clone(), message: id.clone() })).collect())
             .unwrap_or_default()
+    }
+
+    /// Every thread with its state and its messages, oldest first, in one pass.
+    /// The slice is reused from thread to thread.
+    pub(crate) fn each_thread<'a>(&'a self, mut f: impl FnMut(&'a ThreadKey, &'a ThreadState, &[&'a Message])) {
+        let mut key = MessageKey { account: AccountId::new(""), message: MessageId::new("") };
+        let mut messages = Vec::new();
+        for (k, t) in &self.threads {
+            // One key for all the lookups: a new one per message costs two allocations.
+            key.account.0.clone_from(&k.account.0);
+            messages.clear();
+            for id in &t.messages {
+                key.message.0.clone_from(&id.0);
+                messages.extend(self.messages.get(&key));
+            }
+            f(k, t, &messages);
+        }
     }
 
     pub fn thread_messages_cloned(&self, k: &ThreadKey) -> Vec<Message> {

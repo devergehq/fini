@@ -263,7 +263,7 @@ pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
         BadgeSource::AllInbox => vec![BadgeClass::Critical, BadgeClass::Important, BadgeClass::Notification, BadgeClass::Marketing],
     };
     let counts = UnreadCounts {
-        critical: (c.critical + t.inbox.screener_possibly_critical()) as u32,
+        critical: (c.critical + c.screener_possibly_critical) as u32,
         important: c.view(&View::Important) as u32,
         notification: c.view(&View::OtherNotifications) as u32,
         marketing: c.view(&View::OtherMarketing) as u32,

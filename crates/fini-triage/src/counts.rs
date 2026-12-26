@@ -2,10 +2,10 @@
 //! REQ-TRI-40). Both are computed from the model, so an optimistic action
 //! changes them in the same frame.
 
-use crate::model::{Inbox, ThreadKey};
+use crate::model::{Inbox, MessageKey, ThreadKey};
 use crate::view::{AccountFilter, View};
-use fini_core::{AccountId, MailClass};
-use std::collections::BTreeMap;
+use fini_core::{AccountId, Label, MailClass};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `general.badge` (12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -28,6 +28,9 @@ pub struct SidebarCounts {
     /// Senders waiting in the Screener for a decision, read or unread: the
     /// Screener's own count (D171), not an unread count.
     pub screener_senders: usize,
+    /// Possibly-critical threads waiting in the Screener, read or unread, for
+    /// the Dock badge (REQ-TRI-40).
+    pub screener_possibly_critical: usize,
 }
 
 impl SidebarCounts {
@@ -63,18 +66,64 @@ impl Inbox {
         senders.len()
     }
 
+    /// Every count the sidebar and the Dock badge show, in one pass over the
+    /// threads: no lists and no sorting, since the window asks on every frame.
     pub fn sidebar_counts(&self, filter: &AccountFilter) -> SidebarCounts {
-        let mut c = SidebarCounts { critical: self.unread_in(&self.critical_threads(filter)), screener_senders: self.screener_senders(filter), ..Default::default() };
-        for v in SIDEBAR_VIEWS {
-            let n = self.unread_in(&self.view_threads(&v, filter));
-            c.views.insert(v, n);
+        self.counted.set(self.counted.get() + 1);
+        let mut critical = 0;
+        let mut views = [0; SIDEBAR_VIEWS.len()];
+        let mut accounts: BTreeMap<&AccountId, usize> = self.accounts.keys().map(|a| (a, 0)).collect();
+        let mut senders = BTreeSet::new();
+        let mut screener_possibly_critical = 0;
+        self.each_thread(|k, t, messages| {
+            let class = fini_core::class::thread_view_class(t.class_override, messages.iter().copied());
+            let unread = messages.iter().any(|m| m.is_unread());
+            if unread && class.is_some() {
+                if let Some(n) = accounts.get_mut(&k.account) {
+                    *n += 1;
+                }
+            }
+            if !filter.allows(&k.account) {
+                return;
+            }
+            let labelled = |l: &Label| messages.iter().any(|m| m.labels.contains(l));
+            // As `in_screener`: a class means there is a message in the inbox.
+            let screener = class.is_some_and(|c| c != MailClass::Critical)
+                && messages.iter().filter(|m| m.in_inbox()).all(|m| m.labels.contains(&Label::Screener));
+            if screener {
+                let metas = messages.iter().filter(|m| m.in_inbox()).filter_map(|m| self.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }));
+                let mut possibly_critical = false;
+                for meta in metas {
+                    senders.insert((&k.account, &meta.sender_key));
+                    possibly_critical |= !meta.possibly_critical.is_empty();
+                }
+                screener_possibly_critical += usize::from(possibly_critical);
+            }
+            if !unread {
+                return;
+            }
+            critical += usize::from(class == Some(MailClass::Critical));
+            let starred = labelled(&Label::Starred);
+            for (n, v) in views.iter_mut().zip(&SIDEBAR_VIEWS) {
+                *n += usize::from(match v {
+                    View::Snoozed => labelled(&Label::Snoozed),
+                    View::Muted => labelled(&Label::Muted),
+                    v => v.shows(class, screener, starred),
+                });
+            }
+        });
+        SidebarCounts {
+            critical,
+            views: SIDEBAR_VIEWS.into_iter().zip(views).collect(),
+            accounts: accounts.into_iter().map(|(a, n)| (a.clone(), n)).collect(),
+            screener_senders: senders.len(),
+            screener_possibly_critical,
         }
-        for a in self.accounts.keys() {
-            let only = AccountFilter::one(a.clone());
-            let inbox: Vec<ThreadKey> = self.thread_keys().filter(|k| only.allows(&k.account) && self.thread_class(k).is_some()).cloned().collect();
-            c.accounts.insert(a.clone(), self.unread_in(&inbox));
-        }
-        c
+    }
+
+    /// How many times [`Self::sidebar_counts`] has run: once per frame drawn.
+    pub fn times_counted(&self) -> usize {
+        self.counted.get()
     }
 
     /// Possibly-critical threads waiting in the Screener.
