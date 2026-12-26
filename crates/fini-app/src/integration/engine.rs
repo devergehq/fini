@@ -54,7 +54,7 @@ impl Notifier for PlatformNotifier {
             title: n.sender.clone(),
             subtitle: Some(n.account.clone()),
             body: n.subject.clone(),
-            sound: n.sound,
+            sound: n.sound.then_some(fini_platform::Sound::Default),
             actions: vec![],
         };
         // Refused (permission off, Focus) is not an error to surface here:
@@ -150,7 +150,7 @@ pub struct NewAccount {
     pub clock: Arc<dyn Clock>,
 }
 
-/// State both halves read. Lock order: `triage` before `badge`.
+/// State both halves read. Lock order: `triage` before `badge`, `badge` before `badged_invites`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
     pub badge: Mutex<Option<BadgeController>>,
@@ -172,6 +172,8 @@ pub struct Hub {
     pub wants_invites: std::sync::atomic::AtomicBool,
     /// Clicks on invite banners and reminders (id, button), for the UI loop (REQ-SET-28).
     pub calendar_clicks: Mutex<Vec<(String, Option<String>)>>,
+    /// Invites the user chose "Badge only" for, until they are read (REQ-SET-28).
+    pub badged_invites: Mutex<BTreeSet<ThreadKey>>,
     /// Accounts the UI connected, for the next tick to add.
     pub adds: Mutex<Vec<NewAccount>>,
     /// Accounts the UI removed, for the next tick to drop.
@@ -215,6 +217,7 @@ impl Hub {
             invites_arrived: Mutex::default(),
             wants_invites: Default::default(),
             calendar_clicks: Mutex::default(),
+            badged_invites: Mutex::default(),
             adds: Mutex::default(),
             removes: Mutex::default(),
             mirrored: Default::default(),
@@ -257,10 +260,28 @@ impl Hub {
         let t = self.triage.lock().unwrap();
         let mut b = self.badge.lock().unwrap();
         if let Some(b) = b.as_mut() {
-            let (classes, counts) = badge_inputs(&t);
+            let (classes, mut counts) = badge_inputs(&t);
+            // Every choice of `general.badge` that shows anything counts Critical.
+            counts.critical += badged_invites(&t, &self.badged_invites.lock().unwrap(), &classes);
             let _ = b.set_classes(&classes, counts);
         }
     }
+}
+
+/// The unread "Badge only" invites in the inbox that `classes` leaves out.
+fn badged_invites(t: &Triage, invites: &BTreeSet<ThreadKey>, classes: &[BadgeClass]) -> u32 {
+    let counted = |k: &ThreadKey| {
+        t.inbox.thread_class(k).is_some_and(|c| {
+            use fini_core::MailClass;
+            classes.contains(&match c {
+                MailClass::Critical => BadgeClass::Critical,
+                MailClass::Important => BadgeClass::Important,
+                MailClass::Notification => BadgeClass::Notification,
+                MailClass::Marketing => BadgeClass::Marketing,
+            })
+        })
+    };
+    invites.iter().filter(|k| t.inbox.is_unread(k) && t.inbox.thread_messages(k).iter().any(|m| m.in_inbox()) && !counted(k)).count() as u32
 }
 
 /// The badge classes for `general.badge` and the counts to feed them, so the
@@ -755,7 +776,7 @@ impl Integration {
                     // An invite posts its own banner in place of the mail's (D180).
                     let raw = raw_cache.get(&pid, mid.as_str()).filter(|r| crate::calendar::may_hold_invite(r));
                     match raw.filter(|_| self.hub.wants_invites.load(std::sync::atomic::Ordering::SeqCst)) {
-                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, mail: out.notification }),
+                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, screened: out.screened, mail: out.notification }),
                         None => posted.extend(out.notification),
                     }
                 }

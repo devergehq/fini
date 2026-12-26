@@ -149,9 +149,18 @@ pub struct UserNotification {
     /// The subject.
     pub body: String,
     /// Banner + sound (Critical by default) or banner only.
-    pub sound: bool,
+    pub sound: Option<Sound>,
     /// The banner's buttons, in order. Clicking the banner itself reports no button.
     pub actions: Vec<NotificationAction>,
+}
+
+/// What a notification plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sound {
+    /// The system's notification sound.
+    Default,
+    /// One of the system's alert sounds by name, such as `Glass`.
+    Named(String),
 }
 
 /// A button on a notification (D180): an invite's Yes, a reminder's Join.

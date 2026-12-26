@@ -10,7 +10,8 @@ use crate::settings::Settings;
 use fini_core::ids::{AccountId, ThreadId};
 use fini_mime::invite::{Answer, Invite};
 use fini_mime::ParsedMessage;
-use fini_platform::{NotificationAction, UserNotification};
+use fini_triage::ThreadKey;
+use fini_platform::{NotificationAction, Sound, UserNotification};
 use fini_provider::calendar::Upcoming;
 use jiff::tz::TimeZone;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,8 @@ pub struct Arrived {
     pub account: AccountId,
     pub thread: ThreadId,
     pub raw: Vec<u8>,
+    /// Its sender waits in the Screener.
+    pub screened: bool,
     /// What the mail rules would post for it. An invite's banner replaces it.
     pub mail: Option<fini_triage::NotificationRequest>,
 }
@@ -53,6 +56,8 @@ pub enum Post {
     Banner(UserNotification),
     /// Not an invite after all, or its account's calendar is off: as other mail.
     AsMail(fini_triage::NotificationRequest),
+    /// "Badge only": counted on the Dock until it is read.
+    Badge(ThreadKey),
     Nothing,
 }
 
@@ -60,7 +65,10 @@ pub enum Post {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Click {
     Answer { account: AccountId, thread: ThreadId, invite: Rc<Invite>, answer: Answer },
-    OpenThread(fini_triage::ThreadKey),
+    OpenThread(ThreadKey),
+    /// Yes, Maybe or No on a banner from before a relaunch: the invite is
+    /// known only to its message.
+    Stale { thread: ThreadKey, uid: String, answer: Answer },
     Join(String),
     Snoozed,
     OpenFini,
@@ -104,6 +112,28 @@ fn write<T: serde::Serialize>(a: &AccountId, key: &str, v: &T) {
 
 fn label(s: &Settings, id: &AccountId) -> String {
     s.account(id.as_str()).map_or_else(|| id.to_string(), |a| a.name.clone())
+}
+
+/// The invites "Badge only" counts on the Dock, kept for the next launch.
+pub fn badged(a: &AccountId) -> BTreeSet<ThreadKey> {
+    read::<Vec<String>>(a, "calendar:badged").into_iter().map(|t| ThreadKey { account: a.clone(), thread: ThreadId::new(t) }).collect()
+}
+
+pub fn keep_badged(a: &AccountId, all: &BTreeSet<ThreadKey>) {
+    write(a, "calendar:badged", &all.iter().filter(|k| k.account == *a).map(|k| k.thread.as_str()).collect::<Vec<_>>());
+}
+
+/// The notice that a banner's answer failed. A click on it opens the message.
+pub fn not_sent(thread: &ThreadKey, uid: &str, title: &str, why: String) -> UserNotification {
+    let title = if title.trim().is_empty() { "(No title)" } else { title.trim() };
+    UserNotification {
+        id: [INVITE, thread.account.as_str(), thread.thread.as_str(), uid, "failed"].join(&SEP.to_string()),
+        title: title.into(),
+        subtitle: Some("Your answer wasn't sent".into()),
+        body: why,
+        sound: None,
+        actions: vec![],
+    }
 }
 
 fn button(id: &'static str, label: impl Into<String>, opens_app: bool) -> NotificationAction {
@@ -200,7 +230,14 @@ impl Center {
         write(&a.account, &seen_key, &true);
         let changed = i.cancelled || seen;
         let how = if changed { &s.calendar.notify.changed_invite } else { &s.calendar.notify.new_invite };
-        if !s.notify.enabled || !how.starts_with("banner") || invite::is_over(&i, now, zone) {
+        // D185: a stranger's invite waits in the Screener without a word.
+        if a.screened || !s.notify.enabled || invite::is_over(&i, now, zone) {
+            return Post::Nothing;
+        }
+        if how == "badge" {
+            return Post::Badge(ThreadKey { account: a.account, thread: a.thread });
+        }
+        if !how.starts_with("banner") {
             return Post::Nothing;
         }
         let id = [INVITE, a.account.as_str(), a.thread.as_str(), &key.uid, &key.instance].join(&SEP.to_string());
@@ -216,11 +253,10 @@ impl Center {
         let kind = if i.cancelled { "Cancelled" } else if changed { "Updated invite" } else { "Invite" };
         let title = if i.summary.trim().is_empty() { "(No title)".into() } else { i.summary.trim().to_string() };
         self.invites.insert(id.clone(), (a.account.clone(), a.thread, i));
-        Post::Banner(UserNotification { id, title, subtitle: Some(format!("{kind} · {}", label(s, &a.account))), body: body.join(" · "), sound: false, actions })
+        Post::Banner(UserNotification { id, title, subtitle: Some(format!("{kind} · {}", label(s, &a.account))), body: body.join(" · "), sound: None, actions })
     }
 
-    /// What a click means. A banner from before a relaunch opens its message:
-    /// its answer buttons need the invite, which is read again there.
+    /// What a click means.
     pub fn click(&mut self, id: &str, action: Option<&str>, now: i64) -> Click {
         let p: Vec<&str> = id.split(SEP).collect();
         match p.as_slice() {
@@ -231,9 +267,11 @@ impl Center {
                     Some("no") => Some(Answer::No),
                     _ => None,
                 };
+                let opened = ThreadKey { account: AccountId::new(*account), thread: ThreadId::new(*thread) };
                 match (answer, self.invites.get(id)) {
                     (Some(answer), Some((account, thread, invite))) => Click::Answer { account: account.clone(), thread: thread.clone(), invite: invite.clone(), answer },
-                    _ => Click::OpenThread(fini_triage::ThreadKey { account: AccountId::new(*account), thread: ThreadId::new(*thread) }),
+                    (Some(answer), None) => Click::Stale { thread: opened, uid: p.get(3).copied().unwrap_or_default().into(), answer },
+                    _ => Click::OpenThread(opened),
                 }
             }
             [k, account, event, start] if *k == REMINDER => {
@@ -286,7 +324,7 @@ fn reminder(account: &AccountId, e: &Upcoming, now: i64, s: &Settings, zone: &Ti
         title: if e.title.trim().is_empty() { "(No title)".into() } else { e.title.trim().into() },
         subtitle: Some(format!("{when} · {}", label(s, account))),
         body: body.join(" · "),
-        sound: s.calendar.reminders.sound != "none",
+        sound: Some(&s.calendar.reminders.sound).filter(|n| *n != "none").map(|n| Sound::Named(n.clone())),
         actions,
     }
 }

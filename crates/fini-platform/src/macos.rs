@@ -343,8 +343,8 @@ impl PlatformServices for MacPlatform {
             content.setSubtitle(&NSString::from_str(sub));
         }
         content.setBody(&NSString::from_str(&n.body));
-        if n.sound {
-            content.setSound(Some(&UNNotificationSound::defaultSound()));
+        if let Some(s) = &n.sound {
+            content.setSound(Some(&notification_sound(s)));
         }
         if !n.actions.is_empty() {
             content.setCategoryIdentifier(&NSString::from_str(&register_category(&n.actions)));
@@ -615,8 +615,26 @@ impl SecretStore for KeychainSecretStore {
     }
 }
 
+/// macOS looks a named sound up as a file, `/System/Library/Sounds` included,
+/// and plays its default when there is none.
+fn notification_sound(s: &crate::Sound) -> Retained<UNNotificationSound> {
+    match s {
+        crate::Sound::Default => UNNotificationSound::defaultSound(),
+        crate::Sound::Named(n) => UNNotificationSound::soundNamed(&NSString::from_str(&format!("{n}.aiff"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_28_a_named_sound_is_not_the_default_one() {
+        use crate::Sound;
+        let glass = super::notification_sound(&Sound::Named("Glass".into()));
+        assert_eq!(glass, super::notification_sound(&Sound::Named("Glass".into())));
+        assert_ne!(glass, super::notification_sound(&Sound::Default));
+        assert!(std::path::Path::new("/System/Library/Sounds/Glass.aiff").exists());
+    }
+
     use super::*;
     use crate::secrets::SecretKind;
 

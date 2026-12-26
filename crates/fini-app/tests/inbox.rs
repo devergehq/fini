@@ -1300,11 +1300,11 @@ fn tri_42_platform_notification_names_mail_and_click_opens_thread(cx: &mut TestA
     let posted = fake.state.lock().unwrap().posted.clone();
     assert_eq!(posted.len(), 2, "{posted:?}");
     let crit = posted.iter().find(|n| n.body.contains("Security alert c1")).expect("critical posted");
-    assert!(crit.sound, "critical: banner + sound");
+    assert_eq!(crit.sound, Some(fini_platform::Sound::Default), "critical: banner + sound");
     assert_eq!(crit.title, "Google");
     assert_eq!(crit.subtitle.as_deref(), Some("DEV"));
     let imp = posted.iter().find(|n| n.body.contains("Important i1")).expect("important posted");
-    assert!(!imp.sound, "important: banner only");
+    assert_eq!(imp.sound, None, "important: banner only");
     // Click the critical one with a window open on another view.
     let hub = w.hub();
     let (view, vcx) = window(cx, &hub);
@@ -2322,4 +2322,23 @@ fn tri_49_allowed_tab_lists_senders_and_moves_or_blocks_them_on_the_live_hub() {
     world.tick();
     assert!(!world.gmail("me").label_names("a1").contains("INBOX"));
     integration::runtime::uninstall();
+}
+
+/// An invite tells the UI loop whether its sender waits in the Screener (D185).
+#[test]
+fn set_28_an_arriving_invite_says_whether_it_is_screened() {
+    let _shared = timing_shared();
+    let mut world = World::with(&[("dev", "DEV")], |a| a.account.screener_on = true);
+    world.tick();
+    let hub = world.hub();
+    hub.wants_invites.store(true, Ordering::SeqCst);
+    hub.triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("known@senders.example".into()), MailClass::Important);
+    for (id, from) in [("s", "stranger@elsewhere.example"), ("k", "known@senders.example")] {
+        world.next_date += 1000;
+        let raw = format!("From: Sam <{from}>\r\nTo: {ME}\r\nSubject: Lunch\r\nMessage-ID: <{id}@mock.example>\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
+        world.gmail("dev").deliver(id, ("Sam", from), "Lunch", "", Some(raw), world.next_date);
+    }
+    world.tick();
+    let got: BTreeMap<String, bool> = hub.invites_arrived.lock().unwrap().iter().map(|a| (a.thread.as_str().to_string(), a.screened)).collect();
+    assert_eq!(got.into_values().collect::<Vec<_>>(), [false, true], "th-k is known, th-s is a stranger");
 }

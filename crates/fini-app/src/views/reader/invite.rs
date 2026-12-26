@@ -351,6 +351,11 @@ pub(crate) fn show_sheet(w: &mut WindowModel, on: bool) {
     crate::areas::with_area(w, |a: &mut crate::reader::ReaderArea, _| a.consent.set(on));
 }
 
+/// Whether this window is the one asking.
+pub(crate) fn sheet_shown(w: &WindowModel) -> bool {
+    crate::areas::area_ref::<crate::reader::ReaderArea>(w).is_some_and(|a| a.consent.get())
+}
+
 /// Start the invites' waiting jobs. Each result comes back on the UI thread,
 /// whichever windows are open by then; the UI polls for it as Settings does.
 pub fn kick(shared: &SharedRef, cx: &mut App) {
