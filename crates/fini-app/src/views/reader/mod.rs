@@ -37,11 +37,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Premultiplied RGBA → the BGRA GPUI images hold.
+/// For each alpha, 255/alpha in 65536ths: a premultiplied colour times this is
+/// the colour itself.
+const OWN_COLOUR: [u32; 256] = {
+    let mut k = [0; 256];
+    let mut a = 1;
+    while a < 256 {
+        k[a] = (255u32 * 65536).div_ceil(a as u32);
+        a += 1;
+    }
+    k
+};
+
+/// Premultiplied RGBA → the BGRA GPUI images hold. The window multiplies by
+/// alpha itself, so each pixel gets its own colour back. Without a branch, so
+/// that a strip costs the same whatever is in it.
 pub fn to_render_image(b: &Bitmap) -> Arc<RenderImage> {
     let mut px = b.rgba.clone();
     for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
+        let k = OWN_COLOUR[p[3] as usize];
+        let own = |c: u8| ((c as u32 * k + 32768) >> 16).min(255) as u8;
+        (p[0], p[1], p[2]) = (own(p[2]), own(p[1]), own(p[0]));
     }
     let buf = image::RgbaImage::from_raw(b.width, b.height, px).unwrap_or_else(|| image::RgbaImage::new(1, 1));
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
@@ -1574,4 +1590,27 @@ fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Opt
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a window makes of each pixel is what the drawing meant; whole and
+    /// clear pixels are handed on as they are.
+    #[test]
+    fn a_drawings_pixels_reach_the_window_with_their_own_colour() {
+        for a in 0..=255u32 {
+            let rgba: Vec<u8> = (0..=255u32).flat_map(|c| [(c * a + 127) / 255, 0, (255 * a + 127) / 255, a].map(|v| v as u8)).collect();
+            let img = to_render_image(&Bitmap { width: 256, height: 1, rgba: rgba.clone() });
+            for (p, was) in img.as_bytes(0).unwrap().chunks_exact(4).zip(rgba.chunks_exact(4)) {
+                assert_eq!(p[3], was[3]);
+                for (got, meant) in [(p[2], was[0]), (p[1], was[1]), (p[0], was[2])] {
+                    // The window multiplies by the pixel's own alpha.
+                    assert!((got as f32 * a as f32 / 255.0 - meant as f32).abs() <= 0.51, "alpha {a}: {got} for {meant}");
+                    assert!((a > 0 && a < 255) || got == meant, "alpha {a}: {got} for {meant}");
+                }
+            }
+        }
+    }
 }

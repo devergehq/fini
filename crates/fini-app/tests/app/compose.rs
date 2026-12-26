@@ -886,6 +886,21 @@ fn cmp_14_cmp_18_compose_preview_draws_the_logo() {
     assert!(blue > 400, "logo pixels drawn: {blue}");
 }
 
+/// The edges of a signature's letters keep its colour: the window mixes them
+/// with what is behind.
+#[test]
+fn cmp_14_the_edges_of_a_signature_keep_its_colour() {
+    use fini_app::compose::sig_render;
+    let prepared = sig_render::prepare("<p style=\"color:#d9480f;font-size:20px\">Pat Example, Director</p>", &[], Default::default());
+    let (img, _) = sig_render::render(&prepared, 600, fini_render::render::Scheme::Light, None).expect("drawn");
+    // A pixel with little ink holds its colour only roughly.
+    let edges: Vec<_> = img.as_bytes(0).unwrap().chunks_exact(4).filter(|p| (64..255).contains(&p[3])).collect();
+    assert!(edges.len() > 100, "{} edge pixels", edges.len());
+    for p in edges {
+        assert!([0x0f, 0x48, 0xd9].iter().zip(p).all(|(c, v)| v.abs_diff(*c) <= 4), "{p:?}");
+    }
+}
+
 /// Put a message Pat sent into the mock mailbox, `from` as its From header.
 fn sent_message(a: &Account, id: &str, at: i64, from: &str) {
     a.gmail.with(|s| {
