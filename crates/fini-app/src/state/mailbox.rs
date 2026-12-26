@@ -854,7 +854,6 @@ impl Mailbox {
 
     /// What one pass over a thread's messages tells the list.
     fn facts(&self, t: &Thread) -> Facts {
-        self.looked.set(self.looked.get() + 1);
         let msgs: Vec<&Message> = t.messages.iter().filter_map(|m| self.messages.get(m)).collect();
         let class = thread_view_class(t.class_override, msgs.iter().copied());
         let labels = msgs.iter().flat_map(|m| &m.labels).filter_map(bit).fold(0, |all, b| all | b);
@@ -1003,6 +1002,7 @@ impl Mailbox {
         kept.unwrap_or_else(|| {
             self.count_work();
             let sorted = Rc::new(self.compute_sorted());
+            self.looked.set(self.looked.get() + sorted.len());
             self.kept().sorted = Some(sorted.clone());
             sorted
         })
@@ -1096,6 +1096,7 @@ impl Mailbox {
         for (i, k, _) in &now {
             let t = &self.threads[*i];
             let f = self.facts(t);
+            self.looked.set(self.looked.get() + 1);
             let place = |i: usize| -> Place { (std::cmp::Reverse(self.threads[i].last_date_ms), &self.threads[i].id, &self.threads[i].account_id) };
             let here = place(*i);
             let p = sorted.partition_point(|(i, _)| place(*i) < here);
@@ -1124,9 +1125,7 @@ impl Mailbox {
     #[cfg(debug_assertions)]
     fn check_kept(&self, kept: &Kept) {
         let Some(sorted) = kept.sorted.as_ref().filter(|_| self.messages.len() <= 400) else { return };
-        let looked = self.looked.get();
         let want = Rc::new(self.compute_sorted());
-        self.looked.set(looked);
         assert!(*sorted == want, "the kept order of the threads is not what the mail gives");
         for ((view, filter), r) in &kept.rows {
             assert_eq!(*r.rows, self.compute_rows(view, filter, || want.clone()), "the kept rows of {view:?} for {filter:?} are not what the mail gives");
