@@ -270,20 +270,16 @@ pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::Th
     true
 }
 
-/// `fini.reauth_account` (REQ-PRV-10, REQ-USR-14): the account named by
-/// the banner, else the first that needs it, re-authenticates through
+/// `fini.reauth_account` (REQ-PRV-10, REQ-USR-14): the account of
+/// [`WindowModel::reauth_target`] re-authenticates through
 /// `AccountSync::reauthenticate` on the sync side.
 pub fn reauth(hub: &Hub, w: &mut WindowModel, arg: Option<&str>) -> bool {
-    let account = {
-        let banner = w.banners().into_iter().find(|b| b.account.is_some() && b.critical).and_then(|b| b.account);
-        let s = w.shared.borrow();
-        arg.and_then(|a| s.mailbox.accounts.iter().find(|e| e.id().as_str() == a).map(|e| e.id().clone()))
-            .or(banner)
-            .or_else(|| s.mailbox.accounts.iter().find(|a| a.needs_reauth()).map(|a| a.id().clone()))
-    };
-    if let Some(a) = account {
-        hub.request(Cmd::Reauth(a));
-        hub.bump();
+    match w.reauth_target(arg) {
+        Some(a) => {
+            hub.request(Cmd::Reauth(a));
+            hub.bump();
+        }
+        None => w.requests.push(crate::views::main::model::Request::Accounts),
     }
     true
 }

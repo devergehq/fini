@@ -1,5 +1,6 @@
 //! Menu bar, Dock and context menus (11 MNU; 14 REQ-PLT-04).
 
+use fini_app::commands::UNSHIPPED;
 use fini_app::keymap::user;
 use fini_app::keymap::{KeySeq, Keymap, Platform, Preset};
 use fini_app::menus::model::{spec_items, Cond, MenuState, TOP_LEVEL};
@@ -196,9 +197,10 @@ fn mnu_09_dock_menu_with_auth_expired_line() {
     let st = MenuState { mcp_enabled: true, ..base_state() };
     let dock = menus::dock(&st, &d);
     let titles: Vec<&str> = dock.iter().map(|i| i.title.as_str()).collect();
-    for want in ["New Message", "New Viewer Window", "Sync All Accounts", "Go Offline", "Pause Agents", "Acme: sign-in expired"] {
+    for want in ["New Message", "New Viewer Window", "Sync All Accounts", "Go Offline", "Acme: sign-in expired"] {
         assert!(titles.contains(&want), "{want} in {titles:?}");
     }
+    assert!(!titles.contains(&"Pause Agents"), "hidden until a pause stops an agent (REQ-KEY-31)");
     assert!(!titles.iter().any(|t| t.starts_with("DEV:")));
     // Clicking it opens the Acme OAuth flow.
     let line = dock.iter().find(|i| i.title == "Acme: sign-in expired").unwrap();
@@ -271,7 +273,7 @@ fn mnu_22_format_and_compose_message_items() {
         assert!(!item(&list, menu, cmd).enabled, "{cmd} disabled with the list focused");
     }
     let fmt = compose.iter().find(|m| m.title == "Format").unwrap();
-    assert!(fmt.flat().iter().any(|i| i.title.starts_with("Quote Level") || i.command.as_deref().is_some_and(|c| c.contains("quote"))));
+    assert!(fmt.submenu("Quote Level").is_none(), "hidden until it changes the draft (REQ-MNU-08)");
 }
 
 #[test]
@@ -407,17 +409,36 @@ fn usr_16_standard_edit_and_window_items_present_with_shortcuts_and_working() {
 /// app keeps that the frame lacks (REQ-USR-20's Phone help, a tested M1
 /// requirement).
 const MENU_BAR_FRAMES: &[(&str, &[&str])] = &[
-    ("Fini", &["About Fini", "Check for Updates…", "Settings…", "Accounts…", "Make Fini the Default Mail App", "Pause Agents / Resume Agents", "Services", "Hide Fini", "Hide Others", "Show All", "Quit Fini", "Quit and Keep Windows"]),
-    ("File", &["New Message", "New Viewer Window", "Open Thread in New Window", "Open in Window (pop out draft)", "Close Window", "Close All", "Save Draft", "Discard Draft", "Attach Files…", "Save Attachments…", "Quick Look Attachments", "Save As… (.eml or PDF)", "Add Account…", "Page Setup…", "Print…"]),
+    ("Fini", &["About Fini", "Check for Updates…", "Settings…", "Accounts…", "-Make Fini the Default Mail App", "-Pause Agents / Resume Agents", "Services", "Hide Fini", "Hide Others", "Show All", "Quit Fini", "-Quit and Keep Windows"]),
+    ("File", &["New Message", "New Viewer Window", "Open Thread in New Window", "Open in Window (pop out draft)", "Close Window", "Close All", "Save Draft", "Discard Draft", "Attach Files…", "Save Attachments…", "Quick Look Attachments", "-Save As… (.eml or PDF)", "Add Account…", "Page Setup…", "-Print…"]),
     ("Edit", &["Undo", "Redo", "Cut", "Copy", "Paste", "Paste and Match Style", "Delete", "Select All", "Find", "Spelling"]),
-    ("View", &["Show Sidebar / Hide Sidebar", "Reader", "Show Shortcut Bar / Hide Shortcut Bar", "Density", "Appearance", "Show Metadata Panel", "All Headers", "Raw Source", "Load Remote Content", "Show Original Colours / Adapt Colours", "Expand All Messages", "Collapse All Messages", "Make Text Bigger", "Make Text Smaller", "Actual Size", "Enter Full Screen / Exit Full Screen"]),
-    ("Go", &["Command Palette…", "Inbox", "Other", "Notifications", "Marketing", "Screener", "Possibly Critical", "Starred", "-Snoozed", "Muted", "Screened Out", "Drafts", "Sent", "Outbox", "Done — All Mail", "Agent Drafts", "Attachments", "Go to Label or View…", "All Accounts", "Account", "Next Account", "Previous Account", "Back", "Forward", "Next Thread", "Previous Thread", "Next Message in Thread", "Previous Message in Thread", "Open Thread", "Back to List", "Next Split", "Previous Split", "Focus Next Pane", "Focus Previous Pane", "First Thread", "Last Thread"]),
-    ("Mailbox", &["Sync All Accounts", "Sync Account", "Go Offline / Go Online", "Mark All as Read in View", "Mark All in View Done…", "New Saved Search…", "Edit Saved Searches…", "Rules…", "-Empty Trash", "-Empty Spam", "Account", "Sync Status…"]),
-    ("Message", &["Send", "Send and Done", "-Send Later…", "Reply", "Reply All", "Forward", "Forward as Attachment", "-Redirect…", "Choose From Address…", "Show Cc Field", "Show Bcc Field", "Done", "Move to Inbox", "Star / Unstar", "Mark as Read / Mark as Unread", "Mute Thread / Unmute Thread", "-Snooze…", "Label…", "Move to…", "Classify", "Screener", "Mark as Spam", "Move to Trash", "Unsubscribe…", "Create Rule from Message…", "Approve Agent Draft (open in compose)", "Edit Agent Draft", "Discard Agent Draft", "Reject Agent Draft with Reason…", "Copy Message-ID", "Copy Link to Message (Gmail web)", "Open in Gmail"]),
-    ("Format", &["Bold", "Italic", "Insert Link…", "Quote Level", "Plain Text Only", "Show HTML Preview"]),
-    ("Window", &["Minimize", "Minimize All", "Zoom", "~Fill / Centre / Move & Resize", "Message Viewer", "Agent Activity", "Agent Drafts Review", "Sync Activity", "Bring All to Front", "~open windows list"]),
-    ("Help", &["~Search", "Fini Help", "Keyboard Shortcuts", "Connect an Agent (MCP Guide)", "What's New in Fini", "+Use Fini with Your Phone", "Report an Issue…", "Export Diagnostics…"]),
+    ("View", &["Show Sidebar / Hide Sidebar", "Reader", "Show Shortcut Bar / Hide Shortcut Bar", "Density", "Appearance", "Show Metadata Panel", "-All Headers", "Raw Source", "Load Remote Content", "Show Original Colours / Adapt Colours", "Expand All Messages", "Collapse All Messages", "Make Text Bigger", "Make Text Smaller", "Actual Size", "Enter Full Screen / Exit Full Screen"]),
+    ("Go", &["Command Palette…", "Inbox", "Other", "Notifications", "Marketing", "Screener", "Possibly Critical", "Starred", "-Snoozed", "Muted", "Screened Out", "Drafts", "Sent", "Outbox", "Done — All Mail", "Agent Drafts", "Attachments", "-Go to Label or View…", "All Accounts", "Account", "Next Account", "Previous Account", "Back", "Forward", "Next Thread", "Previous Thread", "Next Message in Thread", "Previous Message in Thread", "Open Thread", "Back to List", "Next Split", "Previous Split", "Focus Next Pane", "Focus Previous Pane", "First Thread", "Last Thread"]),
+    ("Mailbox", &["Sync All Accounts", "Sync Account", "Go Offline / Go Online", "-Mark All as Read in View", "Mark All in View Done…", "New Saved Search…", "-Edit Saved Searches…", "-Rules…", "-Empty Trash", "-Empty Spam", "Account", "Sync Status…"]),
+    ("Message", &["Send", "Send and Done", "-Send Later…", "Reply", "Reply All", "Forward", "-Forward as Attachment", "-Redirect…", "Choose From Address…", "Show Cc Field", "Show Bcc Field", "Done", "Move to Inbox", "Star / Unstar", "Mark as Read / Mark as Unread", "Mute Thread / Unmute Thread", "-Snooze…", "-Label…", "-Move to…", "Classify", "Screener", "Mark as Spam", "Move to Trash", "-Unsubscribe…", "-Create Rule from Message…", "-Approve Agent Draft (open in compose)", "-Edit Agent Draft", "-Discard Agent Draft", "-Reject Agent Draft with Reason…", "Copy Message-ID", "Copy Link to Message (Gmail web)", "Open in Gmail"]),
+    ("Format", &["Bold", "Italic", "Insert Link…", "-Quote Level", "Plain Text Only", "Show HTML Preview"]),
+    ("Window", &["Minimize", "Minimize All", "Zoom", "~Fill / Centre / Move & Resize", "-Message Viewer", "-Agent Activity", "Agent Drafts Review", "Sync Activity", "Bring All to Front", "~open windows list"]),
+    ("Help", &["~Search", "-Fini Help", "Keyboard Shortcuts", "-Connect an Agent (MCP Guide)", "-What's New in Fini", "+Use Fini with Your Phone", "-Report an Issue…", "-Export Diagnostics…"]),
 ];
+
+/// The frames' `-` marks and UNSHIPPED say the same: a command that ships
+/// cannot stay marked, nor one be hidden without its mark.
+#[test]
+fn menu_bar_marks_agree_with_the_hidden_commands() {
+    let items = spec_items();
+    for (title, rows) in MENU_BAR_FRAMES {
+        for row in rows.iter().filter(|r| !r.starts_with('~')) {
+            let name = row.trim_start_matches(['-', '+']);
+            let commands: Vec<&str> = items
+                .iter()
+                .filter(|i| i.menu == *title && i.item.replace('*', "").split(" ▸").next().unwrap().trim() == name)
+                .filter_map(|i| i.command.as_deref())
+                .collect();
+            let hidden = !commands.is_empty() && commands.iter().all(|c| UNSHIPPED.contains(c));
+            assert_eq!(row.starts_with('-'), hidden, "{title} › {name}: {commands:?}");
+        }
+    }
+}
 
 #[test]
 fn menu_bar_follows_the_menu_bar_frames() {
@@ -446,7 +467,6 @@ fn menu_bar_follows_the_menu_bar_frames() {
     }
     let hint = |menu: &str, cmd: &str| item(&built, menu, cmd).display_title();
     assert_eq!(hint("Edit", "fini.trash"), "Delete\t⌫", "the frame's Delete shows ⌫, not #");
-    assert_eq!(hint("Message", "fini.agent_draft.discard"), "Discard Agent Draft\t⌫ / #");
     assert_eq!(hint("Go", "fini.go_to.inbox"), "Inbox\tG I");
     // A user who rebinds Delete's keys gets the keymap's key back.
     let km = user_km(r##"[{"context":"List","bindings":{"delete":null,"x":"fini.trash"}},{"context":"Mail","bindings":{"#":null}}]"##);

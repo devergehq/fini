@@ -302,6 +302,9 @@ pub struct Mailbox {
     /// The user chose Go Offline (REQ-MNU-09). Only the command changes it;
     /// what sync finds never does.
     pub offline_by_choice: bool,
+    /// No account can be reached, as sync last found. Go Offline does not
+    /// change it, so the window can tell the two apart (REQ-WIN-16).
+    pub network_lost: bool,
     pub queue: Vec<(AccountId, LabelDelta)>,
     pub undo: UndoStack,
     pub redo: Vec<UndoEntry>,
@@ -868,12 +871,17 @@ impl Mailbox {
         }
     }
 
+    /// Mail cannot be reached, whatever the user chose.
+    pub fn unreachable(&self) -> bool {
+        self.network_lost || (!self.online && !self.offline_by_choice)
+    }
+
     /// Reconnect: flush the offline queue to the provider in order.
     pub fn set_online(&mut self, online: bool) {
         self.touch();
-        self.online = online;
         self.offline_by_choice = !online;
-        if online {
+        self.online = online && !self.network_lost;
+        if self.online {
             for (a, d) in std::mem::take(&mut self.queue) {
                 self.provider.apply(&a, &d);
             }

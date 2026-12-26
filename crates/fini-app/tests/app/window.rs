@@ -8,7 +8,7 @@ use fini_app::state::fixture::{self, Builder};
 use fini_app::state::layout::{Column, Frame, Layout, Mode, ReaderPosition, WindowKind};
 use fini_app::state::mailbox::{Health, View};
 use fini_app::state::session::Session;
-use fini_app::views::main::model::{Dialog, Overlay, Pane, Placement, Request, Shared, SharedRef, WindowModel};
+use fini_app::views::main::model::{Dialog, EmptyKind, Overlay, Pane, Placement, Request, Shared, SharedRef, WindowModel};
 use fini_core::class::MailClass;
 use fini_core::ids::{AccountId, ThreadId};
 use fini_core::label::Label;
@@ -342,14 +342,52 @@ fn key_30_banner_focus_r_and_enter_reauth() {
 }
 
 #[test]
-fn key_31_pause_agents_from_compose_text() {
+fn key_31_pause_agents_claims_nothing_until_a_pause_works() {
     let mut m = viewer(important(1));
     m.run("fini.reply");
     keys(&mut m, "cmd-shift-.");
-    assert!(m.shared.borrow().mailbox.agents_paused);
-    assert!(m.footer_status().contains("Agents paused"));
-    keys(&mut m, "cmd-shift-.");
     assert!(!m.shared.borrow().mailbox.agents_paused);
+    assert!(!m.footer_status().contains("Agents paused"));
+    assert!(!m.palette_entries().iter().any(|e| e.title.contains("Pause Agents")));
+}
+
+/// The account Re-authenticate and Revoke Access mean: the one shown, and
+/// with several shown Settings › Accounts asks, never a guess.
+#[test]
+fn mnu_12_revoke_and_reauth_act_on_the_account_shown() {
+    for (id, address) in [("dev", "dev@deverge.example"), ("acme", "patrick@acme.example")] {
+        let mut m = viewer(three().build());
+        m.filter = vec![AccountId::new(id)];
+        m.run("fini.account.remove");
+        assert!(matches!(&m.dialog, Some(Dialog::Revoke { account, address: a, .. }) if account.as_str() == id && a == address), "{id}: {:?}", m.dialog);
+        // Another account's banner is not this window's business.
+        let mut m = viewer(three().health("me", Health::AuthExpired).build());
+        m.filter = vec![AccountId::new(id)];
+        m.run("fini.reauth_account");
+        assert_eq!(m.requests, [Request::OAuth(AccountId::new(id))], "{id}");
+    }
+    for cmd in ["fini.account.remove", "fini.reauth_account"] {
+        let mut m = viewer(three().build());
+        m.run(cmd);
+        assert!(m.dialog.is_none(), "{cmd}");
+        assert_eq!(m.requests, [Request::Accounts], "{cmd}");
+        // The only account there is needs no asking.
+        let mut m = viewer(Builder::default().account("dev", "DEV", "dev@deverge.example").build());
+        m.run(cmd);
+        assert!(!m.requests.contains(&Request::Accounts), "{cmd}");
+    }
+}
+
+/// 09 "Re-authentication": of several that need it, the focused thread's.
+#[test]
+fn prv_10_reauth_prefers_the_focused_threads_account() {
+    let mb = three().health("dev", Health::AuthExpired).health("acme", Health::AuthExpired).thread("acme", "t", "S", "s", MailClass::Important, &[]).build();
+    let mut m = viewer(mb);
+    m.run("fini.reauth_account");
+    assert_eq!(m.requests, [Request::OAuth(AccountId::new("acme"))]);
+    let mut m = viewer(three().health("dev", Health::AuthExpired).health("acme", Health::AuthExpired).build());
+    m.run("fini.reauth_account");
+    assert_eq!(m.requests, [Request::OAuth(AccountId::new("dev"))], "else the first in the sidebar");
 }
 
 #[test]
@@ -562,15 +600,52 @@ fn win_15_first_sync_progress_and_triageable_rows() {
 #[test]
 fn win_16_offline_queues_and_flushes() {
     let mut m = viewer(important(5));
-    m.run("fini.toggle_offline");
+    {
+        let mb = &mut m.shared.borrow_mut().mailbox;
+        (mb.network_lost, mb.online) = (true, false);
+    }
     assert!(m.banners().iter().any(|b| b.text.contains("offline")));
     keys(&mut m, "e e e");
     assert_eq!(m.rows().len(), 2);
     assert!(m.footer_status().starts_with("Offline · 3 queued"), "{}", m.footer_status());
     assert!(m.shared.borrow().mailbox.provider.applied.is_empty());
-    m.run("fini.toggle_offline");
+    {
+        let mb = &mut m.shared.borrow_mut().mailbox;
+        mb.network_lost = false;
+        mb.set_online(true);
+    }
     assert_eq!(m.shared.borrow().mailbox.provider.applied.len(), 3);
     assert!(m.shared.borrow().mailbox.queue.is_empty());
+}
+
+/// Go Offline holds what is sent and nothing else, so it says that, and keeps
+/// "You're offline" for a network that is gone (REQ-WIN-16).
+#[test]
+fn win_16_go_offline_says_sending_is_paused() {
+    const PAUSED: &str = "Sending is paused. Messages wait in the Outbox until you choose Go Online.";
+    let mut m = viewer(three().build());
+    let says = |m: &WindowModel, text: &str| m.banners().iter().any(|b| b.text.contains(text));
+    let kind = |m: &WindowModel| m.empty_card().unwrap().kind;
+    let clear = kind(&m);
+    let title = |m: &WindowModel| {
+        let km = m.shared.borrow().keymap.clone();
+        menus::build(&m.menu_state(), &m.dynamic(), &km).iter().flat_map(|x| x.flat()).find(|i| i.command.as_deref() == Some("fini.toggle_offline")).unwrap().title.clone()
+    };
+    m.run("fini.toggle_offline");
+    assert!(says(&m, PAUSED) && !says(&m, "You're offline"));
+    assert!(m.footer_status().starts_with("Sending paused"), "{}", m.footer_status());
+    assert!(!m.footer_status().contains("Offline"));
+    assert_eq!(kind(&m), clear, "mail still arrives, so an empty list is an empty list");
+    assert_eq!(title(&m), "Go Online");
+    // The network goes too: both are true, and both are said.
+    m.shared.borrow_mut().mailbox.network_lost = true;
+    assert!(says(&m, PAUSED) && says(&m, "You're offline"));
+    assert_eq!(kind(&m), EmptyKind::Offline);
+    // Go Online lifts the pause; it cannot bring the network back.
+    m.run("fini.toggle_offline");
+    assert!(!says(&m, PAUSED) && says(&m, "You're offline"));
+    assert!(m.footer_status().starts_with("Offline · 0 queued"), "{}", m.footer_status());
+    assert_eq!(title(&m), "Go Offline", "the choice is the user's, whatever the network does");
 }
 
 #[test]
