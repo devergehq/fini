@@ -308,7 +308,16 @@ fn shots_signatures_pane() {
     }
 }
 
-/// Compose (05 D3, D175) with the formatted logo signature, drawn as it is
+/// Serves the fixture logo; never the network.
+struct LogoHost;
+impl fini_render::fetch::Fetcher for LogoHost {
+    fn get(&self, _: &str) -> Result<Vec<u8>, String> {
+        Ok(SIG_LOGO.to_vec())
+    }
+}
+
+/// Compose (05 D3, D175, D183) with a signature whose logo came as a web
+/// link, and the From name set in Settings, drawn as it is
 /// sent, offscreen in light and dark for the PR (fixture data only).
 #[test]
 fn shots_compose_signature() {
@@ -323,18 +332,42 @@ fn shots_compose_signature() {
         cx.update(|cx| fini_app::app::init(cx, s2));
         let dir = std::env::temp_dir().join(format!("fini-shots-compose-sig-{mode}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        seed_logo_signature(&mut shared.borrow_mut().settings, &dir);
-        let html = shared.borrow().settings.signature_for("patrick@deverge.example").unwrap();
-        let images = fini_app::compose::sig_images::SigImages::new(fini_app::compose::sig_images::dir_for(&dir));
-        let parts = images.parts(&html);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            // As Gmail seeded it: the logo a web link (D183).
+            let mut s = shared.borrow_mut();
+            seed_logo_signature(&mut s.settings, &dir);
+            let html = s.settings.signature_for("patrick@deverge.example").unwrap();
+            let stored = fini_app::compose::sig_images::refs(&html).remove(0);
+            let html = html.replace(&format!("fini-sig:{stored}"), "https://img.example/logo.png");
+            s.settings.set_signature("deverge", "patrick@deverge.example", &html).unwrap();
+            s.settings.save(&dir).unwrap();
+        }
+        std::fs::remove_dir_all(dir.join("signature-images")).unwrap();
+        fini_app::compose::sig_fetch::set_fetcher(Some(Arc::new(LogoHost)));
+        cx.update(|cx| fini_app::views::settings::init_in(cx, dir.clone(), dir.join("keymap.json")));
         let model = fini_app::design_capture::compose_window(&shared);
         {
+            // The scene's composer is built by hand: give it the signature
+            // of Settings' row, the link still in it, and type a From name.
             let eng = fini_app::compose::engine(&shared);
-            let mut e = eng.borrow_mut();
-            let id = *e.hosts.values().next().expect("a composer");
-            let c = e.get_mut(id).unwrap();
-            c.signature_html = Some(html.clone());
-            c.signature_parts = parts;
+            let id = *eng.borrow().hosts.values().next().expect("a composer");
+            let link = shared.borrow().settings.signature_for("patrick@deverge.example");
+            assert!(link.as_ref().unwrap().contains("https://img.example/logo.png"));
+            eng.borrow_mut().get_mut(id).unwrap().signature_html = link;
+            shared.borrow_mut().settings.set_from_name("deverge", "patrick@deverge.example", "Pat D'Example").unwrap();
+        }
+        // Launch's polls: the logo is downloaded, kept, and reaches the open composer.
+        for _ in 0..3 {
+            cx.update(fini_app::views::settings::poll);
+            cx.run_until_parked();
+        }
+        fini_app::compose::sig_fetch::set_fetcher(None);
+        {
+            let eng = fini_app::compose::engine(&shared);
+            let e = eng.borrow();
+            let c = e.composers.values().next().expect("a composer");
+            assert_eq!((c.signature_parts.len(), c.from_name.as_deref()), (1, Some("Pat D'Example")));
         }
         let handle: gpui::AnyWindowHandle = cx.open_window(size(px(820.), px(720.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
         cx.run_until_parked();

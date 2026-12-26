@@ -121,8 +121,33 @@ pub fn address_domain(value: &str) -> Option<String> {
     }
 }
 
+/// The display name of an address header's first address, when that address
+/// is `email`: unquoted, RFC 2047 words decoded. `None` when it has none.
+pub fn display_name_of(value: &str, email: &str) -> Option<String> {
+    let raw = format!("From: {}\r\n\r\n", unfold(value).replace(['\r', '\n'], " "));
+    let msg = mail_parser::MessageParser::new().parse(raw.as_bytes())?;
+    let a = msg.from()?.first()?;
+    if !a.address()?.trim().eq_ignore_ascii_case(email.trim()) {
+        return None;
+    }
+    // Some mailers repeat the address as its own name: that is not a name.
+    a.name().map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(email.trim())).map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_name_unquotes_and_decodes_for_that_address_only() {
+        use super::display_name_of as n;
+        assert_eq!(n("\"Pat O'Example\" <pat@example.com>", "PAT@example.com").as_deref(), Some("Pat O'Example"));
+        assert_eq!(n("Pat O'Example <pat@example.com>", "pat@example.com").as_deref(), Some("Pat O'Example"));
+        assert_eq!(n("\"Example, \\\"Pat\\\"\" <pat@example.com>", "pat@example.com").as_deref(), Some("Example, \"Pat\""));
+        assert_eq!(n("=?UTF-8?Q?Zo=C3=AB_Example?= <pat@example.com>", "pat@example.com").as_deref(), Some("Zoë Example"));
+        assert_eq!(n("pat@example.com", "pat@example.com"), None);
+        assert_eq!(n("\"pat@example.com\" <pat@example.com>", "pat@example.com"), None);
+        assert_eq!(n("Other <other@example.com>", "pat@example.com"), None);
+    }
+
     use super::*;
 
     #[test]

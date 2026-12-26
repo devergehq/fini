@@ -822,46 +822,106 @@ fn cmp_14_cmp_41_html_signature_logo_sent_inline_remote_logo_stays_url() {
 #[test]
 fn cmp_14_cmp_18_compose_preview_draws_the_logo() {
     use fini_app::compose::sig_render;
-    struct Fixture(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-    impl fini_render::fetch::Fetcher for Fixture {
-        fn get(&self, url: &str) -> Result<Vec<u8>, String> {
-            assert_eq!(url, "https://cdn.deverge.example/badge.png", "only the signature's own remote image");
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(LOGO.to_vec())
-        }
-    }
     let env = env();
     let dir = tempfile::tempdir().unwrap();
-    let (html, _) = logo_signature(&env, dir.path());
-    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    sig_render::set_fetcher(Some(std::sync::Arc::new(Fixture(calls.clone()))));
+    logo_signature(&env, dir.path());
     let mut w = env.window();
     w.run("fini.compose");
     let cw = env.compose_window(&mut w);
-    let id = env.active(&cw);
-    let c = env.eng.borrow().get(id).unwrap().clone();
+    let c = env.eng.borrow().get(env.active(&cw)).unwrap().clone();
     assert_eq!(c.signature_parts.len(), 1, "the stored logo travels with the composer");
-    // Prepared as the preview prepares it: the stored logo resolves at once…
+    // Prepared as the preview prepares it: the stored logo resolves, and an
+    // image that is still a link is blocked, never fetched (D183).
     let prepared = sig_render::prepare(&fini_app::compose::mime::html_part(&c), &c.signature_parts, Default::default());
-    assert_eq!(prepared.pending, ["https://cdn.deverge.example/badge.png"]);
-    let before = sig_render::render(&prepared, 600, fini_render::render::Scheme::Light, None).expect("drawn");
-    // …and the remote one once fetched (the fixture fetcher, never the network).
-    let mut jobs = vec![];
-    sig_render::fetch_pending(&prepared.pending, |u, f| jobs.push((u, f)));
-    for (u, f) in jobs {
-        sig_render::fetched(u.clone(), f.get(&u).ok());
-    }
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let again = sig_render::prepare(&fini_app::compose::mime::html_part(&c), &c.signature_parts, Default::default());
-    assert!(again.pending.is_empty());
-    let (img, h) = sig_render::render(&again, 600, fini_render::render::Scheme::Light, None).expect("drawn");
-    assert!(h >= before.1 && h > 30.0, "the logo has height: {h}");
+    assert!(!prepared.html.contains("https://cdn.deverge.example") && prepared.html.contains("fini-blocked:"), "{}", prepared.html);
+    let (img, h) = sig_render::render(&prepared, 600, fini_render::render::Scheme::Light, None).expect("drawn");
+    assert!(h > 30.0, "the logo has height: {h}");
     // The logo's blue (#1a73e8) is in the picture.
     let bytes = img.as_bytes(0).expect("frame");
     let blue = bytes.chunks(4).filter(|p| (p[0] as i32 - 0xe8).abs() < 12 && (p[1] as i32 - 0x73).abs() < 12 && (p[2] as i32 - 0x1a).abs() < 12).count();
     assert!(blue > 400, "logo pixels drawn: {blue}");
-    let _ = html;
-    sig_render::set_fetcher(None);
+}
+
+/// Put a message Pat sent into the mock mailbox, `from` as its From header.
+fn sent_message(a: &Account, id: &str, at: i64, from: &str) {
+    a.gmail.with(|s| {
+        s.insert_message(fini_sync::test_support::MockMessage {
+            id: id.into(),
+            thread_id: id.into(),
+            labels: ["SENT".to_string()].into_iter().collect(),
+            raw: format!("From: {from}\r\nTo: kate@client.example\r\nSubject: Hi\r\n\r\nHello\r\n").into_bytes(),
+            internal_date: at,
+            snippet: String::new(),
+        })
+    });
+}
+
+#[test]
+fn cmp_12_set_07_from_name_prefilled_from_sent_mail_then_typed() {
+    let env = env();
+    // As Patrick's account is: sendAs gives the primary address no name, the
+    // newest sent mail is Fini's own (bare), and Gmail's web app sent the rest.
+    env.me.gmail.with(|s| s.send_as = send_as(&[("pat@example.com", "", ME_SIG, true), ("alias@example.com", "Pat (Alias)", "", false)]));
+    sent_message(&env.me, "s1", 1, "Old Name <pat@example.com>");
+    sent_message(&env.me, "s2", 2, "\"Pat O'Example\" <pat@example.com>");
+    sent_message(&env.me, "s3", 3, "Pat (Alias) <alias@example.com>");
+    sent_message(&env.me, "s4", 4, "<pat@example.com>");
+    env.shared.borrow_mut().settings.add_account("me", fini_provider::ProviderKind::Gmail, "pat@example.com", "Personal", fini_core::account::Ownership::Mine);
+    let mut w = env.window();
+    w.run("fini.signatures.refresh");
+    env.pump();
+    compose::sync_signatures(&env.shared, &env.eng);
+    let name = |a: &str| env.shared.borrow().settings.account("me").unwrap().from_name(a);
+    assert_eq!(name("pat@example.com").as_deref(), Some("Pat O'Example"), "the newest sent mail that has a name");
+    assert_eq!(name("alias@example.com").as_deref(), Some("Pat (Alias)"), "sendAs first");
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    let id = env.active(&cw);
+    assert_eq!(env.eng.borrow().get(id).unwrap().from_name.as_deref(), Some("Pat O'Example"));
+    // Typed in Settings: an open composer takes it, and a later refresh leaves it.
+    env.shared.borrow_mut().settings.set_from_name("me", "pat@example.com", "Zoë\r\nBcc: x@evil.example").unwrap();
+    compose::sync_signatures(&env.shared, &env.eng);
+    assert_eq!(env.eng.borrow().get(id).unwrap().from_name.as_deref(), Some("Zoë Bcc: x@evil.example"), "one line");
+    env.shared.borrow_mut().settings.set_from_name("me", "pat@example.com", "Pat D'Example").unwrap();
+    w.run("fini.signatures.refresh");
+    env.pump();
+    compose::sync_signatures(&env.shared, &env.eng);
+    // A message started after the name was typed has it too, and so does one
+    // moved to another address and back.
+    let new = env.eng.borrow_mut().new_message(&AccountId::new("me"));
+    let from = |id| env.eng.borrow().get(id).unwrap().from_name.clone();
+    assert_eq!(from(new).as_deref(), Some("Pat D'Example"), "a new message");
+    assert!(env.eng.borrow_mut().set_from(new, "alias@example.com"));
+    assert_eq!(from(new).as_deref(), Some("Pat (Alias)"));
+    assert!(env.eng.borrow_mut().set_from(new, "pat@example.com"));
+    assert_eq!(from(new).as_deref(), Some("Pat D'Example"), "From changed back");
+    env.eng.borrow_mut().composers.remove(&new);
+    env.type_field(&mut cw, "kate@client.example");
+    env.type_body(&mut cw, "Hello");
+    send_and_release(&env, &mut cw);
+    let raw = sent_one(&env, &env.me);
+    assert!(String::from_utf8_lossy(&raw).starts_with("From: \"Pat D'Example\" <pat@example.com>\r\n"), "{}", String::from_utf8_lossy(&raw));
+}
+
+#[test]
+fn cmp_12_from_header_encoded_for_any_name() {
+    use fini_app::compose::mime::from_header;
+    assert_eq!(from_header(None, "pat@example.com"), "<pat@example.com>");
+    assert_eq!(from_header(Some("Pat D'Example"), "pat@example.com"), "\"Pat D'Example\" <pat@example.com>");
+    assert_eq!(from_header(Some("Zoë Example"), "z@example.com"), "=?utf-8?B?Wm/DqyBFeGFtcGxl?=\r\n <z@example.com>");
+    let long = "Zoë-Marie Ångström de la Très Longue Compagnie d'Électricité 日本語の名前がここに続きます";
+    for name in ["Pat D'Example", "Example, \"Pat\" \\ Co", "Zoë Example", long, "Pat\r\nBcc: x@evil.example"] {
+        let h = from_header(Some(name), "pat@example.com");
+        let raw = format!("From: {h}\r\nSubject: s\r\n\r\nb");
+        assert!(raw.lines().all(|l| l.len() <= 76), "{raw}");
+        assert!(!name.is_ascii() || !h.contains("=?"), "{h}");
+        let m = mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();
+        let from = m.from().unwrap();
+        assert_eq!(from.iter().count(), 1);
+        let a = from.first().unwrap();
+        assert_eq!((a.name().unwrap(), a.address().unwrap()), (name.replace(['\r', '\n'], "").as_str(), "pat@example.com"));
+        assert!(m.bcc().is_none(), "no header slipped in");
+    }
 }
 
 #[test]

@@ -40,7 +40,7 @@ use std::time::Duration;
 pub const WIDTH: f32 = 900.0;
 const TOOLBAR_H: f32 = 85.0;
 /// The settings-accounts frame's height, and the account chooser under it.
-const ACCOUNTS_H: f32 = 647.0 + 56.0;
+const ACCOUNTS_H: f32 = 713.0 + 56.0;
 const ROW_H: f32 = 37.0;
 const FOOTER_H: f32 = 44.0;
 
@@ -262,10 +262,41 @@ pub fn poll(cx: &mut App) {
     }
     let shared = app::shared(cx);
     let store = cx.global::<SettingsGlobal>().store.clone();
+    keep_signature_images(cx, &shared, &store);
     let banner_before = store.borrow().banner.clone();
     let out = store.borrow_mut().sync(&mut shared.borrow_mut().settings, now_ms());
     if out.reloaded || out.wrote || store.borrow().banner != banner_before {
         cx.refresh_windows();
+    }
+}
+
+/// Keep a copy of every remote image in Settings' signatures (D183): rows
+/// just seeded, already there at launch, or just saved. Each link is
+/// downloaded once, in the background; a kept image replaces its link in
+/// the rows, and open composers show and send it.
+fn keep_signature_images(cx: &mut App, shared: &SharedRef, store: &Rc<RefCell<SettingsStore>>) {
+    use crate::compose::{sig_fetch, sig_images};
+    let mut jobs = vec![];
+    let mut changed = false;
+    for r in &mut shared.borrow_mut().settings.compose.signatures {
+        jobs.extend(sig_fetch::begin(&r.html));
+        if let Some(html) = sig_fetch::localise(&r.html) {
+            r.html = html;
+            changed = true;
+        }
+    }
+    if changed {
+        crate::compose::sync_signatures(shared, &crate::compose::engine(shared));
+    }
+    let images = sig_images::SigImages::new(sig_images::dir_for(store.borrow().dir()));
+    for (url, f) in jobs {
+        let images = images.clone();
+        cx.spawn(async move |cx| {
+            let u = url.clone();
+            let got = cx.background_executor().spawn(async move { f.get(&u) }).await;
+            sig_fetch::finish(&url, got, &images);
+        })
+        .detach();
     }
 }
 
@@ -389,6 +420,8 @@ pub enum EditTarget {
     AccountName(String),
     AccountLabel(String),
     NewAlias(String),
+    /// The name an address of the account is sent under (D183).
+    FromName(String, String),
     NewKeyword,
     RuleHeader,
     RuleValue,
@@ -628,6 +661,10 @@ impl SettingsView {
                 s.account_mut(&id).ok_or("no account")?.label = buf;
                 Ok(())
             }),
+            EditTarget::FromName(id, address) => {
+                self.edit(cx, move |s| s.set_from_name(&id, &address, &buf));
+                crate::compose::sync_signatures(&self.shared, &crate::compose::engine(&self.shared));
+            }
             EditTarget::NewAlias(id) => self.edit(cx, move |s| s.add_alias(&id, buf.trim(), "")),
             EditTarget::NewKeyword => self.edit(cx, move |s| {
                 let w = buf.trim().to_lowercase();
@@ -734,6 +771,7 @@ impl SettingsView {
         let Some(mut ed) = self.sig_editor.take() else { return };
         let html = ed.stored_html();
         let (account, address) = (ed.account.clone(), ed.address.clone());
+        crate::compose::sig_fetch::retry(&html);
         self.edit(cx, move |s| s.set_signature(&account, &address, &html));
         crate::compose::sync_signatures(&self.shared, &crate::compose::engine(&self.shared));
         window.focus(&self.focus, cx);
@@ -1519,7 +1557,7 @@ impl SettingsView {
             let shown: AnyElement = if crate::compose::signature::is_empty(Some(&html)) {
                 text(t, "No signature", "text.tertiary", "font.ui").into_any_element()
             } else {
-                signature_picture(t, &html, &images, format!("signature-preview-{i}"), cx).into_any_element()
+                signature_picture(t, &html, &images, format!("signature-preview-{i}")).into_any_element()
             };
             let (acc, addr, init) = (account.clone(), address.clone(), html.clone());
             col = col.child(
@@ -1866,6 +1904,22 @@ impl SettingsView {
                 .child(addrs);
         }
         col = col.child(line("Send-as addresses", send_as.into_any_element()));
+        // The name each address is sent under, editable (D183).
+        let mut names = div().flex().flex_col().items_end().gap(px(4.));
+        for (i, addr) in a.from_addresses().into_iter().enumerate() {
+            let name = a.from_name(&addr).unwrap_or_default();
+            let field = self.box_field(t, EditTarget::FromName(id.clone(), addr.clone()), &name, format!("Name for {addr}"), cx);
+            names = names.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(info(t, addr).font_weight(gpui::FontWeight(400.)).probe(format!("from-name-address-{i}")))
+                    .child(div().debug_selector(move || format!("from-name-{i}")).child(field)),
+            );
+        }
+        col = col.child(line("Name", names.into_any_element()));
         col = col.child(toggle("Screen first-time senders", 2, s.screener_on(&a.id), cx));
         // Default From is a pop-up of the account's addresses.
         let cur = a.default_from();
@@ -1906,7 +1960,7 @@ impl SettingsView {
     }
 
     /// A text field drawn as the frame's Control Box: 23 pt, 12/15 text.
-    fn box_field(&self, t: &Theme, target: EditTarget, value: &str, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    fn box_field(&self, t: &Theme, target: EditTarget, value: &str, label: impl Into<SharedString>, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.editing.as_ref().filter(|(e, _)| *e == target).map(|(_, b)| b.clone());
         let id = format!("field-{target:?}").replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         let sel = id.clone();
@@ -2453,12 +2507,10 @@ pub fn width_px() -> Pixels {
 const SIG_PICTURE_WIDTH: u32 = 360;
 
 /// A signature drawn as recipients will see it (D175): the reader's engine
-/// on a white card, logo included (stored images from `images`, remote
-/// ones once fetched).
-fn signature_picture(t: &Theme, html: &str, images: &crate::compose::sig_images::SigImages, id: String, cx: &mut Context<SettingsView>) -> gpui::Div {
+/// on a white card, logo included (its stored images, from `images`).
+fn signature_picture(t: &Theme, html: &str, images: &crate::compose::sig_images::SigImages, id: String) -> gpui::Div {
     use crate::compose::sig_render;
     let prepared = sig_render::prepare_stored(html, Some(images));
-    sig_render::fetch_for(&prepared.pending, cx);
     let ink = sig_render::Ink { dark: t.dark(), bg: crate::views::probe::hex(t.hsla("bg.raised")), text: crate::views::probe::hex(t.hsla("text.primary")), link: crate::views::probe::hex(t.accent_hsla(AccentRole::Link)) };
     let (pic, paper) = sig_render::picture(&prepared, SIG_PICTURE_WIDTH, &ink);
     let card = div()
