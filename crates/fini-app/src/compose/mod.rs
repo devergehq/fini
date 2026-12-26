@@ -436,7 +436,7 @@ impl ComposeArea {
         let full = w.full_screen && inline.is_none();
         if (inline.is_some() || full) && w.kind != WindowKind::Compose {
             if let Some(t) = &inline {
-                if let Some(i) = w.rows().iter().position(|r| &r.thread == t) {
+                if let Some(i) = w.list().iter().position(|r| &r.thread == t) {
                     w.put_cursor(i);
                 }
                 eng.borrow_mut().parked.remove(t);
@@ -617,7 +617,7 @@ impl ComposeArea {
         self.close_host(w);
         countdown(w, eng, true);
         if done.is_some() {
-            let n = w.rows().len();
+            let n = w.list().len();
             if w.cursor >= n {
                 w.cursor = n.saturating_sub(1);
             }
