@@ -743,3 +743,102 @@ async fn win_24_gmail_events_reach_the_activity_ring_and_the_log_file() {
     let file = std::fs::read_to_string(dir.path().join(fini_platform::log::LOG_FILE)).unwrap();
     assert!(file.contains("fini_gmail::provider") && file.contains("labels.create refused"), "{file}");
 }
+
+// ---------------- a connection that closes before the answer ----------------
+
+const SOME_ID: &str = "18c1a0000000a001";
+
+/// A server that is not Gmail: `answer` gets each connection once its request was
+/// read (or at once, for `read: false`). Returns its address and how many came.
+async fn raw_server(read: bool, answer: &'static [u8], then: Duration) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (addr, came) = (l.local_addr().unwrap().to_string(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let n = came.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                if read {
+                    let (mut buf, mut got) = ([0u8; 4096], vec![]);
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await {
+                            Ok(k) if k > 0 => got.extend_from_slice(&buf[..k]),
+                            _ => return,
+                        }
+                    }
+                }
+                let _ = s.write_all(answer).await;
+                tokio::time::sleep(then).await;
+            });
+        }
+    });
+    (addr, came)
+}
+
+#[tokio::test]
+async fn a_read_whose_connection_closed_is_sent_once_more() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let raw = p.get_raw(SOME_ID).await.unwrap();
+    mock.clear_requests();
+    let calls = p.pacer().usage().calls;
+    mock.hang_up(Some("GET"), "messages/", 1);
+    assert_eq!(p.get_raw(SOME_ID).await.unwrap(), raw);
+    assert_eq!(mock.count("GET", &format!("messages/{SOME_ID}")), 2);
+    assert_eq!(p.pacer().usage().calls - calls, 2, "both went through the pacer");
+}
+
+#[tokio::test]
+async fn a_read_whose_connection_closes_every_time_is_offline_after_two_tries() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    p.get_raw(SOME_ID).await.unwrap();
+    mock.clear_requests();
+    mock.hang_up(None, "messages/", 100);
+    assert!(matches!(p.get_raw(SOME_ID).await, Err(ProviderError::Offline(_))));
+    assert_eq!(mock.count("GET", &format!("messages/{SOME_ID}")), 2);
+}
+
+/// Gmail may have done what a write asked before the connection closed.
+#[tokio::test]
+async fn a_write_whose_connection_closes_is_sent_exactly_once() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let draft = p.create_draft(&DraftContent { rfc822: b"Subject: Hi\r\n\r\nHi".to_vec(), thread_id: None }).await.unwrap();
+    let content = DraftContent { rfc822: b"Subject: Hi\r\n\r\nHello".to_vec(), thread_id: None };
+    mock.clear_requests();
+    mock.hang_up(None, "/me/", 100);
+    let op = p.translate(SOME_ID, &TriageVerb::Done);
+    assert!(matches!(p.apply_label_ops(&[op]).await, Err(ProviderError::Offline(_))));
+    assert!(matches!(p.create_draft(&content).await, Err(ProviderError::Offline(_))));
+    assert!(matches!(p.update_draft(&draft.provider_draft_id, &content).await, Err(ProviderError::Offline(_))));
+    assert!(matches!(p.delete_draft(&draft.provider_draft_id).await, Err(ProviderError::Offline(_))));
+    let sent: Vec<String> = mock.requests().into_iter().filter(|r| r.path.contains("/me/")).map(|r| r.method).collect();
+    assert_eq!(sent, ["POST", "POST", "PUT", "DELETE"]);
+}
+
+/// Asked once: an answer that broke off part way, one that never came in time, and
+/// a connection that failed while it was being made.
+#[tokio::test]
+async fn other_failures_of_a_read_are_offline_at_once() {
+    let mock = MockGmail::start().await;
+    mock.register_client(CLIENT_ID, SECRET);
+    let quick = reqwest::Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+    let broken = b"HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{\"id\"";
+    let long = Duration::from_secs(60);
+    for (what, scheme, http, server) in [
+        ("broke off", "http", http_client(), raw_server(true, broken, Duration::ZERO).await),
+        ("too slow", "http", quick, raw_server(true, b"", long).await),
+        ("no connection", "https", http_client(), raw_server(false, b"", Duration::ZERO).await),
+    ] {
+        let secrets = Arc::new(MemorySecretStore::new());
+        secrets.put(&rt_key(), &SecretValue::from(mock.issue_refresh_token(CLIENT_ID).as_str())).unwrap();
+        let creds = Arc::new(GoogleCredentials::new(GoogleOAuthClient::new(CLIENT_ID, SECRET).unwrap(), secrets, rt_key()));
+        let mut endpoints = mock.endpoints();
+        endpoints.api = url::Url::parse(&format!("{scheme}://{}", server.0)).unwrap();
+        let r = GmailProvider::new(http, endpoints, creds, "pat@example.com").get_raw(SOME_ID).await;
+        assert!(matches!(r, Err(ProviderError::Offline(_))), "{what}: {r:?}");
+        assert_eq!(server.1.load(std::sync::atomic::Ordering::SeqCst), 1, "{what}");
+    }
+}
