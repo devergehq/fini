@@ -761,6 +761,30 @@ mod tests {
         assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second: {seen:?}");
     }
 
+    /// A thread that moved twice before anyone looked comes out of the place the
+    /// list still has it in.
+    #[test]
+    fn a_thread_that_moved_twice_unseen_is_still_found() {
+        use crate::state::mailbox::View;
+        let hub = Hub::new(Triage::with_defaults());
+        let mail = |id: &str, thread: &str, date_ms: i64| {
+            let mut m = Message::fixture(id, thread, "me");
+            m.date_ms = date_ms;
+            hub.triage.lock().unwrap().ingest(fini_rules::MailItem::new(m), 0);
+        };
+        (0..40).for_each(|i| mail(&format!("m{i}"), &format!("t{i}"), 1_000 - i));
+        let mut mb = Mailbox::default();
+        mirror(&hub, &mut mb);
+        assert_eq!(mb.rows(&View::AllMail, &[])[30].thread.as_str(), "t30");
+        let looked = mb.threads_looked_at();
+        for (id, date) in [("again", 2_000), ("and again", 3_000)] {
+            mail(id, "t30", date);
+            mirror(&hub, &mut mb);
+        }
+        let rows = mb.rows(&View::AllMail, &[]);
+        assert_eq!((rows[0].thread.as_str(), rows.len(), mb.threads_looked_at() - looked), ("t30", 40, 1));
+    }
+
     /// Threads the window put in an order of its own are in no place a change
     /// could be looked up by, so the lists are worked out again.
     #[test]
