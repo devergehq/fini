@@ -1134,10 +1134,10 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
         let subject = if s.snapshot.subject.trim().is_empty() { "(no subject)".to_string() } else { s.snapshot.subject.clone() };
         let status = e.outbox_status(s);
         let to = s.snapshot.to.trim().to_string();
-        // Offline is waiting, not failing: only a refusal or an overdue send is red.
+        // Waiting for the network is not failing: only a refusal or an overdue send is red.
         let attention = match &s.state {
             SendState::Overdue => true,
-            SendState::Queued { error } => !error.starts_with("Offline"),
+            SendState::Queued { .. } => !status.starts_with("Offline") && !status.ends_with(crate::compose::engine::UNREACHED),
             _ => false,
         };
         let mut row = div()

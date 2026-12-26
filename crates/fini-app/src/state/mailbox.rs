@@ -296,7 +296,12 @@ pub struct Mailbox {
     /// Messages carrying a calendar invite (`text/calendar`, `.ics`).
     pub invites: std::collections::BTreeSet<MessageId>,
     pub saved_searches: Vec<String>,
+    /// Mail can be reached: false while the user chose to be offline or no
+    /// account can be reached.
     pub online: bool,
+    /// The user chose Go Offline (REQ-MNU-09). Only the command changes it;
+    /// what sync finds never does.
+    pub offline_by_choice: bool,
     pub queue: Vec<(AccountId, LabelDelta)>,
     pub undo: UndoStack,
     pub redo: Vec<UndoEntry>,
@@ -867,6 +872,7 @@ impl Mailbox {
     pub fn set_online(&mut self, online: bool) {
         self.touch();
         self.online = online;
+        self.offline_by_choice = !online;
         if online {
             for (a, d) in std::mem::take(&mut self.queue) {
                 self.provider.apply(&a, &d);

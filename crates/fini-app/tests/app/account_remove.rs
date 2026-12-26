@@ -483,3 +483,59 @@ fn cmp_40_the_send_countdown_draws_an_idle_window_by_itself(cx: &mut TestAppCont
     }
     assert_eq!(tick(&mut r), 0, "nothing waits: nothing draws");
 }
+
+/// A message that met no network, on an app where nothing else happens: when
+/// its account comes back it goes out, and the Outbox and the footer say so.
+#[gpui::test]
+fn cmp_31_an_idle_app_sends_a_waiting_message_when_its_account_returns(cx: &mut TestAppContext) {
+    use fini_send::mock::{offline_url, MockGmail as MockSend, StaticTokens};
+    fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+    let mut r = rig(cx);
+    let eng = fini_app::compose::engine(&r.shared);
+    let server = MockSend::start();
+    let network = |r: &Rig, url: String| {
+        let send = Arc::new(fini_send::GmailSendProvider::with_base_url(url, Arc::new(StaticTokens("ya29.test"))));
+        eng.borrow_mut().backends.get_mut(&r.account).unwrap().send = send;
+    };
+    let sync = |r: &Rig, state: fini_sync::SyncState| r.integ.hub.status.lock().unwrap().get_mut(&r.account).unwrap().state = state;
+    // Compose's own ticker, and the provider calls it started.
+    let tick = |r: &mut Rig| {
+        r.vcx.executor().advance_clock(Duration::from_millis(500));
+        r.vcx.run_until_parked();
+        pump(r);
+    };
+    network(&r, offline_url());
+    reply(&mut r);
+    r.run("fini.send", None);
+    r.view.update(r.vcx, |v, cx| {
+        v.model.go(View::Outbox);
+        cx.notify();
+    });
+    eng.borrow_mut().advance(10_001);
+    tick(&mut r);
+    assert_eq!(eng.borrow().sends.len(), 1, "it met no network and waits");
+    let mut idle = Idle::new(&mut r);
+    let footer = |r: &mut Rig| r.view.update(r.vcx, |v, _| v.model.footer_status());
+
+    sync(&r, fini_sync::SyncState::Offline);
+    assert!(idle.pass(&mut r));
+    tick(&mut r);
+    idle.settle(&mut r);
+    assert_eq!(eng.borrow().outbox()[0].1, "Offline — will send");
+    assert!(footer(&mut r).starts_with("Offline"));
+    assert!(r.vcx.debug_bounds("outbox-row-0").is_some(), "the Outbox lists it");
+
+    // The account returns. Nothing else happens, and no time passes for the message.
+    network(&r, server.url.clone());
+    sync(&r, fini_sync::SyncState::Ok);
+    assert!(idle.pass(&mut r), "the footer is drawn");
+    assert!(!footer(&mut r).starts_with("Offline"));
+    tick(&mut r);
+    assert_eq!(server.sent.lock().unwrap().len(), 1, "sent, once");
+    tick(&mut r);
+    assert!(eng.borrow().sends.is_empty());
+    assert!(r.vcx.debug_bounds("outbox-row-0").is_none(), "the drawn Outbox is empty");
+    idle.settle(&mut r);
+    tick(&mut r);
+    assert_eq!(server.sent.lock().unwrap().len(), 1);
+}

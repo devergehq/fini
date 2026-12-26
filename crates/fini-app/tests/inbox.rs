@@ -2898,6 +2898,24 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
         assert_eq!(idle.pass(), NOTHING, "{name}, once");
     }
 
+    // Go Offline is the user's choice: what sync says does not undo it.
+    let online = |i: &Idle| i.shared.borrow().mailbox.online;
+    assert!(!online(&idle), "offline since Toggle Offline above");
+    for _ in 0..5 {
+        assert_eq!(idle.pass(), NOTHING);
+    }
+    use fini_sync::SyncState::{Offline, Ok as Reached};
+    for state in [Reached, Offline, Reached] {
+        hub.status.lock().unwrap().get_mut(&dev).unwrap().state = state;
+        assert!(idle.pass().mirrored);
+        assert!(!online(&idle), "still offline whatever sync finds");
+        assert_eq!(idle.pass(), NOTHING);
+    }
+    idle.view.update(idle.vcx, |v, _| v.model.run("fini.toggle_offline"));
+    idle.pass();
+    assert_eq!(idle.pass(), NOTHING);
+    assert!(online(&idle), "online again after Go Online");
+
     // A change made in one window is not mirrored again, and the others draw it.
     world.deliver("dev", "m2", MailClass::Important);
     for _ in 0..2 {

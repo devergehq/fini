@@ -134,7 +134,7 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
             a.health = s.health.clone();
         }
     }
-    mb.online = shown.status.is_empty() || shown.status.values().any(|s| !s.offline);
+    mb.online = !mb.offline_by_choice && (shown.status.is_empty() || shown.status.values().any(|s| !s.offline));
     mb.mirrored(shown);
 }
 
