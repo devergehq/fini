@@ -242,6 +242,7 @@ impl MainView {
     pub fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::search::follow(&mut self.model);
         crate::views::attachments::sheet::follow(&mut self.model, window, cx);
+        crate::compose::typed(&mut self.model);
         self.model.caret_on = true;
         self.model.caret_epoch += 1;
         self.ensure_blink(cx);

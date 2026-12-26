@@ -1008,3 +1008,41 @@ fn cmp_28_cmp_38_sent_mail_leaves_on_time_and_quit_does_not_ask_once_the_outbox_
         assert!(!drawn(&mut m, "quit-sheet"), "the quit sheet does not appear once the Outbox is empty");
     });
 }
+
+/// Letters alone are saved too, not only once a command runs after them.
+#[test]
+fn cmp_09_a_draft_is_saved_when_only_letters_were_typed() {
+    use fini_app::compose::engine::Job;
+    real_text(|cx| {
+        let (_, v, h) = open_compose(cx);
+        let mut c = vcx(cx, h);
+        let eng = model(&v, &mut c, |m| fini_app::compose::engine(&m.shared));
+        eng.borrow_mut().set_clock(1_765_700_000_000);
+        click(&mut c, "compose-body");
+        type_text(&mut c, "Hello");
+        // What the last save out holds; Gmail then takes it.
+        let saved = |eng: &fini_app::compose::EngineRef| {
+            let mut e = eng.borrow_mut();
+            let Some(Job::SaveDraft { composer, account, content, rev, .. }) = e.take_jobs().into_iter().rfind(|j| matches!(j, Job::SaveDraft { .. })) else { return String::new() };
+            let draft = fini_provider::model::Draft { provider_draft_id: "r-1".into(), provider_message_id: format!("m-{rev}"), thread_id: None };
+            e.apply(fini_app::compose::engine::Done::DraftSaved { composer, account, rev, result: Ok(draft) });
+            String::from_utf8(content.rfc822).unwrap()
+        };
+        assert!(saved(&eng).contains('H'), "the first letters make the draft");
+        let wait = |cx: &mut VisualTestContext, ms: i64| {
+            eng.borrow_mut().advance(ms);
+            cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+            cx.run_until_parked();
+        };
+        wait(&mut c, 2_500);
+        saved(&eng);
+        wait(&mut c, 60_000);
+        assert!(!eng.borrow().busy(), "all is saved, nothing ticks");
+        // Going on after a pause.
+        type_text(&mut c, " and more");
+        wait(&mut c, 1_000);
+        assert_eq!(saved(&eng), "", "not at each letter");
+        wait(&mut c, 1_500);
+        assert!(saved(&eng).contains("Hello and more"), "2 s after the last letter");
+    });
+}

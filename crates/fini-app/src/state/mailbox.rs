@@ -372,7 +372,7 @@ pub struct Mailbox {
     /// Senders waiting in the Screener per account, read or unread (D171).
     pub screener_waiting: BTreeMap<AccountId, usize>,
     /// The [`fini_triage::Triage::senders_rev`] those two were read at.
-    pub senders_rev: Option<[u64; 3]>,
+    pub senders_rev: Option<([u64; 3], u64)>,
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
