@@ -9,8 +9,9 @@ use fini_app::design_capture as dc;
 use fini_app::menus::{self, ContextItem, Node};
 use fini_app::palette::EntryKind;
 use fini_app::state::mailbox::View;
-use fini_app::views::main::model::{Overlay, Pane, WindowModel};
+use fini_app::views::main::model::{Overlay, Pane, SharedRef, WindowModel};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// Offered, and nothing happens yet. Each waits for the pull request that
@@ -51,8 +52,15 @@ const DRAWN: &[(&str, &str)] = &[
 const WINDOWS: [&str; 7] = ["list", "reader", "strip", "inline", "compose", "search", "drafts"];
 
 fn window(kind: &str) -> WindowModel {
-    let scene = if kind == "compose" { "compose" } else { "invite" };
-    let shared = dc::shared(scene, false);
+    open(kind, dc::shared(scene(kind), false))
+}
+
+fn scene(kind: &str) -> &'static str {
+    if kind == "compose" { "compose" } else { "invite" }
+}
+
+fn open(kind: &str, shared: SharedRef) -> WindowModel {
+    let scene = scene(kind);
     dc::prepare_reader(scene);
     let mut m = if kind == "compose" { dc::compose_window(&shared) } else { dc::scene_model(shared, scene) };
     m.key_window = true;
@@ -75,6 +83,26 @@ fn window(kind: &str) -> WindowModel {
         _ => {}
     }
     m
+}
+
+/// What windows share. While it is unchanged, the next window can open on the
+/// same mail: syncing the mail is nearly all the time a window takes.
+fn shared_state(shared: &SharedRef) -> String {
+    let engine = fini_app::compose::engine(shared);
+    let e = engine.borrow();
+    let hub = fini_app::integration::hub().expect("the scene's hub");
+    let t = hub.triage.lock().unwrap();
+    let s = shared.borrow();
+    let mail: Vec<_> = s.mailbox.messages.values().map(|x| format!("{:?}{:?}", x.id, x.labels)).collect();
+    [
+        format!("{:?}", (hub.generation.load(Ordering::SeqCst), hub.cmds.lock().unwrap().len(), t.undo_len(), &t.banners, t.toast.is_some())),
+        format!("{:?}", (&s.settings, s.update.banner(), s.windows_open)),
+        format!("{:?}", (&s.mailbox.notices, &s.mailbox.saved_searches, s.mailbox.offline_by_choice, s.mailbox.online, s.mailbox.agents_paused)),
+        format!("{:?}", (s.mailbox.queue.len(), s.mailbox.redo.len(), &s.mailbox.allowed, &s.mailbox.screener_waiting)),
+        format!("{:?}", (e.composers.len(), e.hosts.len(), e.parked.len(), e.sends.len(), e.jobs.len(), e.picker.is_some(), e.quit.is_some(), &e.notices)),
+        format!("{mail:?}"),
+    ]
+    .join("\n")
 }
 
 /// What some commands act on: something to undo, a filter to clear. Whether it
@@ -219,16 +247,27 @@ fn mnu_08_every_command_on_offer_does_something() {
     }
     assert!(all.len() > 120, "only {} commands found", all.len());
     let excused = |c: &str| NOT_YET.iter().chain(NEEDS_MORE).any(|(x, _)| *x == c);
-    // Building a window is slow, so one is kept until a command changes it.
+    // Building a window is slow, so one is kept until a command changes it, and
+    // its mail until a command changes what windows share.
     let mut works = BTreeSet::new();
     for kind in WINDOWS {
         let mut kept: Option<WindowModel> = None;
+        let mut mail: Option<(SharedRef, String)> = None;
         for (cmd, args) in &all {
             for arg in args {
                 if works.contains(cmd) {
                     break;
                 }
-                let mut m = kept.take().unwrap_or_else(|| window(kind));
+                let mut m = kept.take().unwrap_or_else(|| {
+                    let same = mail.take().filter(|(shared, was)| shared_state(shared) == *was);
+                    let (shared, was) = same.unwrap_or_else(|| {
+                        let shared = dc::shared(scene(kind), false);
+                        let was = shared_state(&shared);
+                        (shared, was)
+                    });
+                    mail = Some((shared.clone(), was));
+                    open(kind, shared)
+                });
                 let touched = prepare(&mut m, cmd);
                 let before = seen(&m);
                 m.run_arg(cmd, arg.as_deref());
