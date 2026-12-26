@@ -179,6 +179,14 @@ pub trait IpcListener: Send {
     fn path(&self) -> &Path;
 }
 
+/// The application that opens `mailto:` links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailHandler {
+    /// Its name as the system shows it: "Mail", "Fini".
+    pub name: String,
+    pub is_fini: bool,
+}
+
 /// All OS integration Fini uses (14 "PlatformServices covers").
 pub trait PlatformServices: Send + Sync {
     /// The `SecretStore` implementation: data-protection Keychain / Credential Manager.
@@ -202,7 +210,7 @@ pub trait PlatformServices: Send + Sync {
     fn unregister_send_agent(&self) -> Result<ServiceStatus>;
 
     /// The application currently registered for `mailto:` URLs.
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>>;
+    fn default_mail_handler(&self) -> Result<Option<MailHandler>>;
     /// Asks the OS to make this app the `mailto:` handler. On macOS this shows the system
     /// confirmation; on Windows it registers the protocol and opens Default Apps.
     fn make_default_mail_handler(&self) -> Result<()>;

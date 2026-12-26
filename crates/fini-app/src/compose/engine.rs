@@ -4,7 +4,7 @@
 //! [`Job`]s and run by [`pump`], so the engine itself is synchronous and
 //! testable step by step.
 
-use super::composer::{Composer, ComposerId, Conflict, Field, Kind, SigState};
+use super::composer::{AsWritten, Composer, ComposerId, Conflict, Field, Kind, SigState};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
@@ -13,6 +13,7 @@ use crate::state::mailbox::DraftMarks;
 use crate::state::toast::Toast;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::{HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
+use fini_platform::mailto::Mailto;
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
 use fini_provider::{Provider, ProviderError};
 use std::cell::RefCell;
@@ -221,6 +222,7 @@ fn snapshot(c: &Composer) -> Snapshot {
         bcc: c.bcc.clone(),
         subject: c.subject.clone(),
         body: c.body.clone(),
+        as_written: c.as_written.clone(),
         reply_thread: c.reply_thread.as_ref().map(|t| t.to_string()),
     }
 }
@@ -657,7 +659,7 @@ impl ComposeEngine {
         }
     }
 
-    fn apply_remote(c: &mut Composer, raw: &[u8]) {
+    pub fn apply_remote(c: &mut Composer, raw: &[u8]) {
         let (mut body, subject, to) = remote_fields(raw);
         if let Some(sig) = c.live_signature().map(super::signature::html_to_text) {
             if let Some(b) = body.trim_end().strip_suffix(sig.trim_end()) {
@@ -665,6 +667,10 @@ impl ComposeEngine {
             }
         }
         c.body = body;
+        // The text part does not say which text was to stay as written: a
+        // picture the draft's own HTML did not have must not appear.
+        let html = fini_mime::ParsedMessage::parse(raw).html_bodies;
+        c.as_written = if super::markdown::adds_picture(&c.body, html.first().map_or("", |h| h)) { AsWritten::all(&c.body) } else { None };
         c.subject = subject;
         c.to = to;
         c.cursor = c.cursor.min(c.body.chars().count());
@@ -888,6 +894,7 @@ impl ComposeEngine {
         c.bcc = s.snapshot.bcc.clone();
         c.subject = s.snapshot.subject.clone();
         c.body = s.snapshot.body.clone();
+        c.as_written = s.snapshot.as_written.clone();
         c.cursor = c.body.chars().count();
         c.draft_id = s.draft.clone();
         c.thread = s.thread.as_deref().map(ThreadId::new);
@@ -1327,40 +1334,27 @@ impl ComposeEngine {
 
     // ------------------------------------------------------------- mailto
 
-    /// A `mailto:` URL (RFC 6068, REQ-CMP-50): To, Cc, Bcc, Subject and Body
+    /// A `mailto:` link (RFC 6068, REQ-CMP-50): To, Cc, Bcc, Subject and Body
     /// only; From is the default account for new mail; nothing is sent.
     pub fn mailto(&mut self, url: &str, default_account: &AccountId) -> Option<ComposerId> {
-        let rest = url.strip_prefix("mailto:").or_else(|| url.strip_prefix("MAILTO:"))?;
-        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let m = match Mailto::read(url) {
+            Ok((m, _)) => m,
+            Err(e) => {
+                tracing::info!(reason = ?e, "mailto link not opened");
+                return None;
+            }
+        };
         let id = self.new_message(default_account);
         let c = self.composers.get_mut(&id).unwrap();
-        let mut to: Vec<String> = vec![];
-        let p = pct_decode(path);
-        if !p.is_empty() {
-            to.push(p);
-        }
-        for kv in query.split('&').filter(|s| !s.is_empty()) {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            let v = pct_decode(v);
-            match k.to_ascii_lowercase().as_str() {
-                "to" => to.push(v),
-                "cc" => {
-                    c.cc = v;
-                    c.show_cc = true;
-                }
-                "bcc" => {
-                    c.bcc = v;
-                    c.show_bcc = true;
-                }
-                "subject" => c.subject = v,
-                "body" => {
-                    c.body = v.replace("\r\n", "\n");
-                    c.cursor = 0;
-                }
-                _ => {} // from, in-reply-to, attachments …: ignored (05 D10)
-            }
-        }
-        c.to = to.join(", ");
+        c.to = m.to.join(", ");
+        c.cc = m.cc.join(", ");
+        c.show_cc = !c.cc.is_empty();
+        c.bcc = m.bcc.join(", ");
+        c.show_bcc = !c.bcc.is_empty();
+        c.subject = m.subject.unwrap_or_default();
+        c.body = m.body.unwrap_or_default();
+        c.cursor = 0;
+        c.as_written = AsWritten::all(&c.body);
         Some(id)
     }
 
@@ -1414,24 +1408,6 @@ impl ComposeEngine {
 pub fn size_line(bytes: u64) -> String {
     let mb = (bytes as f64 / (1024.0 * 1024.0)).round() as u64;
     format!("{mb} MB of {} MB limit", GMAIL_LIMIT / (1024 * 1024))
-}
-
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Body text, subject and To of a raw draft.

@@ -143,6 +143,8 @@ pub fn quit(cx: &mut gpui::App) -> bool {
             return false;
         }
     }
+    // macOS ends Fini a moment later: a mail link may still come.
+    crate::launch::links::ending(cx);
     cx.quit();
     true
 }

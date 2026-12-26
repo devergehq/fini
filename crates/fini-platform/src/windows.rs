@@ -236,9 +236,9 @@ impl PlatformServices for WindowsPlatform {
         Err(PlatformError::Unsupported("fini-sendd (macOS only, D33)"))
     }
 
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>> {
+    fn default_mail_handler(&self) -> Result<Option<crate::MailHandler>> {
         let progid = reg_get(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\mailto\UserChoice", "ProgId");
-        Ok(progid.map(PathBuf::from))
+        Ok(progid.map(|id| crate::MailHandler { is_fini: id == "Fini.mailto", name: if id == "Fini.mailto" { "Fini".into() } else { id } }))
     }
 
     /// Registers `Fini.mailto` and the Default Programs capabilities under HKCU, then opens

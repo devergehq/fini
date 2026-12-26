@@ -123,6 +123,7 @@ impl MainView {
                 this.hide_hints(cx);
                 return;
             }
+            app::default_mail_again(cx);
             // The menu bar is this window's now: which windows are open may have
             // changed while another had it.
             let v = cx.entity();
@@ -1714,7 +1715,7 @@ impl MainView {
                         .top(px(0.))
                         .bottom(px(0.))
                         .w(px(8.))
-                        .tooltip(move |_, cx| cx.new(|_| a11y::Tooltip(format!("{short} · {email}"))).into())
+                        .tooltip(a11y::tooltip(t, format!("{short} · {email}")))
                         .child(
                             div()
                                 .debug_selector(move || format!("account-marker-{i}"))

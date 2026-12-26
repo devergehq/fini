@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSSpellChecker, NSStatusBar, NSStatusItem, NSWorkspace};
 use objc2_foundation::{
-    NSActivityOptions, NSAppleEventManager, NSBundle, NSError, NSObjectProtocol, NSProcessInfo,
+    NSActivityOptions, NSAppleEventManager, NSBundle, NSError, NSFileManager, NSObjectProtocol, NSProcessInfo,
     NSString, NSURL,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -216,11 +216,19 @@ impl PlatformServices for MacPlatform {
         set_service(&send_agent_service(), false, "SMAppService.agent")
     }
 
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>> {
+    fn default_mail_handler(&self) -> Result<Option<crate::MailHandler>> {
         let url = NSURL::URLWithString(&NSString::from_str("mailto:"))
             .ok_or_else(|| os_err(-1, "NSURL mailto:"))?;
         let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url);
-        Ok(app.and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())))
+        Ok(app.and_then(|u| u.path()).map(|p| {
+            let name = NSFileManager::defaultManager().displayNameAtPath(&p).to_string();
+            let id = NSBundle::bundleWithPath(&p).and_then(|b| b.bundleIdentifier());
+            crate::MailHandler {
+                // Finder can be set to show the ending.
+                name: name.strip_suffix(".app").unwrap_or(&name).to_string(),
+                is_fini: id.is_some_and(|i| i.to_string() == crate::identity::BUNDLE_ID),
+            }
+        }))
     }
 
     fn make_default_mail_handler(&self) -> Result<()> {
@@ -600,7 +608,7 @@ mod tests {
         assert!(power.thermal_state <= 3);
         // Some application is always registered for mailto: (Mail.app at least).
         let handler = p.default_mail_handler().unwrap().expect("a mailto handler");
-        assert!(handler.to_string_lossy().ends_with(".app"));
+        assert!(!handler.name.is_empty() && !handler.name.contains('/') && !handler.name.ends_with(".app"), "{handler:?}");
         // Outside a bundle, Fini cannot make itself the handler, and says why.
         assert!(matches!(p.make_default_mail_handler(), Err(PlatformError::NotInAppBundle)));
         // Badge calls off the main thread are refused rather than crashing AppKit.

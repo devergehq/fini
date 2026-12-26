@@ -409,7 +409,7 @@ fn usr_16_standard_edit_and_window_items_present_with_shortcuts_and_working() {
 /// app keeps that the frame lacks (REQ-USR-20's Phone help, a tested M1
 /// requirement).
 const MENU_BAR_FRAMES: &[(&str, &[&str])] = &[
-    ("Fini", &["About Fini", "Check for Updates…", "Settings…", "Accounts…", "-Make Fini the Default Mail App", "-Pause Agents / Resume Agents", "Services", "Hide Fini", "Hide Others", "Show All", "Quit Fini", "-Quit and Keep Windows"]),
+    ("Fini", &["About Fini", "Check for Updates…", "Settings…", "Accounts…", "Make Fini the Default Mail App", "-Pause Agents / Resume Agents", "Services", "Hide Fini", "Hide Others", "Show All", "Quit Fini", "-Quit and Keep Windows"]),
     ("File", &["New Message", "New Viewer Window", "Open Thread in New Window", "Open in Window (pop out draft)", "Close Window", "Close All", "Save Draft", "Discard Draft", "Attach Files…", "Save Attachments…", "Quick Look Attachments", "-Save As… (.eml or PDF)", "Add Account…", "Page Setup…", "-Print…"]),
     ("Edit", &["Undo", "Redo", "Cut", "Copy", "Paste", "Paste and Match Style", "Delete", "Select All", "Find", "Spelling"]),
     ("View", &["Show Sidebar / Hide Sidebar", "Reader", "Show Shortcut Bar / Hide Shortcut Bar", "Density", "Appearance", "Show Metadata Panel", "-All Headers", "Raw Source", "Load Remote Content", "Show Original Colours / Adapt Colours", "Expand All Messages", "Collapse All Messages", "Make Text Bigger", "Make Text Smaller", "Actual Size", "Enter Full Screen / Exit Full Screen"]),

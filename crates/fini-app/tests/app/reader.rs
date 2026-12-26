@@ -316,7 +316,7 @@ fn rdr_01_view_unread_7_to_10_expanded_focus_on_7(cx: &mut TestAppContext) {
 
 const LINKS: &str = "<a href=\"https://example.net/pay\" style=\"display:block;height:60px;font-size:30px\">paypal.com</a>\
 <a href=\"https://example.org/ok\" style=\"display:block;height:60px;font-size:30px\">example.org</a>\
-<a href=\"mailto:help@vendor.com\" style=\"display:block;height:60px;font-size:30px\">Write to us</a>";
+<a href=\"mailto:help@vendor.com?subject=Order%2012&amp;cc=desk@vendor.com\" style=\"display:block;height:60px;font-size:30px\">Write to us</a>";
 
 #[gpui::test]
 fn rdr_17_rdr_18_body_clicks_go_through_link_handler(cx: &mut TestAppContext) {
@@ -347,8 +347,13 @@ fn rdr_17_rdr_18_body_clicks_go_through_link_handler(cx: &mut TestAppContext) {
     let windows = o.vcx.update(|_, cx| cx.windows().len());
     o.vcx.simulate_click(at(body, 30., 150.), Modifiers::none());
     redraw(&mut o);
-    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.ran.last().cloned()).as_deref(), Some("fini.compose"));
+    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.ran.last().cloned()).as_deref(), Some("fini.mailto"));
     assert_eq!(o.vcx.update(|_, cx| cx.windows().len()), windows + 1, "compose window opened for mailto:");
+    let shared = o.view.read_with(o.vcx, |v, _| v.model.shared.clone());
+    let eng = fini_app::compose::engine(&shared);
+    let eng = eng.borrow();
+    let c: Vec<_> = eng.composers.values().map(|c| (c.to.as_str(), c.cc.as_str(), c.subject.as_str())).collect();
+    assert_eq!(c, [("help@vendor.com", "desk@vendor.com", "Order 12")], "filled from the link");
     assert_eq!(o.vcx.opened_url().as_deref(), Some("https://example.org/ok"), "nothing sent to the browser");
 }
 
@@ -2360,4 +2365,131 @@ fn att_36_the_sheet_fits_a_narrow_window(cx: &mut TestAppContext) {
     }
     let (save, close) = (o.vcx.debug_bounds("attachment-sheet-save").unwrap(), o.vcx.debug_bounds("attachment-sheet-close").unwrap());
     assert!(save.right() <= close.left());
+}
+
+// ------------------------------------------------------------- a long file name on its chip
+
+/// Every part of a chip lies inside it, and the chip inside the message.
+#[gpui::test]
+fn a_long_file_name_stays_inside_the_message(cx: &mut TestAppContext) {
+    let part = |name: &str| format!("--m\r\nContent-Type: application/pdf; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nx\r\n");
+    let names = ["statement_of_work_with_every_page_".repeat(6) + ".pdf", "minutes of the meeting with all the notes ".repeat(5) + ".pdf", "notes.pdf".into(), "plan.pdf".into(), "x".repeat(300)];
+    let mut o = open(cx, &[teams_invite(&names.iter().map(|n| part(n)).collect::<String>())], "long-names");
+    for wide in [1300., 520.] {
+        o.vcx.simulate_resize(size(px(wide), px(900.)));
+        o.view.update(o.vcx, |v, cx| {
+            v.model.stacked_open = true;
+            cx.notify();
+        });
+        redraw(&mut o);
+        redraw(&mut o);
+        let pane = o.vcx.debug_bounds("reader").unwrap();
+        let mut chips = vec![];
+        for (id, name, size) in [
+            ("attachment-0-1", "attachment-name-0-1", "attachment-size-0-1"),
+            ("attachment-0-2", "attachment-name-0-2", "attachment-size-0-2"),
+            ("attachment-0-3", "attachment-name-0-3", "attachment-size-0-3"),
+            ("attachment-0-4", "attachment-name-0-4", "attachment-size-0-4"),
+            ("attachment-0-5", "attachment-name-0-5", "attachment-size-0-5"),
+        ] {
+            let chip = o.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} at {wide}"));
+            assert!(chip.left() >= pane.left() && chip.right() <= pane.right(), "{id} at {wide}: {chip:?} in {pane:?}");
+            let (name, size) = (o.vcx.debug_bounds(name).unwrap(), o.vcx.debug_bounds(size).unwrap());
+            assert!(name.size.width > px(20.) && name.right() <= size.left() && size.right() <= chip.right(), "{id} at {wide}: {name:?}, {size:?} in {chip:?}");
+            chips.push(chip);
+        }
+        assert_eq!(chips[2].top(), chips[3].top(), "short ones stand side by side");
+        assert!(chips[2].right() < chips[3].left() && chips[2].size.width < px(200.), "and are as wide as their names");
+        assert!(chips[0].bottom() <= chips[1].top() && chips[1].bottom() <= chips[2].top(), "long ones on lines of their own");
+    }
+}
+
+/// Rest the mouse at a point until its tooltip is up.
+fn rest_at(o: &mut Opened, at: gpui::Point<Pixels>) -> Option<Bounds<Pixels>> {
+    o.vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    o.vcx.executor().advance_clock(std::time::Duration::from_millis(600));
+    redraw(o);
+    o.vcx.debug_bounds("tooltip")
+}
+
+#[gpui::test]
+fn a_tooltip_is_whole_inside_the_window(cx: &mut TestAppContext) {
+    let part = |name: &str| format!("--m\r\nContent-Type: application/pdf; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nx\r\n");
+    let extra = part(&("x".repeat(300) + ".pdf")) + &part("plan.pdf");
+    let mut mail = String::from_utf8(teams_invite(&extra)).unwrap();
+    // So many recipients that their names alone would fill the window.
+    let many: Vec<String> = (0..400).map(|n| format!("person{n}@example.com")).collect();
+    mail = mail.replacen("To: me@example.com", &format!("To: {}", many.join(",\r\n ")), 1);
+    let mut o = open(cx, &[mail.into_bytes()], "tooltips");
+    for (wide, high) in [(1300., 900.), (520., 600.)] {
+        o.vcx.simulate_resize(size(px(wide), px(high)));
+        o.view.update(o.vcx, |v, cx| {
+            v.model.stacked_open = true;
+            cx.notify();
+        });
+        redraw(&mut o);
+        redraw(&mut o);
+        for id in ["attachment-0-1", "attachment-0-2", "reader-account-chip", "reader-from-name-0"] {
+            let target = o.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} at {wide}"));
+            // At its left, and at its right edge.
+            for at in [target.origin + point(px(3.), px(3.)), target.bottom_right() - point(px(3.), px(3.))] {
+                let tip = rest_at(&mut o, at).unwrap_or_else(|| panic!("{id} at {wide}: no tooltip"));
+                let text = o.vcx.debug_bounds("tooltip-text").unwrap();
+                assert!(tip.left() >= px(0.) && tip.top() >= px(0.) && tip.right() <= px(wide) && tip.bottom() <= px(high), "{id} at {wide}: {tip:?}");
+                assert!(text.left() > tip.left() && text.right() < tip.right(), "{id} at {wide}: {text:?} in {tip:?}");
+                if id.starts_with("attachment") {
+                    assert!(text.bottom() < tip.bottom(), "{id} at {wide}: the whole name, {text:?} in {tip:?}");
+                }
+                if id == "attachment-0-1" {
+                    assert!(text.size.height > px(60.), "300 letters without a space go over several lines: {text:?}");
+                }
+                assert!(rest_at(&mut o, point(px(wide - 1.), px(1.))).is_none(), "{id} at {wide}: it goes with the mouse");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn a_tooltip_lets_a_click_through_and_goes(cx: &mut TestAppContext) {
+    let name = "x".repeat(300) + ".command";
+    let mut o = open(cx, &[teams_invite(&format!("--m\r\nContent-Type: application/octet-stream; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\necho hi\r\n"))], "tooltip-click");
+    recording_desktop(&mut o, "tooltip-click");
+    let chip = o.vcx.debug_bounds("attachment-0-1").expect("the chip");
+    let at = chip.origin + point(px(30.), px(4.));
+    let tip = rest_at(&mut o, at).expect("a tooltip");
+    // The box stands to the left of the mouse here, for want of room.
+    let on_both = at + point(px(-20.), px(10.));
+    assert!(tip.contains(&on_both) && chip.contains(&on_both), "{on_both:?}: {tip:?} over {chip:?}");
+    o.vcx.simulate_click(on_both, gpui::Modifiers::none());
+    redraw(&mut o);
+    assert!(o.vcx.debug_bounds("attachment-confirm").is_some(), "the chip under the tooltip has the click");
+    assert!(o.vcx.debug_bounds("tooltip").is_none(), "and the tooltip is gone");
+}
+
+#[gpui::test]
+fn a_tooltip_goes_when_the_message_scrolls(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[teams_invite(PDF_PART)], "tooltip-scroll");
+    let at = o.vcx.debug_bounds("attachment-0-1").expect("the chip").center();
+    assert!(rest_at(&mut o, at).is_some());
+    o.vcx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))), ..Default::default() });
+    redraw(&mut o);
+    assert!(o.vcx.debug_bounds("tooltip").is_none());
+}
+
+#[gpui::test]
+fn a_chips_tooltip_goes_when_the_sheet_opens_over_it(cx: &mut TestAppContext) {
+    let (mut o, _) = with_parts(cx, PAGE_PART, "tooltip-sheet");
+    let at = o.vcx.debug_bounds("attachment-0-1").expect("the chip").center();
+    // The chip has the keys, the sheet is closed again, the mouse still rests.
+    click(&mut o, "attachment-0-1");
+    o.vcx.simulate_keystrokes("escape");
+    redraw(&mut o);
+    assert!(!has(&mut o, "attachment-sheet"));
+    rest_at(&mut o, at + point(px(0.), px(200.)));
+    assert!(rest_at(&mut o, at).is_some());
+    o.vcx.simulate_keystrokes("space");
+    redraw(&mut o);
+    assert!(has(&mut o, "attachment-sheet"));
+    assert!(!has(&mut o, "tooltip"), "with the mouse where it was");
+    assert!(rest_at(&mut o, at + point(px(2.), px(2.))).is_none(), "nor does the chip below the sheet show one");
 }

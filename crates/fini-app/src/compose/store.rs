@@ -34,6 +34,8 @@ pub struct Snapshot {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_written: Option<super::composer::AsWritten>,
     pub reply_thread: Option<String>,
 }
 

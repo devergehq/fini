@@ -28,6 +28,12 @@ fn size_text(n: u64) -> String {
     }
 }
 
+/// The file's name on its chip. One that does not fit is shortened in the
+/// middle, so that its ending stays in sight; the chip's tooltip has it whole.
+pub fn chip_name(name: gpui::Div) -> gpui::Div {
+    name.min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis_middle()
+}
+
 /// The attachment strip of one message: a chip per attachment with its
 /// name, size and risk marker; the focused chip is ringed.
 pub fn strip(s: &Strip, t: &Theme, _cx: &mut Context<MainView>) -> AnyElement {
