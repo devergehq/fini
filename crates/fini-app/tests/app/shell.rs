@@ -212,10 +212,11 @@ fn tri_28_sidebar_counts_from_live_hub_and_done_updates_in_one_frame(cx: &mut Te
     fini_app::reader::configure(|s| s.mark_read = fini_render::readstate::MarkRead::default());
 }
 
-/// Counting goes through every thread, so a frame does it once for the counts
-/// and the Critical figure together.
+/// Counting goes through every thread, so the first frame after a change does
+/// it once, for the counts and the Critical figure together, and the frames
+/// after it not at all.
 #[gpui::test]
-fn tri_28_a_frame_counts_the_mail_once(cx: &mut TestAppContext) {
+fn tri_28_a_change_is_counted_once(cx: &mut TestAppContext) {
     let hub = counts_hub();
     runtime::install(hub.clone());
     let shared = shared_with(Mailbox::default());
@@ -227,11 +228,17 @@ fn tri_28_a_frame_counts_the_mail_once(cx: &mut TestAppContext) {
     vcx.simulate_resize(size(px(1300.), px(800.)));
     vcx.run_until_parked();
     let times = || hub.triage.lock().unwrap().inbox.times_counted();
-    for _ in 0..3 {
+    let frame = |vcx: &mut gpui::VisualTestContext| {
         let before = times();
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
-        assert_eq!(times() - before, 1);
+        times() - before
+    };
+    for _ in 0..3 {
+        let k = hub.triage.lock().unwrap().inbox.messages().next().unwrap().0.clone();
+        let star = fini_core::LabelDelta { message: k.message, add: [fini_core::Label::Starred].into(), remove: Default::default() };
+        hub.triage.lock().unwrap().inbox.apply_delta(&k.account, &star);
+        assert_eq!([frame(vcx), frame(vcx), frame(vcx)], [1, 0, 0]);
     }
     vcx.update(|w, _| w.remove_window());
     vcx.run_until_parked();

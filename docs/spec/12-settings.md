@@ -41,6 +41,8 @@ Fini adds two things a developer wants:
 | Button | runs an action; destructive buttons are red and confirm |
 | Info | read-only value |
 
+A control that nothing in the shipped version acts on is greyed: faded, and neither the mouse nor the keyboard changes it (D191). Its row says "Not in this version yet"; Agents & MCP and Accounts say it once for the pane. The stored value is kept and applies when the control ships. A test (`set_03_every_control_is_read_or_greyed`) fails for a control that is neither read nor greyed, and for a greyed one that code reads.
+
 Settings keys use dotted paths (`inbox.done_action`). Each table below lists the label, the type, the default, and the settings key.
 
 ## Panes

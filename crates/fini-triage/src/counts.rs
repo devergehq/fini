@@ -46,6 +46,15 @@ impl SidebarCounts {
 pub const SIDEBAR_VIEWS: [View; 8] =
     [View::Important, View::Other, View::OtherNotifications, View::OtherMarketing, View::Screener, View::Starred, View::Snoozed, View::Muted];
 
+/// Counts kept from the mail as it was, one per account filter: two windows
+/// may show different accounts.
+#[derive(Debug, Default)]
+pub(crate) struct KeptCounts {
+    /// [`Inbox::mail_rev`] and the accounts they were counted at.
+    of: Option<(u64, Vec<AccountId>)>,
+    by_filter: Vec<(AccountFilter, SidebarCounts)>,
+}
+
 impl Inbox {
     fn unread_in(&self, keys: &[ThreadKey]) -> usize {
         keys.iter().filter(|k| self.is_unread(k)).count()
@@ -67,8 +76,24 @@ impl Inbox {
     }
 
     /// Every count the sidebar and the Dock badge show, in one pass over the
-    /// threads: no lists and no sorting, since the window asks on every frame.
+    /// threads: no lists and no sorting. Kept until the mail or the accounts
+    /// change, since the window asks on every frame.
     pub fn sidebar_counts(&self, filter: &AccountFilter) -> SidebarCounts {
+        let mut kept = self.counts.borrow_mut();
+        // The one place that throws them away. The accounts are asked for by
+        // name, as the field is open to everyone.
+        if !kept.of.as_ref().is_some_and(|(mail, accounts)| *mail == self.mail_rev() && accounts.iter().eq(self.accounts.keys())) {
+            *kept = KeptCounts { of: Some((self.mail_rev(), self.accounts.keys().cloned().collect())), by_filter: vec![] };
+        }
+        if let Some((_, c)) = kept.by_filter.iter().find(|(f, _)| f == filter) {
+            return c.clone();
+        }
+        let c = self.count_sidebar(filter);
+        kept.by_filter.push((filter.clone(), c.clone()));
+        c
+    }
+
+    fn count_sidebar(&self, filter: &AccountFilter) -> SidebarCounts {
         self.counted.set(self.counted.get() + 1);
         let mut critical = 0;
         let mut views = [0; SIDEBAR_VIEWS.len()];
@@ -121,7 +146,8 @@ impl Inbox {
         }
     }
 
-    /// How many times [`Self::sidebar_counts`] has run: once per frame drawn.
+    /// How many times [`Self::sidebar_counts`] went through the mail: not at all
+    /// by a frame without a change.
     pub fn times_counted(&self) -> usize {
         self.counted.get()
     }

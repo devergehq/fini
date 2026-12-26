@@ -364,7 +364,8 @@ fn screener_frame_tabs_lane_chips_and_decisions(cx: &mut TestAppContext) {
         name: Some("Ana Ruiz".into()),
         lane: Some(MailClass::Notification),
         decided: true,
-    }];
+    }]
+    .into();
     mb.screener_waiting.insert(AccountId::new("me"), 2);
     let (view, vcx, shared) = open(cx, mb);
     view.update(vcx, |v, cx| {

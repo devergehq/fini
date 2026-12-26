@@ -289,6 +289,8 @@ pub struct WindowModel {
     anchor: Option<(usize, ThreadId)>,
     pub selection: BTreeSet<ThreadId>,
     pub layout: Layout,
+    /// "Show shortcut bar" in Settings as this window last followed it.
+    footer_setting: bool,
     pub width: f32,
     pub height: f32,
     /// Stacked mode with the thread open full width.
@@ -365,6 +367,7 @@ impl WindowModel {
             cursor: 0,
             selection: BTreeSet::new(),
             layout: Layout { footer_visible: footer, ..Layout::default() },
+            footer_setting: footer,
             width: w,
             height: h,
             stacked_open: false,
@@ -472,16 +475,14 @@ impl WindowModel {
             return Rc::new(rows);
         }
         let s = self.shared.borrow();
-        let rows = s.mailbox.rows_shared(&self.view, &self.filter);
         if self.unread_only && self.view.has_read_filter() {
             // Unread cuts the list to its unread threads; the band above
             // stays (D169). The thread under the cursor stays too, though
             // opening it marked it read, so the reader never loses it; it
             // leaves once the cursor does.
-            let keep = self.anchor.as_ref().map(|(_, id)| id);
-            return Rc::new(rows.iter().filter(|r| r.critical_band || s.mailbox.is_unread(&r.thread) || Some(&r.thread) == keep).cloned().collect());
+            return s.mailbox.unread_rows(&self.view, &self.filter, self.anchor.as_ref().map(|(_, id)| id));
         }
-        rows
+        s.mailbox.rows_shared(&self.view, &self.filter)
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -781,7 +782,7 @@ impl WindowModel {
 
     /// 03's empty state lines (REQ-WIN-19), or none when the view has rows.
     pub fn empty_state(&self) -> Option<Vec<String>> {
-        if !self.rows().is_empty() || self.kind != WindowKind::Viewer {
+        if !self.list().is_empty() || self.kind != WindowKind::Viewer {
             return None;
         }
         let s = self.shared.borrow();
@@ -868,7 +869,7 @@ impl WindowModel {
         let ctx = self.context();
         let compose = self.compose.is_some() && self.focus == Pane::Compose;
         let text_ctx = Contexts::get().in_text(&ctx);
-        let rows = self.rows();
+        let rows = self.list();
         let selected_account = focused.as_ref().and_then(|t| mb.thread(t)).map(|t| t.account_id.clone()).or_else(|| self.filter.first().cloned());
         let acc = selected_account.as_ref().and_then(|a| mb.account(a));
         let mut st = MenuState {
@@ -1006,6 +1007,19 @@ impl WindowModel {
             }),
             _ => None,
         }
+    }
+
+    /// Show or hide the shortcut bar when its setting changed since this window
+    /// last looked. Until then the window keeps what its own command chose.
+    /// Whether it changed.
+    pub fn follow_shortcut_bar(&mut self) -> bool {
+        let on = self.shared.borrow().settings.footer;
+        let changed = on != self.footer_setting;
+        if changed {
+            self.footer_setting = on;
+            self.layout.footer_visible = on;
+        }
+        changed
     }
 
     /// Refresh what the frame draws from the areas: search highlight terms
@@ -1439,7 +1453,10 @@ impl WindowModel {
                 self.focus = Pane::List;
             }
             "fini.view.sidebar" => self.layout.sidebar_hidden = !self.layout.sidebar_hidden,
-            "fini.view.shortcut_bar" => self.layout.footer_visible = !self.layout.footer_visible,
+            "fini.view.shortcut_bar" => {
+                self.follow_shortcut_bar();
+                self.layout.footer_visible = !self.layout.footer_visible;
+            }
             "fini.view.reader_position" => {
                 self.layout.reader = match arg {
                     Some("Below") => ReaderPosition::Below,
