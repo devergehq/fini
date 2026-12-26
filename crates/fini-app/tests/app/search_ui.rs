@@ -252,3 +252,27 @@ fn search_box_takes_the_macos_text_keys(cx: &mut TestAppContext) {
     view.read_with(vcx, |v, _| assert_eq!(v.model.focus, Pane::Search));
     crate::text_keys::single_line(vcx, "search box", &mut |c| view.read_with(c, |v, _| v.model.search.text.clone()));
 }
+
+/// ⌘C on search results copies them too, older mail that is only on the server
+/// included: Fini holds its row, not the mail (REQ-MNU-24).
+#[gpui::test]
+fn mnu_24_cmd_c_copies_search_results_held_only_on_the_server(cx: &mut TestAppContext) {
+    let (view, vcx) = open(cx, inbox(2));
+    vcx.simulate_keystrokes("/");
+    view.update(vcx, |v, _| v.model.search.insert("from:sender"));
+    vcx.simulate_keystrokes("enter");
+    let old = Hit { account: AccountId::new("b"), thread: ThreadId::new("old"), message: MessageId::new("old-m1"), date_ms: 5, subject: "Old invoice".into(), from: "Kate <kate@x.example>".into(), snippet: "".into() };
+    let mut m = Merge::new([AccountId::new("a"), AccountId::new("b")]);
+    m.page(&AccountId::new("a"), Page { hits: vec![], next: None });
+    m.page(&AccountId::new("b"), Page { hits: vec![old], next: None });
+    view.update(vcx, |v, cx| {
+        search::deliver(&mut v.model, "from:sender", &m);
+        v.model.focus = Pane::List;
+        v.model.selection = [ThreadId::new("old")].into_iter().collect();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-c");
+    let text = vcx.update(|_, cx| cx.read_from_clipboard()).and_then(|i| i.text());
+    assert_eq!(text.as_deref(), Some("Old invoice\nKate <kate@x.example>\nhttps://mail.google.com/mail/?authuser=pat%40b.example#all/old"));
+}
