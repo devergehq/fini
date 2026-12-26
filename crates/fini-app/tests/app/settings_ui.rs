@@ -330,6 +330,21 @@ fn prv_26_colour_change_updates_row_marker_and_persists(cx: &mut TestAppContext)
     assert_eq!(back.account("i").unwrap().color, 6, "survives relaunch");
 }
 
+/// A command with nothing behind it has no row to give a key to.
+#[gpui::test]
+fn mnu_08_the_shortcut_table_leaves_out_hidden_commands(cx: &mut TestAppContext) {
+    let _h = setup(cx, "mnu08", |_| {});
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Keyboard);
+    for (cmd, listed) in [("fini.star", true), ("fini.print", false)] {
+        click(&mut vcx, "field-ShortcutFilter");
+        vcx.simulate_keystrokes("cmd-a");
+        vcx.simulate_input(cmd);
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(has(&mut vcx, &format!("bind-{cmd}")), listed, "{cmd}");
+    }
+}
+
 #[gpui::test]
 fn set_12_recording_shows_spotlight_conflict(cx: &mut TestAppContext) {
     let h = setup(cx, "set12", |_| {});

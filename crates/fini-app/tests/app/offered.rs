@@ -38,18 +38,13 @@ const NOT_YET: &[(&str, &str)] = &[
     ("fini.find_previous", "with fini.find"),
 ];
 
-/// Works, but not in a window with no sync, no files and no operating system
-/// behind it. The reason names what it needs.
+/// Works, but not where this test can see it. The reason names what it needs.
 const NEEDS_MORE: &[(&str, &str)] = &[
-    ("fini.sync_now", "asks the sync side, which these windows do not have"),
-    ("fini.attachment.next", "needs a downloaded message with several files: tests/app/attachments.rs"),
+    ("fini.attachment.next", "moves between files, and these messages have one: tests/app/attachments.rs"),
     ("fini.attachment.previous", "as next"),
-    ("fini.attachment.open", "as next"),
-    ("fini.attachment.quick_look", "as next"),
-    ("fini.attachment.quick_look_all", "as next"),
-    ("fini.attachment.copy", "as next"),
-    ("fini.attachment.reveal", "as next"),
-    ("fini.attachment.save_as", "as next"),
+    ("fini.attachment.open", "is handed to the desktop, which this test cannot watch: tests/app/attachments.rs"),
+    ("fini.attachment.copy", "as open"),
+    ("fini.attachment.reveal", "as open"),
     ("fini.view.raw_source", "needs the message's source from the store: tests/app/reader.rs"),
     ("fini.view.load_images", "needs a message with remote pictures: tests/app/reader.rs"),
     ("fini.view.original_colours", "needs a message drawn in dark mode: tests/app/reader.rs"),
@@ -93,8 +88,9 @@ fn window(kind: &str) -> WindowModel {
     m
 }
 
-/// What some commands act on: something to undo, a filter to clear.
-fn prepare(m: &mut WindowModel, cmd: &str) {
+/// What some commands act on: something to undo, a filter to clear. Whether it
+/// changed the window.
+fn prepare(m: &mut WindowModel, cmd: &str) -> bool {
     let before: &[&str] = match cmd {
         "fini.undo" => &["fini.star"],
         "fini.redo" => &["fini.star", "fini.undo"],
@@ -106,6 +102,7 @@ fn prepare(m: &mut WindowModel, cmd: &str) {
     for c in before {
         m.run(c);
     }
+    let mut touched = true;
     match cmd {
         "fini.account.all" => {
             let first = m.shared.borrow().mailbox.accounts[0].id().clone();
@@ -122,11 +119,12 @@ fn prepare(m: &mut WindowModel, cmd: &str) {
             m.run("fini.search");
             m.key(fini_app::keymap::Stroke::key("a"), Instant::now());
         }
-        _ => {}
+        _ => touched = !before.is_empty(),
     }
     m.requests.clear();
     m.hint = None;
     m.toast = None;
+    touched
 }
 
 /// All that a command can change or say in a window.
@@ -143,14 +141,22 @@ fn seen(m: &WindowModel) -> String {
         .collect();
     // A sheet an area opens (the phone help) takes the keyboard.
     let sheets: Vec<_> = m.areas.iter().map(|a| a.context(m)).collect();
+    // What the reader draws about a file: the one in focus, a download, a save panel.
+    let files: Vec<_> = m
+        .areas
+        .iter()
+        .filter_map(|a| a.as_any()?.downcast_ref::<fini_app::attachments::AttachmentsArea>())
+        .map(|a| (a, a.services.as_ref().is_some_and(|s| s.handoff.quick_look.is_some())))
+        .map(|(a, quick_look)| format!("{:?}", (quick_look, a.strip.focused, a.note.as_ref().map(|n| &n.line), a.waiting.is_some(), &a.save_panel, a.confirm.is_some())))
+        .collect();
     let s = m.shared.borrow();
     let mail: Vec<_> = s.mailbox.messages.values().map(|x| format!("{:?}{:?}", x.id, x.labels)).collect();
     [
         format!("{:?}", (&m.view, &m.filter, m.focus, m.cursor, &m.selection, &m.layout, m.zoom, m.stacked_open)),
         format!("{:?}", (&m.dialog, &m.requests, &m.hint, &m.toast, m.spellcheck, m.unread_only, m.full_screen, &m.thread)),
-        format!("{:?}", (m.compose.as_ref().map(|c| format!("{:?}{:?}", c.placement, c.draft)), &m.search.text, format!("{:?}", m.overlay), e.picker.is_some(), e.want_file_picker, sheets)),
+        format!("{:?}", (m.compose.as_ref().map(|c| format!("{:?}{:?}", c.placement, c.draft)), &m.search.text, format!("{:?}", m.overlay), e.picker.is_some(), e.want_file_picker, sheets, files)),
         format!("{:?}", (&s.mailbox.notices, &s.mailbox.saved_searches, s.mailbox.offline_by_choice, s.settings.density, s.settings.theme)),
-        format!("{compose:?}{readers:?}{mail:?}"),
+        format!("{compose:?}{readers:?}{mail:?}{:?}", fini_app::integration::hub().map(|h| h.cmds.lock().unwrap().len())),
     ]
     .join("\n")
 }
@@ -217,18 +223,30 @@ fn mnu_08_every_command_on_offer_does_something() {
     }
     assert!(all.len() > 120, "only {} commands found", all.len());
     let excused = |c: &str| NOT_YET.iter().chain(NEEDS_MORE).any(|(x, _)| *x == c);
-    let (mut dead, mut stale) = (vec![], vec![]);
-    for (cmd, args) in &all {
-        let works = WINDOWS.iter().any(|kind| {
-            args.iter().any(|arg| {
-                let mut m = window(kind);
-                prepare(&mut m, cmd);
+    // Building a window is slow, so one is kept until a command changes it.
+    let mut works = BTreeSet::new();
+    for kind in WINDOWS {
+        let mut kept: Option<WindowModel> = None;
+        for (cmd, args) in &all {
+            for arg in args {
+                if works.contains(cmd) {
+                    break;
+                }
+                let mut m = kept.take().unwrap_or_else(|| window(kind));
+                let touched = prepare(&mut m, cmd);
                 let before = seen(&m);
                 m.run_arg(cmd, arg.as_deref());
-                before != seen(&m)
-            })
-        });
-        match (works, excused(cmd)) {
+                if before != seen(&m) {
+                    works.insert(cmd.clone());
+                } else if !touched {
+                    kept = Some(m);
+                }
+            }
+        }
+    }
+    let (mut dead, mut stale) = (vec![], vec![]);
+    for cmd in all.keys() {
+        match (works.contains(cmd), excused(cmd)) {
             (false, false) => dead.push(format!("{cmd} ({})", commands::title(cmd))),
             (true, true) => stale.push(cmd.clone()),
             _ => {}
@@ -260,10 +278,9 @@ fn mnu_08_a_hidden_command_is_listed_nowhere_and_its_key_does_nothing() {
         m.run("overlay.close");
         let hints = m.footer_hint_pairs();
         assert!(!hints.iter().any(|(_, l)| titles.contains(l)), "{kind}: {hints:?}");
+        let mut m = window(kind);
+        let before = seen(&m);
         for c in UNSHIPPED {
-            let mut m = window(kind);
-            prepare(&mut m, c);
-            let before = seen(&m);
             assert!(!m.run(c), "{c} is refused");
             assert_eq!(before, seen(&m), "{kind}: {c}");
         }

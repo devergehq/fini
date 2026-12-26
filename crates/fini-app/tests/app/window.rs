@@ -646,6 +646,11 @@ fn win_16_go_offline_says_sending_is_paused() {
     assert!(!says(&m, PAUSED) && says(&m, "You're offline"));
     assert!(m.footer_status().starts_with("Offline · 0 queued"), "{}", m.footer_status());
     assert_eq!(title(&m), "Go Offline", "the choice is the user's, whatever the network does");
+    assert!(!m.shared.borrow().mailbox.online, "a click does not find a network");
+    // Go Offline can be chosen while there is no network.
+    m.run("fini.toggle_offline");
+    assert!(m.shared.borrow().mailbox.offline_by_choice && says(&m, PAUSED));
+    assert_eq!(title(&m), "Go Online");
 }
 
 #[test]
