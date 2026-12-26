@@ -18,6 +18,9 @@ pub struct SavedWindow {
     pub draft_body: Option<String>,
     pub draft_cursor: usize,
     pub draft_account: Option<String>,
+    /// The draft kept on this Mac that this window showed (REQ-CMP-56).
+    #[serde(default)]
+    pub kept: Option<String>,
     /// The account filter, as account ids; empty means all accounts (REQ-TRI-03).
     #[serde(default)]
     pub filter: Vec<String>,

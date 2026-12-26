@@ -19,6 +19,7 @@ mod offered;
 mod parity;
 mod pixels;
 mod privacy;
+mod quit;
 mod reopen;
 mod reader;
 mod search_live;

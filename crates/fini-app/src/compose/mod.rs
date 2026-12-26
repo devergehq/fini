@@ -15,9 +15,11 @@ pub mod composer;
 pub mod contacts;
 pub mod engine;
 pub mod identity;
+pub mod kept;
 pub mod markdown;
 pub mod mime;
 pub mod original;
+pub mod quit;
 pub mod quote;
 pub mod quote_remote;
 pub mod signature;
@@ -75,15 +77,19 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
         install_human(h);
     }
     use_file_store(shared, crate::settings::support_dir().join("outbox.json"));
+    let results = keep_drafts(cx, shared, crate::settings::support_dir().join("drafts.json"));
     let acx = cx.to_async();
     let weak = Rc::downgrade(shared);
     crate::views::compose::set_driver(Rc::new(move |eng: &EngineRef| {
         for f in job_futures(eng) {
-            let handle = crate::integration::runtime::spawn(f);
+            let handle = results.run(f);
+            let results = results.clone();
             let eng = eng.clone();
             let weak = weak.clone();
             acx.spawn(async move |cx| {
-                if let Ok(Some(done)) = handle.await {
+                let _ = handle.await;
+                // One the quit hook took already is not here any more.
+                while let Some(done) = results.take() {
                     eng.borrow_mut().apply(done);
                     // A send-as list seeds Settings at once, whether or not a
                     // composer is open (D174); the settings poll writes it.
@@ -120,6 +126,61 @@ pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
     e.set_signatures(rows);
     e.set_from_names(names);
     changed
+}
+
+/// Open what the last quit kept in `path`, and save or keep every unsaved
+/// draft at this one (REQ-CMP-56). Before the hooks that save the windows
+/// and install an update, which run in the order they were added.
+pub fn keep_drafts(cx: &mut gpui::App, shared: &SharedRef, path: std::path::PathBuf) -> Rc<quit::Results> {
+    let read = engine(shared).borrow_mut().keep_drafts_in(path);
+    if !read {
+        crate::views::main::model::notice(shared, kept::UNREADABLE.into());
+    }
+    let results = results(cx);
+    let (at_quit, r) = (shared.clone(), results.clone());
+    cx.on_app_quit(move |cx| {
+        if let Err(e) = quit::before_quit(cx, &at_quit, &r, quit::WAIT) {
+            tracing::error!(kind = ?e.kind(), "quit: a draft was neither saved nor kept");
+        }
+        async {}
+    })
+    .detach();
+    results
+}
+
+struct ResultsGlobal(Rc<quit::Results>);
+impl gpui::Global for ResultsGlobal {}
+
+/// Where the app's provider calls for compose arrive.
+fn results(cx: &mut gpui::App) -> Rc<quit::Results> {
+    if !cx.has_global::<ResultsGlobal>() {
+        cx.set_global(ResultsGlobal(Rc::default()));
+    }
+    cx.global::<ResultsGlobal>().0.clone()
+}
+
+/// The drafts the last quit left on this Mac, each with the name its window
+/// was saved under, ready to be shown.
+pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let s = shared.borrow();
+    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).is_some());
+    ids.into_iter()
+        .filter_map(|id| {
+            let c = e.get(id)?;
+            let (key, d) = (c.message_id.clone(), host_draft(c));
+            e.hosts.insert(d.id, id);
+            Some((key, d))
+        })
+        .collect()
+}
+
+/// The name a window's unsaved draft is kept under.
+pub fn kept_key(shared: &SharedRef, host: &HostDraft) -> Option<String> {
+    let eng = engine(shared);
+    let e = eng.borrow();
+    e.kept_key(*e.hosts.get(&host.id)?)
 }
 
 pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
@@ -884,6 +945,7 @@ impl ComposeArea {
                     _ => placement != Some(Placement::Inline) || w.kind == WindowKind::Compose,
                 };
                 let mut e = eng.borrow_mut();
+                e.person_saves(id);
                 e.save_now(id);
                 if closes {
                     let thread = e.get(id).and_then(|c| c.reply_thread.clone());

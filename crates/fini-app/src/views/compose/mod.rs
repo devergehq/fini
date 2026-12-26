@@ -359,7 +359,7 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
         };
         if ready {
             eng.borrow_mut().quit = None;
-            cx.quit();
+            crate::compose::quit::quit(cx);
         }
     }
     let busy = eng.borrow().busy();
