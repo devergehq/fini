@@ -137,6 +137,8 @@ pub enum Request {
     /// "Revoke Access and Remove…", confirmed with the typed address.
     RemoveAccount { account: AccountId, address: String },
     Settings,
+    /// Settings › Accounts, where the user picks which account is meant.
+    Accounts,
     ToggleFullScreen,
     Minimize,
     Hide,
@@ -298,7 +300,7 @@ pub struct WindowModel {
     /// toast ends, by its Outbox key.
     pub following: Option<String>,
     pub requests: Vec<Request>,
-    /// Every command run, in order (the audit trail tests read).
+    /// Every command asked for, in order, refused ones too (tests read it).
     pub ran: Vec<String>,
     /// Search terms the list and the reader highlight for the current view
     /// (REQ-SRC-12); refreshed before each frame.
@@ -588,7 +590,10 @@ impl WindowModel {
         if let Some(n) = s.mailbox.notices.last() {
             out.push(Banner { account: None, text: n.clone(), critical: false });
         }
-        if !s.mailbox.online {
+        if s.mailbox.offline_by_choice {
+            out.push(Banner { account: None, text: "Sending is paused. Messages wait in the Outbox until you choose Go Online.".into(), critical: false });
+        }
+        if s.mailbox.unreachable() {
             out.push(Banner { account: None, text: "You're offline. Changes are queued and sent when you reconnect.".into(), critical: false });
         }
         for a in &s.mailbox.accounts {
@@ -705,6 +710,7 @@ impl WindowModel {
         let s = self.shared.borrow();
         let chain = Contexts::get().chain(&ctx);
         cmds.iter()
+            .filter(|c| !UNSHIPPED.contains(c))
             .filter_map(|c| {
                 // The binding the key press would reach: the most specific
                 // context in the chain ("a" in Mail before ⇧⌘R in Global).
@@ -724,14 +730,21 @@ impl WindowModel {
         }
         let s = self.shared.borrow();
         let conts = s.keymap.continuations(&self.context(), self.chord.prefix());
-        Some(conts.iter().map(|(k, c)| format!("{} {}", k.display(s.keymap.platform), short_title(c))).collect::<Vec<_>>().join("  "))
+        Some(conts.iter().filter(|(_, c)| !UNSHIPPED.contains(&c.as_str())).map(|(k, c)| format!("{} {}", k.display(s.keymap.platform), short_title(c))).collect::<Vec<_>>().join("  "))
     }
 
     /// Footer right side: sync state, offline badge, last agent action.
     pub fn footer_status(&self) -> String {
         let s = self.shared.borrow();
         let mut parts = Vec::new();
-        if !s.mailbox.online {
+        if s.mailbox.offline_by_choice {
+            // Go Offline holds only what is sent; mail still arrives.
+            parts.push(match self.outbox_len() {
+                0 => "Sending paused".into(),
+                n => format!("Sending paused · {n} in Outbox"),
+            });
+        }
+        if s.mailbox.unreachable() {
             parts.push(format!("Offline · {} queued", s.mailbox.queue.len()));
         } else {
             let n = s.mailbox.accounts.iter().filter(|a| a.last_sync.is_some()).count();
@@ -853,7 +866,7 @@ impl WindowModel {
             compose_inline: compose && self.compose.as_ref().is_some_and(|c| c.placement == Placement::Inline),
             reader,
             reader_focus: self.focus == Pane::Reader,
-            online: mb.online,
+            online: !mb.unreachable(),
             list_focus: self.focus == Pane::List,
             in_inbox_or_other: matches!(self.view, View::Inbox | View::Important | View::Other | View::Notifications | View::Marketing),
             main_window: self.kind == WindowKind::Viewer,
@@ -873,7 +886,7 @@ impl WindowModel {
             zoom_not_100: self.zoom != Zoom::default(),
             accounts: mb.accounts.len(),
             selected_account: acc.is_some(),
-            selected_account_online: mb.online && acc.is_some_and(|a| a.health == Health::Ok),
+            selected_account_online: !mb.unreachable() && acc.is_some_and(|a| a.health == Health::Ok),
             banner_account: mb.accounts.iter().any(|a| a.needs_reauth()),
             trash_not_empty: acc.is_some_and(|a| a.trash > 0),
             spam_not_empty: acc.is_some_and(|a| a.spam > 0),
@@ -924,7 +937,7 @@ impl WindowModel {
             unread: f.as_ref().is_some_and(|t| mb.is_unread(t)),
             muted: f.as_ref().is_some_and(|t| mb.is_muted(t)),
             agents_paused: mb.agents_paused,
-            offline: !mb.online,
+            offline: mb.offline_by_choice,
             original_colours: false,
             full_screen: self.full_screen,
             undo_title: crate::inbox::undo_title(self),
@@ -1067,6 +1080,11 @@ impl WindowModel {
         };
         match outcome {
             KeyOutcome::Run { command, keys, .. } => {
+                // ⇧R is one slip from R (Reply): it opens nothing by surprise (REQ-KEY-30).
+                if command == "fini.reauth_account" && !self.sign_in_expired() {
+                    self.toast = Some("No account needs to sign in again".into());
+                    return true;
+                }
                 let arg = if command == "fini.account.n" { keys.last().map(|s| s.key.clone()) } else { None };
                 self.run_arg(&command, arg.as_deref());
                 true
@@ -1205,6 +1223,38 @@ impl WindowModel {
 
     // ---- commands ------------------------------------------------------
 
+    /// The one account this window shows: the filter's, or the only one there is.
+    pub fn shown_account(&self) -> Option<AccountId> {
+        let s = self.shared.borrow();
+        match (self.filter.as_slice(), s.mailbox.accounts.as_slice()) {
+            ([a], _) => s.mailbox.account(a).map(|a| a.id().clone()),
+            ([], [a]) => Some(a.id().clone()),
+            _ => None,
+        }
+    }
+
+    /// Has the sign-in of an account this window shows expired?
+    fn sign_in_expired(&self) -> bool {
+        let s = self.shared.borrow();
+        s.mailbox.accounts.iter().any(|a| a.needs_reauth() && (self.filter.is_empty() || self.filter.contains(a.id())))
+    }
+
+    /// Whom Re-authenticate means (09 "Re-authentication"): the account named
+    /// by `arg`, else the one shown, else one that needs it: the focused
+    /// thread's before the first in the sidebar. `None`: Fini cannot tell.
+    pub fn reauth_target(&self, arg: Option<&str>) -> Option<AccountId> {
+        let known = |id: &AccountId| self.shared.borrow().mailbox.account(id).map(|a| a.id().clone());
+        if let Some(a) = arg {
+            return known(&AccountId::new(a));
+        }
+        if let Some(a) = self.shown_account() {
+            return Some(a);
+        }
+        let needing: Vec<AccountId> = self.banners().into_iter().filter(|b| b.critical).filter_map(|b| b.account).collect();
+        let focused = self.focused_thread().and_then(|t| self.shared.borrow().mailbox.thread(&t).map(|t| t.account_id.clone()));
+        focused.filter(|f| needing.contains(f)).or_else(|| needing.first().cloned())
+    }
+
     pub fn run(&mut self, cmd: &str) -> bool {
         self.run_arg(cmd, None)
     }
@@ -1212,10 +1262,10 @@ impl WindowModel {
     /// Run a command by id. Unknown ids are refused; unshipped ones too
     /// (REQ-MNU-08).
     pub fn run_arg(&mut self, cmd: &str, arg: Option<&str>) -> bool {
+        self.ran.push(cmd.to_string());
         if UNSHIPPED.contains(&cmd) {
             return false;
         }
-        self.ran.push(cmd.to_string());
         self.settle_cursor();
         // Compose's tick runs by itself: it is nobody's next command.
         if cmd != "fini.compose.tick" {
@@ -1487,14 +1537,12 @@ impl WindowModel {
                 }
             }
             "fini.reauth_account" => {
-                let account = {
-                    let s = self.shared.borrow();
-                    let banner_acc = self.banners().into_iter().find(|b| b.critical).and_then(|b| b.account);
-                    banner_acc.or_else(|| s.mailbox.accounts.iter().find(|a| a.needs_reauth()).map(|a| a.id().clone()))
-                };
-                if let Some(a) = account {
-                    self.shared.borrow_mut().mailbox.provider.reauthenticate(&a);
-                    self.requests.push(Request::OAuth(a));
+                match self.reauth_target(arg) {
+                    Some(a) => {
+                        self.shared.borrow_mut().mailbox.provider.reauthenticate(&a);
+                        self.requests.push(Request::OAuth(a));
+                    }
+                    None => self.requests.push(Request::Accounts),
                 }
             }
             "agents.toggle_pause" => {
@@ -1509,8 +1557,8 @@ impl WindowModel {
             }
             "fini.toggle_offline" => {
                 let mut s = self.shared.borrow_mut();
-                let on = s.mailbox.online;
-                s.mailbox.set_online(!on);
+                let online = s.mailbox.offline_by_choice;
+                s.mailbox.set_online(online);
             }
             "fini.done_all_in_view" => {
                 let rows = self.rows();
@@ -1536,12 +1584,14 @@ impl WindowModel {
                 }
             }
             "fini.account.remove" => {
-                let s = self.shared.borrow();
-                let a = arg.and_then(|a| s.mailbox.account(&AccountId::new(a))).or_else(|| s.mailbox.accounts.first());
-                if let Some(a) = a {
-                    let d = Dialog::Revoke { account: a.id().clone(), address: a.account.email.clone(), typed: String::new() };
-                    drop(s);
-                    self.dialog = Some(d);
+                let account = match arg {
+                    Some(a) => Some(AccountId::new(a)),
+                    None => self.shown_account(),
+                };
+                let address = account.as_ref().and_then(|a| self.shared.borrow().mailbox.account(a).map(|e| e.account.email.clone()));
+                match (account, address) {
+                    (Some(account), Some(address)) => self.dialog = Some(Dialog::Revoke { account, address, typed: String::new() }),
+                    _ => self.requests.push(Request::Accounts),
                 }
             }
             "fini.window.new_viewer" => self.requests.push(Request::OpenViewer),
@@ -2511,7 +2561,7 @@ impl WindowModel {
                 footer,
             });
         }
-        if !s.mailbox.online {
+        if s.mailbox.unreachable() {
             let q = s.mailbox.queue.len();
             drop(s);
             let body = match q {

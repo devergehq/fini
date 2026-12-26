@@ -79,7 +79,13 @@ struct Scripted {
     body: String,
     retry_after_secs: Option<u64>,
     remaining: usize,
+    /// Close the connection instead of answering.
+    hang_up: bool,
 }
+
+/// Marks a response the mock does not send: it closes the connection.
+#[derive(Clone)]
+struct HangUp;
 
 #[derive(Clone, Debug)]
 struct AuthCode {
@@ -257,7 +263,13 @@ impl MockGmail {
                     let io = hyper_util::rt::TokioIo::new(sock);
                     let svc = hyper::service::service_fn(move |req| {
                         let state = state.clone();
-                        async move { Ok::<_, std::convert::Infallible>(handle(state, req).await) }
+                        async move {
+                            let r = handle(state, req).await;
+                            match r.extensions().get::<HangUp>() {
+                                Some(_) => Err(std::io::Error::other("the mock hangs up")),
+                                None => Ok(r),
+                            }
+                        }
                     });
                     let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
                 });
@@ -359,8 +371,16 @@ impl MockGmail {
                 body: body.into(),
                 retry_after_secs,
                 remaining: times,
+                hang_up: false,
             })
         });
+    }
+
+    /// Closes the connection of the next `times` requests whose path contains
+    /// `path_contains`, without an answer. The requests are logged.
+    pub fn hang_up(&self, method: Option<&str>, path_contains: &str, times: usize) {
+        self.script(method, path_contains, 200, "", None, times);
+        self.with(|s| s.scripted.back_mut().expect("just scripted").hang_up = true);
     }
 
     /// Gmail web adds a label to a message.
@@ -517,6 +537,9 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             s.scripted.remove(i);
         }
         let mut r = json(sc.status, sc.body);
+        if sc.hang_up {
+            r.extensions_mut().insert(HangUp);
+        }
         if let Some(ra) = sc.retry_after_secs {
             r.headers_mut().insert("retry-after", ra.to_string().parse().expect("hv"));
         }
