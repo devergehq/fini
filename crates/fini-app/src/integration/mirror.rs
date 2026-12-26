@@ -133,11 +133,15 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
         let _ = mb.registry.remove(id);
     }
     mirror_changes(&t, mb, last.and_then(|(mail, _)| t.inbox.changed_since(mail)));
-    if last.is_none_or(|(_, parts)| parts != shown.parts) {
-        mirror_parts(hub.parts.lock().unwrap().all(), mb);
+    {
+        // Sync adds to them meanwhile: asked, taken and compared under one lock.
+        let parts = hub.parts.lock().unwrap();
+        if last.is_none_or(|(_, rev)| rev != parts.rev()) {
+            mirror_parts(parts.all(), mb);
+        }
+        #[cfg(debug_assertions)]
+        check_mirrored(&t, parts.all(), mb);
     }
-    #[cfg(debug_assertions)]
-    check_mirrored(hub, &t, mb);
     mb.notices = shown.notices.clone();
     order_accounts(&shown.order, mb);
     for a in &mut mb.accounts {
@@ -410,7 +414,7 @@ fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> 
 /// nothing would say so. In a debug build with little mail, compare with
 /// taking everything.
 #[cfg(debug_assertions)]
-fn check_mirrored(hub: &Hub, t: &Triage, mb: &Mailbox) {
+fn check_mirrored(t: &Triage, parts: &BTreeMap<fini_core::MessageId, crate::attachments::meta::Summary>, mb: &Mailbox) {
     if mb.messages.len() > 400 {
         return;
     }
@@ -418,7 +422,7 @@ fn check_mirrored(hub: &Hub, t: &Triage, mb: &Mailbox) {
     whole.attachments = mb.attachments.clone();
     whole.invites = mb.invites.clone();
     take_all(t, &mut whole);
-    mirror_parts(hub.parts.lock().unwrap().all(), &mut whole);
+    mirror_parts(parts, &mut whole);
     if let Some(what) = mb.mail_differs(&whole) {
         panic!("the window's {what} are not the model's after a mirror of {} threads: a change was not noted", mb.threads_taken());
     }
