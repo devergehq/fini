@@ -142,6 +142,23 @@ fn att_36_the_process_ends_with_the_sheet() {
     assert!(gone(pid));
 }
 
+/// A strip of another size than asked for is not taken.
+#[cfg(unix)]
+#[test]
+fn att_36_a_strip_of_the_wrong_size_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Open: 1 by 1. Paint: `w` by 1, with the bytes of that size.
+    for (w, pixels, right) in [(1, 4, true), (2, 8, false), (1, 8, false)] {
+        let p = dir.path().join(format!("answers-{w}-{pixels}"));
+        let said = format!("printf '\\012\\000\\000\\000\\001\\000\\001\\000\\000\\000\\001\\000\\000\\000\\{:03o}\\000\\000\\000\\001\\{w:03o}\\000\\000\\000\\001\\000\\000\\000{}'", 9 + pixels, "\\001".repeat(pixels));
+        std::fs::write(&p, format!("#!/bin/sh\n{said}\nexec /bin/sleep 60\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut d = Drawing::open(&p, Kind::Html, b"x", 400, 1.0, |_| {}).unwrap();
+        assert_eq!(d.paint(0, 1).is_some(), right, "{w} wide, {pixels} bytes");
+    }
+}
+
 /// The app believes no size it is told, and does not wait for ever.
 #[cfg(unix)]
 #[test]
@@ -162,6 +179,49 @@ fn att_36_a_wrong_answer_or_none_is_the_end_of_it() {
         assert!(Drawing::open(&p, Kind::Html, b"x", 400, 1.0, |_| {}).is_none(), "{name}");
         assert!(t.elapsed() < Duration::from_secs(50), "{name}: ended by the app, not by itself");
     }
+}
+
+/// The process without the app's side of it, asked to open `file`.
+fn bare(what: &[u8], file: &[u8]) -> (std::process::Child, std::process::ChildStdin) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fini-app"))
+        .arg(fini_app::attachments::drawing::ARGUMENT)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = c.stdin.take().unwrap();
+    let head = [what, &400u32.to_le_bytes(), &1f32.to_bits().to_le_bytes(), &(file.len() as u32).to_le_bytes()].concat();
+    input.write_all(&head).unwrap();
+    let _ = input.write_all(file);
+    (c, input)
+}
+
+/// A fault ends it with a code of its own: macOS reports only a signal.
+#[cfg(unix)]
+#[test]
+fn att_36_a_fault_in_the_process_is_quiet() {
+    use std::io::Read;
+    let (mut c, _input) = bare(b"H", b"<p>x</p>");
+    c.stdout.as_mut().unwrap().read_exact(&mut [0; 4]).unwrap();
+    assert!(std::process::Command::new("/bin/kill").args(["-SEGV", &c.id().to_string()]).status().unwrap().success());
+    assert_eq!(c.wait().unwrap().code(), Some(2));
+}
+
+/// A page of millions of elements would take more memory than it may have.
+#[test]
+fn att_36_the_process_ends_at_its_memory_limit() {
+    let (c, _input) = bare(b"H", "<b></b>".repeat(MOST_BYTES / 7).as_bytes());
+    assert_eq!(c.wait_with_output().unwrap().status.code(), Some(3));
+}
+
+/// So it does in the middle of a drawing: it ends without an answer.
+#[test]
+fn att_36_a_drawing_under_way_ends_when_the_app_is_gone() {
+    let (c, input) = bare(b"S", svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000))).as_bytes());
+    drop(input);
+    let out = c.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
 }
 
 /// The app may be killed: its end of the pipe closes, nothing else is said.

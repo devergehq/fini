@@ -2110,6 +2110,19 @@ fn att_36_open_and_space_show_the_sheet_and_three_ways_close_it(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn att_36_open_with_shows_the_sheet_too(cx: &mut TestAppContext) {
+    let (mut o, desk) = with_parts(cx, PAGE_PART, "att36-with");
+    click(&mut o, "attachment-0-1");
+    o.vcx.simulate_keystrokes("escape");
+    redraw(&mut o);
+    assert!(sheet_of(&mut o).is_none());
+    o.view.update_in(o.vcx, |v, window, cx| v.run("fini.attachment.open_with", Some("Safari"), window, cx));
+    redraw(&mut o);
+    assert!(has(&mut o, "attachment-sheet"));
+    assert!(desk.calls().is_empty(), "no other program gets the file: {:?}", desk.calls());
+}
+
+#[gpui::test]
 fn att_36_the_sheets_one_line(cx: &mut TestAppContext) {
     use fini_app::attachments::sheet::{BLOCKED, NO_LINKS};
     let (mut o, desk) = with_parts(cx, PAGE_PART, "att36-line");
@@ -2172,6 +2185,17 @@ fn att_36_the_sheet_scrolls_and_goes_with_its_conversation(cx: &mut TestAppConte
     redraw(&mut o);
     assert!(s.borrow().scroll.offset().y < px(0.));
     assert!(s.borrow().strips.keys().max() > first.iter().max(), "further strips are painted");
+    for _ in 0..12 {
+        s.borrow().page(true);
+        redraw(&mut o);
+    }
+    assert!(!s.borrow().strips.contains_key(&0), "those far away are let go");
+    for _ in 0..12 {
+        s.borrow().page(false);
+        redraw(&mut o);
+    }
+    s.borrow().page(true);
+    redraw(&mut o);
     o.vcx.simulate_keystrokes("shift-space");
     redraw(&mut o);
     assert_eq!(s.borrow().scroll.offset().y, px(0.), "Shift-Space scrolls the sheet back");
