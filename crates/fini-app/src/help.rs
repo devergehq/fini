@@ -7,6 +7,7 @@ use crate::areas::{Area, Slot};
 use crate::theme::{RADIUS_POPOVER, SPACING};
 use crate::views::main::model::WindowModel;
 use crate::views::main::MainView;
+use crate::views::question;
 use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Context};
@@ -79,7 +80,7 @@ impl Area for HelpArea {
         if slot != Slot::Overlay {
             return None;
         }
-        let topic = self.open?;
+        let topic = self.open.filter(|_| question::draws(w, "help-sheet"))?;
         let t = w.shared.borrow().theme();
         let text = |s: &str, token: &str, size: &str| {
             let f = t.font(size);
@@ -103,7 +104,7 @@ impl Area for HelpArea {
         for p in topic.paragraphs() {
             sheet = sheet.child(text(p, "text.secondary", "font.ui"));
         }
-        sheet = sheet.child(
+        sheet = sheet.child(div().flex().child(question::ringed(&t, w, "help-close",
             div()
                 .id("help-close")
                 .debug_selector(|| "help-close".into())
@@ -111,9 +112,13 @@ impl Area for HelpArea {
                 .aria_label("Close")
                 .cursor_pointer()
                 .child(text("Close", "text.primary", "font.ui"))
-                .on_click(cx.listener(|v, _, window, cx| v.run("overlay.close", None, window, cx))),
-        );
+                .on_click(cx.listener(|v, _, window, cx| question::press(v, "help-close", window, cx))),
+        )));
         Some(div().absolute().inset_0().flex().justify_center().pt(px(96.)).child(sheet).into_any_element())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

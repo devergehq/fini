@@ -2104,6 +2104,22 @@ fn cmp_40_overdue_rule_after_crash_or_sleep() {
     assert_eq!(env.sent(&env.me).len(), 2);
 }
 
+/// Escape on the overdue question puts it aside for this run of Fini only.
+#[test]
+fn cmp_40_an_overdue_question_put_aside_is_back_after_a_launch() {
+    let env = env();
+    let mut w = env.window();
+    send_titled(&env, &mut w, "hi there mate", "Late");
+    let (_s, eng) = relaunch(&env, 20 * 60_000);
+    let key = eng.borrow().overdue_asked().expect("asked").key.clone();
+    eng.borrow_mut().put_aside(&key);
+    assert!(eng.borrow().overdue_asked().is_none());
+    assert_eq!(eng.borrow().sends.len(), 1, "it stays in the Outbox");
+    let (_s, eng) = relaunch(&env, 30 * 60_000);
+    assert_eq!(eng.borrow().overdue_asked().map(|s| s.key.clone()), Some(key), "asked again");
+    assert!(env.sent(&env.me).is_empty());
+}
+
 /// Compose a message to Kate in a compose window with this subject, and press Send.
 fn send_titled(env: &Env, w: &mut WindowModel, subject: &str, body: &str) {
     w.run("fini.compose");

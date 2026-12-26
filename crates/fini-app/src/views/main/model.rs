@@ -311,6 +311,8 @@ pub struct WindowModel {
     pub zoom: Zoom,
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
+    /// The focus ring of the question on screen ([`crate::views::question`]).
+    pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
     /// The send whose toast this window shows, or will again once a newer
     /// toast ends, by its Outbox key.
@@ -385,6 +387,7 @@ impl WindowModel {
             zoom: Zoom::default(),
             full_screen: false,
             dialog: None,
+            ring: Default::default(),
             toast: None,
             following: None,
             requests: vec![],
@@ -1128,6 +1131,19 @@ impl WindowModel {
             KeyOutcome::Pending | KeyOutcome::Swallowed => true,
             KeyOutcome::Unhandled => self.unhandled(&stroke),
         }
+    }
+
+    /// A key while a question is up. The keys that act on the app itself (Quit,
+    /// Hide, Minimise) are not the question's.
+    pub fn question_passes(&self, stroke: &Stroke) -> bool {
+        const PASS: [&str; 5] = ["app.quit", "app.hide", "app.hide_others", "window.minimize", "window.minimize_all"];
+        let s = self.shared.borrow();
+        matches!(s.keymap.resolve("Global", std::slice::from_ref(stroke)), crate::keymap::Resolution::Command { command, .. } if PASS.contains(&command.as_str()))
+    }
+
+    /// Typing in the question's text field.
+    pub fn question_types(&mut self, stroke: &Stroke) {
+        self.unhandled(stroke);
     }
 
     /// Typing and editing keys in text contexts; arrow navigation that 09

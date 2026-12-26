@@ -1086,3 +1086,83 @@ fn set_02_the_shortcut_bar_follows_its_setting_in_open_windows(cx: &mut TestAppC
     assert_eq!(bars(cx), [false, false], "the setting changed, so it wins in both");
     assert!(!menu_shows_bar(cx), "the View menu follows without a command");
 }
+
+// ------------------------------------------------------------- questions from the keyboard
+
+fn keys(vcx: &mut VisualTestContext, k: &str) {
+    vcx.simulate_keystrokes(k);
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn remove_account_is_never_one_enter_away(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-keys", accounts);
+    let n = h.shared.borrow().settings.accounts.len();
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    for k in ["enter", "escape"] {
+        click(&mut vcx, "account-remove");
+        assert!(has(&mut vcx, "ring-remove-cancel"), "Cancel is the default");
+        // Nothing typed reaches the search field or the panes behind.
+        keys(&mut vcx, "x down cmd-]");
+        assert!(has(&mut vcx, "remove-confirm"));
+        keys(&mut vcx, k);
+        assert!(!has(&mut vcx, "remove-confirm"), "{k}");
+        assert_eq!(h.shared.borrow().settings.accounts.len(), n, "{k}");
+    }
+    click(&mut vcx, "account-remove");
+    keys(&mut vcx, "tab");
+    assert!(has(&mut vcx, "ring-remove-confirm-button"));
+}
+
+#[gpui::test]
+fn add_account_answers_to_tab_and_escape(cx: &mut TestAppContext) {
+    use fini_app::accounts::Step;
+    let _h = setup(cx, "add-keys", accounts);
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-add");
+    assert!(has(&mut vcx, "ring-add-continue"));
+    keys(&mut vcx, "tab enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap(), "Tab to Cancel, Enter");
+    // While the browser is open, Enter must not break off the sign-in.
+    let step = |vcx: &mut VisualTestContext, s: Step| {
+        sh.update(vcx, |v, _, cx| {
+            let mut a = fini_app::accounts::AddAccount::new();
+            a.step = s;
+            v.adding = Some(a);
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+    };
+    step(&mut vcx, Step::Waiting { account: "a3".into() });
+    keys(&mut vcx, "enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_some()).unwrap());
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap());
+    // In a field, Escape and Enter are the field's first.
+    step(&mut vcx, Step::Client { client_id: String::new(), client_secret: String::new() });
+    assert!(has(&mut vcx, "ring-add-client-continue"));
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap());
+}
+
+#[gpui::test]
+fn a_new_rule_is_previewed_with_enter_and_dropped_with_escape(cx: &mut TestAppContext) {
+    let _h = setup(cx, "rule-keys", |_| {});
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::InboxTriage);
+    // Its button is greyed until rules can be saved.
+    sh.update(&mut vcx, |v, _, cx| {
+        v.rule = Some(fini_app::settings::rules::RuleDraft { field: fini_app::settings::rules::Field::Header, header: "List-Id".into(), value: String::new(), class: MailClass::Notification });
+        cx.notify();
+    })
+    .unwrap();
+    vcx.run_until_parked();
+    assert!(has(&mut vcx, "ring-rule-preview"));
+    keys(&mut vcx, "enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.preview.is_some()).unwrap(), "previewed");
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.rule.is_none() && v.preview.is_none()).unwrap());
+}

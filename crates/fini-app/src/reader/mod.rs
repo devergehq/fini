@@ -78,6 +78,9 @@ pub struct ReaderArea {
     /// The metadata panel's measured height down to its Thread row (D153);
     /// 0 until the first layout.
     pub(crate) metadata_fit: Rc<std::cell::Cell<f32>>,
+    /// The last frame drew this reader's questions (a link's real address,
+    /// Open in browser), so they may have the keys.
+    pub asking: std::cell::Cell<bool>,
 }
 
 impl Default for ReaderArea {
@@ -85,7 +88,7 @@ impl Default for ReaderArea {
         let state = Rc::new(RefCell::new(ReaderState::default()));
         state.borrow_mut().metadata = shared().borrow().metadata_on_open;
         shared().borrow_mut().windows.push(Rc::downgrade(&state));
-        ReaderArea { state, metadata_fit: Rc::default() }
+        ReaderArea { state, metadata_fit: Rc::default(), asking: Default::default() }
     }
 }
 
