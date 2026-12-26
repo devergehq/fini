@@ -314,6 +314,10 @@ pub struct Mailbox {
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
+    /// What the mail and accounts here were mirrored from.
+    shown: Option<crate::integration::mirror::Shown>,
+    /// `rev` at the end of that mirror: past it, the window changed its own copy.
+    mirrored_rev: u64,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
     pub tags: BTreeMap<ThreadId, String>,
@@ -371,6 +375,17 @@ impl Mailbox {
     /// a message, the possibly-critical set), so cached rows are rebuilt.
     pub fn touch(&self) {
         self.rev.set(self.rev.get() + 1);
+    }
+
+    /// The hub was just mirrored into this mailbox.
+    pub(crate) fn mirrored(&mut self, from: crate::integration::mirror::Shown) {
+        self.shown = Some(from);
+        self.mirrored_rev = self.rev.get();
+    }
+
+    /// This mailbox is what a mirror of `now` would make it.
+    pub(crate) fn is_mirror_of(&self, now: &crate::integration::mirror::Shown) -> bool {
+        self.shown.as_ref() == Some(now) && self.mirrored_rev == self.rev.get()
     }
 
     fn stamp(&self) -> Stamp {
@@ -750,11 +765,20 @@ impl Mailbox {
         true
     }
 
-    /// Take one thread's messages as the triage model now has them.
-    pub fn refresh_messages<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>) {
+    /// Take one thread's messages as the triage model now has them: the only
+    /// change that took its mail from revision `before` to `after`.
+    pub fn refresh_messages<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>, before: u64, after: u64) {
+        let unchanged = self.mirrored_rev == self.rev.get();
         self.touch();
         for m in messages {
             self.messages.insert(m.id.clone(), m.clone());
+        }
+        if unchanged {
+            self.mirrored_rev = self.rev.get();
+        }
+        // Not if other changes wait to be mirrored.
+        if let Some(s) = self.shown.as_mut().filter(|s| s.mail == before) {
+            s.mail = after;
         }
     }
 

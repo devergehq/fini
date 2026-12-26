@@ -171,7 +171,8 @@ pub struct Hub {
     pub mirrored: std::sync::atomic::AtomicBool,
     /// Accounts removed since launch: the mirror drops them from the shell.
     pub removed: Mutex<BTreeSet<AccountId>>,
-    /// Bumped whenever the model changes; the UI mirrors on change.
+    /// Bumped to have the window mirror and redraw. A change to what
+    /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
     /// Each connected account's provider, for live search (`search::live`).
     pub providers: Mutex<BTreeMap<AccountId, Arc<dyn Provider>>>,
@@ -187,7 +188,31 @@ pub struct Hub {
     pub bodies_arrived: Mutex<Vec<(AccountId, MessageId)>>,
     /// Each message's paperclip and invite facts, from its source (REQ-ATT-40);
     /// the mirror copies them into the list.
-    pub parts: Mutex<BTreeMap<MessageId, crate::attachments::meta::Summary>>,
+    pub parts: Mutex<Parts>,
+}
+
+/// Each message's [`Summary`](crate::attachments::meta::Summary), and a revision
+/// that changes when one does.
+#[derive(Default)]
+pub struct Parts {
+    of: BTreeMap<MessageId, crate::attachments::meta::Summary>,
+    rev: fini_core::rev::Rev,
+}
+
+impl Parts {
+    pub fn insert(&mut self, id: MessageId, s: crate::attachments::meta::Summary) {
+        if self.of.insert(id, s) != Some(s) {
+            self.rev.bump();
+        }
+    }
+
+    pub fn all(&self) -> &BTreeMap<MessageId, crate::attachments::meta::Summary> {
+        &self.of
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev.id()
+    }
 }
 
 impl Hub {
@@ -536,7 +561,6 @@ impl Integration {
             self.hub.save_triage();
         }
         self.hub.update_badge();
-        self.hub.bump();
     }
 
     /// Fetch the sources the reader asked for, each once, ahead of any sync work
@@ -567,7 +591,6 @@ impl Integration {
         }
         if !arrived.is_empty() {
             self.hub.bodies_arrived.lock().unwrap().extend(arrived);
-            self.hub.bump();
         }
     }
 

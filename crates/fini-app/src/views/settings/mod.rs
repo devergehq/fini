@@ -190,7 +190,8 @@ pub fn account_status(a: &crate::settings::model::AccountSettings) -> String {
         return format!("{name}: not connected");
     };
     let st = hub.status.lock().unwrap().get(&fini_core::AccountId::new(a.id.as_str())).cloned();
-    let Some(st) = st else {
+    // The values the UI loop compares, so that a change here redraws the line.
+    let Some(st) = st.map(|s| crate::integration::mirror::ShownStatus::of(&s)) else {
         return format!("{name}: waiting for the first sync");
     };
     let mut parts = vec![];
@@ -198,7 +199,7 @@ pub fn account_status(a: &crate::settings::model::AccountSettings) -> String {
         parts.push(format!("first sync, {got} of {of} messages"));
     } else if st.catching_up {
         parts.push("catching up".to_string());
-    } else if st.last_ok_ms.is_some() {
+    } else if st.synced {
         parts.push("synced".to_string());
     } else {
         parts.push("not synced yet".to_string());

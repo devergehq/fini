@@ -79,6 +79,11 @@ impl Shared {
         }
     }
 
+    /// The local date, as days since the epoch, and the UTC offset it is for.
+    pub fn local_day(&self) -> (i64, i32) {
+        ((self.clock_ms() + self.tz_offset_min as i64 * 60_000).div_euclid(86_400_000), self.tz_offset_min)
+    }
+
     pub fn theme(&self) -> Theme {
         Theme {
             appearance: self.settings.theme.resolve(self.system_appearance),
