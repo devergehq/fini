@@ -338,3 +338,204 @@ fn cmp_04_the_draft_marker_outlives_marking_the_conversation_read(cx: &mut TestA
     assert!(!mb.is_unread(&t));
     assert!(mb.thread_messages(&t).iter().any(|m| m.labels.contains(&Label::Draft)));
 }
+
+/// The app's UI loop over the window, with nothing coming from sync.
+struct Idle(runtime::UiLoop);
+
+impl Idle {
+    fn new(r: &mut Rig) -> Idle {
+        let mut i = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+        i.settle(r);
+        i
+    }
+    fn pass(&mut self, r: &mut Rig) -> bool {
+        let asked = TestAppContext::update(r.vcx, |cx| self.0.pass(cx, 0));
+        r.vcx.run_until_parked();
+        asked
+    }
+    /// Pass until there is nothing to do: at once, and for good.
+    fn settle(&mut self, r: &mut Rig) {
+        self.pass(r);
+        self.pass(r); // a body the first frame asked for
+        for _ in 0..5 {
+            assert!(!self.pass(r), "an idle window is left alone");
+        }
+    }
+    /// Whether the conversation carries the marker once the loop has seen what happened.
+    fn marked(&mut self, r: &mut Rig, t: &ThreadId) -> bool {
+        self.settle(r);
+        r.shared.borrow().mailbox.thread_messages(t).iter().any(|m| m.labels.contains(&Label::Draft))
+    }
+}
+
+/// What compose does moves the marker though no mail synced and nothing said
+/// that it changed; between those the window is not mirrored again.
+#[gpui::test]
+fn cmp_04_an_idle_window_follows_compose_with_the_draft_marker(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let mut idle = Idle::new(&mut r);
+    r.run("fini.compose.save", None);
+    assert!(idle.marked(&mut r, &t), "saving");
+    pump(&r);
+    assert!(idle.marked(&mut r, &t), "saved");
+    r.run("fini.send", None);
+    assert!(!idle.marked(&mut r, &t), "a held send is no draft");
+    r.run("fini.undo_send", None);
+    assert!(idle.marked(&mut r, &t), "the send was undone");
+    r.run("fini.compose.discard", None);
+    assert!(!idle.marked(&mut r, &t), "discarded");
+    pump(&r);
+    assert!(!idle.marked(&mut r, &t), "deleted");
+}
+
+/// The same for what compose learns by itself, such as the list of drafts
+/// saved elsewhere, also when the conversation is marked read in between.
+#[gpui::test]
+fn cmp_04_an_idle_window_follows_the_known_drafts(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = r.view.update(r.vcx, |v, _| {
+        v.model.go(View::AllMail);
+        let s = v.model.shared.borrow();
+        let plain = s.mailbox.threads.iter().find(|t| s.mailbox.thread_messages(&t.id).iter().all(|m| !m.labels.contains(&Label::Draft)));
+        plain.expect("a conversation without a draft").id.clone()
+    });
+    let mut idle = Idle::new(&mut r);
+    assert!(!idle.marked(&mut r, &t));
+    let eng = fini_app::compose::engine(&r.shared);
+    let known = |r: &Rig| fini_app::compose::engine::KnownDraft {
+        account: r.account.clone(),
+        draft: "elsewhere".into(),
+        message: "elsewhere-m".into(),
+        thread: Some(t.to_string()),
+        raw: vec![],
+    };
+    eng.borrow_mut().known_drafts.push(known(&r));
+    assert!(idle.pass(&mut r), "drawn by the next pass");
+    assert!(idle.marked(&mut r, &t));
+    eng.borrow_mut().known_drafts.clear();
+    assert!(idle.pass(&mut r));
+    assert!(!idle.marked(&mut r, &t));
+
+    // The draft goes just before the conversation is marked read, which marks
+    // its messages again: the marker still goes with the next pass.
+    eng.borrow_mut().known_drafts.push(known(&r));
+    assert!(idle.marked(&mut r, &t));
+    let hub = r.integ.hub.clone();
+    let other = r.view.update(r.vcx, |v, _| {
+        // Not one from the Screener: reading that changes who waits there, and mirrors.
+        let s = v.model.shared.borrow();
+        let waits = |x: &ThreadId| s.mailbox.thread_messages(x).iter().any(|m| m.labels.contains(&Label::Screener));
+        let other = s.mailbox.threads.iter().map(|x| x.id.clone()).find(|x| *x != t && !waits(x)).expect("another conversation");
+        other
+    });
+    {
+        let mut t = hub.triage.lock().unwrap();
+        let (k, _) = t.inbox.messages().find(|(_, m)| m.thread_id == other).expect("its message");
+        let k = k.clone();
+        t.inbox.apply_delta(&k.account, &fini_core::LabelDelta { message: k.message.clone(), add: [Label::Unread].into(), remove: Default::default() });
+    }
+    assert!(idle.marked(&mut r, &t) && r.shared.borrow().mailbox.is_unread(&other));
+    eng.borrow_mut().known_drafts.clear();
+    r.view.update(r.vcx, |v, _| assert!(fini_app::inbox::mark_read_quietly(&hub, &v.model, &other)));
+    assert!(!idle.marked(&mut r, &t), "no marker is left behind");
+
+    // While compose is at work the loop waits, and catches up after.
+    eng.borrow_mut().known_drafts.push(known(&r));
+    {
+        let _busy = eng.borrow_mut();
+        let current = fini_app::integration::mirror::is_current(&hub, &r.shared);
+        assert!(current, "not asked while compose runs");
+    }
+    assert!(idle.marked(&mut r, &t));
+}
+
+/// "Sending in N s" and a queued send's retry run on compose's own ticker: it
+/// draws the window at each tick though the UI loop has nothing to do, and
+/// stops once nothing waits.
+#[gpui::test]
+fn cmp_40_the_send_countdown_draws_an_idle_window_by_itself(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    reply(&mut r);
+    r.run("fini.compose.save", None);
+    pump(&r);
+    r.run("fini.send", None);
+    let mut idle = Idle::new(&mut r);
+    let hub = r.integ.hub.clone();
+    let frames = || hub.triage.lock().unwrap().inbox.times_counted();
+    let mut tick = |r: &mut Rig| {
+        let before = frames();
+        r.vcx.executor().advance_clock(Duration::from_millis(500));
+        r.vcx.run_until_parked();
+        frames() - before
+    };
+    tick(&mut r);
+    for _ in 0..3 {
+        assert!(tick(&mut r) > 0, "a send is held: each tick draws");
+        assert!(!idle.pass(&mut r), "and the loop does not");
+    }
+    r.run("fini.undo_send", None);
+    r.run("fini.compose.close", None); // and with it the caret, which blinks
+    pump(&r);
+    idle.settle(&mut r);
+    for _ in 0..3 {
+        tick(&mut r);
+    }
+    assert_eq!(tick(&mut r), 0, "nothing waits: nothing draws");
+}
+
+/// A message that met no network, on an app where nothing else happens: when
+/// its account comes back it goes out, and the Outbox and the footer say so.
+#[gpui::test]
+fn cmp_31_an_idle_app_sends_a_waiting_message_when_its_account_returns(cx: &mut TestAppContext) {
+    use fini_send::mock::{offline_url, MockGmail as MockSend, StaticTokens};
+    fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+    let mut r = rig(cx);
+    let eng = fini_app::compose::engine(&r.shared);
+    let server = MockSend::start();
+    let network = |r: &Rig, url: String| {
+        let send = Arc::new(fini_send::GmailSendProvider::with_base_url(url, Arc::new(StaticTokens("ya29.test"))));
+        eng.borrow_mut().backends.get_mut(&r.account).unwrap().send = send;
+    };
+    let sync = |r: &Rig, state: fini_sync::SyncState| r.integ.hub.status.lock().unwrap().get_mut(&r.account).unwrap().state = state;
+    // Compose's own ticker, and the provider calls it started.
+    let tick = |r: &mut Rig| {
+        r.vcx.executor().advance_clock(Duration::from_millis(500));
+        r.vcx.run_until_parked();
+        pump(r);
+    };
+    network(&r, offline_url());
+    reply(&mut r);
+    r.run("fini.send", None);
+    r.view.update(r.vcx, |v, cx| {
+        v.model.go(View::Outbox);
+        cx.notify();
+    });
+    eng.borrow_mut().advance(10_001);
+    tick(&mut r);
+    assert_eq!(eng.borrow().sends.len(), 1, "it met no network and waits");
+    let mut idle = Idle::new(&mut r);
+    let footer = |r: &mut Rig| r.view.update(r.vcx, |v, _| v.model.footer_status());
+
+    sync(&r, fini_sync::SyncState::Offline);
+    assert!(idle.pass(&mut r));
+    tick(&mut r);
+    idle.settle(&mut r);
+    assert_eq!(eng.borrow().outbox()[0].1, "Offline — will send");
+    assert!(footer(&mut r).starts_with("Offline"));
+    assert!(r.vcx.debug_bounds("outbox-row-0").is_some(), "the Outbox lists it");
+
+    // The account returns. Nothing else happens, and no time passes for the message.
+    network(&r, server.url.clone());
+    sync(&r, fini_sync::SyncState::Ok);
+    assert!(idle.pass(&mut r), "the footer is drawn");
+    assert!(!footer(&mut r).starts_with("Offline"));
+    tick(&mut r);
+    assert_eq!(server.sent.lock().unwrap().len(), 1, "sent, once");
+    tick(&mut r);
+    assert!(eng.borrow().sends.is_empty());
+    assert!(r.vcx.debug_bounds("outbox-row-0").is_none(), "the drawn Outbox is empty");
+    idle.settle(&mut r);
+    tick(&mut r);
+    assert_eq!(server.sent.lock().unwrap().len(), 1);
+}

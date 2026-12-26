@@ -9,6 +9,7 @@ use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
 use super::{addr, contacts::ContactBook, mime, quote};
+use crate::state::mailbox::DraftMarks;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::{HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
@@ -591,28 +592,21 @@ impl ComposeEngine {
         self.known_drafts.retain(|k| k.draft != draft);
     }
 
-    /// Put the Draft marker (REQ-CMP-04) on a freshly mirrored mailbox: the
+    /// The Draft markers (REQ-CMP-04) a freshly mirrored mailbox needs: the
     /// mirror holds the provider's labels only, and a reply saved here is
     /// compose's to know. A draft being sent or discarded has none.
-    pub fn mark_drafts(&self, mb: &mut crate::state::mailbox::Mailbox) {
-        use fini_core::label::Label;
+    pub fn draft_marks(&self) -> DraftMarks {
         let ended: std::collections::HashSet<&str> =
             self.sends.iter().filter_map(|s| s.draft.as_deref()).chain(self.discarded.values().filter_map(|c| c.draft_id.as_deref())).collect();
         let (over, live): (Vec<&KnownDraft>, Vec<&KnownDraft>) = self.known_drafts.iter().partition(|k| ended.contains(k.draft.as_str()));
-        for id in self.gone_drafts.iter().chain(over.iter().map(|k| &k.message)) {
-            if let Some(m) = mb.messages.get_mut(&MessageId::new(id.as_str())) {
-                m.labels.remove(&Label::Draft);
-            }
-        }
         let open = self.composers.values().filter(|c| c.has_content() && (c.draft_id.is_some() || c.saving || self.closed.contains(&c.id)));
-        let threads = open.filter_map(|c| Some((&c.account, c.reply_thread.clone()?))).chain(live.iter().filter_map(|k| Some((&k.account, ThreadId::new(k.thread.as_deref()?)))));
-        for (account, t) in threads.collect::<Vec<_>>() {
-            let Some(last) = mb.thread(&t).filter(|t| t.account_id == *account).and_then(|t| t.messages.last().cloned()) else { continue };
-            if let Some(m) = mb.messages.get_mut(&last) {
-                m.labels.insert(Label::Draft);
-            }
+        DraftMarks {
+            ended: self.gone_drafts.iter().chain(over.iter().map(|k| &k.message)).map(|id| MessageId::new(id.as_str())).collect(),
+            replies: open
+                .filter_map(|c| Some((c.account.clone(), c.reply_thread.clone()?)))
+                .chain(live.iter().filter_map(|k| Some((k.account.clone(), ThreadId::new(k.thread.as_deref()?)))))
+                .collect(),
         }
-        mb.touch();
     }
 
     fn apply_remote(c: &mut Composer, raw: &[u8]) {

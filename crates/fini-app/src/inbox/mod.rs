@@ -251,13 +251,14 @@ pub fn after_change(hub: &Hub, w: &mut WindowModel) {
 pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::ThreadId) -> bool {
     let mut t = hub.triage.lock().unwrap();
     let Some(k) = key_for(&t, thread) else { return false };
+    let mail = t.inbox.mail_rev();
     if !t.mark_read_quietly(std::slice::from_ref(&k)) {
         return false;
     }
     let before = hub.bump();
     // A borrowed mailbox catches up at the next mirror the bump triggers.
     if let Ok(mut s) = w.shared.try_borrow_mut() {
-        s.mailbox.refresh_messages(t.inbox.thread_messages(&k));
+        s.mailbox.refresh_messages(t.inbox.thread_messages(&k), mail, t.inbox.mail_rev());
         mark_drafts(&w.shared, &mut s.mailbox);
         // Only if nothing else waits to be mirrored.
         if s.mailbox.generation == Some(before) {

@@ -319,6 +319,12 @@ pub struct Mailbox {
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
+    /// What the mail and accounts here were mirrored from.
+    shown: Option<crate::integration::mirror::Shown>,
+    /// `rev` at the end of that mirror: past it, the window changed its own copy.
+    mirrored_rev: u64,
+    /// Compose's Draft markers on it; `None` until they are put on.
+    marks: Option<DraftMarks>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
     pub tags: BTreeMap<ThreadId, String>,
@@ -362,6 +368,15 @@ impl Mailbox {
 
 type Stamp = (u64, usize, usize);
 
+/// Which messages compose says are drafts, and which are no more.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DraftMarks {
+    /// Draft messages replaced, sent, discarded or deleted here.
+    pub ended: BTreeSet<MessageId>,
+    /// Threads with a reply being written: their last message is marked.
+    pub replies: BTreeSet<(AccountId, ThreadId)>,
+}
+
 /// Unread counts for the sidebar (REQ-TRI-28), from [`Mailbox::unread_counts`].
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct UnreadCounts {
@@ -376,6 +391,41 @@ impl Mailbox {
     /// a message, the possibly-critical set), so cached rows are rebuilt.
     pub fn touch(&self) {
         self.rev.set(self.rev.get() + 1);
+    }
+
+    /// The hub was just mirrored into this mailbox.
+    pub(crate) fn mirrored(&mut self, from: crate::integration::mirror::Shown) {
+        self.shown = Some(from);
+        self.marks = None;
+        self.mirrored_rev = self.rev.get();
+    }
+
+    /// Put compose's Draft markers on messages just taken from the hub.
+    pub(crate) fn mark_drafts(&mut self, marks: DraftMarks) {
+        // Other markers than the ones here can't be exchanged in place: the
+        // mailbox then counts as changed, and the next mirror starts afresh.
+        let clean = self.mirrored_rev == self.rev.get() && self.marks.as_ref().is_none_or(|m| *m == marks);
+        for id in &marks.ended {
+            if let Some(m) = self.messages.get_mut(id) {
+                m.labels.remove(&Label::Draft);
+            }
+        }
+        for (account, t) in &marks.replies {
+            let Some(last) = self.thread(t).filter(|t| t.account_id == *account).and_then(|t| t.messages.last().cloned()) else { continue };
+            if let Some(m) = self.messages.get_mut(&last) {
+                m.labels.insert(Label::Draft);
+            }
+        }
+        self.touch();
+        if clean {
+            self.marks = Some(marks);
+            self.mirrored_rev = self.rev.get();
+        }
+    }
+
+    /// This mailbox is what a mirror of `now` would make it.
+    pub(crate) fn is_mirror_of(&self, now: &crate::integration::mirror::Shown, marks: &DraftMarks) -> bool {
+        self.shown.as_ref() == Some(now) && self.marks.as_ref() == Some(marks) && self.mirrored_rev == self.rev.get()
     }
 
     fn stamp(&self) -> Stamp {
@@ -755,11 +805,20 @@ impl Mailbox {
         true
     }
 
-    /// Take one thread's messages as the triage model now has them.
-    pub fn refresh_messages<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>) {
+    /// Take one thread's messages as the triage model now has them: the only
+    /// change that took its mail from revision `before` to `after`.
+    pub fn refresh_messages<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>, before: u64, after: u64) {
+        let unchanged = self.mirrored_rev == self.rev.get();
         self.touch();
         for m in messages {
             self.messages.insert(m.id.clone(), m.clone());
+        }
+        if unchanged {
+            self.mirrored_rev = self.rev.get();
+        }
+        // Not if other changes wait to be mirrored.
+        if let Some(s) = self.shown.as_mut().filter(|s| s.mail == before) {
+            s.mail = after;
         }
     }
 

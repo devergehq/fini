@@ -400,6 +400,7 @@ pub fn open_remote_from(a: &SearchArea, w: &mut crate::views::main::model::Windo
             }
             if done {
                 crate::reader::remote_failed(&thread);
+                let _ = cx.update(|cx| cx.refresh_windows());
                 break;
             }
         })

@@ -116,18 +116,22 @@ pub struct Inbox {
     render_violations: Cell<usize>,
     /// Changes whenever who sent the mail, or who waits in the Screener, may have.
     senders: Rev,
+    /// Changes with the messages, their metadata and the threads.
+    mail: Rev,
     pub(crate) counted: Cell<usize>,
 }
 
 impl Inbox {
     pub fn add_account(&mut self, info: AccountInfo) {
         self.senders.bump();
+        self.mail.bump();
         self.accounts.insert(info.account.id.clone(), info);
     }
 
     /// Forget an account and every message and thread it brought (Remove Account).
     pub fn remove_account(&mut self, id: &AccountId) -> Option<AccountInfo> {
         self.senders.bump();
+        self.mail.bump();
         self.messages.retain(|k, _| &k.account != id);
         self.meta.retain(|k, _| &k.account != id);
         self.threads.retain(|k, _| &k.account != id);
@@ -145,6 +149,7 @@ impl Inbox {
     /// The only way a message enters the inbox: with its classification.
     pub fn insert_classified(&mut self, message: Message, meta: MessageMeta) {
         self.senders.bump();
+        self.mail.bump();
         let id = message.id.clone();
         let tk = ThreadKey { account: message.account_id.clone(), thread: message.thread_id.clone() };
         let mk = MessageKey { account: tk.account.clone(), message: id.clone() };
@@ -171,6 +176,7 @@ impl Inbox {
         if self.any_label(k, &Label::Screener) {
             self.senders.bump();
         }
+        self.mail.bump();
         self.threads.get_mut(k)
     }
 
@@ -209,6 +215,7 @@ impl Inbox {
 
     pub fn message_mut(&mut self, k: &MessageKey) -> Option<&mut Message> {
         self.senders.bump();
+        self.mail.bump();
         self.messages.get_mut(k)
     }
 
@@ -219,6 +226,7 @@ impl Inbox {
     /// The message's possibly-critical hits, the only part of its metadata that
     /// changes after it came in.
     pub fn markers_mut(&mut self, k: &MessageKey) -> Option<&mut Vec<KeywordHit>> {
+        self.mail.bump();
         self.meta.get_mut(k).map(|m| &mut m.possibly_critical)
     }
 
@@ -233,10 +241,19 @@ impl Inbox {
         let sent = m.labels.contains(&Label::Sent);
         let thread = ThreadKey { account: k.account, thread: m.thread_id.clone() };
         d.apply(&mut m.labels);
+        self.mail.bump();
         // Any change to a thread with mail in the Screener may let it in or out.
         if sent != m.labels.contains(&Label::Sent) || d.remove.contains(&Label::Screener) || self.any_label(&thread, &Label::Screener) {
             self.senders.bump();
         }
+    }
+
+    /// Changes whenever a message, its metadata or a thread may have, so that
+    /// whoever keeps a copy of the mail knows when to take a new one.
+    /// [`Self::account_mut`] is not counted: sync notes the time of every poll
+    /// there, so whoever shows an account compares what it shows.
+    pub fn mail_rev(&self) -> u64 {
+        self.mail.id()
     }
 
     /// See [`crate::Triage::senders_rev`].

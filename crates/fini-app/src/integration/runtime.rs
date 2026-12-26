@@ -57,14 +57,18 @@ pub fn hub() -> Option<Arc<Hub>> {
     HUB.with(|h| h.borrow().clone())
 }
 
-/// Mirror the hub into the shared mailbox if it changed since `seen`.
-/// Returns the generation mirrored.
+/// Mirror the hub into the shared mailbox if it changed since `seen`, or if the
+/// mailbox is no longer what the hub's data makes it. Returns the generation mirrored.
 pub fn mirror_if_changed(hub: &Hub, shared: &SharedRef, seen: u64) -> u64 {
-    let g = hub.generation();
     // Before the first account the shell keeps its own list; once mirrored,
     // keep mirroring, so removing the last account empties the list.
     let any = !hub.triage.lock().unwrap().inbox.accounts.is_empty();
-    if g != seen && (any || hub.mirrored.load(std::sync::atomic::Ordering::SeqCst)) {
+    let mirroring = any || hub.mirrored.load(std::sync::atomic::Ordering::SeqCst);
+    if mirroring && !super::mirror::is_current(hub, shared) {
+        hub.bump();
+    }
+    let g = hub.generation();
+    if g != seen && mirroring {
         // The window mirrors its own changes as it makes them.
         if seen == 0 || shared.borrow().mailbox.generation != Some(g) {
             mirror_shared(hub, shared);
@@ -72,6 +76,66 @@ pub fn mirror_if_changed(hub: &Hub, shared: &SharedRef, seen: u64) -> u64 {
         hub.mirrored.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     g
+}
+
+/// The UI thread's side of the integration, run every [`UI_TICK`]: it hands
+/// requests over in both directions, and mirrors and redraws when something
+/// the windows show has changed. Nothing redraws an idle app but this.
+pub struct UiLoop {
+    hub: Arc<Hub>,
+    shared: SharedRef,
+    seen: u64,
+    applied: crate::settings::Settings,
+    /// The local date and UTC offset last drawn.
+    day: (i64, i32),
+}
+
+pub const UI_TICK: Duration = Duration::from_millis(250);
+
+impl UiLoop {
+    pub fn new(hub: Arc<Hub>, shared: SharedRef) -> UiLoop {
+        let (applied, day) = {
+            let s = shared.borrow();
+            (s.settings.clone(), s.local_day())
+        };
+        UiLoop { hub, shared, seen: 0, applied, day }
+    }
+
+    /// One pass, with the Mac's UTC offset as it is now. Returns whether it
+    /// asked for a redraw.
+    pub fn pass(&mut self, cx: &mut gpui::App, tz_offset_min: i32) -> bool {
+        // Settings changed (the window or the file): re-apply them.
+        if self.shared.borrow().settings != self.applied {
+            self.applied = self.shared.borrow().settings.clone();
+            apply_settings(&self.hub, &self.applied);
+        }
+        // Bodies the reader opened without a stored source: fetch them (REQ-PRV-40).
+        let wanted = crate::reader::take_wanted_bodies();
+        if !wanted.is_empty() {
+            self.hub.request(super::engine::Cmd::FetchBodies(wanted));
+        }
+        let arrived = std::mem::take(&mut *self.hub.bodies_arrived.lock().unwrap());
+        crate::reader::bodies_arrived(&arrived);
+        // List times say "9:41", "Yesterday" or "Tue": they change with the date
+        // and the time zone. Compared here, not timed, so that a Mac that sleeps
+        // through midnight or travels is right within a pass of waking.
+        let day = {
+            let mut s = self.shared.borrow_mut();
+            if s.live_clock {
+                s.tz_offset_min = tz_offset_min;
+            }
+            s.local_day()
+        };
+        let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
+        let opens = take_open_requests(&self.hub);
+        let redraw = g != self.seen || !opens.is_empty() || !arrived.is_empty() || day != self.day;
+        (self.seen, self.day) = (g, day);
+        if redraw {
+            open_threads(cx, &opens);
+            cx.refresh_windows();
+        }
+        redraw
+    }
 }
 
 /// Run `fut` on the app's runtime and hand its result to `done` on the UI
@@ -138,34 +202,10 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     install(hub.clone());
     crate::search::live::install(cx, std::rc::Rc::new(super::search::HubBackend::new(hub.clone())));
     start(integration);
-    let ui_hub = hub.clone();
-    cx.spawn(async move |cx| {
-        let mut seen = 0;
-        let mut applied = shared.borrow().settings.clone();
-        loop {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            // Settings changed (the window or the file): re-apply them.
-            if shared.borrow().settings != applied {
-                applied = shared.borrow().settings.clone();
-                apply_settings(&ui_hub, &applied);
-            }
-            // Bodies the reader opened without a stored source: fetch them (REQ-PRV-40).
-            let wanted = crate::reader::take_wanted_bodies();
-            if !wanted.is_empty() {
-                ui_hub.request(super::engine::Cmd::FetchBodies(wanted));
-            }
-            let arrived = std::mem::take(&mut *ui_hub.bodies_arrived.lock().unwrap());
-            crate::reader::bodies_arrived(&arrived);
-            let g = mirror_if_changed(&ui_hub, &shared, seen);
-            let opens = take_open_requests(&ui_hub);
-            if g != seen || !opens.is_empty() {
-                seen = g;
-                let _ = cx.update(|cx| {
-                    open_threads(cx, &opens);
-                    cx.refresh_windows();
-                });
-            }
-        }
+    let mut ui = UiLoop::new(hub.clone(), shared);
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(UI_TICK).await;
+        let _ = cx.update(|cx| ui.pass(cx, fini_platform::clock::local_utc_offset_min()));
     })
     .detach();
     Boot { hub, human, writer_lock, login_launch }
