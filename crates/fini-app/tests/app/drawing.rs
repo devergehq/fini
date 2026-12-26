@@ -47,6 +47,13 @@ fn svg(inside: &str) -> String {
     format!("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"200\" height=\"100\">{inside}</svg>")
 }
 
+/// A small page that takes far longer to draw than anyone waits: every rule is
+/// tried on every element and on those around it.
+fn endless() -> String {
+    let rules: String = (0..2_000).map(|i| format!("* * * * * *:nth-child({}n+1) *{{top:{i}px}}", i + 3)).collect();
+    format!("<html><head><style>{rules}</style></head><body>{}{}</body></html>", "<div>".repeat(20), "<p><b>x</b></p>".repeat(20_000))
+}
+
 const GREEN: [u8; 3] = [0, 128, 0];
 const RED: [u8; 3] = [255, 0, 0];
 
@@ -182,10 +189,9 @@ fn att_36_closing_the_sheet_ends_a_drawing_under_way() {
         let ending = sheet.as_ref().unwrap().ending.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        // Takes a second or more to draw.
-        let file = svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000)));
+        let file = endless();
         let work = std::thread::spawn(move || {
-            Drawing::open(crate::drawing::program(), Kind::Svg, file.as_bytes(), 400, 1.0, |stop| {
+            Drawing::open(crate::drawing::program(), Kind::Html, file.as_bytes(), 400, 1.0, |stop| {
                 if closed_first {
                     wait.recv().unwrap();
                 }
@@ -313,7 +319,9 @@ fn att_36_the_process_ends_at_its_memory_limit() {
 /// So it does in the middle of a drawing: it ends without an answer.
 #[test]
 fn att_36_a_drawing_under_way_ends_when_the_app_is_gone() {
-    let (c, input) = bare(b"S", svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000))).as_bytes());
+    let (c, input) = bare(b"H", endless().as_bytes());
+    // Long enough for the drawing to have begun.
+    std::thread::sleep(Duration::from_millis(500));
     drop(input);
     assert_eq!(ended(c), Some((Some(0), false)));
 }

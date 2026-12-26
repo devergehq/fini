@@ -2141,8 +2141,8 @@ fn att_36_the_sheets_one_line(cx: &mut TestAppContext) {
     assert!(desk.calls().is_empty(), "{:?}", desk.calls());
 
     let long = "--m\r\nContent-Type: text/html; name=\"long.html\"\r\nContent-Disposition: attachment; filename=\"long.html\"\r\n\r\n<div style=\"height:300000px\">x</div>\r\n";
-    for (part, says) in [(long.to_string(), CUT), (long.replace("x</div>", "<img src=\"https://example.com/a.png\"></div>"), BLOCKED_AND_CUT)] {
-        let (mut o, _) = with_parts(cx, &part, "att36-cut");
+    for (part, says, name) in [(long.to_string(), CUT, "att36-cut"), (long.replace("x</div>", "<img src=\"https://example.com/a.png\"></div>"), BLOCKED_AND_CUT, "att36-blocked-cut")] {
+        let (mut o, _) = with_parts(cx, &part, name);
         click(&mut o, "attachment-0-1");
         assert_eq!(sheet_of(&mut o).unwrap().borrow().line(), Some(says));
         assert!(has(&mut o, "attachment-sheet-line"));
