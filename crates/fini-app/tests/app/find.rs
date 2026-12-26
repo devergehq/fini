@@ -17,7 +17,9 @@ use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::label::Label;
 use fini_render::fetch::Fetcher;
 use fini_render::readstate::MarkRead;
+use fini_render::reader::Body;
 use fini_render::remote::RemoteMode;
+use fini_render::render::{Bitmap, BlitzEngine, HtmlEngine, LinkHit, RenderError, RenderRequest, RenderedBody};
 use fini_render::thread::CardState;
 use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
@@ -114,6 +116,11 @@ fn open_marking(cx: &mut TestAppContext, threads: &[Vec<Option<Vec<u8>>>], mark_
     let s2 = shared.clone();
     cx.update(|cx| app::init(cx, s2));
     window(cx, shared, fetches)
+}
+
+fn open_with_engine(cx: &mut TestAppContext, raws: &[Vec<u8>], odd: Odd) -> Opened<'static> {
+    reader::configure(|s| s.engine = Box::new(Engine(odd)));
+    open(cx, raws)
 }
 
 fn window(cx: &mut TestAppContext, shared: SharedRef, fetches: Arc<AtomicUsize>) -> Opened<'static> {
@@ -545,4 +552,177 @@ fn src_13_a_match_off_to_the_side_is_scrolled_to(cx: &mut TestAppContext) {
     assert!(x(&o) > 0.0 && l >= view.left() && right <= view.right(), "{l:?}..{right:?} in {view:?}");
     o.keys("cmd-g");
     assert_eq!(x(&o), 0.0, "and back");
+}
+
+// ---- a long conversation is read bit by bit ------
+
+/// `n` folded messages, the word in those `with` says, and an open last one.
+fn many(n: usize, with: impl Fn(usize) -> bool) -> Vec<Option<Vec<u8>>> {
+    (1..=n).map(|k| Some(html(&format!("<p>message {k}{}</p>", if with(k) { " escrow" } else { "" })))).chain([Some(html("<p>Latest.</p>"))]).collect()
+}
+
+fn reads(o: &Opened) -> usize {
+    o.state.borrow().find.as_ref().unwrap().read
+}
+
+/// Opening Find and typing read no folded message on the spot, and say that
+/// they are still counting; a step reads on to the next match and no further.
+#[gpui::test]
+fn src_13_folded_messages_are_read_later_or_when_a_step_needs_them(cx: &mut TestAppContext) {
+    let mut o = open_all(cx, &[many(30, |k| k % 10 == 0)]);
+    let t = ThreadId::new("t1");
+    {
+        let mut s = o.state.borrow_mut();
+        s.find_open(t.clone(), Some("escrow"));
+        s.find_settle();
+        let now = s.find_status().unwrap();
+        assert_eq!((now.at, now.total, now.counting, now.text().as_str()), (None, 0, true, "Counting…"));
+        assert_eq!(s.find.as_ref().unwrap().read, 0);
+        s.find_step(true);
+        assert_eq!(s.find.as_ref().unwrap().read, 10, "up to the first that has it");
+        assert_eq!(s.find_status().unwrap().text(), "1 of 1 · counting");
+        // Back from the first: from the end, past the last message.
+        s.find_step(false);
+        assert_eq!(s.find.as_ref().unwrap().read, 11);
+        assert_eq!((s.focus, s.find_status().unwrap().at), (29, Some(2)));
+    }
+    o.redraw();
+    assert_eq!((o.status().text().as_str(), reads(&o)), ("3 of 3", 30), "each was read once");
+    assert_eq!(o.open_cards().iter().filter(|c| **c).count(), 3);
+}
+
+/// The background gives what it read in any part: typing goes to the first
+/// match there is, not to the first that happens to be read.
+#[gpui::test]
+fn src_13_typing_waits_for_the_first_match(cx: &mut TestAppContext) {
+    let o = open_all(cx, &[many(5, |k| k == 2 || k == 4)]);
+    let mut s = o.state.borrow_mut();
+    s.find_open(ThreadId::new("t1"), Some("escrow"));
+    s.find_settle();
+    let mut unread = s.find_unread().expect("five to read");
+    assert!(s.find_unread().is_none(), "handed out once");
+    // A step has read the fourth, going back; typing on starts afresh.
+    s.find_step(false);
+    assert_eq!(s.focus, 3);
+    s.find_open(ThreadId::new("t1"), Some("message 2"));
+    s.find_settle();
+    assert_eq!(s.find_status().unwrap().at, None, "the second is not read yet");
+    while let Some(b) = unread.read_some() {
+        s.find_read(b);
+    }
+    s.find_settle();
+    assert_eq!((s.focus, s.find_status().unwrap().text().as_str()), (1, "1 of 1"));
+}
+
+#[gpui::test]
+fn src_13_closing_stops_the_reading(cx: &mut TestAppContext) {
+    let o = open_all(cx, &[many(5, |_| true)]);
+    let mut s = o.state.borrow_mut();
+    s.find_open(ThreadId::new("t1"), Some("escrow"));
+    s.find_settle();
+    let mut unread = s.find_unread().unwrap();
+    s.find_close();
+    assert!(unread.read_some().is_none());
+}
+
+/// A message arrives: it alone is read, the others are kept.
+#[gpui::test]
+fn src_13_an_arrival_reads_only_what_arrived(cx: &mut TestAppContext) {
+    let all = many(30, |k| k == 20);
+    let mut first = all.clone();
+    first[4] = None;
+    let mut o = open_all(cx, &[first]);
+    assert_eq!(o.find("escrow").total, 1);
+    let before = reads(&o);
+    let mut then = all;
+    then[4] = Some(html("<p>came late with escrow</p>"));
+    let (_, src) = mailbox(&[then]);
+    reader::configure(|s| s.source = Box::new(src));
+    reader::bodies_arrived(&[(AccountId::new("a1"), MessageId::new("t1-m5"))]);
+    o.redraw();
+    assert_eq!((o.count(), reads(&o) - before), ((Some(2), 2), 1));
+}
+
+/// "After 2 s in reader" runs on a timer: it goes for what was open and unread
+/// when the conversation was opened, not for what Find opened since.
+#[gpui::test]
+fn src_13_nor_when_the_two_seconds_are_over(cx: &mut TestAppContext) {
+    let left = unread_after(cx, MarkRead::After2s, |o| {
+        assert_eq!(o.find("escrow").at, Some(1));
+        std::thread::sleep(fini_render::readstate::MARK_READ_DELAY + Duration::from_millis(100));
+        o.redraw();
+    });
+    assert_eq!(left, [1]);
+}
+
+/// The renderer, except as `Odd` says.
+struct Engine(Odd);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Odd {
+    /// It renders nothing: messages are shown simplified.
+    Fails,
+    /// It can't say where text is drawn.
+    NoPlaces,
+}
+
+struct NoPlaces(Box<dyn RenderedBody>);
+
+impl HtmlEngine for Engine {
+    fn render(&self, req: RenderRequest, deadline: Duration) -> Result<Box<dyn RenderedBody>, RenderError> {
+        match self.0 {
+            Odd::Fails => Err(RenderError::Failed("test".into())),
+            Odd::NoPlaces => Ok(Box::new(NoPlaces(BlitzEngine.render(req, deadline)?))),
+        }
+    }
+}
+
+impl RenderedBody for NoPlaces {
+    fn height(&self) -> f32 {
+        self.0.height()
+    }
+    fn painted_size(&self) -> (u32, u32) {
+        self.0.painted_size()
+    }
+    fn paint_rows(&mut self, y0: u32, rows: u32) -> Result<Bitmap, RenderError> {
+        self.0.paint_rows(y0, rows)
+    }
+    fn paint(&mut self, y: f32, h: f32) -> Result<Bitmap, RenderError> {
+        self.0.paint(y, h)
+    }
+    fn link_at(&mut self, x: f32, y: f32) -> Option<LinkHit> {
+        self.0.link_at(x, y)
+    }
+    fn text(&mut self) -> String {
+        self.0.text()
+    }
+    fn visible_text(&mut self) -> String {
+        self.0.visible_text()
+    }
+}
+
+/// A match that is drawn nowhere is asked for once, and does not scroll the
+/// reader later.
+#[gpui::test]
+fn src_13_a_match_drawn_nowhere_is_asked_for_once(cx: &mut TestAppContext) {
+    let mut o = open_with_engine(cx, &[html("<p>the escrow clause</p>")], Odd::NoPlaces);
+    assert_eq!(o.find("escrow").text(), "1 of 1");
+    assert!(!o.state.borrow().find_bringing());
+}
+
+/// A message the renderer can't draw is shown simplified: found, tinted and
+/// scrolled to all the same.
+#[gpui::test]
+fn src_13_a_simplified_message_is_found_and_scrolled_to(cx: &mut TestAppContext) {
+    let mut o = open_with_engine(cx, &[html(&format!("{}<p>the escrow clause</p>{}", filler(60), filler(20)))], Odd::Fails);
+    assert!(matches!(o.state.borrow().cards[0].body.as_ref().unwrap().body, Body::Simplified(_)));
+    assert_eq!(o.find("Escrow").text(), "1 of 1");
+    let text = o.state.borrow_mut().cards[0].body_text();
+    let hits = o.state.borrow().find_in_text(0, None, &text);
+    assert_eq!(hits.iter().map(|(now, r)| (*now, &text[r.clone()])).collect::<Vec<_>>(), [(true, "escrow")]);
+    // Three quarters of the way down the text.
+    let (b, pane) = (o.vcx.debug_bounds("reader-body-0").expect("drawn"), o.state.borrow().scroll.bounds());
+    let at = f32::from(b.top()) + f32::from(b.size.height) * 0.75;
+    assert!(o.scroll() > 300.0 && at > f32::from(pane.top()) && at < f32::from(pane.bottom()), "{at} in {pane:?}, scrolled {}", o.scroll());
+    assert!(!o.state.borrow().find_bringing());
 }

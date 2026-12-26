@@ -148,6 +148,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             s.set_toggle(i, want);
         }
         s.find_settle();
+        find::read_on(&area.state, &mut s, cx);
     }
 
     // Layout from the inbox design frame ("Reading Pane", D134): the

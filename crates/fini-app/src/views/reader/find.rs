@@ -5,7 +5,8 @@
 use crate::reader::state::ReaderState;
 use crate::theme::Theme;
 use gpui::prelude::*;
-use gpui::{canvas, div, fill, point, px, size, AnyElement, App, Bounds, HighlightStyle, Hsla, Pixels, StyledText, Window};
+use crate::views::main::MainView;
+use gpui::{canvas, div, fill, point, px, size, AnyElement, App, Bounds, Context, HighlightStyle, Hsla, Pixels, StyledText, Window};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -19,6 +20,35 @@ const EDGE: f32 = 24.0;
 /// shown is stronger.
 fn tint(t: &Theme, now: bool) -> Hsla {
     t.hsla("warning.text").opacity(if now { 0.6 } else { 0.25 })
+}
+
+/// Read what is left to read, after this frame: open messages in the frames to
+/// come, folded ones in the background.
+pub fn read_on(state: &Rc<RefCell<ReaderState>>, s: &mut ReaderState, cx: &mut Context<MainView>) {
+    if s.find_has_more() {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+    let Some(mut unread) = s.find_unread() else { return };
+    let state = state.clone();
+    cx.spawn(async move |this, cx| loop {
+        let (left, read) = cx
+            .background_executor()
+            .spawn(async move {
+                let read = unread.read_some();
+                (unread, read)
+            })
+            .await;
+        unread = left;
+        let Some(read) = read else { return };
+        state.borrow_mut().find_read(read);
+        if this.update(cx, |_, cx| cx.notify()).is_err() {
+            return;
+        }
+    })
+    .detach();
 }
 
 /// A layer over card `i`'s HTML body: its matches on screen, and the scroll to
@@ -75,8 +105,9 @@ pub fn text(state: &Rc<RefCell<ReaderState>>, bring: bool, t: &Theme, text: Stri
         d = d.child(
             canvas(
                 move |_, window, cx| {
-                    if let Some(p) = layout.position_for_index(at) {
-                        bring_into_view(&state, Bounds::new(p, size(px(1.), line)), None, window, cx);
+                    match layout.position_for_index(at) {
+                        Some(p) => bring_into_view(&state, Bounds::new(p, size(px(1.), line)), None, window, cx),
+                        None => state.borrow_mut().find_brought(),
                     }
                 },
                 |_, _, _, _| {},
