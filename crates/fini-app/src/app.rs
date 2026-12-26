@@ -338,10 +338,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
 /// Say `line` in the main windows' banner until it is clicked. With sync
 /// running, triage holds the notices and each mirror copies them out.
 fn notice(cx: &mut App, shared: &SharedRef, line: String) {
-    if let Some(hub) = crate::integration::hub() {
-        hub.triage.lock().unwrap().banners.push(line.clone());
-    }
-    shared.borrow_mut().mailbox.notices.push(line);
+    crate::views::main::model::notice(shared, line);
     cx.refresh_windows();
 }
 

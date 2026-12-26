@@ -86,6 +86,9 @@ pub struct SearchArea {
     /// The live search behind the result list (`live::start`); replacing it
     /// cancels the previous one.
     pub current: Option<live::Running>,
+    /// The selected result last looked at for a fetch ([`live::open_remote`]):
+    /// one that failed is asked for again only once another was selected.
+    pub(crate) looked: Option<ThreadId>,
     /// Milliseconds from a query's start until every account had answered
     /// (or failed), for the results footer.
     pub timings: BTreeMap<String, u64>,
@@ -339,6 +342,8 @@ impl Area for SearchArea {
             }
             // Opening a result the mailbox never synced fetches it (07).
             "fini.open" | "fini.open_in_window" if matches!(w.view, View::Search(_)) => {
+                // Opening it is asking for it, even if it failed before.
+                self.looked = None;
                 live::open_remote_from(self, w);
                 return false;
             }

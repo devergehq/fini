@@ -80,11 +80,11 @@ impl Backend for HubBackend {
     }
 
     /// `thread_meta` for the thread, then `get_raw` for each message.
-    fn fetch_thread(&self, account: &AccountId, thread: &ThreadId) -> Option<futures::future::BoxFuture<'static, Result<Fetched, String>>> {
+    fn fetch_thread(&self, account: &AccountId, thread: &ThreadId) -> Option<futures::future::BoxFuture<'static, Result<Fetched, fini_provider::ProviderError>>> {
         let p = self.hub.providers.lock().unwrap().get(account).cloned()?;
         let (account, thread) = (account.clone(), thread.clone());
         Some(Box::pin(async move {
-            let metas = p.thread_meta(thread.as_str()).await.map_err(|e| e.to_string())?;
+            let metas = p.thread_meta(thread.as_str()).await?;
             let names = std::collections::HashMap::new();
             let mut messages: Vec<Message> = metas.iter().map(|m| super::item::message_of(&account, m, &names)).collect();
             messages.sort_by_key(|m| m.date_ms);

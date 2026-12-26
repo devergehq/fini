@@ -490,6 +490,59 @@ fn shots_invite_chip_and_paperclip() {
     }
 }
 
+/// What the reader says about a download, light and dark, offscreen for the
+/// PR (fixture data only): a file on its way; and a message that could not
+/// be loaded, with the banner for a file that could not be downloaded.
+#[test]
+fn shots_failed_downloads() {
+    use fini_app::attachments as att;
+    for dark in [false, true] {
+        for state in ["downloading", "failed"] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("invite", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            fini_app::design_capture::prepare_reader("invite");
+            let model = fini_app::design_capture::scene_model(shared.clone(), "invite");
+            let handle = cx.open_window(size(px(1440.), px(900.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap();
+            cx.run_until_parked();
+            let (account, message) = {
+                let st = fini_app::reader::states().last().cloned().unwrap();
+                let st = st.borrow();
+                (st.cards[0].account.clone(), st.cards[0].id.clone())
+            };
+            if state == "failed" {
+                fini_app::reader::configure(|s| s.source = Box::new(fini_app::reader::source::MemorySource::default()));
+                let key = (account, message);
+                fini_app::reader::bodies_arrived(std::slice::from_ref(&key));
+                fini_app::reader::bodies_failed(&[(key.0, key.1, fini_app::reader::fetch::Why::Connection)]);
+                fini_app::views::main::model::notice(&shared, "Could not download agenda.pdf".into());
+            } else {
+                cx.update_window(handle.into(), |root, _, cx| {
+                    root.downcast::<MainView>().unwrap().update(cx, |v, _| {
+                        att::area(&mut v.model, |a, _| a.note = Some(att::Note { message, line: "Downloading…".into() }));
+                    });
+                })
+                .unwrap();
+            }
+            for _ in 0..2 {
+                cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+                cx.run_until_parked();
+            }
+            let img = cx.capture_screenshot(handle.into()).expect("headless render");
+            cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("download-{state}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
 /// Text selected in an HTML email, light and dark, narrow and wide (the same
 /// email with nothing selected is `shots_reader_table`), offscreen for the PR.
 /// The tint must change only pixels in the reader's body (REQ-RDR-37).

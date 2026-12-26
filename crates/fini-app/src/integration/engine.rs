@@ -186,6 +186,8 @@ pub struct Hub {
     pub account_order: Mutex<Vec<(AccountId, u8)>>,
     /// Sources `Cmd::FetchBodies` brought in, for the UI to reload readers showing them.
     pub bodies_arrived: Mutex<Vec<(AccountId, MessageId)>>,
+    /// Sources `Cmd::FetchBodies` could not bring in, for the UI to say so.
+    pub bodies_failed: Mutex<Vec<(AccountId, MessageId, crate::reader::fetch::Why)>>,
     /// Each message's paperclip and invite facts, from its source (REQ-ATT-40);
     /// the mirror copies them into the list.
     pub parts: Mutex<Parts>,
@@ -237,6 +239,7 @@ impl Hub {
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),
             bodies_arrived: Mutex::default(),
+            bodies_failed: Mutex::default(),
             parts: Mutex::default(),
         })
     }
@@ -573,7 +576,10 @@ impl Integration {
             if !seen.insert((account.clone(), id.clone())) {
                 continue;
             }
-            let Some(l) = self.accounts.get(&account) else { continue };
+            let Some(l) = self.accounts.get(&account) else {
+                self.hub.bodies_failed.lock().unwrap().push((account, id, crate::reader::fetch::Why::Other));
+                continue;
+            };
             let pid = fini_provider::AccountId::new(account.as_str());
             if !self.hub.raw.contains(&pid, id.as_str()) {
                 match l.provider.get_raw(id.as_str()).await {
@@ -583,6 +589,7 @@ impl Integration {
                     }
                     Err(e) => {
                         tracing::warn!(account = %account.as_str(), error = ?e, "reader: source fetch failed");
+                        self.hub.bodies_failed.lock().unwrap().push((account, id, (&e).into()));
                         continue;
                     }
                 }
