@@ -90,7 +90,7 @@ impl ShownAccount {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Shown {
     pub(crate) mail: u64,
-    senders: [u64; 3],
+    senders: ([u64; 3], u64),
     parts: u64,
     accounts: Vec<ShownAccount>,
     status: BTreeMap<AccountId, ShownStatus>,
@@ -288,13 +288,15 @@ fn mirror_changes(t: &Triage, mb: &mut Mailbox, changed: Option<BTreeSet<ThreadK
             }),
         }
     }
-    // Both go through all the mail, and most changes (a Done, say) leave them as they are.
-    let senders = Some(t.senders_rev());
-    if mb.senders_rev != senders {
+    // Most changes (a Done, say) leave both as they are.
+    let (allowed, waiting) = t.senders_rev();
+    let had = mb.senders_rev.replace((allowed, waiting));
+    if had.is_none_or(|(a, _)| a != allowed) {
         mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All).into();
+    }
+    if had.is_none_or(|(_, w)| w != waiting) {
         mb.screener_waiting =
             t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
-        mb.senders_rev = senders;
     }
     let took = changed.and_then(|changed| take_threads(t, mb, &changed));
     let took = took.unwrap_or_else(|| take_all(t, mb));
@@ -502,6 +504,13 @@ mod tests {
         mail(&mut t, "d", "dan@d.example");
         mirror_triage(&t, &mut mb);
         assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "new mail");
+
+        let mut m = Message::fixture("ann-2", "ann-2", "me");
+        m.from = Address::new(Some("Ann Lee"), "ann@a.example");
+        m.date_ms = NOW + 1;
+        t.ingest(MailItem::new(m), NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(mb.allowed[0].name.as_deref(), Some("Ann Lee"), "an allowed sender's new name");
     }
 
     /// The mail half of a mirror as it was before it became one pass over
