@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+/// Said once opening has taken [`SLOW`].
+pub const OPENING: &str = "Opening…";
+pub const SLOW: std::time::Duration = std::time::Duration::from_millis(500);
 pub const BLOCKED: &str = "Remote content is blocked";
 pub const CUT: &str = "Only the first part is shown.";
 pub const BLOCKED_AND_CUT: &str = "Remote content is blocked. Only the first part is shown.";
@@ -58,6 +61,8 @@ pub struct Sheet {
     /// The program that draws.
     pub program: PathBuf,
     pub stage: Stage,
+    /// It has been opening for [`SLOW`].
+    pub slow: bool,
     pub drawing: Option<Arc<Mutex<Drawing>>>,
     pub ending: SharedEnding,
     /// The picture's size in device px, and how many of them make a pt.
@@ -83,6 +88,7 @@ impl Sheet {
             bytes: Arc::new(bytes),
             program,
             stage: Stage::New,
+            slow: false,
             drawing: None,
             ending: SharedEnding::default(),
             cols: 0,
@@ -98,6 +104,9 @@ impl Sheet {
 
     /// The sheet's one line under the title.
     pub fn line(&self) -> Option<&'static str> {
+        if self.stage == Stage::Opening {
+            return self.slow.then_some(OPENING);
+        }
         match (self.link, self.blocked, self.cut) {
             (true, ..) => Some(NO_LINKS),
             (_, true, true) => Some(BLOCKED_AND_CUT),

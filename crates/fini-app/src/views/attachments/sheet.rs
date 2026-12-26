@@ -3,7 +3,7 @@
 
 use crate::attachments::drawing::Drawing;
 use crate::attachments::preview::kind;
-use crate::attachments::sheet::{started, SharedSheet, Stage, CANNOT};
+use crate::attachments::sheet::{started, SharedSheet, Stage, CANNOT, SLOW};
 use crate::attachments::{area, AttachmentsArea};
 use crate::theme::{Theme, RADIUS_CHIP, SPACING};
 use crate::views::main::model::WindowModel;
@@ -107,6 +107,16 @@ fn open(shared: &SharedSheet, view: &Entity<MainView>, width: f32, scale: f32, c
     };
     let work = cx.background_executor().spawn(async move { Drawing::open(&program, kind, &bytes, width.max(1.0) as u32, scale, |stop| started(&ending, stop)) });
     let (weak, view) = (Rc::downgrade(shared), view.downgrade());
+    let (waiting, v2) = (weak.clone(), view.clone());
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SLOW).await;
+        let Some(shared) = waiting.upgrade() else { return };
+        if shared.borrow().stage == Stage::Opening {
+            shared.borrow_mut().slow = true;
+            let _ = v2.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         let drawn = work.await;
         let Some(shared) = weak.upgrade() else { return };

@@ -2229,6 +2229,26 @@ fn att_36_the_sheets_one_line(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn att_36_a_file_that_opens_slowly_says_so(cx: &mut TestAppContext) {
+    use fini_app::attachments::sheet::{Stage, BLOCKED, OPENING};
+    let (mut o, _) = with_parts(cx, PAGE_PART, "att36-slow");
+    click(&mut o, "attachment-0-1");
+    // Drawn before any time has passed: put back to a file still being drawn.
+    let mut look = |stage: Stage, ms: u64| {
+        let s = sheet_of(&mut o).unwrap();
+        s.borrow_mut().stage = stage;
+        o.vcx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        redraw(&mut o);
+        let line = s.borrow().line();
+        assert_eq!(has(&mut o, "attachment-sheet-line"), line.is_some());
+        line
+    };
+    assert_eq!(look(Stage::Opening, 400), None, "most files are there by then");
+    assert_eq!(look(Stage::Opening, 200), Some(OPENING));
+    assert_eq!(look(Stage::Shown, 0), Some(BLOCKED), "and it goes once the page is there");
+}
+
+#[gpui::test]
 fn att_36_a_file_that_cannot_be_drawn_says_so_and_can_be_saved(cx: &mut TestAppContext) {
     use fini_app::attachments::sheet::Stage;
     let (mut o, _) = with_parts(cx, BAD_PART, "att36-bad");
