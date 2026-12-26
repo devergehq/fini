@@ -23,6 +23,8 @@ pub mod verify;
 
 /// The only hosts the updater may contact: GitHub's API for the release list, `github.com`
 /// for the asset links, and the CDN hosts those links redirect to (D38 as amended by D156).
+/// [`check`] holds every address to this list before asking for it, also one it is
+/// redirected to. A download today goes from `github.com` to `release-assets`.
 pub const ALLOWED_UPDATE_HOSTS: [&str; 4] =
     ["api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
 

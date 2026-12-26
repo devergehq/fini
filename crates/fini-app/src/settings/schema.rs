@@ -198,6 +198,7 @@ pub const CONTROLS: &[Control] = &[
     x(Accounts, "Include in unified views", Toggle),
     x(Accounts, "Sync this account", Toggle),
     x(Accounts, "Send-as addresses", Table),
+    x(Accounts, "Name", Text),
     x(Accounts, "Screen first-time senders", Toggle),
     x(Accounts, "Default From address", Popup(&[])),
     x(Accounts, "OAuth client", Popup(&[])),

@@ -3,7 +3,8 @@
 //! `<support dir>/signature-images/`, named by its content, and the
 //! signature refers to it as `fini-sig:<file>`. Sent, each such image is an
 //! inline `cid:` part of the message's `multipart/related` part, so it never
-//! shows as an attachment. Remote images (`https:`) stay URLs.
+//! shows as an attachment. A remote image (`https:`) becomes such a file too
+//! (D183, `sig_fetch`); one that can't be downloaded stays a URL.
 
 use fini_render::sanitize::{sanitize_signature, SIGNATURE_IMAGE_SCHEME};
 use sha2::{Digest, Sha256};

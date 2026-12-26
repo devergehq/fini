@@ -182,6 +182,10 @@ pub struct AccountSettings {
     /// Send-as addresses read from the provider (Gmail `sendAs`, JMAP
     /// `Identity/get`); read-only here, refreshed on sync.
     pub send_as: Vec<Alias>,
+    /// Names typed in Settings for From addresses (D183). A row here wins
+    /// over the provider's name, an empty one included: that address is
+    /// sent without a name.
+    pub from_names: Vec<Alias>,
     pub default_from: Option<String>,
     pub oauth_client: Option<String>,
     /// Privacy › "Also load for people I have written to".
@@ -207,6 +211,7 @@ impl Default for AccountSettings {
             sync_enabled: true,
             aliases: vec![],
             send_as: vec![],
+            from_names: vec![],
             default_from: None,
             oauth_client: None,
             remote_content_sent_to: false,
@@ -420,7 +425,8 @@ pub struct SignatureRow {
     pub account: String,
     pub address: String,
     /// The signature, sanitised HTML (D175). Its own images are
-    /// `fini-sig:<file>` under `signature-images/`; remote images stay URLs.
+    /// `fini-sig:<file>` under `signature-images/`; a remote image becomes one
+    /// once downloaded (D183).
     /// Empty adds nothing to a message.
     pub html: String,
     /// D174 builds: the signature as Markdown. Read once by

@@ -123,7 +123,7 @@ pub struct MockState {
     pub now_ms: Option<i64>,
 }
 
-/// The few Gmail search operators Fini sends (`in:inbox`, `newer_than:Nd`), all ANDed.
+/// The few Gmail search operators Fini sends (`in:inbox`, `newer_than:Nd`, `from:address`), all ANDed.
 fn matches_query(m: &MockMessage, query: &str, now_ms: Option<i64>) -> bool {
     let now = now_ms.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -133,6 +133,9 @@ fn matches_query(m: &MockMessage, query: &str, now_ms: Option<i64>) -> bool {
             m.labels.contains(&l.to_ascii_uppercase())
         } else if let Some(d) = term.strip_prefix("newer_than:").and_then(|d| d.strip_suffix('d')).and_then(|d| d.parse::<i64>().ok()) {
             m.internal_date >= now - d * 24 * 3600 * 1000
+        } else if let Some(a) = term.strip_prefix("from:") {
+            let raw = String::from_utf8_lossy(&m.raw).to_ascii_lowercase();
+            raw.lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("from:") && l.contains(&a.to_ascii_lowercase()))
         } else {
             true
         }

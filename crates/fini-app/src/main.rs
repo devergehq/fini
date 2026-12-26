@@ -34,10 +34,10 @@ fn main() {
             return;
         }
         let started = launch::start(cx, Launch { dir: settings::support_dir(), mail: MailSource::Google, clock: None });
-        // Signatures (D175): the editor is a WKWebView, and a signature's own
-        // remote logo is fetched (cookie-less) so previews show it.
+        // Signatures: the editor is a WKWebView (D175), and a signature's own
+        // remote logo is downloaded once, cookie-less, and kept (D183).
         fini_app::views::settings::sig_editor::use_webkit();
-        fini_app::compose::sig_render::set_fetcher(Some(std::sync::Arc::new(fini_render::fetch::HttpFetcher::default())));
+        fini_app::compose::sig_fetch::set_fetcher(Some(std::sync::Arc::new(fini_render::fetch::HttpFetcher::with_limit(fini_app::compose::sig_fetch::MAX_BYTES as u64))));
         let (shared, file, first_launch) = (started.shared, started.keymap, started.first_launch);
         let dir = settings::support_dir();
         // Self-update from GitHub Releases, release builds only (REQ-PLT-14, D156).

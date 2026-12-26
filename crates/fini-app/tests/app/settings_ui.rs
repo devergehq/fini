@@ -208,6 +208,96 @@ fn set_07_accounts_pane_send_as_orchid_and_imap_alias(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn set_07_from_name_typed_per_address(cx: &mut TestAppContext) {
+    let h = setup(cx, "set07name", accounts);
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    assert!(has(&mut vcx, "from-name-0") && has(&mut vcx, "from-name-1"), "a field for each From address");
+    let addr = h.shared.borrow().settings.account("a").unwrap().from_addresses()[1].clone();
+    click(&mut vcx, "from-name-1");
+    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_input("Pat D'Example");
+    vcx.simulate_keystrokes("enter");
+    assert_eq!(h.shared.borrow().settings.account("a").unwrap().from_name(&addr).as_deref(), Some("Pat D'Example"));
+    assert_eq!(file(&h)["accounts"][0]["from_names"], json!([{"address": addr, "name": "Pat D'Example"}]));
+    let eng = fini_app::compose::engine(&h.shared);
+    assert!(eng.borrow().from_names.contains(&(addr, Some("Pat D'Example".into()))), "compose has it at once");
+}
+
+/// Serves the fixture logo and counts; anything else fails. Never the network.
+struct LogoHost(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl fini_render::fetch::Fetcher for LogoHost {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if url.starts_with("https://img.example/logo") {
+            Ok(include_bytes!("../fixtures/signature-logo.png").to_vec())
+        } else {
+            Err("fixture: no such image".into())
+        }
+    }
+}
+
+#[gpui::test]
+fn set_13_cmp_14_remote_logo_kept_once_at_launch_seeding_and_save(cx: &mut TestAppContext) {
+    use fini_app::compose::{self, mime, sig_fetch, sig_images};
+    use std::sync::atomic::Ordering::SeqCst;
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    sig_fetch::set_fetcher(Some(std::sync::Arc::new(LogoHost(calls.clone()))));
+    let tick = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+        }
+    };
+    // A row saved before D183: its logo a link, and an image that is gone.
+    let h = setup(cx, "set13remote", |s| {
+        accounts(s);
+        let addr = s.account("a").unwrap().address.clone();
+        s.compose.signatures.clear();
+        s.set_signature("a", &addr, "<div><img src=\"https://img.example/logo.png?a=1&amp;b=2\" width=\"128\" height=\"34\" alt=\"Logo\"><b>Pat</b><img src=\"https://gone.example/x.png\"></div>").unwrap();
+    });
+    let addr = h.shared.borrow().settings.account("a").unwrap().address.clone();
+    // A composer already open on it.
+    let eng = compose::engine(&h.shared);
+    compose::sync_signatures(&h.shared, &eng);
+    let entry = h.shared.borrow().mailbox.accounts[0].id().clone();
+    let id = eng.borrow_mut().new_message(&entry);
+    eng.borrow_mut().get_mut(id).unwrap().from = addr.clone();
+    tick(cx);
+    let html = h.shared.borrow().settings.signature_for(&addr).unwrap();
+    let names = sig_images::refs(&html);
+    assert_eq!(names.len(), 1, "{html}");
+    assert!(!html.contains("img.example") && html.contains("width=\"128\""), "{html}");
+    assert!(html.contains("src=\"https://gone.example/x.png\""), "a failed download keeps its link: {html}");
+    assert!(h.dir.join("signature-images").join(&names[0]).exists());
+    assert_eq!(file(&h)["compose"]["signatures"][0]["html"], json!(html), "written back");
+    assert_eq!(calls.load(SeqCst), 2, "each link once, however many polls");
+    // The open composer sends it inline: multipart/related, no file name, no paperclip.
+    let raw = {
+        let mut e = eng.borrow_mut();
+        let c = e.get_mut(id).unwrap();
+        assert_eq!(c.signature_parts.len(), 1, "the open composer took the kept logo");
+        c.from_name = Some("Pat D'Example".into());
+        c.to = "kate@client.example".into();
+        c.subject = "Hello".into();
+        c.body = "Hi Kate".into();
+        mime::build(c, 1_765_700_000)
+    };
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(text.contains("Content-Type: multipart/related") && text.contains("Content-Disposition: inline") && !text.contains("filename"), "{text}");
+    assert!(text.contains(&format!("Content-ID: <{}@sig.fini>", names[0])), "{text}");
+    assert_eq!(fini_app::attachments::meta::summary(&raw), Default::default(), "no paperclip in Fini's own list");
+    // Seeded later from the provider: the same link is not downloaded again.
+    h.shared.borrow_mut().settings.compose.signatures.clear();
+    let seed = fini_provider::model::SendAsAlias { email: addr.clone(), display_name: None, reply_to: None, signature_html: Some("<img src=\"https://img.example/logo.png?a=1&amp;b=2\">".into()), is_primary: true, is_default: true, verified: true };
+    h.shared.borrow_mut().settings.apply_send_as("a", &[seed]);
+    tick(cx);
+    assert_eq!(sig_images::refs(&h.shared.borrow().settings.signature_for(&addr).unwrap()), names);
+    assert_eq!(calls.load(SeqCst), 2);
+    sig_fetch::set_fetcher(None);
+}
+
+#[gpui::test]
 fn prv_27_drag_b_above_a_sets_cmd1_and_default_from(cx: &mut TestAppContext) {
     let h = setup(cx, "prv27", accounts);
     let (_sh, mut vcx) = open(cx);
