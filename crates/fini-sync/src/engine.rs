@@ -71,6 +71,9 @@ pub enum ReauthOutcome {
     Refused,
     /// The interactive attempt failed; the account's new state says why.
     Failed(SyncState),
+    /// The sign-in was not provably for this account; the account is as it was.
+    /// Holds what to tell the user.
+    OtherAccount(String),
 }
 
 pub struct AccountSync {
@@ -811,6 +814,7 @@ impl AccountSync {
                 ReauthOutcome::Failed(self.status.state.clone())
             }
             Err(ReauthError::NotCompleted(_)) => ReauthOutcome::Failed(self.status.state.clone()),
+            Err(ReauthError::OtherAccount(why)) => ReauthOutcome::OtherAccount(why),
         }
     }
 }

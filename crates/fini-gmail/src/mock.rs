@@ -105,6 +105,8 @@ pub struct MockState {
     /// refresh token → client_id
     refresh_tokens: HashMap<String, String>,
     access_tokens: BTreeSet<String>,
+    /// The Google account the user picks on the consent page (the ID token's `email`).
+    pub consent_email: Option<String>,
     codes: HashMap<String, AuthCode>,
     authorize_error: Option<String>,
     refresh_token_expires_in: Option<u64>,
@@ -581,13 +583,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 let rt = s.next("1//mock-rt-");
                 s.refresh_tokens.insert(rt.clone(), client_id);
                 let at = s.issue_access_token();
+                // Google returns one when `openid` was asked for, naming the account when `email` was.
+                let asked = |x: &str| ac.scope.split_whitespace().any(|s| s == x);
+                let id_token = s.consent_email.as_ref().filter(|_| asked("openid") && asked("email")).map(|e| format!("h.{}.s", URL_SAFE_NO_PAD.encode(serde_json::json!({ "email": e }).to_string())));
                 return ok(&TokenResponse {
                     access_token: at,
                     expires_in: 3599,
                     refresh_token: Some(rt),
                     scope: Some(ac.scope),
                     token_type: Some("Bearer".into()),
-                    id_token: None,
+                    id_token,
                     refresh_token_expires_in: expires,
                 });
             }
