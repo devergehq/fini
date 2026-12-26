@@ -4,6 +4,7 @@
 pub mod a11y;
 pub mod copy;
 pub mod model;
+mod toast;
 
 use crate::app::{self, RunCommand};
 use crate::views::probe::Probe;
@@ -18,6 +19,8 @@ use gpui::{
 };
 use model::{Dialog, Overlay, Pane, Placement, WindowModel};
 
+pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<crate::compose::engine::QuitState>);
+
 pub struct MainView {
     pub model: WindowModel,
     pub origin: Option<AnyWindowHandle>,
@@ -31,6 +34,11 @@ pub struct MainView {
     cmd_gen: u64,
     /// The caret's blink task is running (only while a composer has focus).
     blinking: bool,
+    /// The toast whose time is running, by its id.
+    toast_timed: u64,
+    /// Every send and its state, and the quit in progress, as of this
+    /// window's last compose tick ([`crate::views::compose::tick_app`]).
+    pub waiting: Option<Waiting>,
     /// The platform is closing this window (its close button): a close it
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
@@ -114,6 +122,8 @@ impl MainView {
             cmd_hints: false,
             cmd_gen: 0,
             blinking: false,
+            toast_timed: 0,
+            waiting: None,
             platform_closing: false,
             close_reason: None,
             minimised: false,
@@ -321,6 +331,7 @@ impl Render for MainView {
         window.set_window_title(&self.model.title());
         self.model.refresh_derived();
         self.ensure_blink(cx);
+        self.ensure_toast_ends(cx);
         let kind = self.model.kind;
         let mut root = div()
             .id("fini-root")
@@ -393,6 +404,7 @@ impl Render for MainView {
             _ => self.columns(&t, cx).into_any_element(),
         };
         root = root.child(div().relative().flex_1().min_h_0().flex().child(body).children(crate::views::search::under_tabs(&self.model, cx)));
+        root = root.children(self.toast_strip(&t, cx));
         // A compose window has its own action bar in place of the footer (D144).
         if self.model.layout.footer_visible && kind != WindowKind::Compose {
             root = root.child(self.footer(&t));
@@ -626,7 +638,7 @@ impl MainView {
         let sw = m.layout.sidebar_drawn(m.width);
         let raw = self.raw_open();
         if mode == Mode::Stacked {
-            let pane = if m.stacked_open || raw { self.reader(t, cx) } else { self.list(t, cx) };
+            let pane = if m.stacked_open || raw { self.reader(t, cx) } else { self.list_column(t, cx).into_any_element() };
             if sw > 0.0 {
                 let rail = m.layout.mode_ignoring_reader(m.width) == Mode::IconRail;
                 row = row.child(self.sidebar(t, sw, rail, cx));
@@ -648,7 +660,7 @@ impl MainView {
         match m.layout.reader {
             ReaderPosition::Right => {
                 row = row
-                    .child(div().w(px(m.layout.list_width)).flex_none().h_full().child(self.list(t, cx)))
+                    .child(div().w(px(m.layout.list_width)).flex_none().h_full().child(self.list_column(t, cx)))
                     .child(self.divider(t, Column::List, cx))
                     .child(div().flex_1().min_w_0().h_full().child(self.reader(t, cx)));
             }
@@ -658,12 +670,12 @@ impl MainView {
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .child(div().h(px(m.height * 0.45)).child(self.list(t, cx)))
+                        .child(div().h(px(m.height * 0.45)).child(self.list_column(t, cx)))
                         .child(div().h(px(1.)).bg(h(t, "border.subtle")))
                         .child(div().flex_1().child(self.reader(t, cx))),
                 );
             }
-            ReaderPosition::Off => row = row.child(div().flex_1().child(self.list(t, cx))),
+            ReaderPosition::Off => row = row.child(div().flex_1().child(self.list_column(t, cx))),
         }
         row.into_any_element()
     }

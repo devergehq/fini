@@ -7,6 +7,7 @@
 use crate::ids::{AccountId, DraftId};
 use crate::triage::{LabelDelta, TriageAction};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// REQ-TRI-25: at least the last 50 actions.
 pub const UNDO_CAPACITY: usize = 50;
@@ -49,9 +50,12 @@ impl UndoEntry {
 ///
 /// `X` is caller state attached to each entry (fini-triage keeps its
 /// per-action extras here), carried in lockstep with the entry.
+///
+/// Each push has an id that only grows, across every stack in the process:
+/// of two stacks' newest entries, the one with the greater id came last.
 #[derive(Debug)]
 pub struct UndoStack<X = ()> {
-    entries: VecDeque<(UndoEntry, X)>,
+    entries: VecDeque<(UndoEntry, X, u64)>,
     capacity: usize,
 }
 
@@ -68,9 +72,10 @@ impl<X> UndoStack<X> {
 
     /// Push an entry with attached state; returns the evicted oldest pair.
     pub fn push_with(&mut self, e: UndoEntry, x: X) -> Option<(UndoEntry, X)> {
-        self.entries.push_back((e, x));
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.entries.push_back((e, x, NEXT.fetch_add(1, Ordering::Relaxed)));
         if self.entries.len() > self.capacity {
-            self.entries.pop_front()
+            self.entries.pop_front().map(|(e, x, _)| (e, x))
         } else {
             None
         }
@@ -78,7 +83,7 @@ impl<X> UndoStack<X> {
 
     /// Take the most recent entry and its state.
     pub fn pop_with(&mut self) -> Option<(UndoEntry, X)> {
-        self.entries.pop_back()
+        self.entries.pop_back().map(|(e, x, _)| (e, x))
     }
 
     /// Push with default state; returns the evicted oldest entry, if any.
@@ -95,11 +100,16 @@ impl<X> UndoStack<X> {
     }
 
     pub fn peek(&self) -> Option<&UndoEntry> {
-        self.entries.back().map(|(e, _)| e)
+        self.entries.back().map(|(e, _, _)| e)
+    }
+
+    /// The id of the most recent entry.
+    pub fn peek_id(&self) -> Option<u64> {
+        self.entries.back().map(|(_, _, id)| *id)
     }
 
     pub fn peek_with(&self) -> Option<(&UndoEntry, &X)> {
-        self.entries.back().map(|(e, x)| (e, x))
+        self.entries.back().map(|(e, x, _)| (e, x))
     }
 
     pub fn len(&self) -> usize {
@@ -112,8 +122,8 @@ impl<X> UndoStack<X> {
 
     /// Remove a specific send hold once it is released to the provider.
     pub fn remove_send_hold(&mut self, draft: &DraftId) -> Option<UndoEntry> {
-        let i = self.entries.iter().position(|(e, _)| matches!(e, UndoEntry::SendHold { draft: d, .. } if d == draft))?;
-        self.entries.remove(i).map(|(e, _)| e)
+        let i = self.entries.iter().position(|(e, _, _)| matches!(e, UndoEntry::SendHold { draft: d, .. } if d == draft))?;
+        self.entries.remove(i).map(|(e, _, _)| e)
     }
 }
 
@@ -148,6 +158,21 @@ mod tests {
         assert_eq!((ev, x), (e("1"), 10));
         assert_eq!(s.pop_with(), Some((e("3"), 30)));
         assert_eq!(s.peek_with(), Some((&e("2"), &20)));
+    }
+
+    #[test]
+    fn ids_order_the_entries_of_two_stacks() {
+        let e = |d: &str| UndoEntry::DiscardedDraft { account: "a".into(), draft: d.into() };
+        let (mut a, mut b): (UndoStack, UndoStack) = Default::default();
+        assert_eq!(a.peek_id(), None);
+        a.push(e("1"));
+        b.push(e("2"));
+        assert!(b.peek_id() > a.peek_id());
+        let first = a.peek_id();
+        a.push(e("3"));
+        assert!(a.peek_id() > b.peek_id());
+        a.pop();
+        assert_eq!(a.peek_id(), first, "an entry keeps its id");
     }
 
     #[test]

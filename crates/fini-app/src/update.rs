@@ -199,15 +199,17 @@ pub fn start(cx: &mut App, shared: SharedRef) {
     .detach();
 }
 
+const CHECKING: &str = "Checking for updates…";
+
 /// "Check for Updates…" (`fini.check_updates`): check now and report in `window`'s toast.
 pub fn check_now(cx: &mut App, window: gpui::WindowHandle<MainView>) {
     let state = crate::app::shared(cx).borrow().update.clone();
     let toast = match &state.status {
         Status::Off(why) => why.clone(),
-        _ => "Checking for updates…".into(),
+        _ => CHECKING.into(),
     };
     let _ = window.update(cx, |v, _, cx| {
-        v.model.toast = Some(toast);
+        v.model.toast = Some(toast.into());
         cx.notify();
     });
     if !matches!(state.status, Status::Off(_)) {
@@ -242,6 +244,7 @@ async fn run_check(cx: &mut AsyncApp, window: Option<gpui::WindowHandle<MainView
         // A toast in one window's corner went unnoticed (Patrick's 0.1.2 report). With
         // an update ready, the alert offers to install it now (as Allele does).
         if let Some(w) = window {
+            let _ = w.update(cx, |v, _, _| v.model.toast.take_if(|t| &**t == CHECKING));
             if ready {
                 offer_install(cx, w);
             } else {

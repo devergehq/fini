@@ -34,6 +34,7 @@ use crate::state::compose::{ComposeFocus, Draft as HostDraft, Quote as HostQuote
 use crate::state::layout::WindowKind;
 use crate::state::mailbox::View;
 use crate::state::text::TextBuffer;
+use crate::state::toast::{Toast, Undoes};
 use crate::views::main::model::{ComposeHost, Pane, Placement, Request, Shared, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use composer::{ComposerId, Field, Kind, SigState};
@@ -151,6 +152,38 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     }
     crate::views::compose::kick(eng);
     !resume.is_empty()
+}
+
+/// The toast of a send (REQ-CMP-28): the countdown, then "Sending…" until the
+/// provider answers, then what became of it. `start` puts it up (a send, or
+/// holds resumed at launch). Main windows always carry it (a compose window
+/// closes on Send); other windows only one they showed, so a thread window
+/// does not grow one (D168). A newer toast has its time first, and the send's
+/// comes back after it.
+pub fn countdown(w: &mut WindowModel, eng: &EngineRef, start: bool) {
+    let e = eng.borrow();
+    let shown = w.toast.as_ref().and_then(|t| t.send_key()).map(str::to_string);
+    let covered = w.toast.is_some() && shown.is_none();
+    if shown.is_some() {
+        w.following = shown.clone(); // also a toast handed over by another window
+    }
+    let next = if let Some(s) = e.counting_down().filter(|_| start || w.following.is_some() || w.kind == WindowKind::Viewer) {
+        w.following = Some(s.key.clone());
+        if covered && !start {
+            return;
+        }
+        Some(Toast::sending(((s.release_at_ms - e.now()).max(0) + 999) / 1000, &s.key))
+    } else {
+        let Some(key) = w.following.clone().filter(|_| !covered) else { return };
+        let next = e.after_hold(&key);
+        if !next.as_ref().is_some_and(|t| t.send_key().is_some()) {
+            w.following = None;
+        }
+        next
+    };
+    if w.toast.as_deref() != next.as_deref() || shown.as_deref() != next.as_ref().and_then(|t| t.send_key()) {
+        w.toast = next;
+    }
 }
 
 /// Where a composer is shown in a window.
@@ -446,13 +479,20 @@ impl ComposeArea {
         true
     }
 
-    fn undo(&self, w: &mut WindowModel, eng: &EngineRef, only_send: bool) -> bool {
+    /// Undo the newest entry when it is a send in its hold or a discarded
+    /// draft. `only_send` is Undo Send: the held send `key`, or the last one.
+    fn undo(&self, w: &mut WindowModel, eng: &EngineRef, only_send: bool, key: Option<&str>) -> bool {
+        // Live mail keeps its triage actions on triage's stack: the inbox
+        // area undoes those (REQ-TRI-25).
+        if !only_send && crate::inbox::triage_is_newest(w) {
+            return false;
+        }
         let top = {
             let s = w.shared.borrow();
             if only_send {
                 // "Undo Send" in the palette: the most recent held send.
                 let keys = eng.borrow().held_keys();
-                keys.last().map(|k| UndoEntry::SendHold { account: AccountId::new(""), draft: DraftId::new(k.clone()), release_at_ms: 0 })
+                keys.iter().rfind(|k| key.is_none_or(|x| x == k.as_str())).map(|k| UndoEntry::SendHold { account: AccountId::new(""), draft: DraftId::new(k.clone()), release_at_ms: 0 })
             } else {
                 s.mailbox.undo.peek().cloned()
             }
@@ -498,7 +538,7 @@ impl ComposeArea {
     /// countdown toast and the quit in progress.
     fn tick(&self, w: &mut WindowModel, eng: &EngineRef) {
         let resumed = tick_engine(&w.shared, eng);
-        self.toast(w, eng, resumed);
+        countdown(w, eng, resumed);
         let mut e = eng.borrow_mut();
         let now = e.now();
         if let Some(QuitState::Sending { until_ms }) = e.quit {
@@ -510,28 +550,6 @@ impl ComposeArea {
         if e.quit == Some(QuitState::Ready) {
             e.quit = None;
             w.requests.push(Request::Quit);
-        }
-    }
-
-    /// The undo-send countdown toast. `start` puts it up (a send, or holds
-    /// resumed at launch); main windows always carry it (a compose window
-    /// closes on Send), and other windows only count down one they show, so
-    /// a thread window does not grow one (D168).
-    fn toast(&self, w: &mut WindowModel, eng: &EngineRef, start: bool) {
-        let e = eng.borrow();
-        let now = e.now();
-        let held = e.sends.iter().filter(|s| s.state == store::SendState::Held).max_by_key(|s| s.release_at_ms);
-        let showing = w.toast.as_deref().is_some_and(|t| t.starts_with("Sending in")) || w.kind == WindowKind::Viewer;
-        match held {
-            Some(_) if !start && !showing => {}
-            Some(s) => {
-                let secs = ((s.release_at_ms - now).max(0) + 999) / 1000;
-                w.toast = Some(format!("Sending in {secs} s · Undo"));
-            }
-            None if w.toast.as_deref().is_some_and(|t| t.starts_with("Sending in")) => {
-                w.toast = Some(if e.sends.iter().any(|s| matches!(s.state, store::SendState::Queued { .. } | store::SendState::Overdue)) { "Message in Outbox".into() } else { "Message sent".into() });
-            }
-            None => {}
         }
     }
 
@@ -572,7 +590,7 @@ impl ComposeArea {
         }
         Self::clear_marker(w, &thread);
         self.close_host(w);
-        self.toast(w, eng, true);
+        countdown(w, eng, true);
         if done.is_some() {
             let n = w.rows().len();
             if w.cursor >= n {
@@ -876,6 +894,7 @@ impl ComposeArea {
                     let account = e.get(id).map(|c| c.account.clone()).unwrap_or_else(|| AccountId::new(""));
                     (e.discard(id), account)
                 };
+                let kept = key.is_some();
                 if let Some(key) = key {
                     let mut s = w.shared.borrow_mut();
                     if let Some(UndoEntry::DiscardedDraft { draft, .. }) = s.mailbox.undo.push(UndoEntry::DiscardedDraft { account, draft: DraftId::new(key) }) {
@@ -885,13 +904,17 @@ impl ComposeArea {
                 }
                 Self::clear_marker(w, &thread);
                 self.close_host(w);
-                w.toast = Some("Draft discarded · Undo".into());
+                let entry = w.shared.borrow().mailbox.undo.peek_id().filter(|_| kept);
+                w.toast = Some(match entry {
+                    Some(id) => Toast::new("Draft discarded · Undo", Some(Undoes::Entry(id))),
+                    None => "Draft discarded".into(),
+                });
                 true
             }
             "fini.send" => self.send(w, &eng, false),
             "fini.send_and_done" => self.send(w, &eng, true),
-            "fini.undo" => self.undo(w, &eng, false),
-            "fini.undo_send" => self.undo(w, &eng, true),
+            "fini.undo" => self.undo(w, &eng, false, None),
+            "fini.undo_send" => self.undo(w, &eng, true, arg),
             "text.undo" => {
                 let Some(id) = self.active.get() else { return false };
                 if w.focus != Pane::Compose {

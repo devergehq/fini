@@ -281,6 +281,9 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
     let reqs = std::mem::take(&mut view.model.requests);
     let me = window.window_handle();
     for r in reqs {
+        if matches!(r, Request::Close) {
+            hand_over_toast(view, me, cx);
+        }
         match r {
             Request::OpenCompose(d) => {
                 let d: Draft = *d;
@@ -334,6 +337,32 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::OAuth(_) | Request::AgentActivity => {}
         }
     }
+}
+
+/// A thread or compose window closing with its action (Done, Send, Discard)
+/// leaves its toast to the window it came from, or else to a main window. A
+/// countdown goes to every main window: each of them carries it.
+fn hand_over_toast(view: &mut MainView, me: AnyWindowHandle, cx: &mut App) {
+    if view.model.kind == WindowKind::Viewer {
+        return;
+    }
+    let Some(toast) = view.model.toast.take() else { return };
+    let origin = view.origin;
+    cx.defer(move |cx| {
+        let open: Vec<_> = cx.windows().into_iter().filter(|w| *w != me).filter_map(|w| Some((w, w.downcast::<MainView>()?))).collect();
+        let kind = |w: &gpui::WindowHandle<MainView>, cx: &App| w.read(cx).ok().map(|v| v.model.kind);
+        let mut to: Vec<_> = open.iter().filter(|(_, w)| kind(w, cx) == Some(WindowKind::Viewer)).map(|(_, w)| *w).collect();
+        if toast.send_key().is_none() {
+            let from = open.iter().find(|(w, h)| Some(*w) == origin && kind(h, cx) != Some(WindowKind::Compose)).map(|(_, h)| *h);
+            to = from.or(to.first().copied()).into_iter().collect();
+        }
+        for w in to {
+            let _ = w.update(cx, |v, _, cx| {
+                v.model.toast = Some(toast.clone());
+                cx.notify();
+            });
+        }
+    });
 }
 
 /// Say `line` in the main windows' banner until it is clicked. With sync

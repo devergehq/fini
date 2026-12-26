@@ -15,6 +15,7 @@ use crate::state::layout::{Frame, Layout, Mode, ReaderPosition, WindowKind};
 use crate::state::session::{view_from_key, view_key, SavedWindow};
 use crate::state::mailbox::{Health, Mailbox, Provider, Row, View};
 use crate::state::text::TextBuffer;
+use crate::state::toast::{Toast, Undoes};
 use crate::theme::dark_html::OriginalToggles;
 use crate::theme::{Appearance, Density, SystemAccent, Theme, ThemeMode, Zoom};
 use fini_core::class::MailClass;
@@ -294,7 +295,10 @@ pub struct WindowModel {
     pub zoom: Zoom,
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
-    pub toast: Option<String>,
+    pub toast: Option<Toast>,
+    /// The send whose toast this window shows, or will again once a newer
+    /// toast ends, by its Outbox key.
+    pub following: Option<String>,
     pub requests: Vec<Request>,
     /// Every command asked for, in order, refused ones too (tests read it).
     pub ran: Vec<String>,
@@ -364,6 +368,7 @@ impl WindowModel {
             full_screen: false,
             dialog: None,
             toast: None,
+            following: None,
             requests: vec![],
             ran: vec![],
             highlight: vec![],
@@ -904,7 +909,7 @@ impl WindowModel {
             agent_draft_selected: false,
             draft_is_reply: self.compose.as_ref().is_some_and(|c| c.draft.reply_to.is_some()),
             draft_has_recipient: self.compose.as_ref().is_some_and(|c| !c.draft.recipients.is_empty()),
-            undo: !mb.undo.is_empty(),
+            undo: crate::inbox::newest_undo(self).is_some(),
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
             redo: !mb.redo.is_empty(),
             text_selection: false,
@@ -935,7 +940,7 @@ impl WindowModel {
             offline: mb.offline_by_choice,
             original_colours: false,
             full_screen: self.full_screen,
-            undo_title: mb.undo_title(),
+            undo_title: crate::inbox::undo_title(self),
             spellcheck: self.spellcheck,
             plain_text: false,
             account_sync_paused: false,
@@ -1337,7 +1342,7 @@ impl WindowModel {
             "fini.undo" => {
                 let t = self.shared.borrow_mut().mailbox.undo();
                 if let Some(t) = t {
-                    self.toast = Some(t); // "Undid Done (1 message)"
+                    self.toast = Some(t.into()); // "Undid Done (1 message)"
                 }
                 self.clamp_cursor();
             }
@@ -1680,6 +1685,29 @@ impl WindowModel {
             }
         }
         self.requests.push(Request::Close);
+    }
+
+    /// Whether the toast's Undo still undoes what the toast names: for a
+    /// triage action or a discarded draft, only while it is what `U` undoes.
+    pub fn toast_undoable(&self) -> bool {
+        match self.toast.as_ref().and_then(|t| t.undoes.as_ref()) {
+            Some(Undoes::Entry(id)) => crate::inbox::newest_undo(self) == Some(*id),
+            Some(Undoes::Send(key)) => crate::compose::engine(&self.shared).borrow().held_keys().contains(key),
+            None => false,
+        }
+    }
+
+    /// The toast's Undo was clicked. It does what `U` does, and never undoes
+    /// anything but what the toast names: a send that newer actions cover is
+    /// cancelled by its key.
+    pub fn undo_toast(&mut self) -> bool {
+        if !self.toast_undoable() {
+            return false;
+        }
+        match self.toast.as_ref().and_then(|t| t.undoes.clone()) {
+            Some(Undoes::Send(key)) => self.run_arg("fini.undo_send", Some(&key)),
+            _ => self.run("fini.undo"),
+        }
     }
 
     fn triage(&mut self, action: TriageAction, targets: Vec<ThreadId>) {
