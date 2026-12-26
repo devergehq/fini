@@ -3500,6 +3500,99 @@ fn tri_19_a_mixed_selection_changes_only_the_undecided() {
     integration::runtime::uninstall();
 }
 
+/// Forget what was decided about `who`, as every launch did before D187:
+/// only the labels on their mail still tell.
+fn forget_decision(hub: &Hub, who: &str) {
+    hub.triage.lock().unwrap().screener.account_mut(&AccountId::new("me")).set_decision(fini_rules::SenderKey::Address(who.into()), None);
+}
+
+/// A sender blocked before decisions were saved is on the Blocked tab by
+/// their mail alone. Selected with one blocked since, both are unblocked.
+#[test]
+fn tri_48_old_and_new_blocks_are_unblocked_together() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("o1", "old@x.example"), ("n1", "new@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    for (cmd, there) in [
+        ("fini.screener.allow", vec![View::Inbox, View::Important]),
+        ("fini.screener.allow_notifications", vec![View::Other, View::Notifications]),
+        ("fini.screener.allow_marketing", vec![View::Other, View::Marketing]),
+    ] {
+        on_selected(&hub, View::Screener, &["th-o1", "th-n1"], "fini.screener.block");
+        forget_decision(&hub, "old@x.example");
+        let mut w = on_selected(&hub, View::ScreenedOut, &["th-o1", "th-n1"], cmd);
+        for t in ["th-o1", "th-n1"] {
+            assert_eq!(listed_in(&hub, t), there, "{cmd}: {t}");
+        }
+        w.run("fini.undo");
+        for t in ["th-o1", "th-n1"] {
+            assert_eq!(listed_in(&hub, t), vec![View::ScreenedOut], "{cmd} undone: {t}");
+        }
+        w.run("fini.undo");
+        assert_eq!(listed_in(&hub, "th-o1"), vec![View::Screener], "{cmd}: as at the start");
+    }
+    integration::runtime::uninstall();
+}
+
+/// The opposite: senders let in, one of them before decisions were saved.
+/// Block takes both out of the inbox, and one U brings both back.
+#[test]
+fn tri_49_old_and_new_allowed_senders_are_blocked_together() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("o1", "old@x.example"), ("n1", "new@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    on_selected(&hub, View::Screener, &["th-o1", "th-n1"], "fini.screener.allow");
+    forget_decision(&hub, "old@x.example");
+    let mut w = on_selected(&hub, View::Important, &["th-o1", "th-n1"], "fini.screener.block");
+    for t in ["th-o1", "th-n1"] {
+        assert_eq!(listed_in(&hub, t), vec![View::ScreenedOut], "{t}");
+    }
+    w.run("fini.undo");
+    for t in ["th-o1", "th-n1"] {
+        assert_eq!(listed_in(&hub, t), vec![View::Inbox, View::Important], "{t}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// On the Allowed tab too, every selected sender moves or is blocked, one
+/// seeded from history beside one decided, as one undo step.
+#[test]
+fn tri_49_the_allowed_tab_acts_on_every_selected_sender() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    let hub = world.hub();
+    hub.triage.lock().unwrap().screener.account_mut(&AccountId::new("me")).screened_in.insert(fini_rules::SenderKey::Address("seeded@x.example".into()));
+    for (id, who) in [("s1", "seeded@x.example"), ("d1", "decided@x.example"), ("k1", "kept@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    on_selected(&hub, View::Screener, &["th-d1", "th-k1"], "fini.screener.allow");
+    let inbox = vec![View::Inbox, View::Important];
+    let picked = ["sender:seeded@x.example", "sender:decided@x.example"];
+    for (cmd, there, said) in [
+        ("fini.screener.allow_marketing", vec![View::Other, View::Marketing], "Moved 2 senders → Marketing · U to undo"),
+        ("fini.screener.block", vec![View::ScreenedOut], "Screened out 2 senders · U to undo"),
+    ] {
+        let mut w = on_selected(&hub, View::Allowed, &picked, cmd);
+        assert_eq!(w.toast.as_deref(), Some(said));
+        assert!(w.selection.is_empty());
+        for t in ["th-s1", "th-d1"] {
+            assert_eq!(listed_in(&hub, t), there, "{cmd}: {t}");
+        }
+        assert_eq!(listed_in(&hub, "th-k1"), inbox, "{cmd}: not selected");
+        w.run("fini.undo");
+        for t in ["th-s1", "th-d1"] {
+            assert_eq!(listed_in(&hub, t), inbox, "{cmd} undone: {t}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
 /// Edit > Redo can be chosen when there is something to redo, and names it.
 #[test]
 fn mnu_06_redo_is_enabled_and_named_on_both_paths() {

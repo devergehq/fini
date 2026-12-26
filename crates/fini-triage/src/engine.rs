@@ -618,8 +618,9 @@ impl Triage {
     }
 
     /// Which of the senders of a selection a Screener decision changes: each
-    /// once and, where some wait for a decision and others have theirs, only
-    /// those that wait.
+    /// once and, where some wait for a decision and others do not, only those
+    /// that wait. Mail in the Screener is what waits: decisions made before
+    /// they were saved (D187) are known only by where the mail is now.
     fn to_decide(&self, senders: &[(AccountId, SenderKey)]) -> Vec<(AccountId, SenderKey)> {
         let mut out: Vec<(AccountId, SenderKey)> = vec![];
         for s in senders {
@@ -627,9 +628,11 @@ impl Triage {
                 out.push(s.clone());
             }
         }
-        let decided = |(a, k): &(AccountId, SenderKey)| self.screener.account(a).is_some_and(|s| s.screened_in.contains(k) || s.decision(k).is_some());
-        if !out.iter().all(decided) {
-            out.retain(|s| !decided(s));
+        let stored = |a: &AccountId, k: &SenderKey| self.screener.account(a).is_some_and(|s| s.screened_in.contains(k) || s.decision(k).is_some());
+        let waits: Vec<bool> = out.iter().map(|(a, k)| !stored(a, k) && !self.waiting_from(a, k).is_empty()).collect();
+        if waits.contains(&true) {
+            let mut waits = waits.into_iter();
+            out.retain(|_| waits.next() == Some(true));
         }
         out
     }
@@ -707,14 +710,26 @@ impl Triage {
         self.toast_for(format!("{text} · {} to undo", self.settings.undo_key), now_ms)
     }
 
-    /// Move an allowed sender to another lane (the Allowed tab, D171): their
-    /// decision and sender memory become `class`, and their mail in the
-    /// inbox moves there now. Undoable.
+    /// [`Triage::move_senders`] for one sender.
     pub fn move_sender(&mut self, account: &AccountId, sender: &SenderKey, class: MailClass, now_ms: i64) -> Toast {
-        let keys = self.inbox_from(account, sender);
+        self.move_senders(&[(account.clone(), sender.clone())], class, now_ms)
+    }
+
+    /// Move allowed senders to another lane (the Allowed tab, D171): their
+    /// decisions and sender memory become `class`, and their mail in the
+    /// inbox moves there now. One undo step for all.
+    pub fn move_senders(&mut self, senders: &[(AccountId, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
         let mut x = Extras::default();
-        x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
-        x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
+        let mut keys: Vec<ThreadKey> = vec![];
+        for (account, sender) in senders {
+            for k in self.inbox_from(account, sender) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
+            x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
+        }
         for k in &keys {
             if let Some(t) = self.inbox.thread_mut(k) {
                 // A thread override would outrank the sender's new lane.
@@ -723,7 +738,7 @@ impl Triage {
         }
         let (deltas, thread_of) = self.plan_threads(&TriageAction::Reclassify(class), &keys);
         self.commit(TriageAction::Reclassify(class), deltas, thread_of, x, "Move sender");
-        self.toast_for(format!("Moved {} → {} · {} to undo", sender.describe(), lane_name(class), self.settings.undo_key), now_ms)
+        self.toast_for(format!("Moved {} → {} · {} to undo", describe(senders), lane_name(class), self.settings.undo_key), now_ms)
     }
 
     /// [`Triage::screen_out_all`] for one sender.

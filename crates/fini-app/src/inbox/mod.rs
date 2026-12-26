@@ -218,13 +218,16 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
     Some(true)
 }
 
-/// A Screener decision on the Allowed tab's cursor row (D171): Y / P / M
+/// A Screener decision on the Allowed tab's selected rows, else the cursor's (D171): Y / P / M
 /// move the sender to Inbox / Notifications / Marketing, N blocks them.
 /// Always handled: an Allowed row is a sender, never a thread.
 fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
     let now = now_ms(w);
-    let Some(row) = w.focused_row() else { return true };
-    let Some(sender) = w.shared.borrow().mailbox.allowed_sender(&row).cloned() else { return true };
+    let rows: Vec<_> = if w.selection.is_empty() { w.focused_row().into_iter().collect() } else { w.rows().into_iter().filter(|r| w.selection.contains(&r.thread)).collect() };
+    let senders: Vec<_> = rows.iter().filter_map(|r| w.shared.borrow().mailbox.allowed_sender(r).map(|s| (s.account.clone(), s.key.clone()))).collect();
+    if senders.is_empty() {
+        return true;
+    }
     let class = match cmd {
         "fini.screener.allow" | "fini.screener.unblock" => Some(MailClass::Important),
         "fini.screener.allow_notifications" => Some(MailClass::Notification),
@@ -237,14 +240,15 @@ fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
         let mut t = hub.triage.lock().unwrap();
         let before = t.peek_undo_id();
         let toast = match class {
-            Some(c) => t.move_sender(&sender.account, &sender.key, c, now),
-            None => t.screen_out(&sender.account, &sender.key, now),
+            Some(c) => t.move_senders(&senders, c, now),
+            None => t.screen_out_all(&senders, now),
         };
         toast_naming(&t, before, toast)
     };
     if toast.is_some() {
         w.toast = toast;
         after_change(hub, w);
+        w.selection.clear();
     }
     true
 }
