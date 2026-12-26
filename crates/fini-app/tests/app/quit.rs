@@ -722,6 +722,59 @@ fn cmp_56_a_letter_typed_around_the_look_is_not_lost() {
     }
 }
 
+/// A list of drafts can be behind, right after a save above all. Only Gmail's
+/// "not found" about the draft itself says that it is gone.
+#[test]
+fn cmp_56_a_list_that_lacks_the_draft_does_not_mean_gone() {
+    for saved in [true, false] {
+        let w = world();
+        let mut r = w.start(true);
+        write(&w, &mut r, What::InGmail);
+        if !saved {
+            w.gmail.go_offline();
+        }
+        r.quit();
+        if !saved {
+            w.online();
+        }
+        w.gmail.with(|s| s.drafts_list_lags = true);
+        let mut r = w.start(false);
+        r.settle(&w);
+        r.reach();
+        r.settle(&w);
+        assert_eq!(r.windows(WindowKind::Compose).len(), 1, "saved {saved}: its window stays");
+        assert!(r.with(TEXT).warnings.is_empty(), "saved {saved}: no line");
+        r.quit();
+        w.gmail.with(|s| s.drafts_list_lags = false);
+        let d = w.drafts();
+        assert_eq!(d.len(), 1, "saved {saved}: still one draft");
+        saved_whole(&d[0].1, What::InGmail);
+    }
+}
+
+/// The words are the same, the text is not: it goes to Gmail all the same.
+#[test]
+fn cmp_56_line_breaks_alone_are_saved_too() {
+    let w = world();
+    let mut r = w.start(true);
+    let win = write(&w, &mut r, What::InGmail);
+    r.command(win, "fini.compose.save", None);
+    r.settle(&w);
+    let had = w.drafts();
+    assert!(had[0].1.contains(TEXT));
+    r.keys(win, "alt-left enter enter");
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    let mut r = w.start(false);
+    r.settle(&w);
+    let d = w.drafts();
+    assert_eq!((d.len(), &d[0].0), (1, &had[0].0), "one draft, the same one");
+    assert!(!d[0].1.contains(TEXT), "the line breaks are in Gmail: {}", d[0].1);
+    assert!(!w.file().exists());
+    r.quit();
+}
+
 /// Started without a network, a saved draft is there, and still the same one.
 #[test]
 fn cmp_56_a_saved_draft_opens_offline_too() {

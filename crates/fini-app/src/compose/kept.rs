@@ -436,17 +436,15 @@ impl ComposeEngine {
                     k.check = Check::Clear;
                     k.based_on = Some(d.provider_message_id.clone());
                     c.draft_id = Some(d.provider_draft_id.clone());
-                    let same = !c.dirty() || there == of_composer(c);
-                    if same && c.dirty() {
-                        c.saved_rev = c.rev;
-                        c.saved_at_ms = Some(now);
-                    }
+                    let dirty = c.dirty();
                     self.known_drafts.retain(|k| k.draft != d.provider_draft_id);
                     self.known_drafts.push(KnownDraft { account, draft: d.provider_draft_id, message: d.provider_message_id, thread: d.thread_id, raw });
-                    if same {
-                        self.kept_done(id);
-                    } else {
+                    if dirty {
+                        // Also when the words agree: a fingerprint does not
+                        // see line breaks, or another file of the same name.
                         self.save_now(id);
+                    } else {
+                        self.kept_done(id);
                     }
                     return;
                 }

@@ -1470,17 +1470,23 @@ async fn already_sent(b: &Backend, msg: &OutgoingMessage) -> Result<Option<SendR
     }
 }
 
-/// The draft in Gmail a kept text belongs to, as it is now.
+/// The draft in Gmail a kept text belongs to, as it is now. One Fini has the
+/// id of is asked for by it, and only Gmail's "not found" about that draft
+/// means it is gone: a list can lack it for a while. A text whose first save
+/// got no answer has no id; the list is searched for its Message-ID.
 async fn find_kept(b: &Backend, draft: Option<&str>, message_id: &str) -> Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> {
+    if let Some(id) = draft {
+        return match b.drafts.get_draft(id).await {
+            Err(ProviderError::NotFound) => Ok(None),
+            r => r.map(Some),
+        };
+    }
     for d in b.drafts.list_drafts().await? {
-        if draft.is_some_and(|id| id != d.provider_draft_id) {
-            continue;
-        }
         let raw = match b.drafts.get_raw(&d.provider_message_id).await {
             Err(ProviderError::NotFound) => continue,
             r => r?,
         };
-        if draft.is_some() || super::kept::message_id(&raw).as_deref() == Some(message_id) {
+        if super::kept::message_id(&raw).as_deref() == Some(message_id) {
             return Ok(Some((d, raw)));
         }
     }
