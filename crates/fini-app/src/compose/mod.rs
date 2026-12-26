@@ -207,6 +207,24 @@ pub fn paste_image(w: &mut WindowModel, mime: &str, bytes: Vec<u8>) -> Option<St
     .flatten()
 }
 
+/// After a key press: what was typed reaches the composer behind the window,
+/// so it is saved in time (REQ-CMP-09), whether or not a command ran.
+pub fn typed(w: &mut WindowModel) {
+    let eng = engine(&w.shared);
+    let changed = {
+        let e = eng.borrow();
+        let Some(host) = &w.compose else { return };
+        let Some(c) = e.hosts.get(&host.draft.id).and_then(|id| e.get(*id)) else { return };
+        c.body != host.draft.body.text || c.field_text(c.field) != host.draft.recipients.text
+    };
+    if !changed {
+        return;
+    }
+    crate::areas::with_area(w, |a: &mut ComposeArea, w| a.link(w, &eng));
+    crate::views::compose::kick(&eng);
+    eng.borrow().wake();
+}
+
 /// Take the composer's request for the system file picker
 /// (`fini.compose.attach` with no paths).
 pub fn take_file_picker_request(w: &WindowModel) -> bool {
