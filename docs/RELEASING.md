@@ -5,15 +5,24 @@ Fini ships as a signed, notarised `Fini.app` in a zip on GitHub Releases
 
 ## One-time setup
 
-Six repository secrets on `devergehq/fini`. Always pipe through `/usr/bin/base64`:
-Homebrew's `base64` rejects `-i`, and `gh secret set` then silently stores an empty secret.
+Five secrets in the `release` environment of `devergehq/fini`, which only `v*` tags and
+master can use. To make the environment:
+
+```
+gh api -X PUT repos/devergehq/fini/environments/release --input - <<< '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+gh api -X POST repos/devergehq/fini/environments/release/deployment-branch-policies -f name='v*' -f type=tag
+gh api -X POST repos/devergehq/fini/environments/release/deployment-branch-policies -f name=master -f type=branch
+```
+
+A repository secret of the same name works too, until it is deleted. Always pipe through
+`/usr/bin/base64`: Homebrew's `base64` rejects `-i`, and `gh secret set` then silently stores
+an empty secret.
 
 | Secret | Value |
 |---|---|
-| `MACOS_CERT_P12` | `/usr/bin/base64 -i DeveloperID.p12 \| gh secret set MACOS_CERT_P12 -R devergehq/fini`. Export **one** "Developer ID Application" identity from Keychain Access (right-click › Export), with its private key. |
+| `MACOS_CERT_P12` | `/usr/bin/base64 -i DeveloperID.p12 \| gh secret set MACOS_CERT_P12 -R devergehq/fini --env release`. Export **one** "Developer ID Application" identity from Keychain Access (right-click › Export), with its private key. |
 | `MACOS_CERT_PASSWORD` | The password chosen at export. |
-| `APPLE_TEAM_ID` | `X5QKPRCC72` |
-| `ASC_KEY_P8` | `/usr/bin/base64 -i AuthKey_<id>.p8 \| gh secret set ASC_KEY_P8 -R devergehq/fini` |
+| `ASC_KEY_P8` | `/usr/bin/base64 -i AuthKey_<id>.p8 \| gh secret set ASC_KEY_P8 -R devergehq/fini --env release` |
 | `ASC_KEY_ID` | The `<id>` in the key's file name. |
 | `ASC_ISSUER_ID` | App Store Connect › Users and Access › Integrations › Issuer ID. |
 
@@ -44,18 +53,16 @@ provisioning profiles without creating anything.
 2. `git tag v0.1.0 && git push origin v0.1.0`. The tag must equal the Cargo version.
    `v0.x` and hyphenated tags publish as pre-releases.
 
-Each merge to master also runs the `warm` job, a release-profile build that saves the
-cargo cache a tag restores. Tags cannot share caches with each other, only with master, so
-without it every release compiled every dependency from scratch (about 11 minutes).
+The workflow has three jobs, each with only what it needs. A release is built from scratch,
+without a build cache, which takes about 11 minutes.
 
-The workflow then:
+| Job | What it does |
+|---|---|
+| `tag` | Stops unless the tag is the version in `Cargo.toml`, and names the commit for the other two |
+| `build` | Builds with the team ID and `FINI_UPDATE_CHANNEL=stable` compiled in, and assembles the bundle (`scripts/bundle-mac.sh`) |
+| `sign` | Checks that it got the app `build` made (`scripts/unwrap-app.sh`). Downloads the two provisioning profiles (`scripts/asc-provision.py`), signs inside-out with the hardened runtime (`scripts/sign-mac.sh`), notarises, staples, and publishes `Fini-vX.Y.Z-macos.zip` and its `.sha256` |
 
-1. builds with `FINI_TEAM_ID` and `FINI_UPDATE_CHANNEL=stable` compiled in;
-2. assembles the bundle (`scripts/bundle-mac.sh`);
-3. downloads the two Developer ID provisioning profiles through the App Store Connect API (`scripts/asc-provision.py`);
-4. signs inside-out with the hardened runtime (`scripts/sign-mac.sh`);
-5. notarises and staples;
-6. publishes `Fini-vX.Y.Z-macos.zip` and its `.sha256`.
+If `sign` fails, "Re-run failed jobs" works for a day; after that, run all jobs again.
 
 ## Bundle layout
 
