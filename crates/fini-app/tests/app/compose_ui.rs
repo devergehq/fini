@@ -1046,3 +1046,126 @@ fn cmp_09_a_draft_is_saved_when_only_letters_were_typed() {
         assert!(saved(&eng).contains("Hello and more"), "2 s after the last letter");
     });
 }
+
+// ------------------------------------------------------------- the questions about sends
+
+fn ran(view: &Entity<MainView>, cx: &mut VisualTestContext, cmd: &str) -> usize {
+    model(view, cx, |m| m.ran.iter().filter(|c| *c == cmd).count())
+}
+
+fn main_view(cx: &mut TestAppContext, h: AnyWindowHandle) -> Entity<MainView> {
+    h.downcast::<MainView>().unwrap().root(cx).unwrap()
+}
+
+#[test]
+fn the_quit_sheet_answers_to_enter_escape_and_tab() {
+    real_text(|cx| {
+        let (main, eng) = send_from_compose_window(cx, "hi there mate");
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        // Another question was up: the quit sheet is the one shown.
+        v.update(&mut m, |v, _| {
+            v.model.dialog = Some(fini_app::views::main::model::Dialog::MarkAllDone { critical: vec![], others: vec![], include_critical: false })
+        });
+        assert!(drawn(&mut m, "dialog"));
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-sheet") && !drawn(&mut m, "dialog"), "one question at a time");
+        keys(&mut m, "e");
+        assert_eq!(ran(&v, &mut m, "fini.done"), 0, "no Done in the list behind");
+        keys(&mut m, "escape");
+        assert!(!drawn(&mut m, "quit-sheet") && eng.borrow().quit.is_none(), "Escape: Fini stays");
+        assert!(drawn(&mut m, "dialog"), "the other question waited");
+        keys(&mut m, "escape");
+        // Tab to Cancel.
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "ring-quit-send-now"), "Send Now and Quit is the default (D76)");
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-quit-cancel"));
+        keys(&mut m, "enter");
+        assert!(eng.borrow().quit.is_none());
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 0);
+        m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-sheet"));
+        keys(&mut m, "enter");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1, "Enter sends it now, as D76 says");
+    });
+}
+
+/// A send found overdue asks by itself, perhaps while someone types.
+fn overdue(cx: &mut TestAppContext) -> (AnyWindowHandle, fini_app::compose::EngineRef) {
+    let (main, eng) = send_from_compose_window(cx, "hi there mate");
+    eng.borrow_mut().advance(10_000 + 16 * 60_000);
+    eng.borrow_mut().release_due(false);
+    assert_eq!(eng.borrow().sends[0].state, fini_app::compose::store::SendState::Overdue);
+    (main, eng)
+}
+
+#[test]
+fn typing_on_does_not_answer_the_overdue_question_that_appears() {
+    use fini_app::compose::store::SendState;
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "overdue-sheet"));
+        // What was meant for the text, right after it came.
+        for k in ["y", "tab", "enter", "space", "escape", "enter"] {
+            keys(&mut m, k);
+        }
+        assert!(drawn(&mut m, "overdue-sheet"), "still asked");
+        assert!(!drawn(&mut m, "ring-overdue-discard"), "the ring has not moved");
+        assert_eq!(eng.borrow().sends[0].state, SendState::Overdue);
+        // Later, Enter alone still chooses nothing.
+        m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        m.executor().advance_clock(fini_app::views::question::SETTLE);
+        keys(&mut m, "enter");
+        m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        assert!(drawn(&mut m, "overdue-sheet"));
+        assert_eq!(eng.borrow().sends[0].state, SendState::Overdue);
+        // Tab chooses, Enter presses.
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-overdue-discard"));
+        keys(&mut m, "tab tab");
+        assert!(drawn(&mut m, "ring-overdue-send"));
+        keys(&mut m, "enter");
+        assert!(!drawn(&mut m, "overdue-sheet"));
+        assert_ne!(eng.borrow().sends.first().map(|s| s.state.clone()), Some(SendState::Overdue), "sent when asked to");
+    });
+}
+
+#[test]
+fn escape_leaves_an_overdue_send_in_the_outbox() {
+    use fini_app::compose::store::SendState;
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "overdue-sheet"));
+        m.executor().advance_clock(fini_app::views::question::SETTLE);
+        keys(&mut m, "escape");
+        assert!(!drawn(&mut m, "overdue-sheet"), "put aside");
+        assert_eq!(eng.borrow().sends.iter().map(|s| s.state.clone()).collect::<Vec<_>>(), [SendState::Overdue], "neither sent nor dropped");
+        click(&mut m, "sidebar-item-outbox");
+        for b in ["outbox-discard-0", "outbox-edit-0", "outbox-send-0"] {
+            assert!(drawn(&mut m, b), "{b}");
+        }
+    });
+}
+
+/// A press counts for the question that was on screen, not for one that has
+/// just taken its place.
+#[test]
+fn an_answer_is_never_for_a_question_that_was_not_drawn() {
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "overdue-sheet"));
+        let mut other = eng.borrow().sends[0].clone();
+        other.key = "another".into();
+        m.update(|window, cx| {
+            eng.borrow_mut().sends.insert(0, other);
+            v.update(cx, |v, cx| fini_app::views::question::press(v, "overdue-discard", window, cx));
+        });
+        assert_eq!(eng.borrow().sends.len(), 2, "nothing was discarded");
+    });
+}

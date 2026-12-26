@@ -2048,3 +2048,82 @@ fn reader_the_menu_bar_follows_to_the_next_conversation(cx: &mut TestAppContext)
         assert_eq!(enabled(&mut o, "fini.view.load_images"), want, "after {key}, on {}", shown(&mut o));
     }
 }
+
+// ------------------------------------------------------------- the reader's questions from the keyboard
+
+#[gpui::test]
+fn a_lookalike_link_opens_only_when_open_was_chosen(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <billing@vendor.com>", "Links", "", LINKS)];
+    let mut o = open(cx, &raws, "link-keys");
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    for (keys, opens) in [("enter", false), ("escape", false), ("tab enter", true)] {
+        o.vcx.simulate_click(at(body, 30., 30.), Modifiers::none());
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("ring-link-confirm-cancel").is_some(), "Cancel is the default");
+        assert_eq!(ran_after(&mut o, "e"), Vec::<String>::new(), "no Done behind it");
+        o.vcx.simulate_keystrokes(keys);
+        o.vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("link-confirm").is_none(), "{keys}");
+        assert_eq!(o.vcx.opened_url().is_some(), opens, "{keys}");
+    }
+}
+
+/// The question goes with the reader: behind the list of a narrow window it is
+/// not on screen, and the list has its keys.
+#[gpui::test]
+fn a_question_that_is_not_drawn_takes_no_key(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <billing@vendor.com>", "Links", "", LINKS)];
+    let mut o = open(cx, &raws, "link-hidden");
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    o.vcx.simulate_click(at(body, 30., 30.), Modifiers::none());
+    redraw(&mut o);
+    assert!(o.vcx.debug_bounds("link-confirm").is_some());
+    o.vcx.simulate_resize(size(px(600.), px(700.)));
+    o.view.update(o.vcx, |v, cx| {
+        v.model.stacked_open = false;
+        cx.notify();
+    });
+    redraw(&mut o);
+    assert!(o.vcx.debug_bounds("link-confirm").is_none(), "the list is showing");
+    assert!(!ran_after(&mut o, "j").is_empty(), "J is the list's");
+}
+
+#[gpui::test]
+fn open_in_browser_is_the_default_of_its_warning(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <news@vendor.com>", "Export", "", REMOTE)];
+    let mut o = open(cx, &raws, "export-keys");
+    for (key, opens) in [("escape", false), ("enter", true)] {
+        let b = o.vcx.debug_bounds("open-in-browser-0").unwrap();
+        o.vcx.simulate_click(b.center(), Modifiers::none());
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("ring-export-open").is_some());
+        o.vcx.simulate_keystrokes(key);
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("export-warning").is_none(), "{key}");
+        assert_eq!(o.vcx.opened_url().is_some(), opens, "{key}");
+    }
+}
+
+#[gpui::test]
+fn a_dangerous_file_opens_only_when_open_anyway_was_chosen(cx: &mut TestAppContext) {
+    use fini_app::attachments::desktop::Call;
+    let mut o = open(cx, &[teams_invite(APP_PART)], "danger-keys");
+    let desk = recording_desktop(&mut o, "danger-keys");
+    for (keys, opens) in [("enter", false), ("escape", false), ("tab enter", true)] {
+        let chip = o.vcx.debug_bounds("attachment-0-1").expect("script chip");
+        o.vcx.simulate_click(chip.center(), Modifiers::none());
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("ring-attachment-confirm-cancel").is_some(), "Cancel is the default");
+        // It can come late, after a download: a key at once is not for it.
+        o.vcx.simulate_keystrokes("escape");
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("attachment-confirm-open").is_some());
+        o.vcx.executor().advance_clock(fini_app::views::question::SETTLE);
+        o.vcx.simulate_keystrokes(keys);
+        o.vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("attachment-confirm-open").is_none(), "{keys}");
+        assert_eq!(desk.calls().iter().any(|c| matches!(c, Call::Open(_))), opens, "{keys}");
+    }
+}

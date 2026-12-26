@@ -154,6 +154,9 @@ pub struct ComposeEngine {
     removed: HashSet<AccountId>,
     pub picker: Option<Picker>,
     pub quit: Option<QuitState>,
+    /// Overdue sends whose question was put aside with Escape. They wait in
+    /// the Outbox; the next launch asks again.
+    aside: HashSet<String>,
     pub jobs: Vec<Job>,
     /// A compose window to bring forward instead of opening a second copy.
     pub focus_requests: Vec<ComposerId>,
@@ -238,6 +241,7 @@ impl ComposeEngine {
             removed: HashSet::new(),
             picker: None,
             quit: None,
+            aside: HashSet::new(),
             jobs: vec![],
             focus_requests: vec![],
             notices: vec![],
@@ -966,6 +970,16 @@ impl ComposeEngine {
         resume
     }
 
+    /// The overdue send the user is asked about now.
+    pub fn overdue_asked(&self) -> Option<&StoredSend> {
+        self.sends.iter().find(|s| s.state == SendState::Overdue && !self.aside.contains(&s.key))
+    }
+
+    /// Escape on that question: nothing is sent or dropped.
+    pub fn put_aside(&mut self, key: &str) {
+        self.aside.insert(key.to_string());
+    }
+
     /// The overdue prompt's answers.
     pub fn overdue(&mut self, key: &str, choice: &str) -> Option<ComposerId> {
         if !self.sends.iter().any(|s| s.key == key && s.state == SendState::Overdue) {
@@ -981,6 +995,7 @@ impl ComposeEngine {
     /// in Drafts. The caller drops the key's undo entry.
     pub fn outbox_action(&mut self, key: &str, choice: &str) -> Option<ComposerId> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state != SendState::Sending)?;
+        self.aside.remove(key);
         match choice {
             "send_now" => {
                 let now = self.now();
