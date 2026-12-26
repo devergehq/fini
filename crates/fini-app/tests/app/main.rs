@@ -13,6 +13,7 @@ mod failed_downloads;
 mod keymap;
 mod menus;
 mod nav_unread;
+mod offered;
 mod parity;
 mod pixels;
 mod privacy;

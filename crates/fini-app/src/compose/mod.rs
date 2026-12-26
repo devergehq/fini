@@ -1178,7 +1178,7 @@ impl ComposeArea {
             }
             "fini.toggle_offline" => {
                 Self::shell(w, cmd, arg);
-                let online = w.shared.borrow().mailbox.online;
+                let online = !w.shared.borrow().mailbox.offline_by_choice;
                 eng.borrow_mut().set_online(online);
                 tick_engine(&w.shared, &eng);
                 true

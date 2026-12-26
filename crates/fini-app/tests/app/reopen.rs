@@ -207,6 +207,28 @@ fn win_26_dock_click_with_only_settings_brings_the_viewer_back(cx: &mut TestAppC
     assert_eq!(cx.windows().len(), 2, "beside Settings");
 }
 
+/// Revoke Access with every account shown opens Settings › Accounts, also when
+/// Settings is already open on another pane.
+#[gpui::test]
+fn mnu_12_settings_open_at_accounts(cx: &mut TestAppContext) {
+    use fini_app::settings::schema::Pane;
+    use fini_app::views::settings as sv;
+    let (_shared, _view, _vcx) = running(cx);
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        sv::init_in(cx, dir.path().into(), dir.path().join("keymap.json"));
+        sv::open_accounts(cx);
+    });
+    cx.run_until_parked();
+    let pane = |cx: &mut TestAppContext| cx.update(|cx| sv::window(cx).unwrap().read(cx).unwrap().pane);
+    assert_eq!(pane(cx), Pane::Accounts);
+    cx.update(|cx| sv::window(cx).unwrap().update(cx, |v, w, cx| v.select_pane(Pane::General, w, cx)).unwrap());
+    assert_eq!(pane(cx), Pane::General);
+    cx.update(sv::open_accounts);
+    cx.run_until_parked();
+    assert_eq!(pane(cx), Pane::Accounts);
+}
+
 /// macOS brings a showing viewer forward itself; Fini must not add one, nor
 /// take the front from a compose window the user is writing in.
 #[gpui::test]

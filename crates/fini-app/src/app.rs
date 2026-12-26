@@ -315,6 +315,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
             Request::Settings => cx.defer(|cx| crate::views::settings::open(cx)),
+            Request::Accounts => cx.defer(|cx| crate::views::settings::open_accounts(cx)),
             Request::RemoveAccount { account, address } => {
                 let shared = view.model.shared.clone();
                 let s2 = shared.clone();

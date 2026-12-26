@@ -257,6 +257,17 @@ fn no_match_shows_the_no_results_state_and_its_way_out(cx: &mut TestAppContext) 
     let c = v.read_with(cx, |v, _| v.model.empty_card().unwrap());
     assert_eq!((c.eyebrow.as_str(), c.title.as_str(), c.body.as_str()), ("NO RESULTS", "No matching mail", "Nothing in 2 accounts matches “zebra”."));
     assert_eq!((c.actions[0].0.as_str(), c.actions[0].1.as_str()), ("Clear search", "Esc"));
+    // Go Offline holds only sending: the servers were asked. A lost network is another matter.
+    let eyebrow = |cx: &mut VisualTestContext| v.read_with(cx, |v, _| v.model.empty_card().unwrap().eyebrow);
+    v.update(cx, |v, _| v.model.shared.borrow_mut().mailbox.set_online(false));
+    assert_eq!(eyebrow(cx), "NO RESULTS");
+    v.update(cx, |v, _| v.model.shared.borrow_mut().mailbox.network_lost = true);
+    assert_eq!(eyebrow(cx), "OFFLINE");
+    v.update(cx, |v, _| {
+        let mb = &mut v.model.shared.borrow_mut().mailbox;
+        mb.network_lost = false;
+        mb.set_online(true);
+    });
     at(cx, "empty-card");
     at(cx, "search-tab-0");
     click(cx, "empty-action-0");
