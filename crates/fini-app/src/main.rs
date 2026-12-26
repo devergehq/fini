@@ -5,8 +5,7 @@ use gpui::App;
 use fini_app::app;
 use fini_app::launch::{self, Launch, MailSource};
 use fini_app::settings;
-use fini_app::state::session::{self, Session};
-use fini_app::views::main::model::WindowModel;
+use fini_app::state::session;
 
 fn main() {
     let application = gpui_platform::application().with_assets(fini_app::icons::Assets);
@@ -50,15 +49,7 @@ fn main() {
         // Live settings: outside edits apply within 250 ms; shell-side changes are written back.
         fini_app::views::settings::init(cx);
         app::watch_keymap(cx, file);
-        let saved = Session::load(&dir);
-        if saved.windows.is_empty() {
-            app::open_main(cx, WindowModel::new(shared, fini_app::state::layout::WindowKind::Viewer), "launch").detach();
-        } else {
-            for w in saved.windows {
-                let m = WindowModel::restore(shared.clone(), &w);
-                app::open_main(cx, m, "launch, as at the last quit").detach();
-            }
-        }
+        app::open_windows(cx, &shared, &dir);
         let _ = session::view_key;
         // No accounts yet: the onboarding picker (10 "No accounts", D151).
         if first_launch {

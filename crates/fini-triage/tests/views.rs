@@ -1,5 +1,6 @@
-//! Views, placement, band, counts, badge, empty state, navigation:
-//! REQ-TRI-01 to 06, 08, 28 to 31, 38 to 40, 43 to 46.
+//! Views, placement, band, counts, empty state, navigation:
+//! REQ-TRI-01 to 06, 08, 28, 30, 31, 38, 39, 43 to 46. The Dock badge (29, 40)
+//! is in fini-app's tests/badge.rs.
 
 mod common;
 use common::*;
@@ -168,22 +169,6 @@ fn tri_08_no_message_rendered_before_its_class_across_a_1000_message_sync() {
     assert_eq!(t.inbox.render_before_classify(), 0);
 }
 
-fn counts_fixture() -> (Triage, Gmail) {
-    let mut t = triage();
-    let mut g = Gmail::default();
-    for i in 0..2 {
-        deliver(&mut t, &mut g, critical(DEVERGE, &format!("c{i}"), NOW - i * MIN), NOW);
-    }
-    for i in 0..7 {
-        deliver(&mut t, &mut g, important(PERSONAL, &format!("i{i}"), NOW - i * MIN), NOW);
-    }
-    for i in 0..41 {
-        let it = if i % 2 == 0 { notification(CLIENT, &format!("o{i}"), NOW - i * MIN) } else { marketing(DEVERGE, &format!("o{i}"), NOW - i * MIN) };
-        deliver(&mut t, &mut g, it, NOW);
-    }
-    (t, g)
-}
-
 #[test]
 fn tri_28_sidebar_unread_counts_per_view_and_account_update_on_done() {
     let (mut t, _g) = counts_fixture();
@@ -196,17 +181,6 @@ fn tri_28_sidebar_unread_counts_per_view_and_account_update_on_done() {
     t.act(TriageAction::Done, &[key(DEVERGE, "c0")], NOW);
     let c = t.inbox.sidebar_counts(&AccountFilter::All);
     assert_eq!(c.critical, 1, "updated by the optimistic action itself");
-}
-
-#[test]
-fn tri_29_dock_badge_counts_critical_and_important_by_default() {
-    let (mut t, _g) = counts_fixture();
-    assert_eq!(t.settings.badge, BadgeSource::CriticalAndImportant);
-    assert_eq!(t.inbox.badge(t.settings.badge), 9);
-    t.settings.badge = BadgeSource::CriticalOnly;
-    assert_eq!(t.inbox.badge(t.settings.badge), 2);
-    assert_eq!(t.inbox.badge(BadgeSource::AllInbox), 50);
-    assert_eq!(t.inbox.badge(BadgeSource::None), 0);
 }
 
 #[test]
@@ -290,30 +264,6 @@ fn tri_39_band_counts_possibly_critical_and_opens_the_view() {
     let mut listed: Vec<_> = t.list().rows.into_iter().map(|r| r.key).collect();
     listed.sort();
     assert_eq!(listed, vec![key(PERSONAL, "agr"), key(PERSONAL, "inv")]);
-}
-
-#[test]
-fn tri_40_screener_possibly_critical_counts_in_badge_until_screened() {
-    let mut t = triage();
-    let mut g = Gmail::default();
-    deliver(&mut t, &mut g, critical(DEVERGE, "c1", NOW - 2 * MIN), NOW);
-    deliver(&mut t, &mut g, critical(DEVERGE, "c2", NOW - MIN), NOW);
-    deliver(&mut t, &mut g, msg(PERSONAL, "agr", "agr1", "new.person@unknown.example", "Docs", NOW).attach("Services Agreement.pdf"), NOW);
-    for src in [BadgeSource::CriticalOnly, BadgeSource::CriticalAndImportant] {
-        assert_eq!(t.inbox.badge(src), 3, "{src:?}");
-    }
-    // Read but still waiting: still counted.
-    t.act(TriageAction::MarkRead, &[key(PERSONAL, "agr")], NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 3);
-    t.screen_in(&PERSONAL.into(), &SenderKey::Address("new.person@unknown.example".into()), MailClass::Important, NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 2);
-    assert!(!t.inbox.row(&key(PERSONAL, "agr")).markers.possibly_critical, "screening clears the marker");
-    // Undo brings the marker and the count back.
-    t.undo(NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 3);
-    // Marking done also clears it.
-    t.act(TriageAction::Done, &[key(PERSONAL, "agr")], NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 2);
 }
 
 #[test]

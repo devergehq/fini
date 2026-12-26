@@ -58,6 +58,9 @@ pub struct ReaderShared {
     pub boundary: ProviderBoundary,
     /// The on-quit cleanup has been registered with the app.
     pub quit_hook: bool,
+    /// The support directory, while the launch's first conversation is not
+    /// drawn yet (`state::session::at_launch`).
+    pub opening: Option<PathBuf>,
     /// Each window's reader state (see [`crate::reader::states`]).
     pub windows: Vec<std::rc::Weak<RefCell<ReaderState>>>,
     /// Threads fetched from a provider for search results that are not in
@@ -96,6 +99,7 @@ impl ReaderShared {
             deadline: RENDER_DEADLINE,
             boundary: ProviderBoundary::for_kind(ProviderKind::Gmail),
             quit_hook: false,
+            opening: None,
             windows: Vec::new(),
         }
     }
