@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 100
     strategy:
       fail-fast: false
-      max-parallel: 2 # leave the other runners to pull requests and master
+      max-parallel: 1 # leave the other runners to pull requests and master
       matrix:
         include:
           - { package: fini-app, test: mirror, minutes: 0, which: release }
