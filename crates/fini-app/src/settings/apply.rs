@@ -7,8 +7,9 @@ use super::model::RemoteException;
 use super::Settings;
 use fini_core::{LabelDelta, MailClass, Message, TriageAction};
 use fini_render::remote::{RemoteChoice, RemoteMode, RemotePolicy};
+use fini_render::readstate::MarkRead;
 use fini_triage::notify::{Alert, NotifyPolicy};
-use fini_triage::TriageSettings;
+use fini_triage::{BadgeSource, TriageSettings};
 
 /// The label "Add the Fini/Done label, keep in Inbox" adds.
 pub use fini_core::triage::DONE_LABEL;
@@ -43,13 +44,28 @@ impl Settings {
     }
 
     /// The engine settings for `fini_triage::Triage` (undo depth and toast,
-    /// REQ-SET-24; notification policy, REQ-SET-15).
+    /// REQ-SET-24; the Dock badge's source; notification policy, REQ-SET-15).
     pub fn triage_settings(&self) -> TriageSettings {
         TriageSettings {
             undo_toast_secs: self.inbox.undo_toast_secs.max(5),
             undo_depth: self.inbox.undo_depth.clamp(50, 500) as usize,
+            badge: match self.general.badge.as_str() {
+                "critical" => BadgeSource::CriticalOnly,
+                "all_inbox" => BadgeSource::AllInbox,
+                "nothing" => BadgeSource::None,
+                _ => BadgeSource::CriticalAndImportant,
+            },
             notify: self.notify_policy(),
             ..TriageSettings::default()
+        }
+    }
+
+    /// When the reader marks an opened message read (REQ-RDR-29).
+    pub fn mark_read(&self) -> MarkRead {
+        match self.inbox.mark_read.as_str() {
+            "after_2s" => MarkRead::After2s,
+            "manual" => MarkRead::Manually,
+            _ => MarkRead::WhenOpened,
         }
     }
 
@@ -61,10 +77,13 @@ impl Settings {
     // ------------------------------------------------------------ Notifications
 
     /// One row per 03 class (D37), with accounts switched off in the
-    /// Per-account table silenced.
+    /// Per-account table silenced, quiet hours and the message preview.
     pub fn notify_policy(&self) -> NotifyPolicy {
         let n = &self.notify;
         let mut p = NotifyPolicy {
+            enabled: n.enabled,
+            quiet: n.quiet_hours.range(),
+            preview: n.preview != "never",
             critical: alert(&n.critical),
             important: alert(&n.important),
             notification: alert(&n.notifications),
@@ -84,13 +103,7 @@ impl Settings {
     /// quiet hours applied: during them only Critical notifies (REQ-SET-15).
     /// `minute_of_day` is local time.
     pub fn notification(&self, account: &str, class: MailClass, in_screener: bool, possibly_critical: bool, minute_of_day: u32) -> Option<bool> {
-        if !self.notify.enabled {
-            return None;
-        }
-        if self.notify.quiet_hours.contains(minute_of_day) && class != MailClass::Critical {
-            return None;
-        }
-        self.notify_policy().decide(&fini_core::AccountId::new(account.to_string()), class, in_screener, possibly_critical, false)
+        self.notify_policy().decide_at(minute_of_day, &fini_core::AccountId::new(account.to_string()), class, in_screener, possibly_critical, false)
     }
 
     /// An account finished connecting: ask for notification permission the

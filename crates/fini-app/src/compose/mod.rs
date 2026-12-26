@@ -587,7 +587,9 @@ impl ComposeArea {
         let Some((key, release)) = held else { return true };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
         if eng.borrow().settings.undo_secs == 0 {
-            eng.borrow_mut().release_due(true);
+            // This one is due now; one held from before the delay was
+            // turned off keeps its time and its Undo.
+            eng.borrow_mut().release_due(false);
         } else {
             let mut s = w.shared.borrow_mut();
             s.mailbox.undo.push(UndoEntry::SendHold { account, draft: DraftId::new(key), release_at_ms: release });

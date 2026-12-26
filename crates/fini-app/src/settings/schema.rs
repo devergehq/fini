@@ -120,9 +120,16 @@ impl Control {
         }
     }
 
+    /// The current value as Fini acts on it. A preview stored as `unlocked`,
+    /// which is no longer offered, counts as `always` (D189); the file keeps it.
+    pub fn value(&self, s: &Settings) -> Option<Value> {
+        let v = s.get(self.key?)?;
+        Some(if self.key == Some("notify.preview") && v == "unlocked" { "always".into() } else { v })
+    }
+
     /// The title shown for the current value of a choice control.
     pub fn value_title(&self, s: &Settings) -> Option<&'static str> {
-        let v = s.get(self.key?)?;
+        let v = self.value(s)?;
         self.options().into_iter().find(|(o, _)| *o == v).map(|(_, t)| t)
     }
 
@@ -140,6 +147,9 @@ impl Control {
         format!("set-row-{}", self.key.map(str::to_string).unwrap_or_else(|| self.label.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")))
     }
 }
+
+/// Under a control that is drawn greyed because nothing in this version acts on it.
+pub const NOT_YET: &str = "Not in this version yet";
 
 const fn c(pane: Pane, label: &'static str, key: &'static str, kind: Kind) -> Control {
     Control { pane, label, key: Some(key), kind, help: None }
@@ -324,7 +334,7 @@ pub const CONTROLS: &[Control] = &[
     c(Notifications, "Possibly critical in the Screener", "notify.possibly_critical_screener", Toggle),
     c(Notifications, "Agent draft ready for review", "notify.agent_draft", Toggle),
     c(Notifications, "Account needs attention (auth or sync error)", "notify.account_health", Toggle),
-    c(Notifications, "Show message preview", "notify.preview", Popup(&[("\"always\"", "Always"), ("\"unlocked\"", "When unlocked"), ("\"never\"", "Never")])),
+    h(Notifications, "Show message preview", "notify.preview", Popup(&[("\"always\"", "Always"), ("\"never\"", "Never")]), "To hide it only while the Mac is locked, use System Settings › Notifications."),
     c(Notifications, "Sound", "notify.sound", Popup(&[("\"Glass\"", "Glass"), ("\"Ping\"", "Ping"), ("\"Hero\"", "Hero"), ("\"none\"", "None")])),
     x(Notifications, "Per-account", Table),
     h(Notifications, "Quiet hours", "notify.quiet_hours.enabled", Toggle, "22:00–07:00. Critical still notifies."),
@@ -345,8 +355,8 @@ pub const CONTROLS: &[Control] = &[
         "Off: the request is ignored. Fini never sends a receipt automatically.",
     ),
     x(PrivacySecurity, "Encrypt local mail cache", Info),
-    c(PrivacySecurity, "Lock Fini after inactivity", "privacy.lock_after", Popup(&[("0", "Never"), ("5", "5 min"), ("15", "15 min"), ("60", "1 hour")])),
-    c(PrivacySecurity, "Unlock with Touch ID", "privacy.touch_id", Toggle),
+    h(PrivacySecurity, "Lock Fini after inactivity", "privacy.lock_after", Popup(&[("0", "Never"), ("5", "5 min"), ("15", "15 min"), ("60", "1 hour")]), NOT_YET),
+    h(PrivacySecurity, "Unlock with Touch ID", "privacy.touch_id", Toggle, NOT_YET),
     h(PrivacySecurity, "Send crash reports", "privacy.crash_reports", Toggle, "Reports never include subjects, addresses, bodies or tokens."),
     x(PrivacySecurity, "Usage analytics", Info),
     x(PrivacySecurity, "Clear local cache…", Button),

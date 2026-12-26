@@ -183,9 +183,8 @@ fn provider_name(kind: &str) -> &'static str {
 /// words that do not change from one second to the next.
 pub fn account_status(a: &crate::settings::model::AccountSettings) -> String {
     let name = provider_name(&a.kind);
-    if !a.sync_enabled {
-        return format!("{name}: sync is off for this account");
-    }
+    // *Sync this account* is greyed: nothing stops an account's sync in this version.
+    let name = if a.sync_enabled { name.to_string() } else { format!("Stored as off, but still syncs in this version. {name}") };
     let Some(hub) = crate::integration::runtime::hub() else {
         return format!("{name}: not connected");
     };
@@ -498,7 +497,7 @@ fn kb_editable(c: &Control) -> bool {
 
 /// Controls drawn but not settable now (their dependency is off).
 fn control_disabled(key: &str, s: &Settings) -> bool {
-    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || key == "privacy.block_trackers"
+    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || matches!(key, "privacy.block_trackers" | "privacy.lock_after" | "privacy.touch_id")
 }
 
 impl SettingsView {
@@ -568,7 +567,7 @@ impl SettingsView {
         if control_disabled(key, &s) {
             return;
         }
-        let v = s.get(key).unwrap_or(Value::Null);
+        let v = c.value(&s).unwrap_or(Value::Null);
         let next = match c.kind {
             Kind::Toggle => Value::from(!v.as_bool().unwrap_or(false)),
             Kind::Popup(_) | Kind::Segmented(_) | Kind::Radio(_) => {
@@ -1213,7 +1212,7 @@ impl SettingsView {
     /// The control for a keyed setting, drawn from its kind.
     fn control(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = c.key else { return self.special(t, c, s, cx) };
-        let v = s.get(key).unwrap_or(Value::Null);
+        let v = c.value(s).unwrap_or(Value::Null);
         let disabled = control_disabled(key, s);
         match c.kind {
             Kind::Toggle => {
@@ -1255,10 +1254,15 @@ impl SettingsView {
                 let title = c.value_title(s).map(str::to_string).unwrap_or_else(|| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                 let open = self.open_popup.as_deref() == Some(key);
                 let mut col = div().flex().flex_col().items_end();
-                col = col.child(popup_button(t, format!("ctl-{key}"), title).on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
-                    cx.notify();
-                })));
+                let button = popup_button(t, format!("ctl-{key}"), title);
+                col = col.child(if disabled {
+                    button.opacity(0.4).cursor_default()
+                } else {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
+                        cx.notify();
+                    }))
+                });
                 if open {
                     let mut list = div().id(SharedString::from(format!("popup-{key}"))).role(Role::ListBox).aria_label(c.label).flex().flex_col().bg(t.hsla("bg.raised")).border_1().border_color(t.hsla("border.subtle")).rounded(px(RADIUS_INPUT));
                     for (i, (ov, title)) in c.options().into_iter().enumerate() {
@@ -1867,7 +1871,6 @@ impl SettingsView {
                         this.edit(cx, move |s| {
                             match which {
                                 0 => s.account_mut(&id).ok_or("no account")?.unified = !on,
-                                1 => s.account_mut(&id).ok_or("no account")?.sync_enabled = !on,
                                 _ => s.set_screener(&id, !on),
                             }
                             Ok(())
@@ -1877,7 +1880,7 @@ impl SettingsView {
             )
         };
         col = col.child(toggle("Include in unified views", 0, a.unified, cx));
-        col = col.child(toggle("Sync this account", 1, a.sync_enabled, cx));
+        col = col.child(line("Sync this account", switch(t, "acct-toggle-1".into(), "Sync this account", a.sync_enabled, true).into_any_element()));
         // Send-as: read from the provider (two quiet lines, as the frame's
         // Info Value), or aliases added by hand on Graph and IMAP accounts.
         let mut send_as = div().id("send-as").debug_selector(|| "send-as".into()).role(Role::Table).aria_label("Send-as addresses").flex().flex_col().items_end();
