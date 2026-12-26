@@ -19,13 +19,14 @@ jobs:
       matrix:
         include:
           - { package: usr_08, test: history, which: pair, minutes: 0 }
+          - { package: fini-app, test: allowed, minutes: 0 }
+          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: usr_08, test: as-ci, which: 1, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 2, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 3, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 4, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 5, minutes: 0 }
           - { package: fini-sync, test: sync, minutes: 15 }
-          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: usr_28, test: palette, minutes: 0 }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -41,6 +42,8 @@ jobs:
         run: bash .github/history.sh ${{ matrix.which }}
       - if: matrix.test == 'as-ci'
         run: bash .github/as-ci.sh
+      - if: matrix.test == 'allowed'
+        run: bash .github/allowed.sh
       - if: matrix.test == 'palette'
         run: bash .github/palette.sh
       - if: matrix.minutes > 0
