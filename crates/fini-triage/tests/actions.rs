@@ -330,3 +330,47 @@ fn redo_replays_label_only_actions_and_stops_at_side_state() {
     t.undo(NOW);
     assert!(t.redo(NOW).is_none(), "a reclassify is not redone by labels alone");
 }
+
+/// An action that changes nothing pushes no undo step, queues nothing and
+/// leaves what can be redone.
+#[test]
+fn tri_25_an_action_that_changes_nothing_is_not_an_undo_step() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for id in ["a", "b"] {
+        deliver(&mut t, &mut g, important(DEVERGE, id, NOW), NOW);
+    }
+    let (a, b) = ([key(DEVERGE, "a")], [key(DEVERGE, "b")]);
+    t.act(TriageAction::Done, &a, NOW);
+    t.act(TriageAction::ToggleStar, &b, NOW);
+    t.undo(NOW);
+    drain(&mut t, &mut g, NOW);
+    let newest = t.peek_undo_id();
+    t.mark_read_quietly(&a);
+    for (action, on) in [(TriageAction::Done, &a), (TriageAction::MarkRead, &a), (TriageAction::MoveToInbox, &b)] {
+        t.act(action.clone(), on, NOW);
+        assert_eq!((t.undo_len(), t.peek_undo_id()), (1, newest), "{action:?}");
+    }
+    assert!(t.redo(NOW).is_some(), "the star can still be redone");
+}
+
+/// "Always for this sender" where the thread has the class already: the
+/// sender's default is what changed, and it is a step of its own.
+#[test]
+fn tri_15_always_alone_is_its_own_undo_step() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, important(DEVERGE, "a", NOW), NOW);
+    let k = key(DEVERGE, "a");
+    t.reclassify(&k, MailClass::Marketing, false, NOW);
+    t.reclassify(&k, MailClass::Marketing, true, NOW);
+    assert_eq!(t.undo_len(), 2);
+    t.reclassify(&k, MailClass::Marketing, true, NOW);
+    assert_eq!(t.undo_len(), 2, "nothing left to change");
+    let sender = t.inbox.meta_for_thread(&k)[0].1.sender_key.clone();
+    let taught = |t: &Triage| t.pipeline.memory.get(&DEVERGE.into(), &sender);
+    assert_eq!(taught(&t), Some(MailClass::Marketing));
+    t.undo(NOW);
+    assert_eq!(taught(&t), None, "undone alone");
+    assert_eq!(t.inbox.thread_class(&k), Some(MailClass::Marketing), "the thread keeps its class");
+}
