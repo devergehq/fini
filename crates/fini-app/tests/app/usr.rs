@@ -763,11 +763,11 @@ mod keyboard_only {
         scx.simulate_keystrokes("space");
         assert_eq!(shared.borrow().settings.get("privacy.block_trackers"), before, "a disabled toggle stays put");
         scx.simulate_keystrokes("escape");
-        scx.simulate_keystrokes(&keys("restore windows"));
+        scx.simulate_keystrokes(&keys("updates automatically"));
         scx.simulate_keystrokes("tab");
-        let before = shared.borrow().settings.get("general.restore_windows");
+        let before = shared.borrow().settings.get("general.auto_update");
         scx.simulate_keystrokes("space");
-        let after = shared.borrow().settings.get("general.restore_windows");
+        let after = shared.borrow().settings.get("general.auto_update");
         assert_ne!(before, after, "space flips the toggle");
         // A choice control: step it with → and back with ←.
         scx.simulate_keystrokes("escape");
@@ -781,7 +781,7 @@ mod keyboard_only {
         assert_eq!(shared.borrow().settings.get("privacy.remote_content"), v0, "← goes back");
         // The change persisted to disk.
         let back = fini_app::settings::Settings::load(&dir);
-        assert_eq!(back.get("general.restore_windows"), after);
+        assert_eq!(back.get("general.auto_update"), after);
 
         scx.update(|w, _| w.remove_window());
         scx.run_until_parked();

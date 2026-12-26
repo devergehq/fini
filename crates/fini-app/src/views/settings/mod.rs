@@ -43,6 +43,8 @@ const TOOLBAR_H: f32 = 85.0;
 const ACCOUNTS_H: f32 = 713.0 + 56.0;
 const ROW_H: f32 = 37.0;
 const FOOTER_H: f32 = 44.0;
+/// A line of help under a row.
+const HELP_H: f32 = 15.0;
 
 /// The toolbar icon for each pane (settings frames).
 pub fn pane_icon(p: Pane) -> &'static str {
@@ -425,7 +427,8 @@ pub fn window_height(pane: Pane) -> f32 {
         return ACCOUNTS_H;
     }
     let rows = schema::controls(pane).count() as f32;
-    (TOOLBAR_H + rows * ROW_H + FOOTER_H + SPACING[5] * 2.0).min(900.0)
+    let lines = schema::controls(pane).filter(|c| c.help.is_some()).count() + pane.note().is_some() as usize;
+    (TOOLBAR_H + rows * ROW_H + lines as f32 * HELP_H + FOOTER_H + SPACING[5] * 2.0).min(900.0)
 }
 
 /// A dragged account row.
@@ -495,9 +498,24 @@ fn kb_editable(c: &Control) -> bool {
     c.key.is_some() && matches!(c.kind, Kind::Toggle | Kind::Popup(_) | Kind::Segmented(_) | Kind::Radio(_) | Kind::Stepper { .. } | Kind::Slider { .. })
 }
 
-/// Controls drawn but not settable now (their dependency is off).
-fn control_disabled(key: &str, s: &Settings) -> bool {
-    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || matches!(key, "privacy.block_trackers" | "privacy.lock_after" | "privacy.touch_id")
+/// Controls drawn but not settable: nothing acts on them yet, or their value
+/// is fixed (trackers are blocked in every mode, D167).
+fn control_disabled(c: &Control) -> bool {
+    c.not_yet || c.key == Some("privacy.block_trackers")
+}
+
+/// The line above a pane's rows ([`Pane::note`]).
+fn pane_note(t: &Theme, n: &'static str) -> gpui::Div {
+    text(t, n, "text.secondary", "font.footer").pb(px(6.)).debug_selector(|| "settings-pane-note".into())
+}
+
+/// Any control drawn greyed: faded, under a sheet that takes the mouse.
+fn greyed(control: AnyElement, row: String) -> AnyElement {
+    div()
+        .relative()
+        .child(div().opacity(0.4).child(control))
+        .child(div().absolute().top_0().left_0().size_full().occlude().cursor_default().debug_selector(move || format!("greyed-{row}")))
+        .into_any_element()
 }
 
 impl SettingsView {
@@ -563,10 +581,10 @@ impl SettingsView {
     fn kb_change(&mut self, dir: i64, cx: &mut Context<Self>) {
         let Some(c) = self.kb_control() else { return };
         let Some(key) = c.key else { return };
-        let s = self.settings();
-        if control_disabled(key, &s) {
+        if control_disabled(c) {
             return;
         }
+        let s = self.settings();
         let v = c.value(&s).unwrap_or(Value::Null);
         let next = match c.kind {
             Kind::Toggle => Value::from(!v.as_bool().unwrap_or(false)),
@@ -592,7 +610,11 @@ impl SettingsView {
     }
 
     /// Change one key: applied to the model, written to disk, every window redrawn.
+    /// A greyed control changes nothing, whatever asked for it.
     pub fn set(&mut self, key: &str, value: Value, cx: &mut Context<Self>) {
+        if schema::control(key).is_some_and(control_disabled) {
+            return;
+        }
         let store = Self::store(cx);
         let r = store.borrow_mut().set(&mut self.shared.borrow_mut().settings, key, value, now_ms());
         self.error = r.err();
@@ -1209,16 +1231,21 @@ impl SettingsView {
         col.debug_selector(move || id.clone())
     }
 
-    /// The control for a keyed setting, drawn from its kind.
+    /// The control of a row, greyed when nothing can change it.
     fn control(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
+        let drawn = self.live_control(t, c, s, cx);
+        if control_disabled(c) { greyed(drawn, c.row_id()) } else { drawn }
+    }
+
+    /// The control for a keyed setting, drawn from its kind.
+    fn live_control(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = c.key else { return self.special(t, c, s, cx) };
         let v = c.value(s).unwrap_or(Value::Null);
-        let disabled = control_disabled(key, s);
         match c.kind {
             Kind::Toggle => {
                 let on = v.as_bool().unwrap_or(false);
-                switch(t, format!("ctl-{key}"), c.label, on, disabled)
-                    .when(!disabled, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.set(key, Value::Bool(!on), cx))))
+                switch(t, format!("ctl-{key}"), c.label, on, false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set(key, Value::Bool(!on), cx)))
                     .into_any_element()
             }
             // Accent colour is a row of swatches (settings-appearance frame);
@@ -1255,14 +1282,10 @@ impl SettingsView {
                 let open = self.open_popup.as_deref() == Some(key);
                 let mut col = div().flex().flex_col().items_end();
                 let button = popup_button(t, format!("ctl-{key}"), title);
-                col = col.child(if disabled {
-                    button.opacity(0.4).cursor_default()
-                } else {
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
-                        cx.notify();
-                    }))
-                });
+                col = col.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
+                    cx.notify();
+                })));
                 if open {
                     let mut list = div().id(SharedString::from(format!("popup-{key}"))).role(Role::ListBox).aria_label(c.label).flex().flex_col().bg(t.hsla("bg.raised")).border_1().border_color(t.hsla("border.subtle")).rounded(px(RADIUS_INPUT));
                     for (i, (ov, title)) in c.options().into_iter().enumerate() {
@@ -1363,6 +1386,8 @@ impl SettingsView {
         // Long values (paths) end in an ellipsis rather than pushing the label.
         let info = |v: String| text(t, v, "text.secondary", "font.ui").max_w(px(380.)).truncate().into_any_element();
         match (c.pane, c.label) {
+            // Drawn here only by a search: an account's settings belong to an account.
+            (Pane::Accounts, _) => info("In the Accounts pane, for each account".into()),
             (Pane::General, "Default mail app") => info(if self.shared.borrow().default_mailto { "Fini".into() } else { "Another app".into() }),
             (Pane::AgentsMcp, "Local socket and stdio") => info("Unix socket mcp.sock, mode 0600 · stdio".into()),
             (Pane::AgentsMcp, "Agent label prefix") => info("ai/".into()),
@@ -1792,7 +1817,8 @@ impl SettingsView {
                 None => div().py(px(8.)).child(text(t, self.account_note.clone().unwrap_or_else(|| "Add an account with +".into()), "text.tertiary", "font.ui")).into_any_element(),
             }
         };
-        div().flex().flex_col().child(detail).child(chooser).into_any_element()
+        let note = text(t, format!("Greyed settings: {}.", schema::NOT_YET.to_lowercase()), "text.secondary", "font.footer").pt(px(8.)).debug_selector(|| "accounts-not-yet".into());
+        div().flex().flex_col().child(detail).child(chooser).child(note).into_any_element()
     }
 
     fn account_detail(&self, t: &Theme, s: &Settings, a: crate::settings::model::AccountSettings, cx: &mut Context<Self>) -> AnyElement {
@@ -1861,26 +1887,10 @@ impl SettingsView {
             })));
         }
         col = col.child(line("Ownership", own.into_any_element()));
-        let toggle = |label: &'static str, which: usize, on: bool, cx: &mut Context<Self>| {
-            let id2 = id.clone();
-            line(
-                label,
-                switch(t, format!("acct-toggle-{which}"), label, on, false)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let id = id2.clone();
-                        this.edit(cx, move |s| {
-                            match which {
-                                0 => s.account_mut(&id).ok_or("no account")?.unified = !on,
-                                _ => s.set_screener(&id, !on),
-                            }
-                            Ok(())
-                        })
-                    }))
-                    .into_any_element(),
-            )
-        };
-        col = col.child(toggle("Include in unified views", 0, a.unified, cx));
-        col = col.child(line("Sync this account", switch(t, "acct-toggle-1".into(), "Sync this account", a.sync_enabled, true).into_any_element()));
+        // The greyed rows keep the frame's height: one line under the chooser says why.
+        let off = |label: &'static str, ctl: AnyElement| line(label, greyed(ctl, format!("set-row-{}", label.to_lowercase().replace(' ', "-"))));
+        col = col.child(off("Include in unified views", switch(t, "acct-toggle-0".into(), "Include in unified views", a.unified, false).into_any_element()));
+        col = col.child(off("Sync this account", switch(t, "acct-toggle-1".into(), "Sync this account", a.sync_enabled, false).into_any_element()));
         // Send-as: read from the provider (two quiet lines, as the frame's
         // Info Value), or aliases added by hand on Graph and IMAP accounts.
         let mut send_as = div().id("send-as").debug_selector(|| "send-as".into()).role(Role::Table).aria_label("Send-as addresses").flex().flex_col().items_end();
@@ -1944,24 +1954,16 @@ impl SettingsView {
             );
         }
         col = col.child(line("Name", names.into_any_element()));
-        col = col.child(toggle("Screen first-time senders", 2, s.screener_on(&a.id), cx));
-        // Default From is a pop-up of the account's addresses.
-        let cur = a.default_from();
-        let mut from = div().flex().flex_col().items_end().gap(px(4.));
-        from = from.child(acct_popup(t, "ctl-from", &cur).on_click(cx.listener(toggle_open("from"))));
-        let from_open = self.open_popup.as_deref() == Some("from");
-        for (i, f) in a.from_addresses().into_iter().enumerate().filter(|_| from_open) {
-            let id2 = id.clone();
-            let f2 = f.clone();
-            from = from.child(chip(t, format!("from-{i}"), f.clone(), f == cur).role(Role::RadioButton).on_click(cx.listener(move |this, _, _, cx| {
-                let (id, f) = (id2.clone(), f2.clone());
-                this.edit(cx, move |s| {
-                    s.account_mut(&id).ok_or("no account")?.default_from = Some(f);
-                    Ok(())
-                })
-            })));
-        }
-        col = col.child(line("Default From address", from.into_any_element()));
+        let (screened, id2) = (s.screener_on(&a.id), id.clone());
+        let screener = switch(t, "acct-toggle-2".into(), "Screen first-time senders", screened, false).on_click(cx.listener(move |this, _, _, cx| {
+            let id = id2.clone();
+            this.edit(cx, move |s| {
+                s.set_screener(&id, !screened);
+                Ok(())
+            })
+        }));
+        col = col.child(line("Screen first-time senders", screener.into_any_element()));
+        col = col.child(off("Default From address", acct_popup(t, "ctl-from", &a.default_from()).into_any_element()));
         col = col.child(line("OAuth client", control_box(t, a.oauth_client.clone().unwrap_or_else(|| "The client used at sign-in".into())).into_any_element()));
         col = col.child(line("Status", div().w(px(320.)).flex().justify_end().child(info(t, account_status(&a))).debug_selector(|| "account-status".into()).into_any_element()));
         for (n, b) in ["Re-authenticate…", "Full Resync…", "Revoke Access and Remove…"].into_iter().enumerate() {
@@ -2099,6 +2101,9 @@ impl SettingsView {
                     continue;
                 }
                 col = col.child(text(t, p.title(), "text.secondary", "font.ui.emphasis").debug_selector(move || format!("search-pane-{}", p.id())));
+                if let Some(n) = p.note() {
+                    col = col.child(pane_note(t, n));
+                }
                 for m in in_pane {
                     let ctl = self.control(t, m.control, &s, cx);
                     col = col.child(self.row(t, m.control, highlighted(t, m.control.label, &m.ranges).into_any_element(), ctl));
@@ -2112,6 +2117,9 @@ impl SettingsView {
         if self.pane == Pane::Accounts {
             col = col.child(self.accounts_pane(t, &s, cx));
         } else {
+            if let Some(n) = self.pane.note() {
+                col = col.child(pane_note(t, n));
+            }
             for c in schema::controls(self.pane) {
                 let ctl = self.control(t, c, &s, cx);
                 col = col.child(self.row(t, c, div().text_size(px(13.)).text_color(t.hsla("text.primary")).child(c.label).into_any_element(), ctl));

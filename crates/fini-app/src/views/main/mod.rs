@@ -342,6 +342,7 @@ impl Render for MainView {
         let t = self.theme();
         window.set_window_title(&self.model.title());
         self.model.refresh_derived();
+        let bar_changed = self.model.follow_shortcut_bar();
         self.ensure_blink(cx);
         self.ensure_toast_ends(cx);
         let kind = self.model.kind;
@@ -448,9 +449,10 @@ impl Render for MainView {
             }
         }
         // Drawing opens a conversation in the reader, and a click there changes
-        // it without a command: the menus follow once it has.
+        // it without a command: the menus follow once it has. So does the
+        // shortcut bar's mark when Settings switched it.
         let facts = crate::reader::menu_facts(&self.model);
-        if facts != self.menu_facts && window.is_window_active() {
+        if (bar_changed || facts != self.menu_facts) && window.is_window_active() {
             self.menu_facts = facts;
             let v = cx.entity();
             cx.defer(move |cx| v.update(cx, |v, cx| app::refresh_menus(cx, &v.model)));
