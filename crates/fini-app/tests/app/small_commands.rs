@@ -182,22 +182,26 @@ fn message_id_is_copied_or_said_to_be_missing(cx: &mut TestAppContext) {
 /// The list means the message its row shows; the reading pane the one in focus.
 #[gpui::test]
 fn sender_is_the_rows_or_the_focused_messages(cx: &mut TestAppContext) {
-    let mb = Builder::default()
+    let mut mb = Builder::default()
         .account("g", "GML", "me@example.com")
         .thread("g", "t1", "Ana Reyes", "Lease", MailClass::Important, &[])
         .from_addr("t1", "ana@vendor.example")
         .at("t1", 9_000_000)
         .earlier("t1", 1, "Cy Moss", "cy@vendor.example", "First", 1_000)
         .build();
+    // The reader starts at the oldest unread message, which is not the row's.
+    let first = mb.messages.values_mut().find(|m| m.from.email == "cy@vendor.example").unwrap();
+    first.labels.insert(fini_core::label::Label::Unread);
     let mut o = open(cx, mb);
     assert_eq!(o.copied(|o| o.palette("fini.copy_sender")), "ana@vendor.example");
     o.view.update_in(o.vcx, |v, w, cx| {
         v.model.focus = Pane::Reader;
         v.after_change(w, cx);
     });
-    o.vcx.simulate_keystrokes("p");
-    o.vcx.run_until_parked();
     assert_eq!(o.copied(|o| o.palette("fini.copy_sender")), "cy@vendor.example");
+    o.vcx.simulate_keystrokes("n");
+    o.vcx.run_until_parked();
+    assert_eq!(o.copied(|o| o.palette("fini.copy_sender")), "ana@vendor.example");
 }
 
 #[gpui::test]

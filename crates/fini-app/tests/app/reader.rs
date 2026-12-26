@@ -1989,3 +1989,35 @@ fn rdr_14_original_colours_changes_the_message_in_focus(cx: &mut TestAppContext)
     assert_eq!(toggles(), [DarkToggle::Adapted, DarkToggle::Original]);
     assert_eq!(title(&mut o), "Show Original Colours");
 }
+
+/// With remote content set to Never the banner says what was held back, and
+/// there is nothing the command could load.
+#[gpui::test]
+fn reader_load_remote_content_is_grey_when_settings_never_load_it(cx: &mut TestAppContext) {
+    reader::set_remote_mode(fini_render::remote::RemoteMode::Never);
+    let picture = html("Vendor <news@vendor.com>", "Pictures", "", "<img src=\"https://img.vendor.com/a.png\" width=\"300\" height=\"200\"><p>text</p>");
+    let mut o = open(cx, &[picture], "load-remote-never");
+    read(&mut o);
+    assert!(state().borrow().cards[0].body.as_ref().unwrap().banner.is_some());
+    assert!(!enabled(&mut o, "fini.view.load_images"));
+    reader::set_remote_mode(fini_render::remote::RemoteMode::Ask);
+}
+
+/// The reader opens a conversation when it is drawn, after the key was handled:
+/// the menu bar is about the new one, not the one before it.
+#[gpui::test]
+fn reader_the_menu_bar_follows_to_the_next_conversation(cx: &mut TestAppContext) {
+    let picture = html("Vendor <news@vendor.com>", "Pictures", "", "<img src=\"https://img.vendor.com/a.png\" width=\"300\" height=\"200\"><p>text</p>");
+    let plain = html("Vendor <news@vendor.com>", "Plain", "", "<p>text</p>");
+    let mut o = open(cx, &[plain, picture], "menu-next");
+    o.vcx.update(|w, _| w.activate_window());
+    o.vcx.run_until_parked();
+    let shown = |o: &mut Opened| o.view.read_with(o.vcx, |v, _| v.model.focused_thread().unwrap().to_string());
+    let held = |o: &mut Opened| shown(o) == "t2";
+    for key in ["j", "k", "j"] {
+        o.vcx.simulate_keystrokes(key);
+        o.vcx.run_until_parked();
+        let want = held(&mut o);
+        assert_eq!(enabled(&mut o, "fini.view.load_images"), want, "after {key}, on {}", shown(&mut o));
+    }
+}
