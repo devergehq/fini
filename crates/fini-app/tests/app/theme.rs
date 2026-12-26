@@ -294,6 +294,24 @@ fn app_13_per_message_original_toggle() {
     assert!(!o.is_original("A"));
 }
 
+/// The lit row of a list on a raised sheet (palette, search suggestions,
+/// compose's pickers) shows, and its text can be read, with Increase
+/// Contrast on as well.
+#[test]
+fn app_07_a_lit_row_on_a_raised_sheet_shows_and_reads() {
+    for appearance in [Appearance::Light, Appearance::Dark] {
+        for high_contrast in [false, true] {
+            let t = Theme { appearance, high_contrast, ..Theme::default() };
+            let r = contrast(t.sheet_row_lit(), t.c("bg.raised"));
+            assert!(r >= 1.1, "{appearance:?} high_contrast={high_contrast}: row on sheet {r:.2}");
+            for text in ["text.primary", "text.secondary", "text.tertiary"] {
+                let r = contrast(t.c(text), t.sheet_row_lit());
+                assert!(r >= 4.5, "{appearance:?} high_contrast={high_contrast}: {text} on the row {r:.2}");
+            }
+        }
+    }
+}
+
 #[test]
 fn app_15_increase_contrast_token_set() {
     for appearance in [Appearance::Light, Appearance::Dark] {

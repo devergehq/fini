@@ -194,6 +194,36 @@ fn pixels_every_threshold_has_a_test() {
     }
 }
 
+/// The command palette's selected row, as drawn, stands out from its
+/// neighbours in light and dark; in dark (the one frame there is) both have
+/// the frame's own colours. The queries differ (D143: Snooze is unshipped),
+/// so the pixels compared are in the rows' padding, above the text.
+#[test]
+fn pixels_palette_selected_row_stands_out_as_in_the_frame() {
+    use fini_app::theme::color::{contrast, Rgba};
+    let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = image::open(root().join("docs/design/frames/command-palette.png")).unwrap().to_rgb8();
+    let hex = |p: &[u8]| Rgba::hex((p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32);
+    let out = root().join("target/design-diff/shots");
+    std::fs::create_dir_all(&out).unwrap();
+    for dark in [true, false] {
+        let mode = if dark { "dark" } else { "light" };
+        let app = render("command-palette", "palette", dark, "main", 1440., 944.);
+        app.save(out.join(format!("command-palette-{mode}.png"))).unwrap();
+        // Rows are 34 pt from y 203; the first is selected.
+        let row = |i: u32| (700, 203 + 34 * i + 3);
+        let at = |i: u32| hex(&app.get_pixel(row(i).0 * 2, row(i).1 * 2).0);
+        let (selected, second, third) = (at(0), at(1), at(2));
+        assert_eq!(second, third, "{mode}: rows that are not selected look alike");
+        let c = contrast(selected, second);
+        assert!(c >= 1.1, "{mode}: the selected row against its neighbour is {c:.2}:1");
+        if dark {
+            let design = |i: u32| hex(&frame.get_pixel(row(i).0, row(i).1).0);
+            assert_eq!((selected, second), (design(0), design(1)), "the selected row and its neighbour are the frame's");
+        }
+    }
+}
+
 /// A named offscreen render for the PR's screenshots (fixture data only),
 /// saved at 2x to target/design-diff/shots/<name>.png.
 pub fn shot(name: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32) -> std::path::PathBuf {

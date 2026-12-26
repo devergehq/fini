@@ -319,6 +319,17 @@ impl Theme {
         if focused { self.accent_hsla(AccentRole::Selection) } else { self.hsla("bg.row.selected.inactive") }
     }
 
+    /// The selected (or hovered) row of a list on a raised sheet: the command
+    /// palette, search suggestions, compose's pickers. In dark, `bg.row.hover`
+    /// is all but `bg.raised` itself (1.01:1), so the command-palette frame
+    /// fills the row with the dark value of `border.subtle`. Taken from the
+    /// table, not through [`Theme::color`]: Increase Contrast turns borders
+    /// into a text colour, which no text can be read on.
+    pub fn sheet_row_lit(&self) -> Rgba {
+        let token = |name: &str| STATIC_TOKENS.iter().find(|t| t.name == name).expect("a static token");
+        self.pick(token("bg.row.hover").light, token("border.subtle").dark)
+    }
+
     /// Account colour by palette index, in this theme.
     pub fn account_color(&self, index: usize) -> Rgba {
         let c = &ACCOUNT_COLORS[index % ACCOUNT_COLORS.len()];

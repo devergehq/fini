@@ -113,7 +113,7 @@ fn spelling_menu(t: &Theme, body: &str, m: SpellMenu, cx: &mut Context<MainView>
                 .aria_label(SharedString::from(format!("Replace with {s}")))
                 .px(px(10.))
                 .py(px(3.))
-                .hover(|d| d.bg(h(t, "bg.row.hover")))
+                .hover(|d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
                 .child(label(t, s.clone(), "text.primary", "font.ui"))
                 .on_click(cx.listener(move |v, _, window, cx| {
                     SPELL_MENU.with(|m| *m.borrow_mut() = None);
@@ -638,8 +638,8 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                     .px(px(SPACING[2]))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(h(t, "bg.row.hover")))
-                    .when(sel, |d| d.bg(h(t, "bg.row.hover")))
+                    .hover(|d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
+                    .when(sel, |d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
                     .child(div().size(px(8.)).rounded_full().bg(dot))
                     .child(txt(t, text, 13.0, 400.0, h(t, "text.primary")))
                     .on_click(cx.listener(move |v, _, window, cx| {
