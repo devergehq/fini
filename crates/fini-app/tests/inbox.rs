@@ -271,6 +271,9 @@ impl Provider for FakeGmail {
     async fn delete_draft(&self, _id: &str) -> ProviderResult<()> {
         Ok(())
     }
+    async fn get_draft(&self, _id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
+        Err(ProviderError::Protocol("drafts not mocked".into()))
+    }
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>> {
         self.check()?;
         Ok(vec![])

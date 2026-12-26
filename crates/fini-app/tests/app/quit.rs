@@ -1,0 +1,966 @@
+//! Quitting with unsaved drafts (REQ-CMP-56): real keystrokes into real
+//! windows, GPUI's own quit, then a second start on the same files. Gmail is
+//! the local mock; no network and no real send.
+
+use fini_app::compose::composer::{Composer, ComposerId};
+use fini_app::compose::engine::Backend;
+use fini_app::compose::original::Attachment;
+use fini_app::compose::quit::{save_unsaved, Results, WAIT};
+use fini_app::compose::{self, kept, EngineRef};
+use fini_app::state::layout::{Frame, WindowKind};
+use fini_app::state::session::Session;
+use fini_app::views::main::model::SharedRef;
+use fini_app::views::main::MainView;
+use fini_core::HumanCaller;
+use fini_provider::model::DraftContent;
+use fini_provider::Provider;
+use fini_send::mock::{MockGmail as MockSend, StaticTokens};
+use fini_send::GmailSendProvider;
+use fini_sync::test_support::{google_account_on_mock, MockGmail};
+use gpui::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What outlives a quit: Gmail, and this Mac's folder.
+struct World {
+    rt: tokio::runtime::Runtime,
+    gmail: Arc<MockGmail>,
+    provider: Arc<dyn Provider>,
+    send: MockSend,
+    dir: tempfile::TempDir,
+}
+
+/// One start of the app.
+struct Run {
+    cx: TestAppContext,
+    shared: SharedRef,
+    eng: EngineRef,
+}
+
+fn world() -> World {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let gmail = rt.block_on(MockGmail::start_empty());
+    let (provider, _, _) = google_account_on_mock(&gmail, "me", "pat@example.com");
+    World { rt, gmail, provider, send: MockSend::start(), dir: tempfile::tempdir().unwrap() }
+}
+
+impl World {
+    fn file(&self) -> PathBuf {
+        self.dir.path().join("drafts.json")
+    }
+
+    /// Start the app; `first` shows the reading scene, a later one the
+    /// windows of the last quit.
+    fn start(&self, first: bool) -> Run {
+        compose::install_human(HumanCaller::for_tests());
+        let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        let mut cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, text);
+        let shared = fini_app::design_capture::shared("reading", false);
+        let eng = compose::engine(&shared);
+        {
+            let mut e = eng.borrow_mut();
+            e.recovered = true;
+            let ids: Vec<_> = e.backends.keys().cloned().collect();
+            for id in ids {
+                let send = Arc::new(GmailSendProvider::with_base_url(self.send.url.clone(), Arc::new(StaticTokens("ya29.test"))));
+                e.register(id, Backend { drafts: self.provider.clone(), send });
+            }
+            e.jobs.clear();
+        }
+        let (s, dir, file) = (shared.clone(), self.dir.path().to_path_buf(), self.file());
+        cx.update(|cx| {
+            fini_app::app::init(cx, s.clone());
+            compose::keep_drafts(cx, &s, file);
+            // As the app does, after the drafts.
+            let d = dir.clone();
+            cx.on_app_quit(move |cx| {
+                let mut out = Session::default();
+                for h in cx.windows().into_iter().filter_map(|w| w.downcast::<MainView>()) {
+                    let _ = h.update(cx, |v, _, _| out.windows.push(v.model.saved(Frame { x: 10., y: 10., w: 720., h: 600. })));
+                }
+                out.save(&d).unwrap();
+                fini_app::state::session::opened(&d);
+                async {}
+            })
+            .detach();
+        });
+        if first {
+            fini_app::design_capture::prepare_reader("reading");
+            let s = shared.clone();
+            cx.add_window(move |window, cx| MainView::new(fini_app::design_capture::scene_model(s, "reading"), None, window, cx));
+        } else {
+            cx.update(|cx| fini_app::app::open_windows(cx, &s, &dir));
+        }
+        cx.run_until_parked();
+        Run { cx, shared, eng }
+    }
+
+    /// Every draft in Gmail.
+    fn drafts(&self) -> Vec<(String, String)> {
+        self.rt.block_on(async {
+            let mut out = vec![];
+            for d in self.provider.list_drafts().await.unwrap() {
+                out.push((d.provider_draft_id, String::from_utf8(self.provider.get_raw(&d.provider_message_id).await.unwrap()).unwrap()));
+            }
+            out
+        })
+    }
+
+    /// Each draft with the message it is now: both stay while nothing writes.
+    fn ids(&self) -> Vec<(String, String)> {
+        self.rt.block_on(self.provider.list_drafts()).unwrap().into_iter().map(|d| (d.provider_draft_id, d.provider_message_id)).collect()
+    }
+
+    /// The entries of the file.
+    fn kept(&self) -> Vec<serde_json::Value> {
+        let Ok(b) = std::fs::read(self.file()) else { return vec![] };
+        serde_json::from_slice::<serde_json::Value>(&b).unwrap()["drafts"].as_array().unwrap().clone()
+    }
+
+    /// Another device writes over the only draft, or takes it away.
+    fn elsewhere(&self, gone: bool) {
+        let id = self.drafts()[0].0.clone();
+        self.rt.block_on(async {
+            if gone {
+                self.provider.delete_draft(&id).await.unwrap();
+            } else {
+                let raw = b"From: pat@example.com\r\nTo: kate@example.net\r\nSubject: Plans\r\n\r\nFrom the phone\r\n".to_vec();
+                self.provider.update_draft(&id, &DraftContent { rfc822: raw, thread_id: None }).await.unwrap();
+            }
+        });
+    }
+
+    fn online(&self) {
+        self.rt.block_on(self.gmail.go_online());
+    }
+
+    /// Nothing was sent, and nothing waits to be.
+    fn nothing_sent(&self, r: &Run) {
+        assert_eq!(self.send.sent().len(), 0, "nothing is sent");
+        assert!(r.eng.borrow().sends.is_empty(), "nothing is in the Outbox");
+    }
+}
+
+impl Run {
+    fn windows(&mut self, kind: WindowKind) -> Vec<(Entity<MainView>, AnyWindowHandle)> {
+        let mut out = vec![];
+        for w in self.cx.windows() {
+            let Some(h) = w.downcast::<MainView>() else { continue };
+            let v = h.root(&mut self.cx).unwrap();
+            if v.read_with(&self.cx, |v, _| v.model.kind == kind) {
+                out.push((v, w));
+            }
+        }
+        out
+    }
+
+    fn keys(&mut self, h: AnyWindowHandle, k: &str) {
+        let mut c = VisualTestContext::from_window(h, &mut self.cx);
+        c.simulate_keystrokes(k);
+        c.run_until_parked();
+    }
+
+    fn type_text(&mut self, h: AnyWindowHandle, s: &str) {
+        let mut c = VisualTestContext::from_window(h, &mut self.cx);
+        c.simulate_input(s);
+        c.run_until_parked();
+    }
+
+    fn command(&mut self, h: AnyWindowHandle, cmd: &'static str, arg: Option<&'static str>) {
+        let v = h.downcast::<MainView>().unwrap();
+        v.update(&mut self.cx, |v, w, cx| v.run(cmd, arg, w, cx)).unwrap();
+        self.cx.run_until_parked();
+    }
+
+    /// What was typed reaches its composer, as at a tick.
+    fn reach(&mut self) {
+        for k in [WindowKind::Viewer, WindowKind::Compose] {
+            for (_, h) in self.windows(k) {
+                self.command(h, "fini.compose.tick", None);
+            }
+        }
+    }
+
+    /// Provider calls and ticks, until all is quiet.
+    fn settle(&mut self, w: &World) {
+        for _ in 0..4 {
+            compose::tick_engine(&self.shared, &self.eng);
+            w.rt.block_on(compose::pump(&self.eng));
+        }
+        self.cx.run_until_parked();
+    }
+
+    /// The composer of the message on screen.
+    fn shown(&mut self) -> ComposerId {
+        for k in [WindowKind::Compose, WindowKind::Viewer] {
+            for (v, _) in self.windows(k) {
+                let host = v.read_with(&self.cx, |v, _| v.model.compose.as_ref().map(|c| c.draft.id));
+                if let Some(id) = host {
+                    return self.eng.borrow().hosts[&id];
+                }
+            }
+        }
+        panic!("no message on screen")
+    }
+
+    /// The composer that has this text.
+    fn with(&self, text: &str) -> Composer {
+        let e = self.eng.borrow();
+        let mut found = e.composers.values().filter(|c| c.body.contains(text));
+        let c = found.next().unwrap_or_else(|| panic!("no message has `{text}`")).clone();
+        assert!(found.next().is_none(), "one message has `{text}`");
+        c
+    }
+
+    fn quit(self) {
+        fini_app::integration::runtime::uninstall();
+        self.cx.quit();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum What {
+    New,
+    InGmail,
+    Reply,
+}
+
+/// Write a message and type its last letters; the caller quits at once.
+fn write(w: &World, r: &mut Run, what: What) -> AnyWindowHandle {
+    let main = r.windows(WindowKind::Viewer)[0].1;
+    if what == What::Reply {
+        r.keys(main, "r");
+        r.type_text(main, "First words");
+        r.type_text(main, " and the last");
+        return main;
+    }
+    r.keys(main, "c");
+    let win = r.windows(WindowKind::Compose)[0].1;
+    r.type_text(win, "kate@example.net");
+    r.command(win, "fini.compose.field", Some("subject"));
+    r.type_text(win, "Plans");
+    r.command(win, "fini.compose.field", Some("body"));
+    r.type_text(win, "First words");
+    if what == What::InGmail {
+        r.command(win, "fini.compose.save", None);
+        r.settle(w);
+        assert_eq!(w.drafts().len(), 1);
+    }
+    r.type_text(win, " and the last");
+    win
+}
+
+const TEXT: &str = "First words and the last";
+
+fn field(raw: &str, name: &str) -> String {
+    let p = fini_mime::ParsedMessage::parse(raw.as_bytes());
+    p.headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value.trim().to_string()).unwrap_or_default()
+}
+
+fn saved_whole(raw: &str, what: What) {
+    assert!(raw.contains(TEXT), "{what:?}: the last letters are in Gmail: {raw}");
+    if what == What::Reply {
+        assert!(!field(raw, "In-Reply-To").is_empty(), "it answers its mail");
+        assert!(!field(raw, "To").is_empty());
+    } else {
+        assert_eq!(field(raw, "To"), "<kate@example.net>");
+        assert_eq!(field(raw, "Subject"), "Plans");
+    }
+}
+
+fn online(what: What) {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, what);
+    r.quit();
+    let d = w.drafts();
+    assert_eq!(d.len(), 1, "one draft");
+    saved_whole(&d[0].1, what);
+    let kept = w.kept();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["saved"], true, "Gmail has it: it is there for its window only");
+    assert_eq!(w.send.sent().len(), 0);
+
+    // At the next start it is the same draft, whole.
+    let ids = w.ids();
+    let mut r = w.start(false);
+    let wins = r.windows(WindowKind::Compose);
+    assert_eq!(wins.len(), 1);
+    r.settle(&w);
+    r.reach();
+    r.eng.borrow_mut().advance(60_000);
+    r.settle(&w);
+    assert_eq!(w.ids(), ids, "opening it writes nothing");
+    let c = r.with(TEXT);
+    assert!(c.warnings.is_empty() && !c.to.is_empty());
+    assert_eq!(c.quote.is_some(), what == What::Reply);
+    assert!(!r.eng.borrow().busy(), "and nothing ticks");
+    r.type_text(wins[0].1, "!");
+    r.reach();
+    r.eng.borrow_mut().advance(3_000);
+    r.settle(&w);
+    let after = w.drafts();
+    assert_eq!(after.len(), 1, "one letter: still one draft");
+    assert_eq!(after[0].0, d[0].0);
+    assert!(after[0].1.contains(&format!("{TEXT}!")));
+    for f in ["To", "Subject", "In-Reply-To", "References"] {
+        assert_eq!(field(&after[0].1, f), field(&d[0].1, f), "{f}");
+    }
+    w.nothing_sent(&r);
+    r.quit();
+    assert_eq!(w.drafts().len(), 1);
+}
+
+fn offline(what: What) {
+    let w = world();
+    let mut r = w.start(true);
+    let had = usize::from(what == What::InGmail);
+    write(&w, &mut r, what);
+    // Read from the shell, not the composer: the last letters are only there.
+    let before = {
+        let id = r.shown();
+        let c = r.eng.borrow().get(id).unwrap().clone();
+        c
+    };
+    w.gmail.go_offline();
+    r.quit();
+    assert!(w.file().exists());
+
+    // Started and quit again without a network: it is all still there.
+    let mut r = w.start(false);
+    r.settle(&w);
+    r.quit();
+
+    let mut r = w.start(false);
+    let wins = r.windows(WindowKind::Compose);
+    assert_eq!(wins.len(), 1, "one window, not a second one with the old text");
+    assert!(r.windows(WindowKind::Viewer).len() == 1);
+    let shown = wins[0].0.read_with(&r.cx, |v, _| v.model.compose.as_ref().unwrap().draft.body.text.clone());
+    assert_eq!(shown, TEXT);
+    let c = r.with(TEXT);
+    assert_eq!((&c.to, &c.subject, &c.from), (&before.to, &before.subject, &before.from));
+    assert_eq!((&c.in_reply_to, &c.references, &c.thread), (&before.in_reply_to, &before.references, &before.thread));
+    assert_eq!(c.quote.as_ref().map(|q| q.inner_html.clone()), before.quote.as_ref().map(|q| q.inner_html.clone()));
+    assert_eq!(c.quote.is_some(), what == What::Reply);
+
+    w.online();
+    assert_eq!(w.drafts().len(), had);
+    r.eng.borrow_mut().advance(60_000);
+    r.settle(&w);
+    let d = w.drafts();
+    assert_eq!(d.len(), 1, "saved, and in the draft it was: {}", d.len());
+    saved_whole(&d[0].1, what);
+    assert!(r.with(TEXT).warnings.is_empty());
+    assert!(!w.file().exists(), "Gmail has it: it leaves the file");
+    w.nothing_sent(&r);
+    r.quit();
+    assert_eq!(w.drafts().len(), 1);
+}
+
+#[test]
+fn cmp_56_a_new_message_is_saved_by_the_quit() {
+    online(What::New);
+}
+
+#[test]
+fn cmp_56_a_draft_gmail_has_is_saved_by_the_quit() {
+    online(What::InGmail);
+}
+
+#[test]
+fn cmp_56_a_reply_in_its_conversation_is_saved_by_the_quit() {
+    online(What::Reply);
+}
+
+#[test]
+fn cmp_56_a_new_message_quit_offline_comes_back() {
+    offline(What::New);
+}
+
+#[test]
+fn cmp_56_a_draft_gmail_has_quit_offline_comes_back() {
+    offline(What::InGmail);
+}
+
+#[test]
+fn cmp_56_a_reply_quit_offline_comes_back() {
+    offline(What::Reply);
+}
+
+/// macOS ends Fini during the wait: only the file written first is there.
+/// Gmail may have taken the save, or not.
+#[test]
+fn cmp_56_killed_during_the_wait() {
+    for what in [What::New, What::InGmail] {
+        for reached in [false, true] {
+            let w = world();
+            let mut r = w.start(true);
+            write(&w, &mut r, what);
+            r.reach();
+            r.eng.borrow_mut().jobs.clear();
+            r.eng.borrow_mut().keep_unsaved().unwrap();
+            let file = std::fs::read(w.file()).unwrap();
+            if reached {
+                let id = r.with(TEXT).id;
+                r.eng.borrow_mut().get_mut(id).unwrap().saving = false;
+                r.eng.borrow_mut().save_now(id);
+                w.rt.block_on(compose::pump(&r.eng));
+                assert!(w.drafts()[0].1.contains(TEXT));
+            }
+            w.gmail.go_offline();
+            r.quit();
+            std::fs::write(w.file(), file).unwrap();
+            w.online();
+
+            let mut r = w.start(false);
+            assert!(r.with(TEXT).to.starts_with("kate@example.net"));
+            r.settle(&w);
+            let d = w.drafts();
+            assert_eq!(d.len(), 1, "{what:?}, reached {reached}: never a second draft");
+            saved_whole(&d[0].1, what);
+            assert!(r.with(TEXT).warnings.is_empty(), "Fini's own save is no change from elsewhere");
+            assert!(!w.file().exists());
+            r.quit();
+        }
+    }
+}
+
+/// Another device changes or takes away the draft between the two starts.
+fn elsewhere(gone: bool, act: impl Fn(&World, &mut Run, AnyWindowHandle)) -> (World, Run, Vec<(String, String)>) {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    w.elsewhere(gone);
+    let before = w.drafts();
+
+    let mut r = w.start(false);
+    r.settle(&w);
+    let line = if gone { kept::GONE } else { kept::CHANGED };
+    assert_eq!(r.with(TEXT).warnings, [line], "one line says why");
+    assert_eq!(r.with(TEXT).save_status(0), None, "and nothing says it is saved");
+    r.eng.borrow_mut().advance(600_000);
+    r.settle(&w);
+    assert_eq!(w.drafts(), before, "nothing is written before the person acts");
+    assert!(!r.eng.borrow().busy(), "and nothing ticks");
+    r.quit();
+    assert_eq!(w.drafts(), before, "nor by quitting");
+
+    let mut r = w.start(false);
+    r.settle(&w);
+    assert_eq!(r.with(TEXT).warnings, [line], "it still waits after another start");
+    assert_eq!(w.drafts(), before);
+    let win = r.windows(WindowKind::Compose)[0].1;
+    act(&w, &mut r, win);
+    r.settle(&w);
+    (w, r, before)
+}
+
+fn is_a_new_draft(w: &World, r: &Run, before: &[(String, String)], text: &str) {
+    let after = w.drafts();
+    assert_eq!(after.len(), before.len() + 1, "a new draft");
+    for b in before {
+        assert!(after.contains(b), "the other device's draft is as it was");
+    }
+    let new = after.iter().find(|d| !before.contains(d)).unwrap();
+    assert!(new.1.contains(text));
+    assert_eq!(field(&new.1, "To"), "<kate@example.net>");
+    assert!(r.with(TEXT).warnings.is_empty(), "the line has done its work");
+    assert!(!w.file().exists());
+    w.nothing_sent(r);
+}
+
+#[test]
+fn cmp_56_changed_on_the_phone_in_between() {
+    let (w, r, before) = elsewhere(false, |_, r, win| {
+        r.type_text(win, "!");
+        r.reach();
+        r.eng.borrow_mut().advance(3_000);
+    });
+    is_a_new_draft(&w, &r, &before, "First words and the last!");
+    r.quit();
+}
+
+#[test]
+fn cmp_56_gone_in_between() {
+    let (w, r, before) = elsewhere(true, |_, r, win| r.command(win, "fini.compose.save", None));
+    is_a_new_draft(&w, &r, &before, TEXT);
+    r.quit();
+}
+
+#[test]
+fn cmp_56_a_kept_draft_leaves_the_file_when_it_is_discarded() {
+    let (w, r, before) = elsewhere(false, |_, r, win| r.command(win, "fini.compose.discard", None));
+    assert_eq!(w.drafts(), before, "the other device's draft stays");
+    assert!(!w.file().exists());
+    r.quit();
+}
+
+/// Before Gmail was looked at, a draft it had is not sent: it may be gone
+/// because it was sent.
+#[test]
+fn cmp_56_a_kept_draft_is_not_sent_unseen() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    w.gmail.go_offline();
+    r.quit();
+    let mut r = w.start(false);
+    r.settle(&w);
+    let id = r.with(TEXT).id;
+    assert!(r.eng.borrow_mut().preflight(id).is_err());
+    w.online();
+    r.eng.borrow_mut().advance(60_000);
+    r.settle(&w);
+    assert_eq!(r.eng.borrow_mut().preflight(id), Ok(None));
+    r.quit();
+}
+
+#[test]
+fn cmp_56_an_unreadable_file_is_set_aside() {
+    let w = world();
+    std::fs::write(w.file(), "{ not json").unwrap();
+    let mut r = w.start(true);
+    let said = r.shared.borrow().mailbox.notices.clone();
+    assert!(said.iter().any(|n| n == kept::UNREADABLE), "{said:?}");
+    let aside = w.dir.path().join("drafts.unreadable-1.json");
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ not json");
+    // Fini works on, and keeps drafts in a new file.
+    write(&w, &mut r, What::New);
+    w.gmail.go_offline();
+    r.quit();
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ not json");
+    let r = w.start(false);
+    r.with(TEXT);
+    r.quit();
+}
+
+#[cfg(unix)]
+#[test]
+fn cmp_56_the_file_is_for_this_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    w.gmail.go_offline();
+    r.quit();
+    assert_eq!(std::fs::metadata(w.file()).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!w.dir.path().join("drafts.tmp").exists());
+}
+
+/// Neither Gmail nor the disk takes it: ⌘Q says so and Fini stays.
+#[test]
+fn cmp_56_a_quit_that_would_lose_text_is_refused() {
+    let w = world();
+    let mut r = w.start(true);
+    let win = write(&w, &mut r, What::New);
+    // A folder in the file's place: it cannot be written.
+    std::fs::create_dir_all(w.dir.path().join("drafts.json/x")).unwrap();
+    w.gmail.go_offline();
+    r.keys(win, "cmd-q");
+    assert!(r.cx.has_pending_prompt(), "it says so");
+    assert_eq!(r.cx.pending_prompt().unwrap().0, fini_app::compose::quit::REFUSED);
+    assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+    assert!(!r.cx.update(fini_app::compose::quit::quit), "it does not quit");
+    // Gmail alone is enough.
+    w.online();
+    assert!(r.cx.update(fini_app::compose::quit::quit));
+    assert!(w.drafts()[0].1.contains(TEXT));
+    r.quit();
+}
+
+#[test]
+fn cmp_56_a_removed_accounts_draft_still_opens() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.reach();
+    let here = r.with(TEXT);
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    // It was written in an account that is not in Settings any more.
+    let mut f: serde_json::Value = serde_json::from_slice(&std::fs::read(w.file()).unwrap()).unwrap();
+    f["drafts"][0]["composer"]["account"] = "old".into();
+    f["drafts"][0]["composer"]["from"] = "old@example.org".into();
+    f["drafts"][0]["composer"]["draft_id"] = "r-old".into();
+    std::fs::write(w.file(), f.to_string()).unwrap();
+
+    let mut r = w.start(false);
+    assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+    let c = r.with(TEXT);
+    assert_eq!(c.warnings, [kept::NO_ACCOUNT]);
+    assert!(r.eng.borrow().needs_from(c.id), "From shows no address");
+    r.settle(&w);
+    assert!(w.drafts().is_empty(), "it is saved nowhere yet");
+    assert!(r.eng.borrow_mut().preflight(c.id).is_err());
+    assert!(!r.eng.borrow().busy());
+    r.reach();
+    let from = r.eng.borrow().identities.accounts[0].primary.clone();
+    assert!(r.eng.borrow_mut().set_from(c.id, &from), "{from}");
+    assert_eq!(r.with(TEXT).account, here.account);
+    assert!(!r.eng.borrow().needs_from(c.id));
+    r.settle(&w);
+    assert!(w.drafts()[0].1.contains(TEXT));
+    assert!(r.with(TEXT).warnings.is_empty());
+    assert!(!w.file().exists());
+    r.quit();
+}
+
+/// An open "changed elsewhere" question is not answered by quitting.
+#[test]
+fn cmp_56_a_draft_with_an_open_question_is_kept_not_saved() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.reach();
+    let before = w.drafts();
+    let id = r.with("First words").id;
+    r.eng.borrow_mut().get_mut(id).unwrap().conflict =
+        Some(fini_app::compose::composer::Conflict { other_body: "Theirs".into(), other_subject: "Plans".into(), other_to: String::new() });
+    r.quit();
+    assert_eq!(w.drafts(), before);
+    let r = w.start(false);
+    assert_eq!(r.with(TEXT).conflict.unwrap().other_body, "Theirs", "the question is still open");
+    r.quit();
+}
+
+#[test]
+fn cmp_56_attachments_and_bcc_come_back() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.reach();
+    let id = r.with("First words").id;
+    {
+        let mut e = r.eng.borrow_mut();
+        e.attach(id, Attachment { name: "terms.pdf".into(), mime: "application/pdf".into(), bytes: vec![0, 159, 255, 10], inline_cid: None });
+        e.get_mut(id).unwrap().bcc = "lee@example.net".into();
+        e.take_jobs();
+    }
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    let mut r = w.start(false);
+    let c = r.with(TEXT);
+    assert_eq!((c.attachments[0].name.as_str(), c.attachments[0].bytes.as_slice()), ("terms.pdf", &[0u8, 159, 255, 10][..]));
+    assert_eq!(c.bcc, "lee@example.net");
+    r.settle(&w);
+    let raw = w.drafts()[0].1.clone();
+    assert!(raw.contains("terms.pdf") && field(&raw, "Bcc").contains("lee@example.net"));
+    let ids = w.ids();
+    r.quit();
+
+    // Saved, it comes back with its file too, and keeps it.
+    let mut r = w.start(false);
+    r.settle(&w);
+    assert_eq!(w.ids(), ids);
+    assert_eq!(r.with(TEXT).attachments[0].bytes, [0u8, 159, 255, 10]);
+    let win = r.windows(WindowKind::Compose)[0].1;
+    r.type_text(win, "!");
+    r.reach();
+    r.eng.borrow_mut().advance(3_000);
+    r.settle(&w);
+    let d = w.drafts();
+    assert_eq!((d.len(), &d[0].0), (1, &ids[0].0));
+    assert!(d[0].1.contains(&format!("{TEXT}!")) && d[0].1.contains("terms.pdf") && field(&d[0].1, "Bcc").contains("lee@example.net"));
+    r.quit();
+}
+
+/// Gmail had all of it, and another device went on with it or sent it: there
+/// is nothing to protect here, so its window does not stay.
+#[test]
+fn cmp_56_a_saved_draft_that_went_on_elsewhere_is_not_reopened() {
+    for gone in [false, true] {
+        let w = world();
+        let mut r = w.start(true);
+        write(&w, &mut r, What::InGmail);
+        r.quit();
+        w.elsewhere(gone);
+        let ids = w.ids();
+        let mut r = w.start(false);
+        r.settle(&w);
+        r.reach();
+        assert_eq!(r.windows(WindowKind::Compose).len(), 0, "gone {gone}");
+        assert_eq!(r.windows(WindowKind::Viewer).len(), 1);
+        assert!(r.eng.borrow().composers.is_empty() && !r.eng.borrow().busy());
+        r.quit();
+        assert_eq!(w.ids(), ids, "nothing is written");
+        assert!(!w.file().exists());
+        let mut r = w.start(false);
+        assert_eq!(r.windows(WindowKind::Compose).len(), 0);
+        r.quit();
+    }
+}
+
+/// The same, but a letter was typed: before Gmail answered, or after its
+/// answer and before the window closed.
+#[test]
+fn cmp_56_a_letter_typed_around_the_look_is_not_lost() {
+    for (gone, answered) in [(false, false), (true, false), (false, true), (true, true)] {
+        let w = world();
+        let mut r = w.start(true);
+        write(&w, &mut r, What::InGmail);
+        r.quit();
+        w.elsewhere(gone);
+        let before = w.drafts();
+        let mut r = w.start(false);
+        let win = r.windows(WindowKind::Compose)[0].1;
+        if answered {
+            r.settle(&w);
+        }
+        r.type_text(win, "!");
+        r.settle(&w);
+        r.reach();
+        r.settle(&w);
+        assert_eq!(r.windows(WindowKind::Compose).len(), 1, "gone {gone}, answered {answered}");
+        is_a_new_draft(&w, &r, &before, &format!("{TEXT}!"));
+        r.quit();
+    }
+}
+
+/// A list of drafts can be behind, right after a save above all. Only Gmail's
+/// "not found" about the draft itself says that it is gone.
+#[test]
+fn cmp_56_a_list_that_lacks_the_draft_does_not_mean_gone() {
+    for saved in [true, false] {
+        let w = world();
+        let mut r = w.start(true);
+        write(&w, &mut r, What::InGmail);
+        if !saved {
+            w.gmail.go_offline();
+        }
+        r.quit();
+        if !saved {
+            w.online();
+        }
+        w.gmail.with(|s| s.drafts_list_lags = true);
+        let mut r = w.start(false);
+        r.settle(&w);
+        r.reach();
+        r.settle(&w);
+        assert_eq!(r.windows(WindowKind::Compose).len(), 1, "saved {saved}: its window stays");
+        assert!(r.with(TEXT).warnings.is_empty(), "saved {saved}: no line");
+        r.quit();
+        w.gmail.with(|s| s.drafts_list_lags = false);
+        let d = w.drafts();
+        assert_eq!(d.len(), 1, "saved {saved}: still one draft");
+        saved_whole(&d[0].1, What::InGmail);
+    }
+}
+
+/// The words are the same, the text is not: it goes to Gmail all the same.
+#[test]
+fn cmp_56_line_breaks_alone_are_saved_too() {
+    let w = world();
+    let mut r = w.start(true);
+    let win = write(&w, &mut r, What::InGmail);
+    r.command(win, "fini.compose.save", None);
+    r.settle(&w);
+    let had = w.drafts();
+    assert!(had[0].1.contains(TEXT));
+    r.keys(win, "alt-left enter enter");
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    let mut r = w.start(false);
+    r.settle(&w);
+    let d = w.drafts();
+    assert_eq!((d.len(), &d[0].0), (1, &had[0].0), "one draft, the same one");
+    assert!(!d[0].1.contains(TEXT), "the line breaks are in Gmail: {}", d[0].1);
+    assert!(!w.file().exists());
+    r.quit();
+}
+
+/// Started without a network, a saved draft is there, and still the same one.
+#[test]
+fn cmp_56_a_saved_draft_opens_offline_too() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.quit();
+    let ids = w.ids();
+    w.gmail.go_offline();
+    let mut r = w.start(false);
+    r.settle(&w);
+    assert!(r.with(TEXT).to.starts_with("kate@example.net"));
+    assert!(r.eng.borrow().busy(), "it looks again by itself");
+    r.quit();
+    assert_eq!(w.kept()[0]["saved"], true);
+    w.online();
+    let mut r = w.start(false);
+    r.settle(&w);
+    r.reach();
+    assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+    assert_eq!(w.ids(), ids);
+    r.quit();
+}
+
+/// Fini may know the other device's version from a list of drafts before it
+/// looked at this one. A quit then must not take it for the text's own base.
+#[test]
+fn cmp_56_a_newer_version_seen_before_the_look_is_not_written_over() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    w.elsewhere(false);
+    let before = w.drafts();
+    let r = w.start(false);
+    r.eng.borrow_mut().sync_drafts();
+    w.rt.block_on(compose::pump(&r.eng));
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    let mut r = w.start(false);
+    r.settle(&w);
+    assert_eq!(r.with(TEXT).warnings, [kept::CHANGED]);
+    assert_eq!(w.drafts(), before);
+    r.quit();
+}
+
+/// A window whose draft left the file went on in Gmail (Fini was killed since
+/// the last quit): with its old text only it would start a second draft.
+#[test]
+fn cmp_56_a_window_without_its_draft_is_not_reopened() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.quit();
+    std::fs::remove_file(w.file()).unwrap();
+    let mut r = w.start(false);
+    assert_eq!(r.windows(WindowKind::Compose).len(), 0);
+    assert_eq!(r.windows(WindowKind::Viewer).len(), 1);
+    r.quit();
+    // With a file that cannot be read, its text is all there is.
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.quit();
+    std::fs::write(w.file(), "{ not json").unwrap();
+    let mut r = w.start(false);
+    assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+    r.quit();
+}
+
+#[test]
+fn cmp_56_a_saved_draft_of_a_removed_account_is_not_reopened() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.quit();
+    let mut f: serde_json::Value = serde_json::from_slice(&std::fs::read(w.file()).unwrap()).unwrap();
+    f["drafts"][0]["composer"]["account"] = "old".into();
+    std::fs::write(w.file(), f.to_string()).unwrap();
+    let mut r = w.start(false);
+    assert_eq!(r.windows(WindowKind::Compose).len(), 0);
+    r.quit();
+}
+
+/// Letters typed while a save is on its way are saved too, and both answers
+/// are waited for.
+#[test]
+fn cmp_56_a_save_already_under_way_is_waited_for() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.reach();
+    let results = Results::default();
+    for f in compose::job_futures(&r.eng) {
+        r.cx.update(|_| results.run(f));
+    }
+    let id: ComposerId = r.with("First words").id;
+    assert!(r.eng.borrow().get(id).unwrap().saving);
+    {
+        let mut e = r.eng.borrow_mut();
+        let c = e.get_mut(id).unwrap();
+        c.body = format!("{TEXT} of all");
+        c.touch(0);
+    }
+    save_unsaved(&r.eng, &results, WAIT);
+    let d = w.drafts();
+    assert_eq!(d.len(), 1);
+    assert!(d[0].1.contains("and the last of all"));
+    assert!(r.eng.borrow().unsaved().is_empty());
+    r.quit();
+}
+
+/// Gmail never answers: the quit goes on after its time.
+#[test]
+fn cmp_56_the_wait_ends() {
+    assert_eq!(WAIT, Duration::from_secs(5));
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.reach();
+    let id = r.with("First words").id;
+    {
+        let mut e = r.eng.borrow_mut();
+        // Its call is lost.
+        e.get_mut(id).unwrap().saving = true;
+        e.jobs.clear();
+    }
+    let t = Instant::now();
+    save_unsaved(&r.eng, &Results::default(), Duration::from_millis(200));
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(r.eng.borrow().unsaved(), [id]);
+    r.eng.borrow_mut().get_mut(id).unwrap().saving = false;
+    r.quit();
+}
+
+/// The file is there before the wait ends: macOS may end Fini during it.
+#[test]
+fn cmp_56_the_file_is_written_before_the_wait() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.reach();
+    let id = r.with(TEXT).id;
+    {
+        let mut e = r.eng.borrow_mut();
+        // Its call is lost.
+        e.get_mut(id).unwrap().saving = true;
+        e.jobs.clear();
+    }
+    let file = w.file();
+    let seen = std::thread::spawn(move || {
+        let t = Instant::now();
+        while !file.exists() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Instant::now()
+    });
+    let (shared, wait) = (r.shared.clone(), Duration::from_millis(1_500));
+    let results = Results::default();
+    r.cx.update(|cx| compose::quit::before_quit(cx, &shared, &results, wait)).unwrap();
+    let after = Instant::now().duration_since(seen.join().unwrap());
+    assert!(after > Duration::from_millis(700), "written {after:?} before the end");
+    r.eng.borrow_mut().get_mut(id).unwrap().saving = false;
+    r.quit();
+}
+
+/// A message on its way out stays the Outbox's.
+#[test]
+fn cmp_56_quitting_sends_nothing() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    r.reach();
+    let id = r.with("First words").id;
+    let (_, at) = r.eng.borrow_mut().hold(id, None).unwrap();
+    r.eng.borrow_mut().set_clock(at + 1);
+    r.eng.borrow_mut().release_due(false);
+    save_unsaved(&r.eng, &Results::default(), WAIT);
+    assert_eq!(w.send.sent().len(), 0);
+    assert!(r.eng.borrow().unsaved().is_empty(), "a message being sent is no draft to keep");
+    r.eng.borrow_mut().keep_unsaved().unwrap();
+    assert!(!w.file().exists());
+    assert_eq!(r.eng.borrow().sends.len(), 1);
+    r.quit();
+    assert_eq!(w.send.sent().len(), 0);
+}

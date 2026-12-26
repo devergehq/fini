@@ -429,6 +429,7 @@ impl WindowModel {
             draft_body: draft.map(|d| d.body.text.clone()),
             draft_cursor: draft.map(|d| d.body.cursor).unwrap_or(0),
             draft_account: draft.map(|d| d.account.to_string()),
+            kept: draft.and_then(|d| crate::compose::kept_key(&self.shared, d)),
             filter: self.filter.iter().map(|a| a.to_string()).collect(),
         }
     }
