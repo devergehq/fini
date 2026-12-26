@@ -785,6 +785,61 @@ fn ui_set_22_always_from_sender_is_saved_and_survives_a_restart() {
     });
 }
 
+// These look at the window as it drew itself, with no refresh of their own.
+#[test]
+fn cmp_24_a_refused_send_says_why_in_the_compose_window() {
+    real_text(|cx| {
+        let (_main, _v, h) = open_compose(cx);
+        let mut c = vcx(cx, h);
+        type_text(&mut c, "kate@client.example");
+        keys(&mut c, "tab");
+        type_text(&mut c, "Plan");
+        keys(&mut c, "tab");
+        type_text(&mut c, "The plan is attached.");
+        assert!(!c.debug_bounds("compose-refused").is_some());
+        keys(&mut c, "cmd-enter");
+        cx.run_until_parked();
+        assert_eq!(compose_windows(cx).len(), 1, "it asks first");
+        assert!(c.debug_bounds("compose-refused").is_some(), "and says so");
+        // The engine's ticks leave it there; typing answers it.
+        cx.executor().advance_clock(fini_app::views::compose::TICK * 4);
+        cx.run_until_parked();
+        assert!(c.debug_bounds("compose-refused").is_some());
+        type_text(&mut c, "x");
+        cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+        cx.run_until_parked();
+        assert!(!c.debug_bounds("compose-refused").is_some());
+    });
+}
+
+#[test]
+fn cmp_24_the_refusal_goes_once_its_cause_is_fixed_and_send_then_sends() {
+    real_text(|cx| {
+        let (_main, v, h) = open_compose(cx);
+        let mut c = vcx(cx, h);
+        keys(&mut c, "cmd-enter");
+        cx.run_until_parked();
+        assert!(c.debug_bounds("compose-refused").is_some(), "nobody to send it to");
+        let refused = |v: &Entity<MainView>, c: &mut VisualTestContext| {
+            let eng = model(v, c, |m| fini_app::compose::engine(&m.shared));
+            let e = eng.borrow();
+            (e.composers.values().next().and_then(|k| k.refused.clone()).map(|(_, why)| why), e.sends.len())
+        };
+        assert_eq!(refused(&v, &mut c), (Some("Add a recipient before sending.".into()), 0));
+        type_text(&mut c, "kate@client.example");
+        keys(&mut c, "tab");
+        cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+        cx.run_until_parked();
+        assert!(!c.debug_bounds("compose-refused").is_some(), "there is a recipient now");
+        type_text(&mut c, "Plan");
+        let eng = model(&v, &mut c, |m| fini_app::compose::engine(&m.shared));
+        keys(&mut c, "cmd-enter");
+        cx.run_until_parked();
+        assert!(compose_windows(cx).is_empty(), "Send closes the compose window");
+        assert_eq!(eng.borrow().sends.len(), 1, "the send is held");
+    });
+}
+
 // ------------------------------------------------------------- send hold (D168)
 
 /// Write to Kate with this subject in a compose window and press ⌘↩. The
