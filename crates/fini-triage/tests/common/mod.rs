@@ -175,3 +175,20 @@ pub fn drain(t: &mut Triage, g: &mut Gmail, mut now: i64) -> i64 {
 pub fn key(account: &str, thread: &str) -> ThreadKey {
     ThreadKey::new(account, thread)
 }
+
+/// 2 critical, 7 important and 41 other unread threads (REQ-TRI-28, REQ-TRI-29).
+pub fn counts_fixture() -> (Triage, Gmail) {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for i in 0..2 {
+        deliver(&mut t, &mut g, critical(DEVERGE, &format!("c{i}"), NOW - i * MIN), NOW);
+    }
+    for i in 0..7 {
+        deliver(&mut t, &mut g, important(PERSONAL, &format!("i{i}"), NOW - i * MIN), NOW);
+    }
+    for i in 0..41 {
+        let it = if i % 2 == 0 { notification(CLIENT, &format!("o{i}"), NOW - i * MIN) } else { marketing(DEVERGE, &format!("o{i}"), NOW - i * MIN) };
+        deliver(&mut t, &mut g, it, NOW);
+    }
+    (t, g)
+}
