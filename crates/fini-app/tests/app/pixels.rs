@@ -629,6 +629,26 @@ fn shots_draft_kept() {
                 c.warnings.push(line.into());
                 c.saved_at_ms = None;
             }
+            let model = if name == "no-account" {
+                // As the start shows it: From waits for an address.
+                let (eng, dir) = (fini_app::compose::engine(&shared), tempfile::tempdir().unwrap());
+                {
+                    let mut e = eng.borrow_mut();
+                    e.keep_drafts_in(dir.path().join("drafts.json"));
+                    let id = *e.hosts.values().next().unwrap();
+                    let c = e.get_mut(id).unwrap();
+                    c.account = fini_core::ids::AccountId::new("old");
+                    c.warnings.clear();
+                    c.touch(0);
+                    e.keep_unsaved().unwrap();
+                    e.composers.clear();
+                    e.keep_drafts_in(dir.path().join("drafts.json"));
+                }
+                let (_, d) = fini_app::compose::kept_hosts(&shared).remove(0);
+                fini_app::views::main::model::WindowModel::compose_window(shared.clone(), d)
+            } else {
+                model
+            };
             let handle: gpui::AnyWindowHandle = cx.open_window(size(px(w), px(721.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
             cx.run_until_parked();
             cx.update_window(handle, |_, window, _| window.refresh()).unwrap();

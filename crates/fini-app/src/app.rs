@@ -554,20 +554,24 @@ pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
     } else {
         crate::reader::shared().borrow_mut().opening = Some(dir.into());
     }
-    // Drafts the last quit could not save: each in the window it had, a reply
-    // in one of its own (REQ-CMP-56).
+    // Drafts that were open or not saved at the last quit: each in the window
+    // it had, a reply in one of its own (REQ-CMP-56). One the file had and
+    // has no more went on in Gmail: its window would start a second draft.
     let mut kept = crate::compose::kept_hosts(shared);
+    let read = crate::compose::engine(shared).borrow().kept_read;
     let mut models: Vec<_> = saved
         .windows
         .iter()
-        .map(|w| {
+        .filter_map(|w| {
             let mut m = WindowModel::restore(shared.clone(), w);
-            if let Some(i) = kept.iter().position(|(k, _)| w.kind == WindowKind::Compose && w.kept.as_ref() == Some(k)) {
-                if let Some(c) = m.compose.as_mut() {
-                    c.draft = kept.remove(i).1;
+            if let Some(key) = w.kept.as_ref().filter(|_| w.kind == WindowKind::Compose) {
+                match kept.iter().position(|(k, _)| k == key) {
+                    Some(i) => m.compose.as_mut()?.draft = kept.remove(i).1,
+                    None if read => return None,
+                    None => {}
                 }
             }
-            (m, "launch, as at the last quit")
+            Some((m, "launch, as at the last quit"))
         })
         .collect();
     if models.is_empty() {

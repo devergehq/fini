@@ -151,6 +151,12 @@ pub struct ComposeEngine {
     /// (REQ-CMP-56), and that file.
     pub(super) kept: HashMap<ComposerId, super::kept::Kept>,
     pub(super) kept_file: Option<std::path::PathBuf>,
+    /// The file was read at the start, or there was none.
+    pub kept_read: bool,
+    /// The drafts the file has now.
+    pub(super) filed: HashSet<ComposerId>,
+    /// The drafts a window shows, as the quit found them.
+    pub(super) open: HashSet<ComposerId>,
     /// The text of each save that is under way ([`super::kept::of_composer`]).
     pub(super) out: HashMap<ComposerId, String>,
     pub settings: ComposeSettings,
@@ -244,6 +250,9 @@ impl ComposeEngine {
             gone_drafts: Default::default(),
             kept: HashMap::new(),
             kept_file: None,
+            kept_read: true,
+            filed: HashSet::new(),
+            open: HashSet::new(),
             out: HashMap::new(),
             settings: ComposeSettings::default(),
             online: true,
@@ -282,7 +291,7 @@ impl ComposeEngine {
     /// true, whether or not any composer is drawn (D168). An overdue send
     /// waits on the person, not on time, and does not keep it ticking.
     pub fn busy(&self) -> bool {
-        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty() && !self.waits_for_person(c.id)) || self.quit.is_some() || !self.recovered
+        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty() && !self.waits_for_person(c.id)) || self.looks() || self.quit.is_some() || !self.recovered
     }
 
     /// Ask the app to tick while the engine is busy (D168).
@@ -764,7 +773,7 @@ impl ComposeEngine {
     /// Why Send cannot go ahead, or must ask first (REQ-CMP-07/23/24/26).
     /// `Err(msg)` blocks; `Ok(Some(msg))` asks once; `Ok(None)` sends.
     pub fn preflight(&mut self, id: ComposerId) -> Result<Option<String>, String> {
-        if self.kept.get(&id).is_some_and(|k| k.check == super::kept::Check::NoAccount) {
+        if self.needs_from(id) {
             return Err("Choose a From address before sending.".into());
         }
         if self.unchecked(id) && self.composers.get(&id).is_some_and(|c| c.draft_id.is_some()) {

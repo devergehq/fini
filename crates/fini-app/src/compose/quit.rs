@@ -85,15 +85,21 @@ pub fn save_unsaved(eng: &EngineRef, results: &Results, wait: Duration) {
     }
 }
 
-/// What was typed last reaches its composer.
+/// What was typed last reaches its composer, and the engine knows which
+/// drafts a window shows.
 fn gather(cx: &mut gpui::App, shared: &SharedRef, eng: &EngineRef) {
+    let mut open = HashSet::new();
     for h in cx.windows().into_iter().filter_map(|w| w.downcast::<MainView>()) {
         let _ = h.update(cx, |v, _, _| {
             if std::rc::Rc::ptr_eq(&v.model.shared, shared) {
-                crate::areas::with_area(&mut v.model, |a: &mut ComposeArea, w| a.link(w, eng));
+                crate::areas::with_area(&mut v.model, |a: &mut ComposeArea, w| {
+                    a.link(w, eng);
+                    open.extend(a.active());
+                });
             }
         });
     }
+    eng.borrow_mut().open = open;
 }
 
 /// Keep, save, and keep what is left. The file comes first, so that a Mac
@@ -102,12 +108,16 @@ fn gather(cx: &mut gpui::App, shared: &SharedRef, eng: &EngineRef) {
 pub fn before_quit(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wait: Duration) -> std::io::Result<()> {
     let eng = super::engine(shared);
     gather(cx, shared, &eng);
+    let first = eng.borrow_mut().keep_unsaved();
     if eng.borrow().unsaved().is_empty() {
-        return eng.borrow().keep_unsaved();
+        // Gmail has every text; only the windows are not remembered whole.
+        if let Err(e) = first {
+            tracing::warn!(kind = ?e.kind(), "quit: the open drafts could not be written");
+        }
+        return Ok(());
     }
-    let first = eng.borrow().keep_unsaved();
     save_unsaved(&eng, results, wait);
-    let e = eng.borrow();
+    let mut e = eng.borrow_mut();
     let left = e.unsaved().len();
     tracing::info!(left, "quit: drafts saved");
     let last = e.keep_unsaved();
@@ -124,7 +134,7 @@ pub fn quit(cx: &mut gpui::App) -> bool {
     let shared = crate::app::shared(cx);
     let eng = super::engine(&shared);
     gather(cx, &shared, &eng);
-    let kept = eng.borrow().keep_unsaved();
+    let kept = eng.borrow_mut().keep_unsaved();
     if let Err(e) = kept {
         tracing::warn!(kind = ?e.kind(), "quit: drafts could not be kept on this Mac");
         let results = super::results(cx);

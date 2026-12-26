@@ -470,6 +470,11 @@ impl ComposeArea {
             e.save_now(id);
         }
         self.was_focused.set(focused);
+        let stale = e.stale(id);
+        drop(e);
+        if stale {
+            self.close_host(w);
+        }
     }
 
     /// Copy the composer back into the shell's buffers after compose changed it.
