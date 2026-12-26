@@ -230,8 +230,8 @@ fn mnu_20_spelling_runs_through_trait_and_edit_has_no_unimplemented_submenus() {
     let edit = built.iter().find(|m| m.title == "Edit").unwrap();
     let spelling = edit.submenu("Spelling").or_else(|| edit.submenu("Spelling and Grammar")).expect("Spelling submenu");
     let titles: Vec<String> = spelling.iter().filter_map(|n| if let menus::Node::Item(i) = n { Some(i.title.clone()) } else { None }).collect();
-    assert!(titles.iter().any(|t| t.contains("Show Spelling and Grammar")), "{titles:?}");
-    assert!(titles.iter().any(|t| t.contains("Check Document Now")));
+    // The panel and Check Document Now have nothing behind them yet (REQ-MNU-08).
+    assert_eq!(titles, ["Check Spelling While Typing"]);
     let toggle = edit.flat().into_iter().find(|i| i.title.contains("Check Spelling While Typing")).unwrap();
     assert!(toggle.checked);
     for n in &edit.items {

@@ -42,27 +42,27 @@ const NOT_YET: &[(&str, &str)] = &[
 /// behind it. The reason names what it needs.
 const NEEDS_MORE: &[(&str, &str)] = &[
     ("fini.sync_now", "asks the sync side, which these windows do not have"),
-    ("fini.attachment.focus_strip", "needs a downloaded message with files: tests/app/attachments.rs"),
-    ("fini.attachment.leave", "as focus_strip"),
-    ("fini.attachment.next", "as focus_strip"),
-    ("fini.attachment.previous", "as focus_strip"),
-    ("fini.attachment.open", "as focus_strip"),
-    ("fini.attachment.quick_look", "as focus_strip"),
-    ("fini.attachment.quick_look_all", "as focus_strip"),
-    ("fini.attachment.copy", "as focus_strip"),
-    ("fini.attachment.reveal", "as focus_strip"),
-    ("fini.attachment.save", "as focus_strip"),
-    ("fini.attachment.save_all", "as focus_strip"),
+    ("fini.attachment.next", "needs a downloaded message with several files: tests/app/attachments.rs"),
+    ("fini.attachment.previous", "as next"),
+    ("fini.attachment.open", "as next"),
+    ("fini.attachment.quick_look", "as next"),
+    ("fini.attachment.quick_look_all", "as next"),
+    ("fini.attachment.copy", "as next"),
+    ("fini.attachment.reveal", "as next"),
+    ("fini.attachment.save_as", "as next"),
     ("fini.view.raw_source", "needs the message's source from the store: tests/app/reader.rs"),
     ("fini.view.load_images", "needs a message with remote pictures: tests/app/reader.rs"),
     ("fini.view.original_colours", "needs a message drawn in dark mode: tests/app/reader.rs"),
 ];
 
-/// Drawn in a view though the command is hidden from every list.
-const DRAWN: &[(&str, &str)] = &[(
-    "fini.window.agent_activity",
-    "the toolbar button and the agent card's Review link: frames window-unified-inbox draw the button and REQ-WIN-14 asks for the link. Both wait for the Agent Activity window",
-)];
+/// Named in a view though the command is hidden from every list.
+const DRAWN: &[(&str, &str)] = &[
+    (
+        "fini.window.agent_activity",
+        "the toolbar button and the agent card's Review link: frames window-unified-inbox draw the button and REQ-WIN-14 asks for the link. Both wait for the Agent Activity window",
+    ),
+    ("fini.go_to.snoozed", "the key for a Snoozed row, which the sidebar leaves out while the command is hidden"),
+];
 
 const WINDOWS: [&str; 7] = ["list", "reader", "strip", "inline", "compose", "search", "drafts"];
 
@@ -141,12 +141,14 @@ fn seen(m: &WindowModel) -> String {
             format!("{:?}", (s.metadata, s.raw.is_some(), s.focus, &s.selection))
         })
         .collect();
+    // A sheet an area opens (the phone help) takes the keyboard.
+    let sheets: Vec<_> = m.areas.iter().map(|a| a.context(m)).collect();
     let s = m.shared.borrow();
     let mail: Vec<_> = s.mailbox.messages.values().map(|x| format!("{:?}{:?}", x.id, x.labels)).collect();
     [
         format!("{:?}", (&m.view, &m.filter, m.focus, m.cursor, &m.selection, &m.layout, m.zoom, m.stacked_open)),
         format!("{:?}", (&m.dialog, &m.requests, &m.hint, &m.toast, m.spellcheck, m.unread_only, m.full_screen, &m.thread)),
-        format!("{:?}", (m.compose.as_ref().map(|c| format!("{:?}{:?}", c.placement, c.draft)), &m.search.text, format!("{:?}", m.overlay), e.picker.is_some())),
+        format!("{:?}", (m.compose.as_ref().map(|c| format!("{:?}{:?}", c.placement, c.draft)), &m.search.text, format!("{:?}", m.overlay), e.picker.is_some(), e.want_file_picker, sheets)),
         format!("{:?}", (&s.mailbox.notices, &s.mailbox.saved_searches, s.mailbox.offline_by_choice, s.settings.density, s.settings.theme)),
         format!("{compose:?}{readers:?}{mail:?}"),
     ]
