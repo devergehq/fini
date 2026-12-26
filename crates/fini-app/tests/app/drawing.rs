@@ -133,6 +133,41 @@ fn att_36_links_are_found_and_remote_content_is_said() {
     assert!(!open(Kind::Svg, svg("<a href='https://example.com/'><rect width='9' height='9'/></a>").as_bytes()).unwrap().blocked, "a link is no content");
 }
 
+/// A sheet closed while its file is still being drawn, or before the process
+/// has even started, ends the drawing: nobody waits for it.
+#[test]
+fn att_36_closing_the_sheet_ends_a_drawing_under_way() {
+    use fini_app::attachments::sheet::{started, Sheet};
+    let raw = b"From: a@client.example\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/html; name=\"a.html\"\r\nContent-Disposition: attachment; filename=\"a.html\"\r\n\r\n<p>x</p>\r\n--m--\r\n";
+    let thread = fini_core::ids::ThreadId::new("t");
+    for closed_first in [false, true] {
+        let (record, bytes) = fini_app::attachments::meta::from_raw(&"a1".into(), &fini_core::ids::MessageId::new("m"), &thread, "", 0, raw).remove(0);
+        let mut sheet = Some(Sheet::new(record, thread.clone(), bytes, "".into()));
+        let ending = sheet.as_ref().unwrap().ending.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        // Takes a second or more to draw.
+        let file = svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000)));
+        let work = std::thread::spawn(move || {
+            Drawing::open(Path::new(env!("CARGO_BIN_EXE_fini-app")), Kind::Svg, file.as_bytes(), 400, 1.0, |stop| {
+                if closed_first {
+                    wait.recv().unwrap();
+                }
+                started(&ending, stop.clone());
+                tx.send(stop).unwrap();
+            })
+        });
+        if closed_first {
+            sheet = None;
+            go.send(()).unwrap();
+        }
+        let stop = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(sheet);
+        assert!(stop.ended(), "closed first: {closed_first}");
+        assert!(work.join().unwrap().is_none());
+    }
+}
+
 #[test]
 fn att_36_the_process_ends_with_the_sheet() {
     let d = open(Kind::Html, b"<p>x</p>").unwrap();
@@ -142,18 +177,26 @@ fn att_36_the_process_ends_with_the_sheet() {
     assert!(gone(pid));
 }
 
+/// A program that answers with `says` and then stays. It has run once before
+/// it is used: macOS may take seconds to look at a new program.
+#[cfg(unix)]
+fn script(p: &Path, says: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(p, format!("#!/bin/sh\n[ -n \"$FIRST\" ] && exit 0\n{says}\nexec /bin/sleep 60\n")).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(std::process::Command::new(p).env("FIRST", "1").status().unwrap().success());
+}
+
 /// A strip of another size than asked for is not taken.
 #[cfg(unix)]
 #[test]
 fn att_36_a_strip_of_the_wrong_size_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     // Open: 1 by 1. Paint: `w` by 1, with the bytes of that size.
     for (w, pixels, right) in [(1, 4, true), (2, 8, false), (1, 8, false)] {
         let p = dir.path().join(format!("answers-{w}-{pixels}"));
         let said = format!("printf '\\012\\000\\000\\000\\001\\000\\001\\000\\000\\000\\001\\000\\000\\000\\{:03o}\\000\\000\\000\\001\\{w:03o}\\000\\000\\000\\001\\000\\000\\000{}'", 9 + pixels, "\\001".repeat(pixels));
-        std::fs::write(&p, format!("#!/bin/sh\n{said}\nexec /bin/sleep 60\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script(&p, &said);
         let mut d = Drawing::open(&p, Kind::Html, b"x", 400, 1.0, |_| {}).unwrap();
         assert_eq!(d.paint(0, 1).is_some(), right, "{w} wide, {pixels} bytes");
     }
@@ -163,7 +206,6 @@ fn att_36_a_strip_of_the_wrong_size_is_refused() {
 #[cfg(unix)]
 #[test]
 fn att_36_a_wrong_answer_or_none_is_the_end_of_it() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     for (name, says) in [
         ("huge answer", r"printf '\377\377\377\377'"),
@@ -173,8 +215,7 @@ fn att_36_a_wrong_answer_or_none_is_the_end_of_it() {
         ("no answer", ":"),
     ] {
         let p = dir.path().join("answers");
-        std::fs::write(&p, format!("#!/bin/sh\n{says}\nexec /bin/sleep 60\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script(&p, says);
         let t = Instant::now();
         assert!(Drawing::open(&p, Kind::Html, b"x", 400, 1.0, |_| {}).is_none(), "{name}");
         assert!(t.elapsed() < Duration::from_secs(50), "{name}: ended by the app, not by itself");
@@ -197,6 +238,24 @@ fn bare(what: &[u8], file: &[u8]) -> (std::process::Child, std::process::ChildSt
     (c, input)
 }
 
+/// The code it ended with, and whether it had said anything; `None` if it had
+/// to be ended here.
+fn ended(mut c: std::process::Child) -> Option<(Option<i32>, bool)> {
+    let t = Instant::now();
+    loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            let mut said = vec![];
+            std::io::Read::read_to_end(c.stdout.as_mut().unwrap(), &mut said).unwrap();
+            return Some((s.code(), !said.is_empty()));
+        }
+        if t.elapsed() > Duration::from_secs(60) {
+            c.kill().unwrap();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A fault ends it with a code of its own: macOS reports only a signal.
 #[cfg(unix)]
 #[test]
@@ -205,14 +264,14 @@ fn att_36_a_fault_in_the_process_is_quiet() {
     let (mut c, _input) = bare(b"H", b"<p>x</p>");
     c.stdout.as_mut().unwrap().read_exact(&mut [0; 4]).unwrap();
     assert!(std::process::Command::new("/bin/kill").args(["-SEGV", &c.id().to_string()]).status().unwrap().success());
-    assert_eq!(c.wait().unwrap().code(), Some(2));
+    assert_eq!(ended(c).map(|e| e.0), Some(Some(2)));
 }
 
 /// A page of millions of elements would take more memory than it may have.
 #[test]
 fn att_36_the_process_ends_at_its_memory_limit() {
     let (c, _input) = bare(b"H", "<b></b>".repeat(MOST_BYTES / 7).as_bytes());
-    assert_eq!(c.wait_with_output().unwrap().status.code(), Some(3));
+    assert_eq!(ended(c), Some((Some(3), false)));
 }
 
 /// So it does in the middle of a drawing: it ends without an answer.
@@ -220,8 +279,7 @@ fn att_36_the_process_ends_at_its_memory_limit() {
 fn att_36_a_drawing_under_way_ends_when_the_app_is_gone() {
     let (c, input) = bare(b"S", svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000))).as_bytes());
     drop(input);
-    let out = c.wait_with_output().unwrap();
-    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
+    assert_eq!(ended(c), Some((Some(0), false)));
 }
 
 /// The app may be killed: its end of the pipe closes, nothing else is said.

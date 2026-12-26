@@ -195,6 +195,11 @@ impl Stop {
         let _ = c.kill();
         let _ = c.wait();
     }
+
+    /// Whether the process has ended.
+    pub fn ended(&self) -> bool {
+        self.0.lock().unwrap().try_wait().is_ok_and(|s| s.is_some())
+    }
 }
 
 impl Drop for Drawing {
