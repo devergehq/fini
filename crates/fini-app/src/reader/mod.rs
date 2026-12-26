@@ -19,6 +19,7 @@ use crate::views::main::model::WindowModel;
 use crate::views::main::MainView;
 use gpui::{AnyElement, Context};
 use fini_mime::raw::RawMode;
+use fini_render::readstate::MarkRead;
 use fini_render::remote::RemoteChoice;
 use state::ReaderState;
 use std::cell::RefCell;
@@ -285,6 +286,17 @@ pub fn set_remote_mode(mode: fini_render::remote::RemoteMode) -> bool {
         st.borrow_mut().thread = None;
     }
     true
+}
+
+/// Settings changed: when an opened message is marked read (REQ-RDR-29), in the
+/// windows already open too.
+pub fn apply_mark_read(setting: MarkRead) {
+    configure(|s| s.mark_read = setting);
+    for st in states() {
+        if let Some(t) = st.borrow_mut().tracker.as_mut() {
+            t.setting = setting;
+        }
+    }
 }
 
 /// Settings changed: the remote-content mode and exception rows

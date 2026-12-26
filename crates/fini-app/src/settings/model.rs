@@ -453,10 +453,10 @@ impl QuietHours {
         (h < 24 && m < 60).then_some(h * 60 + m)
     }
 
-    /// Is local minute-of-day `now` inside the quiet range (which may wrap midnight)?
-    pub fn contains(&self, now_min: u32) -> bool {
-        let (Some(a), Some(b)) = (Self::minutes(&self.from), Self::minutes(&self.to)) else { return false };
-        self.enabled && if a <= b { now_min >= a && now_min < b } else { now_min >= a || now_min < b }
+    /// The quiet range while it is on and both times can be read.
+    pub fn range(&self) -> Option<fini_triage::QuietRange> {
+        let (from, to) = (Self::minutes(&self.from)?, Self::minutes(&self.to)?);
+        self.enabled.then_some(fini_triage::QuietRange { from, to })
     }
 }
 
@@ -475,7 +475,8 @@ pub struct Notify {
     pub possibly_critical_screener: bool,
     pub agent_draft: bool,
     pub account_health: bool,
-    /// `always` | `unlocked` | `never`
+    /// `always` | `never`. `unlocked`, offered until D189, is kept as it is
+    /// stored and read as `always`.
     pub preview: String,
     pub sound: String,
     /// Per account id; absent means on.
@@ -500,7 +501,7 @@ impl Default for Notify {
             possibly_critical_screener: true,
             agent_draft: true,
             account_health: true,
-            preview: "unlocked".into(),
+            preview: "always".into(),
             sound: "Glass".into(),
             accounts: BTreeMap::new(),
             quiet_hours: QuietHours::default(),

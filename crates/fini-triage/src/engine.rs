@@ -3,7 +3,7 @@
 //! snooze waking, bulk actions and the undo toast.
 
 use crate::model::{AccountInfo, Inbox, MessageKey, MessageMeta, ThreadKey};
-use crate::notify::{NotificationRequest, NotifyPolicy};
+use crate::notify::{NotificationRequest, NotifyPolicy, HIDDEN_TITLE};
 use crate::counts::BadgeSource;
 use crate::queue::{DrainReport, LabelSink, OpQueue};
 use crate::screener::{Decision, ScreenerBook};
@@ -25,7 +25,7 @@ pub struct TriageSettings {
     pub undo_depth: usize,
     pub badge: BadgeSource,
     pub notify: NotifyPolicy,
-    /// Local time offset from UTC in minutes, for snooze presets.
+    /// Local time offset from UTC in minutes, for snooze presets and quiet hours.
     pub tz_offset_min: i32,
 }
 
@@ -286,7 +286,7 @@ impl Triage {
         self.ingest_inner(it, now_ms, false)
     }
 
-    fn ingest_inner(&mut self, mut it: MailItem, _now_ms: i64, existing: bool) -> IngestOutcome {
+    fn ingest_inner(&mut self, mut it: MailItem, now_ms: i64, existing: bool) -> IngestOutcome {
         let acct = it.message.account_id.clone();
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
         let info = self.inbox.account(&acct);
@@ -340,11 +340,16 @@ impl Triage {
         let notification = if existing || !it.message.in_inbox() {
             None
         } else {
-            self.settings.notify.decide(&acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
+            let policy = &self.settings.notify;
+            let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
+            policy.decide_at(minute, &acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
                 thread: key.clone(),
                 account: self.inbox.account(&acct).map(|a| a.short_name.clone()).unwrap_or_else(|| acct.0.clone()),
-                sender: it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
-                subject: it.message.subject.clone(),
+                sender: match policy.preview {
+                    true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
+                    false => HIDDEN_TITLE.into(),
+                },
+                subject: if policy.preview { it.message.subject.clone() } else { String::new() },
                 sound,
             })
         };
