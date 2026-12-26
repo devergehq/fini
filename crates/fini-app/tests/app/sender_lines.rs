@@ -448,6 +448,16 @@ fn att_38_the_files_of_an_unconfirmed_or_waiting_sender_are_marked(cx: &mut Test
     let mut o = open(cx, &mail("New", "new@nowhere.example", PASS, ""), "", true, |_| {});
     assert!(o.drawn("attachment-risk-0-0"), "waiting in the Screener");
     assert_eq!(risk(&mut o).1, "raised: first-time sender in Screener");
+    // Out of the Screener by any other way, the open card follows too.
+    let id = MessageId::new("r1-m");
+    for waiting in [false, true] {
+        let mut st = o.shared.borrow().mailbox.messages[&id].labels.clone();
+        if waiting { st.insert(Label::Screener) } else { st.remove(&Label::Screener) };
+        o.shared.borrow_mut().mailbox.messages.get_mut(&id).unwrap().labels = st;
+        let card = reader::states().last().unwrap().clone();
+        reader::sender::refresh(&mut card.borrow_mut(), &o.shared);
+        assert_eq!(card.borrow().cards[0].in_screener, waiting);
+    }
     drop(o.hub.triage.lock().unwrap().screen_in(&me(), &SenderKey::Address("new@nowhere.example".into()), MailClass::Important, NOW));
     o.mirror();
     o.run("fini.go_to.inbox");
