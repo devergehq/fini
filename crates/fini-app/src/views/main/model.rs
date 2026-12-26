@@ -866,7 +866,7 @@ impl WindowModel {
             compose_inline: compose && self.compose.as_ref().is_some_and(|c| c.placement == Placement::Inline),
             reader,
             reader_focus: self.focus == Pane::Reader,
-            online: mb.online,
+            online: !mb.unreachable(),
             list_focus: self.focus == Pane::List,
             in_inbox_or_other: matches!(self.view, View::Inbox | View::Important | View::Other | View::Notifications | View::Marketing),
             main_window: self.kind == WindowKind::Viewer,
@@ -886,7 +886,7 @@ impl WindowModel {
             zoom_not_100: self.zoom != Zoom::default(),
             accounts: mb.accounts.len(),
             selected_account: acc.is_some(),
-            selected_account_online: mb.online && acc.is_some_and(|a| a.health == Health::Ok),
+            selected_account_online: !mb.unreachable() && acc.is_some_and(|a| a.health == Health::Ok),
             banner_account: mb.accounts.iter().any(|a| a.needs_reauth()),
             trash_not_empty: acc.is_some_and(|a| a.trash > 0),
             spam_not_empty: acc.is_some_and(|a| a.spam > 0),
@@ -1079,6 +1079,11 @@ impl WindowModel {
         };
         match outcome {
             KeyOutcome::Run { command, keys, .. } => {
+                // ⇧R is one slip from R (Reply): it opens nothing by surprise (REQ-KEY-30).
+                if command == "fini.reauth_account" && !self.sign_in_expired() {
+                    self.hint = Some("No account needs to sign in again".into());
+                    return true;
+                }
                 let arg = if command == "fini.account.n" { keys.last().map(|s| s.key.clone()) } else { None };
                 self.run_arg(&command, arg.as_deref());
                 true
@@ -1225,6 +1230,12 @@ impl WindowModel {
             ([], [a]) => Some(a.id().clone()),
             _ => None,
         }
+    }
+
+    /// Has the sign-in of an account this window shows expired?
+    fn sign_in_expired(&self) -> bool {
+        let s = self.shared.borrow();
+        s.mailbox.accounts.iter().any(|a| a.needs_reauth() && (self.filter.is_empty() || self.filter.contains(a.id())))
     }
 
     /// Whom Re-authenticate means (09 "Re-authentication"): the account named

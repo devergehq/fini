@@ -373,6 +373,7 @@ impl Mailbox {
             invites,
             online,
             offline_by_choice,
+            network_lost,
             allowed,
             screener_waiting,
             senders_rev,
@@ -405,7 +406,7 @@ impl Mailbox {
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
         let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
-        let rest = format!("{accounts:?}\n{online} {offline_by_choice}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
         format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
     }
 

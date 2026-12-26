@@ -378,6 +378,28 @@ fn mnu_12_revoke_and_reauth_act_on_the_account_shown() {
     }
 }
 
+/// ⇧R is one slip from R: with nothing to sign in to, it opens nothing and says so.
+#[test]
+fn key_30_shift_r_opens_nothing_when_no_sign_in_has_expired() {
+    const NONE: &str = "No account needs to sign in again";
+    let shows = |filter: &[&str]| filter.iter().map(|a| AccountId::new(*a)).collect::<Vec<_>>();
+    let healthy = || three().thread("acme", "t", "S", "s", MailClass::Important, &[]);
+    // Healthy, or the one that expired is not in this window.
+    for (mb, filter) in [(healthy(), &[][..]), (healthy(), &["dev"]), (healthy().health("me", Health::AuthExpired), &["dev"])] {
+        let mut m = viewer(mb.build());
+        m.filter = shows(filter);
+        keys(&mut m, "shift-r");
+        assert_eq!(m.requests, [], "{filter:?}");
+        assert_eq!(m.hint.as_deref(), Some(NONE), "{filter:?}");
+    }
+    for filter in [&[][..], &["dev"]] {
+        let mut m = viewer(healthy().health("dev", Health::AuthExpired).build());
+        m.filter = shows(filter);
+        keys(&mut m, "shift-r");
+        assert_eq!(m.requests, [Request::OAuth(AccountId::new("dev"))], "{filter:?}");
+    }
+}
+
 /// 09 "Re-authentication": of several that need it, the focused thread's.
 #[test]
 fn prv_10_reauth_prefers_the_focused_threads_account() {
@@ -637,10 +659,19 @@ fn win_16_go_offline_says_sending_is_paused() {
     assert!(!m.footer_status().contains("Offline"));
     assert_eq!(kind(&m), clear, "mail still arrives, so an empty list is an empty list");
     assert_eq!(title(&m), "Go Online");
+    // Mail still syncs, so Sync All Accounts is on offer until the network goes.
+    let can_sync = |m: &WindowModel| {
+        let km = m.shared.borrow().keymap.clone();
+        let bar = menus::build(&m.menu_state(), &m.dynamic(), &km);
+        let on = bar.iter().flat_map(|x| x.flat()).find(|i| i.command.as_deref() == Some("fini.sync_now")).unwrap().enabled;
+        on
+    };
+    assert!(can_sync(&m));
     // The network goes too: both are true, and both are said.
     m.shared.borrow_mut().mailbox.network_lost = true;
     assert!(says(&m, PAUSED) && says(&m, "You're offline"));
     assert_eq!(kind(&m), EmptyKind::Offline);
+    assert!(!can_sync(&m));
     // Go Online lifts the pause; it cannot bring the network back.
     m.run("fini.toggle_offline");
     assert!(!says(&m, PAUSED) && says(&m, "You're offline"));
