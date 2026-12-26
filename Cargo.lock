@@ -1993,14 +1993,14 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fini-agent"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fini-core",
 ]
 
 [[package]]
 name = "fini-app"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "accesskit 0.24.1",
  "async-trait",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "fini-cli"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fini-core",
  "fini-mcp",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "fini-core"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "idna",
  "serde",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "fini-gmail"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2086,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "fini-mcp"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fini-core",
  "fini-platform",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "fini-mime"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "base64 0.23.1",
  "fini-core",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "fini-platform"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "block2 0.6.2",
  "core-foundation",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "fini-provider"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "fini-core",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "fini-render"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "aes-gcm 0.11.1",
  "ammonia",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "fini-rules"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fini-core",
  "regex",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "fini-send"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "base64 0.22.1",
  "fini-core",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "fini-sendd"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fini-core",
  "fini-gmail",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "fini-store"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "aes-gcm 0.10.3",
  "fini-core",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "fini-sync"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "fini-triage"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "fini-core",
  "fini-rules",

@@ -2168,7 +2168,7 @@ impl MainView {
                             .gap(px(10.))
                             .px(px(10.))
                             .rounded(px(6.))
-                            .when(i == p.cursor, |d| d.bg(h(t, "bg.row.hover")))
+                            .when(i == p.cursor, |d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
                             .child(crate::icons::icon(glyph, 14., h(t, if dim { "text.tertiary" } else { "text.secondary" })))
                             .child(txt(t, e.title.clone(), 13.0, 400.0, fg).flex_1().min_w_0().overflow_hidden().whitespace_nowrap())
                             .child(div().debug_selector(move || format!("palette-group-{i}")).child(txt(t, group, 11.0, 400.0, h(t, "text.tertiary"))))

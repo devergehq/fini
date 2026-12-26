@@ -259,9 +259,7 @@ fn popover(a: &SearchArea, w: &WindowModel, cx: &mut Context<MainView>) -> Optio
     if items.is_empty() {
         return Some(panel);
     }
-    // The frame's highlight in dark is the value of `border.subtle`;
-    // `bg.row.hover` is all but the sheet's own colour there, and would not show.
-    let lit = t.hsla(if t.appearance == crate::theme::Appearance::Dark { "border.subtle" } else { "bg.row.hover" });
+    let lit = crate::theme::to_hsla(t.sheet_row_lit());
     let mut rows = div().id("search-dropdown-rows").p(px(6.)).max_h(px(ROW * ROWS_SHOWN + 12.)).overflow_y_scroll().track_scroll(&a.scroll).flex().flex_col();
     for (i, it) in items.into_iter().enumerate() {
         let on = a.pick == Some(i);
