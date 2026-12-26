@@ -867,12 +867,12 @@ fn a_long_file_name_is_shortened_in_the_middle_and_keeps_its_ending() {
 fn shots_long_file_names() {
     let names = ["Statement_of_work_with_every_page_and_appendix_signed_by_both_sides_December_2026_final_version_3.pdf", "Minutes of the meeting with all the notes, the open questions and the list of who was there.docx", "plan.pdf", "budget.xlsx"];
     let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
-    for scene in ["reader", "narrow", "compose"] {
+    for (scene, dark) in [("reader", false), ("reader", true), ("narrow", false), ("narrow", true), ("low", false), ("compose", false), ("compose", true)] {
         let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
             Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
         });
         let compose = scene == "compose";
-        let shared = fini_app::design_capture::shared(if compose { "compose" } else { "invite" }, false);
+        let shared = fini_app::design_capture::shared(if compose { "compose" } else { "invite" }, dark);
         let s2 = shared.clone();
         cx.update(|cx| fini_app::app::init(cx, s2));
         let (model, wide, high) = if compose {
@@ -896,9 +896,9 @@ fn shots_long_file_names() {
             let id = shared.borrow().mailbox.thread_messages(&thread)[0].id.clone();
             let parts: String = names.iter().map(|n| format!("--m\r\nContent-Type: application/octet-stream; name=\"{n}\"\r\nContent-Disposition: attachment; filename=\"{n}\"\r\n\r\nx\r\n")).collect();
             let mut src = fini_app::reader::source::MemorySource::default();
-            src.insert(id, format!("From: Sam <sam@client.example>\r\nTo: pat@example.com\r\nSubject: Files\r\nMessage-ID: <f@client.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nHello, here are the files.\r\n{parts}--m--\r\n").into_bytes());
+            src.insert(id, format!("From: Sam <sam@client.example>\r\nTo: {}\r\nSubject: Files\r\nMessage-ID: <f@client.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nHello, here are the files.\r\n{parts}--m--\r\n", (0..40).map(|n| format!("person{n}@client.example")).collect::<Vec<_>>().join(", ")).into_bytes());
             fini_app::reader::configure(|s| s.source = Box::new(src));
-            if scene == "narrow" { (model, 520., 700.) } else { (model, 1440., 900.) }
+            if scene == "narrow" { (model, 520., 700.) } else if scene == "low" { (model, 520., 310.) } else { (model, 1440., 900.) }
         };
         let handle = cx.open_window(size(px(wide), px(high)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap();
         for _ in 0..3 {
@@ -908,18 +908,21 @@ fn shots_long_file_names() {
         cx.run_until_parked();
         let out = root().join("target/design-diff/shots");
         std::fs::create_dir_all(&out).unwrap();
-        cx.capture_screenshot(handle.into()).expect("headless render").save(out.join(format!("long-names-{scene}.png"))).unwrap();
-        for y in (0..high as u32).step_by(6) {
-            // Down the pane until a chip has a tooltip.
-            let at = gpui::point(px(if scene == "reader" { 920. } else { 90. }), px(y as f32));
-            cx.update_window(handle.into(), |_, window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at, pressed_button: None, modifiers: Default::default() }), cx)).unwrap();
-            cx.advance_clock(std::time::Duration::from_millis(600));
-            cx.run_until_parked();
-            cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
-            cx.run_until_parked();
-            if std::env::var("HOVER_Y").is_ok_and(|v| v.split(',').any(|p| p == format!("{scene}:{y}"))) {
-                cx.capture_screenshot(handle.into()).expect("headless render").save(out.join(format!("long-names-{scene}-hover.png"))).unwrap();
+        cx.capture_screenshot(handle.into()).expect("headless render").save(out.join(format!("long-names-{scene}-{dark}.png"))).unwrap();
+        let points: &[(&str, f32, f32)] = match scene {
+            "reader" => &[("chip", 900., 253.), ("chip-right", 1395., 253.), ("sender", 1012., 156.), ("account", 893., 83.), ("stripe", 234., 345.), ("stripe-low", 234., 750.)],
+            "compose" => &[("chip", 60., 460.), ("chip-right", 540., 460.)],
+            _ => &[("chip", 60., 253.), ("chip-right", 470., 253.), ("sender", 150., 155.), ("account", 70., 83.)],
+        };
+        for (what, x, y) in points {
+            for at in [gpui::point(px(wide - 2.), px(2.)), gpui::point(px(*x), px(*y))] {
+                cx.update_window(handle.into(), |_, window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at, pressed_button: None, modifiers: Default::default() }), cx)).unwrap();
+                cx.advance_clock(std::time::Duration::from_millis(600));
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+                cx.run_until_parked();
             }
+            cx.capture_screenshot(handle.into()).expect("headless render").save(out.join(format!("tooltip-{scene}-{dark}-{what}.png"))).unwrap();
         }
         cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
         cx.run_until_parked();

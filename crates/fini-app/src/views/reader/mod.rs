@@ -411,7 +411,7 @@ fn message_header(w: &WindowModel, tid: &ThreadId, t: &Theme, from_row: Option<A
                 div()
                     .id("reader-account-chip")
                     .debug_selector(|| "reader-account-chip".into())
-                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(email.clone())).into())
+                    .tooltip(crate::views::main::a11y::tooltip(t, email))
                     .child(chip(t, dot.into_any_element(), name))
                     .into_any_element()
             }
@@ -590,7 +590,7 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let st_fold = st.clone();
     let mut column = div()
         .id(("reader-from-column", i))
-        .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+        .tooltip(crate::views::main::a11y::tooltip(t, full))
         .flex_1()
         .min_w_0()
         .flex()
@@ -760,7 +760,7 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
                     .debug_selector(move || format!("attachment-{i}-{k}"))
                     .role(Role::Button)
                     .aria_label(format!("{name}, {size}"))
-                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+                    .tooltip(crate::views::main::a11y::tooltip(t, full))
                     .max_w_full()
                     .flex()
                     .items_center()

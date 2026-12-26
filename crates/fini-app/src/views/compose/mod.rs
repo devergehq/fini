@@ -1009,7 +1009,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                     .debug_selector(move || sel.clone())
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(a.name.clone()))
-                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+                    .tooltip(crate::views::main::a11y::tooltip(t, full))
                     .max_w_full()
                     .flex()
                     .items_center()
