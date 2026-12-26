@@ -168,6 +168,20 @@ fn rdr_08_real_nesting_is_left_alone() {
     }
 }
 
+/// Old newsletters leave `<font>` open: each paragraph then opens all of them
+/// again. Such an element counts once.
+#[test]
+fn rdr_08_unclosed_formatting_counts_once() {
+    let body = |styles: usize| -> String { (0..300).map(|i| format!("<p><font color=\"#0000{:02x}\">text <a href=\"https://example.com/{i}\">link</a></p>", i % styles)).collect() };
+    // The parser keeps three of each style: 60 styles are 180 levels.
+    for styles in [20, 60] {
+        let html = format!("{}{}{}", "<table><tr><td>".repeat(10), body(styles), "</td></tr></table>".repeat(10));
+        assert!(matches!(limited(&html), Cow::Borrowed(_)), "{styles} styles");
+        let clean = sanitize(&html).html;
+        assert_eq!((clean.matches("<p>").count(), clean.matches("<a ").count()), (300, 300), "{styles} styles");
+    }
+}
+
 /// An element that is closed and stays around what follows counts too.
 #[test]
 fn rdr_08_the_tree_is_never_deeper() {
