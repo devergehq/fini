@@ -121,6 +121,8 @@ pub struct Inbox {
     senders: Rev,
     /// Changes with the messages, their metadata and the threads.
     mail: Rev,
+    /// Changes with the messages the user sent, and with which those are.
+    sent: Rev,
     pub(crate) counted: Cell<usize>,
     pub(crate) counts: RefCell<crate::counts::KeptCounts>,
 }
@@ -136,6 +138,7 @@ impl Inbox {
     pub fn remove_account(&mut self, id: &AccountId) -> Option<AccountInfo> {
         self.senders.bump();
         self.mail.bump();
+        self.sent.bump();
         self.messages.retain(|k, _| &k.account != id);
         self.meta.retain(|k, _| &k.account != id);
         self.threads.retain(|k, _| &k.account != id);
@@ -158,7 +161,11 @@ impl Inbox {
         let tk = ThreadKey { account: message.account_id.clone(), thread: message.thread_id.clone() };
         let mk = MessageKey { account: tk.account.clone(), message: id.clone() };
         self.meta.insert(mk.clone(), meta);
-        self.messages.insert(mk, Arc::new(message));
+        let sent = message.labels.contains(&Label::Sent);
+        let was = self.messages.insert(mk, Arc::new(message));
+        if sent || was.is_some_and(|m| m.labels.contains(&Label::Sent)) {
+            self.sent.bump();
+        }
         let msgs = &self.messages;
         let t = self.threads.entry(tk.clone()).or_default();
         if !t.messages.contains(&id) {
@@ -237,6 +244,7 @@ impl Inbox {
     pub fn message_mut(&mut self, k: &MessageKey) -> Option<&mut Message> {
         self.senders.bump();
         self.mail.bump();
+        self.sent.bump();
         self.messages.get_mut(k).map(Arc::make_mut)
     }
 
@@ -263,6 +271,9 @@ impl Inbox {
         let thread = ThreadKey { account: k.account, thread: m.thread_id.clone() };
         d.apply(&mut m.labels);
         self.mail.bump();
+        if sent != m.labels.contains(&Label::Sent) {
+            self.sent.bump();
+        }
         // Any change to a thread with mail in the Screener may let it in or out.
         if sent != m.labels.contains(&Label::Sent) || d.remove.contains(&Label::Screener) || self.any_label(&thread, &Label::Screener) {
             self.senders.bump();
@@ -275,6 +286,13 @@ impl Inbox {
     /// there, so whoever shows an account compares what it shows.
     pub fn mail_rev(&self) -> u64 {
         self.mail.id()
+    }
+
+    /// Changes whenever a message the user sent may have: who they write to
+    /// is read from those alone. A change of labels on other mail, or one that
+    /// leaves a message sent, does not count.
+    pub fn sent_rev(&self) -> u64 {
+        self.sent.id()
     }
 
     /// See [`crate::Triage::senders_rev`].

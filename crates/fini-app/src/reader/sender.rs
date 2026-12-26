@@ -12,6 +12,7 @@ use fini_core::account::domain_of;
 use fini_core::ids::AccountId;
 use fini_core::label::Label;
 use fini_core::mail::{Address, Message};
+use fini_core::security::auth::AuthResult;
 use fini_core::security::phishing::{check, Auth, KnownSenders, SenderFacts, SenderNotice};
 use fini_mime::authres::AuthStatus;
 use fini_mime::headers::RawHeader;
@@ -20,23 +21,24 @@ use fini_rules::SenderKey;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-/// What [`Known`] was worked out from.
+/// What the people in [`Known`] were worked out from.
 #[derive(Clone, PartialEq, Debug)]
 struct Stamp {
-    messages: u64,
-    allowed: u64,
+    /// The Sent mail held: no other change of the mail counts.
+    sent: u64,
     own: Vec<(String, Option<String>)>,
     outbox: Vec<[String; 3]>,
-    screeners: Vec<AccountId>,
 }
 
-/// The people the user knows and the lists they allowed, worked out once per
-/// change. Right after an account is added little is held here, so fewer
+/// The people the user knows and the lists they allowed, each worked out once
+/// per change. Right after an account is added little is held here, so fewer
 /// lines are shown, never wrong ones.
 pub struct Known {
     stamp: Stamp,
-    people: KnownSenders,
-    /// Lists allowed in the Screener of an account that has it on.
+    people: Rc<KnownSenders>,
+    /// The allowed senders, and the accounts with the Screener on, that
+    /// `lists` was read from.
+    allowed: (u64, Vec<AccountId>),
     lists: BTreeSet<(AccountId, String)>,
 }
 
@@ -61,14 +63,8 @@ fn stamp(shared: &SharedRef) -> Stamp {
     let own = own(shared);
     let outbox = crate::compose::engine(shared).borrow().sends.iter().map(|s| [s.snapshot.to.clone(), s.snapshot.cc.clone(), s.snapshot.bcc.clone()]).collect();
     let s = shared.borrow();
-    let mb = &s.mailbox;
-    Stamp {
-        messages: mb.messages.rev(),
-        allowed: mb.allowed.rev(),
-        own,
-        outbox,
-        screeners: mb.accounts.iter().filter(|a| a.account.screener_on).map(|a| a.id().clone()).collect(),
-    }
+    // Mail that came from no hub has no such number: any change counts.
+    Stamp { sent: s.mailbox.sent_rev.unwrap_or_else(|| s.mailbox.messages.rev()), own, outbox }
 }
 
 /// Everyone the user has written to: Sent mail held here, and the Outbox.
@@ -80,19 +76,24 @@ fn written(mb: &Mailbox, outbox: &[[String; 3]]) -> Vec<Address> {
 /// The people and lists known now; the last answer while nothing changed.
 pub fn known(shared_ref: &SharedRef) -> Rc<Known> {
     let stamp = stamp(shared_ref);
-    if let Some(k) = shared().borrow().known.as_ref().filter(|k| k.stamp == stamp) {
-        return k.clone();
-    }
-    let k = {
-        let s = shared_ref.borrow();
-        let mb = &s.mailbox;
-        let own = stamp.own.iter().map(|(e, n)| Address::new(n.as_deref(), e.as_str()));
-        let lists = mb.allowed.iter().filter(|a| stamp.screeners.contains(&a.account)).filter_map(|a| match &a.key {
-            SenderKey::ListId(l) => Some((a.account.clone(), l.clone())),
-            SenderKey::Address(_) => None,
-        });
-        Rc::new(Known { people: KnownSenders::new(own, written(mb, &stamp.outbox), fini_rules::pack::shipped_domains()), lists: lists.collect(), stamp })
+    let s = shared_ref.borrow();
+    let mb = &s.mailbox;
+    let allowed = (mb.allowed.rev(), mb.accounts.iter().filter(|a| a.account.screener_on).map(|a| a.id().clone()).collect::<Vec<_>>());
+    let last = shared().borrow().known.clone();
+    let people = match &last {
+        Some(k) if k.stamp == stamp && k.allowed == allowed => return k.clone(),
+        Some(k) if k.stamp == stamp => k.people.clone(),
+        _ => {
+            shared().borrow_mut().people_worked_out += 1;
+            let own = stamp.own.iter().map(|(e, n)| Address::new(n.as_deref(), e.as_str()));
+            Rc::new(KnownSenders::new(own, written(mb, &stamp.outbox), fini_rules::pack::shipped_domains()))
+        }
     };
+    let lists = mb.allowed.iter().filter(|a| allowed.1.contains(&a.account)).filter_map(|a| match &a.key {
+        SenderKey::ListId(l) => Some((a.account.clone(), l.clone())),
+        SenderKey::Address(_) => None,
+    });
+    let k = Rc::new(Known { people, lists: lists.collect(), stamp, allowed });
     shared().borrow_mut().known = Some(k.clone());
     k
 }
@@ -111,21 +112,25 @@ fn addresses(value: &str) -> Vec<Address> {
     if domain_of(inner).is_empty() { vec![] } else { vec![Address::new(None, inner.trim())] }
 }
 
+fn result(s: &AuthStatus) -> AuthResult {
+    match s {
+        AuthStatus::Pass => AuthResult::Pass,
+        AuthStatus::Fail => AuthResult::Fail,
+        AuthStatus::SoftFail => AuthResult::SoftFail,
+        AuthStatus::Neutral => AuthResult::Neutral,
+        AuthStatus::None => AuthResult::None,
+        AuthStatus::TempError => AuthResult::TempError,
+        AuthStatus::PermError => AuthResult::PermError,
+        AuthStatus::Policy | AuthStatus::BestGuessPass | AuthStatus::Other => AuthResult::Other,
+    }
+}
+
+/// The provider's verdict, and the domains whose signature it found valid.
 fn auth(headers: &[RawHeader], boundary: &ProviderBoundary) -> (Auth, Vec<String>) {
     let Some(p) = select_verdict(headers, boundary).provider.map(|h| h.parsed) else { return (Auth::Unknown, vec![]) };
-    let is = |m: &str, want: &[AuthStatus]| p.methods(m).any(|r| want.contains(&r.status));
+    let of = |m: &str| p.methods(m).map(|r| result(&r.status)).collect::<Vec<_>>();
     let signed = p.methods("dkim").filter(|r| r.status == AuthStatus::Pass).filter_map(|r| r.dkim_domain()).collect();
-    let both = is("spf", &[AuthStatus::Fail, AuthStatus::SoftFail]) && is("dkim", &[AuthStatus::Fail]) && !is("dkim", &[AuthStatus::Pass]);
-    let auth = if is("dmarc", &[AuthStatus::Fail]) {
-        Auth::Fail
-    } else if is("dmarc", &[AuthStatus::Pass]) {
-        Auth::Pass
-    } else if both {
-        Auth::Fail
-    } else {
-        Auth::Unknown
-    };
-    (auth, signed)
+    (Auth::of(&of("spf"), &of("dkim"), &of("dmarc")), signed)
 }
 
 /// What a message says about its sender, from its source. Nothing for mail
@@ -165,17 +170,19 @@ pub fn in_screener(m: &Message) -> bool {
     m.in_inbox() && m.labels.contains(&Label::Screener)
 }
 
-/// Judge the open cards again when they, or the people known, have changed.
+/// Judge the open cards again when they, the people known, or the mail (a
+/// sender let in from the Screener) have changed.
 pub fn refresh(st: &mut ReaderState, shared: &SharedRef) {
     let k = known(shared);
-    if st.judged_by.as_ref().is_some_and(|j| Rc::ptr_eq(j, &k)) {
+    let s = shared.borrow();
+    let mail = s.mailbox.messages.rev();
+    if st.judged_by.as_ref().is_some_and(|(j, m)| Rc::ptr_eq(j, &k) && *m == mail) {
         return;
     }
-    let s = shared.borrow();
     for c in &mut st.cards {
         c.notice = c.facts.as_ref().and_then(|f| k.notice(&c.account, f));
         c.in_screener = s.mailbox.messages.get(&c.id).is_some_and(in_screener);
     }
     drop(s);
-    st.judged_by = Some(k);
+    st.judged_by = Some((k, mail));
 }

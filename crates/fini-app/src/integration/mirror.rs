@@ -276,6 +276,7 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
             t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
         mb.senders_rev = senders;
     }
+    mb.sent_rev = Some(t.inbox.sent_rev());
     mb.threads.clear();
     mb.messages.clear();
     mb.possibly_critical.clear();

@@ -373,6 +373,8 @@ pub struct Mailbox {
     pub screener_waiting: BTreeMap<AccountId, usize>,
     /// The [`fini_triage::Triage::senders_rev`] those two were read at.
     pub senders_rev: Option<[u64; 3]>,
+    /// The [`fini_triage::Inbox::sent_rev`] the mail here was read at.
+    pub sent_rev: Option<u64>,
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
@@ -428,6 +430,7 @@ impl Mailbox {
             allowed,
             screener_waiting,
             senders_rev,
+            sent_rev,
             generation,
             shown,
             marks,
@@ -457,7 +460,7 @@ impl Mailbox {
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
         let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
-        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?} {sent_rev:?}\n{generation:?}");
         format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
     }
 

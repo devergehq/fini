@@ -58,6 +58,8 @@ pub struct ReaderShared {
     pub boundary: ProviderBoundary,
     /// The people the user knows, as last worked out (`reader::sender`).
     pub known: Option<Rc<super::sender::Known>>,
+    /// How often the people were worked out, for the tests.
+    pub people_worked_out: usize,
     /// The on-quit cleanup has been registered with the app.
     pub quit_hook: bool,
     /// Each window's reader state (see [`crate::reader::states`]).
@@ -110,6 +112,7 @@ impl ReaderShared {
             deadline: RENDER_DEADLINE,
             boundary: ProviderBoundary::for_kind(ProviderKind::Gmail),
             known: None,
+            people_worked_out: 0,
             quit_hook: false,
             windows: Vec::new(),
         }
@@ -275,8 +278,9 @@ pub struct ReaderState {
     /// Whether the reply's header rows were showing at that scroll: they
     /// grow the card, so showing or hiding them scrolls again (D163).
     pub scrolled_rows: bool,
-    /// The people known when the cards' senders were last judged.
-    pub judged_by: Option<Rc<super::sender::Known>>,
+    /// The people known, and the revision of the mail, when the cards'
+    /// senders were last judged.
+    pub judged_by: Option<(Rc<super::sender::Known>, u64)>,
     /// The card to bring to the top of the column when it is next drawn.
     pub bring: Option<usize>,
     pub thread: Option<ThreadId>,

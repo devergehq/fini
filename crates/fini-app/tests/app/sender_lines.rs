@@ -316,6 +316,56 @@ fn sec_16_people_services_and_replies_the_user_knows_are_quiet(cx: &mut TestAppC
     }
 }
 
+/// SPF failed and nothing is signed, at a domain that asks for nothing: a
+/// word when the user knows the domain, as forgers use those; never red,
+/// because forwarded mail can look the same.
+#[gpui::test]
+fn sec_15_nothing_confirms_mail_from_a_domain_the_user_knows(cx: &mut TestAppContext) {
+    const SOFT: &str = "spf=softfail smtp.mailfrom=x; dkim=none; dmarc=none";
+    const HARD: &str = "spf=fail smtp.mailfrom=x";
+    for (name, email, results, says) in [
+        ("Jane Smith", "jane@acme.com.au", SOFT, Some("acme.com.au")),
+        ("Jane Smith", "jane@acme.com.au", HARD, Some("acme.com.au")),
+        ("Someone New", "new@mail.acme.com.au", SOFT, Some("mail.acme.com.au")),
+        ("Boss", "boss@fini-user.com.au", SOFT, Some("fini-user.com.au")),
+        ("Xero", "billing@post.xero.com", SOFT, Some("post.xero.com")),
+        ("New Person", "new@nowhere.example", SOFT, None),
+        ("Bob", "bob@gmail.com", SOFT, None),
+        ("Jane Smith", "jane@acme.com.au", "dkim=none; dmarc=none", None),
+        ("Jane Smith", "jane@acme.com.au", "spf=softfail; dkim=pass header.d=acme.com.au; dmarc=none", None),
+    ] {
+        let mut o = open(cx, &mail(name, email, results, ""), "", false, |_| {});
+        assert_eq!(o.lines(), if says.is_some() { AMBER } else { NONE }, "{email}, {results}: {}", o.text());
+        assert_eq!(o.text(), says.map(|d| format!("Nothing confirms this is from {d}")).unwrap_or_default());
+        o.key("r");
+        assert!(!o.asks() && o.replying(), "Reply opens at once");
+        o.close();
+    }
+}
+
+/// Done, a star and a read mark on received mail leave the people as they
+/// were; a new sent message does not.
+#[gpui::test]
+fn sec_16_the_people_are_worked_out_once_per_change_of_the_sent_mail(cx: &mut TestAppContext) {
+    let worked = || reader::shared().borrow().people_worked_out;
+    let mut o = open(cx, &mail("Jane Smith", "jane@new-job.example", PASS, ""), "", false, |_| {});
+    let n = worked();
+    for (add, remove) in [(Label::Starred, Label::Unread), (Label::Unread, Label::Starred), (Label::Starred, Label::Inbox)] {
+        let d = fini_core::LabelDelta { message: MessageId::new("r1-m"), add: [add].into(), remove: [remove].into() };
+        o.hub.triage.lock().unwrap().inbox.apply_delta(&me(), &d);
+        let rev = o.shared.borrow().mailbox.messages.rev();
+        o.mirror();
+        reader::sender::known(&o.shared);
+        assert_ne!(o.shared.borrow().mailbox.messages.rev(), rev, "the window has the change");
+        assert_eq!(worked(), n, "not worked out again");
+    }
+    sent(&mut o.hub.triage.lock().unwrap(), &[("Jane", "jane@new-job.example")]);
+    o.mirror();
+    reader::sender::known(&o.shared);
+    assert_eq!(worked(), n + 1);
+    o.close();
+}
+
 /// Someone who only wrote to the user is not known, and a person becomes
 /// known when the user writes to them, on the open message too.
 #[gpui::test]
@@ -477,8 +527,7 @@ fn lines_over(known: &[(&str, &str)]) -> Vec<String> {
 
 /// The fixture has one failed message, a forged DocuSign, and it is the only
 /// one named for someone who has written to nobody. Writing to one client
-/// names the clients whose domains differ from it in a letter. Services that
-/// have replies sent to a person name that person until the user writes to them.
+/// names the clients whose domains differ from it in a letter.
 #[test]
 fn sec_16_the_lines_over_the_fixture_mail() {
     let red = "DocuSign <dse@docusign.net>: RED This may not be from docusign.net: it failed the sender check";
@@ -488,13 +537,26 @@ fn sec_16_the_lines_over_the_fixture_mail() {
     assert_eq!(lines_over(&[("Jane Client", "jane@client-a.example")]), want);
 }
 
+/// Said without a warning, because honest invoices look like this, and never
+/// hidden, because false ones sent through a real service do too.
 #[gpui::test]
-fn sec_16_a_service_whose_replies_go_to_a_person_names_them_until_known(cx: &mut TestAppContext) {
-    for (who, want) in [("sales@supplier.example", [false, false, true]), ("kim@harbourside.com", NONE)] {
-        for from in ["messaging-service@post.xero.com", "dse_na2@docusign.net", "calendar-notification@google.com"] {
+fn sec_16_a_service_says_plainly_where_replies_go(cx: &mut TestAppContext) {
+    const UNKNOWN: &str = "spf=none; dkim=none; dmarc=none";
+    for from in ["messaging-service@post.xero.com", "dse_na2@docusign.net", "calendar-notification@google.com"] {
+        for (who, results, plain, amber) in [
+            ("sales@supplier.example", PASS, true, false),
+            ("sales@supplier.example", UNKNOWN, false, true),
+            ("kim@harbourside.com", PASS, false, false),
+        ] {
             let more = format!("Reply-To: {who}\r\n");
-            let mut o = open(cx, &mail("Kim Ito", from, PASS, &more), "", false, |_| {});
-            assert_eq!(o.lines(), want, "{from} to {who}: {}", o.text());
+            let mut o = open(cx, &mail("Supplier", from, results, &more), "", false, |_| {});
+            assert_eq!(o.lines(), [false, false, amber], "{from} to {who}: {}", o.text());
+            assert_eq!(o.drawn("reply-to-service-0"), plain, "{from} to {who}: {}", o.text());
+            if plain {
+                assert_eq!(o.text(), format!("Replies go to {who}"));
+                o.key("r");
+                assert!(!o.asks() && o.replying(), "Reply opens at once");
+            }
             o.close();
         }
     }

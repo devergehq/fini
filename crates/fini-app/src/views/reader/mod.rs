@@ -550,7 +550,8 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     // gives way before the time does. The full text is in the label and the
     // column's tooltip.
     let mut full = if to.is_empty() { format!("{name_line}\n{time}") } else { format!("{name_line}\nto {to} · {time}") };
-    // One line about the sender at most: amber here, red above the body (D192).
+    // One line about the sender at most: amber or plain here, red above the
+    // body (D192).
     let (red, amber) = match c.notice.clone() {
         Some(n) if n.is_red() => (Some(n.text()), None),
         n => (None, n),
@@ -583,22 +584,22 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         let (sel, says) = match &n {
             // The address alone is drawn: a long name must not push it out of sight.
             SenderNotice::ReplyToElsewhere { .. } => ("reply-to-mismatch", format!("Reply goes to another domain: {}", c.parsed.header("Reply-To").map_or("", |h| &h.value))),
+            SenderNotice::ServiceReplyTo { .. } => ("reply-to-service", l.clone()),
             _ => ("sender-notice", l.clone()),
         };
+        let plain = n.is_plain();
         column = column.child(
             div()
                 .id((sel, i))
                 .debug_selector(move || format!("{sel}-{i}"))
-                .role(Role::Alert)
+                .role(if plain { Role::Label } else { Role::Alert })
                 .aria_label(says)
                 .mt(px(2.))
                 .self_start()
                 .max_w_full()
                 .min_w_0()
-                .px(px(SPACING[1]))
-                .rounded(px(RADIUS_CHIP))
-                .bg(t.hsla("bg.warning.tint"))
-                .child(text(t, l, "warning.text", "font.ui").truncate()),
+                .when(!plain, |d| d.px(px(SPACING[1])).rounded(px(RADIUS_CHIP)).bg(t.hsla("bg.warning.tint")))
+                .child(text(t, l, if plain { "text.secondary" } else { "warning.text" }, "font.ui").truncate()),
         );
     }
     let header = div()

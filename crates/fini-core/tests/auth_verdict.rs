@@ -42,6 +42,10 @@ const FORGED_EVIL_G: &str = "Authentication-Results: evil.example; dmarc=pass he
 const FORGED_PASS_M: &str = "Authentication-Results: spf=pass smtp.mailfrom=example.com; dkim=pass header.d=example.com; dmarc=pass action=none header.from=example.com; compauth=pass reason=100";
 const TENANT_ARC_M: &str = "ARC-Authentication-Results: i=1; mx.microsoft.com 1; spf=pass smtp.mailfrom=example.com; dmarc=pass action=none header.from=example.com; dkim=pass header.d=example.com";
 
+fn failed(v: &ProviderVerdict) -> bool {
+    Auth::from(v) == Auth::Fail
+}
+
 fn dmarc(v: &ProviderVerdict) -> Option<AuthResult> {
     v.results().and_then(|r| r.dmarc)
 }
@@ -55,7 +59,7 @@ fn assert_claimed(v: &ProviderVerdict, needle: &str) {
 fn sec_13_google_half_provider_verdict_g1_g2_g3_n1() {
     let base = provider_verdict(&build(GMAIL, &[]), &google());
     assert_eq!(dmarc(&base), Some(AuthResult::Fail));
-    let warn = is_auth_failure(&base);
+    let warn = failed(&base);
     assert!(warn);
 
     // G1: forged `AR: mx.google.com; … dmarc=pass` below Google's real header.
@@ -63,7 +67,7 @@ fn sec_13_google_half_provider_verdict_g1_g2_g3_n1() {
     assert_eq!(dmarc(&g1), Some(AuthResult::Fail));
     assert_eq!(g1.results().unwrap().instance, Some(1), "trusted the provider ARC set above the hop");
     assert_claimed(&g1, "dmarc=pass");
-    assert_eq!(is_auth_failure(&g1), warn);
+    assert_eq!(failed(&g1), warn);
 
     // G2: G1 without the ARC set: the AR directly below the boundary hop (only Received-SPF between).
     let g2h: Vec<Header> = build(GMAIL, &[FORGED_PASS_G]).into_iter().filter(|h| !h.name.starts_with("ARC-")).collect();
@@ -81,7 +85,7 @@ fn sec_13_google_half_provider_verdict_g1_g2_g3_n1() {
     let real = g3h.iter().position(|h| h.name == "Received" && h.value.contains("by mx.google.com with ESMTPS id 3")).unwrap();
     assert_eq!(g3.boundary, Some(real), "the topmost by-mx.google.com hop is the boundary");
     assert_claimed(&g3, "evil.example");
-    assert_eq!(is_auth_failure(&g3), warn);
+    assert_eq!(failed(&g3), warn);
 
     // N1: G1 appended over IMAP with its boundary hop removed.
     let n1h: Vec<Header> = build(GMAIL, &[FORGED_PASS_G])
@@ -90,7 +94,7 @@ fn sec_13_google_half_provider_verdict_g1_g2_g3_n1() {
         .collect();
     let n1 = provider_verdict(&n1h, &google());
     assert_eq!(n1.panel_text(), "No provider verdict");
-    assert!(!is_auth_failure(&n1));
+    assert!(!failed(&n1));
     assert_claimed(&n1, "dmarc=pass");
 }
 
@@ -101,17 +105,17 @@ fn sec_13_provider_verdict_m1_m2_m3() {
     let r = m1.results().unwrap();
     assert_eq!(r.authserv_id, "");
     assert_eq!(m1.panel_text(), "SPF fail · DKIM fail · DMARC fail · compauth fail");
-    let warn = is_auth_failure(&m1);
+    let warn = failed(&m1);
 
     let m2 = provider_verdict(&build(EXCHANGE, &[FORGED_PASS_M]), &microsoft());
     assert_eq!(dmarc(&m2), Some(AuthResult::Fail));
     assert_claimed(&m2, "compauth=pass");
-    assert_eq!(is_auth_failure(&m2), warn);
+    assert_eq!(failed(&m2), warn);
 
     let m3 = provider_verdict(&build(EXCHANGE, &[TENANT_ARC_M]), &microsoft());
     assert_eq!(dmarc(&m3), Some(AuthResult::Fail));
     assert_claimed(&m3, "mx.microsoft.com 1");
-    assert_eq!(is_auth_failure(&m3), warn);
+    assert_eq!(failed(&m3), warn);
 }
 
 /// REQ-SEC-15: the DMARC-fail fixture shows a banner naming the claimed
