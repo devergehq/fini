@@ -570,14 +570,13 @@ impl ComposeArea {
             Ok(None) => {}
         }
         let thread = eng.borrow().get(id).and_then(|c| c.reply_thread.clone());
-        let done = if and_done { thread.clone() } else { None };
-        if let Some(t) = &done {
-            // Live mail: Done goes through triage, so it reaches Gmail; the
-            // window's mailbox alone is a mirror the next sync overwrites.
-            if crate::inbox::act_live(w, TriageAction::Done, std::slice::from_ref(t)).is_none() {
-                w.shared.borrow_mut().mailbox.triage(TriageAction::Done, std::slice::from_ref(t));
-            }
-        }
+        // Live mail: Done goes through triage, so it reaches Gmail; the
+        // window's mailbox alone is a mirror the next sync overwrites. A
+        // thread that is Done already has no Done to undo with the send.
+        let done = thread.clone().filter(|t| {
+            let t = std::slice::from_ref(t);
+            and_done && crate::inbox::act_live(w, TriageAction::Done, t).unwrap_or_else(|| w.shared.borrow_mut().mailbox.triage(TriageAction::Done, t))
+        });
         let held = eng.borrow_mut().hold(id, done.clone());
         let Some((key, release)) = held else { return true };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
@@ -596,6 +595,7 @@ impl ComposeArea {
             if w.cursor >= n {
                 w.cursor = n.saturating_sub(1);
             }
+            w.thread_taken();
         }
         true
     }
