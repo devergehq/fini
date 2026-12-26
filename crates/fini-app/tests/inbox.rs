@@ -3099,8 +3099,23 @@ impl Win {
     }
 }
 
+/// Lets a hold end. Nothing here runs the engine's jobs, so it is never
+/// asked to send.
+struct NoSend;
+impl fini_core::send::SendProvider for NoSend {
+    fn send<'a>(&'a self, _: &'a fini_core::HumanCaller, _: fini_core::send::OutgoingMessage) -> fini_core::send::BoxFuture<'a, Result<fini_core::send::SendReceipt, fini_core::send::SendError>> {
+        unreachable!("a test does not send")
+    }
+}
+
 impl Stage {
     fn new(cx: &mut TestAppContext) -> Stage {
+        let mut s = Stage::relaunched(cx, Default::default());
+        assert_eq!(s.main.toast(), None);
+        s
+    }
+    /// The app a second after launch, with what `outbox` kept from last time.
+    fn relaunched(cx: &mut TestAppContext, outbox: fini_app::compose::store::MemoryStore) -> Stage {
         fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
         let mut world = World::new(&[("dev", "DEV")]);
         for id in ["a", "b", "c"] {
@@ -3112,14 +3127,18 @@ impl Stage {
         let shared = shared();
         mirror(&hub, &mut shared.borrow_mut().mailbox);
         let eng = fini_app::compose::engine(&shared);
-        eng.borrow_mut().set_clock(T0 as i64);
+        {
+            let mut e = eng.borrow_mut();
+            e.set_clock(T0 as i64);
+            e.set_store(Box::new(outbox));
+            e.register(AccountId::new("dev"), fini_app::compose::Backend { drafts: Arc::new(FakeGmail::default()), send: Arc::new(NoSend) });
+        }
         let s = shared.clone();
         cx.update(|cx| fini_app::app::init(cx, s));
         let main = Win::open(cx, WindowModel::new(shared.clone(), WindowKind::Viewer), None);
         let ui = integration::runtime::UiLoop::new(hub.clone(), shared.clone());
         let mut s = Stage { hub, shared, eng, ui, main, cx: cx.clone(), _world: world };
         s.wait(1_000);
-        assert_eq!(s.main.toast(), None);
         s
     }
     fn wait(&mut self, ms: u64) {
@@ -3317,4 +3336,121 @@ fn cmp_39_a_discarded_compose_window_leaves_an_undo(cx: &mut TestAppContext) {
     s.main.click_undo();
     assert_eq!(s.main.toast().as_deref(), Some("Draft restored"));
     s.end();
+}
+
+/// The hold ends with nobody at the keys: the countdown gives way to what
+/// became of the message, that goes too, and then nothing is drawn.
+#[gpui::test]
+fn cmp_28_a_hold_that_ends_in_an_idle_window(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    for (thread, offline, end) in [("th-a", false, "Message sent"), ("th-b", true, "Message in Outbox")] {
+        s.main.reply_and_send(thread);
+        s.shared.borrow_mut().mailbox.offline_by_choice = offline;
+        s.wait(9_000);
+        assert!(s.main.toast().unwrap().starts_with("Sending in "));
+        s.wait(1_500);
+        assert_eq!(s.main.toast().as_deref(), Some(end));
+        assert_eq!(s.held(), 0);
+        s.wait(5_500);
+        assert_eq!(s.main.toast(), None);
+        let asked = s.main.asked.get();
+        s.wait(3_000);
+        assert_eq!(s.main.asked.get(), asked, "at rest");
+    }
+    s.end();
+}
+
+/// What a window shows of a send follows it (an invite card's "Emailing in a
+/// moment" does), also when the send changes between two ticks and the
+/// window has no toast. In between, the window rests.
+#[gpui::test]
+fn cmp_28_a_window_is_drawn_when_a_send_it_may_show_changes(cx: &mut TestAppContext) {
+    use fini_app::compose::store::SendState;
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let other = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), None);
+    s.wait(1_000);
+    let drawn = |s: &mut Stage, what: &str| {
+        let before = other.asked.get();
+        s.wait(750);
+        assert!(other.asked.get() > before, "drawn: {what}");
+        let after = other.asked.get();
+        s.wait(2_000);
+        assert_eq!(other.asked.get(), after, "once: {what}");
+    };
+    s.main.reply_and_send("th-a");
+    drawn(&mut s, "held");
+    s.eng.borrow_mut().sends[0].state = SendState::Queued { error: "no network".into() };
+    s.eng.borrow_mut().sends[0].next_try_ms = i64::MAX;
+    drawn(&mut s, "queued");
+    s.eng.borrow_mut().sends[0].state = SendState::Queued { error: "refused".into() };
+    drawn(&mut s, "failed");
+    s.eng.borrow_mut().sends.clear();
+    drawn(&mut s, "gone");
+    s.end();
+}
+
+/// Two messages in their hold: the toast and U take the newer, and then the
+/// toast counts the other one down.
+#[gpui::test]
+fn cmp_29_two_messages_held_at_once(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.eng.borrow_mut().settings.undo_secs = 20;
+    s.main.reply_and_send("th-a");
+    let first = s.eng.borrow().held_keys();
+    s.wait(2_000);
+    s.main.reply_and_send("th-b");
+    assert_eq!(s.main.toast().as_deref(), Some("Sending in 20 s · Undo"), "the newer one");
+    assert_eq!(s.held(), 2);
+    s.main.click_undo();
+    assert_eq!(s.eng.borrow().held_keys(), first, "only the newer is cancelled");
+    assert_eq!(s.main.toast().as_deref(), Some("Send cancelled"));
+    s.wait(5_500);
+    assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the other one's countdown");
+    s.main.click_undo();
+    assert_eq!(s.held(), 0);
+    s.end();
+}
+
+/// A hold left by the last run counts on after a relaunch, and U or the
+/// toast's Undo cancels it.
+fn undo_after_relaunch(cx: &mut TestAppContext, click: bool) {
+    use fini_app::compose::store::{MemoryStore, SendState, StoredSend};
+    let _shared = timing_shared();
+    let left = StoredSend {
+        key: "left".into(),
+        account: "dev".into(),
+        draft: None,
+        thread: None,
+        rfc822: vec![],
+        release_at_ms: T0 as i64 + 20_000,
+        state: SendState::Held,
+        done_thread: None,
+        snapshot: Default::default(),
+        attempts: 0,
+        next_try_ms: T0 as i64 + 20_000,
+    };
+    let mut s = Stage::relaunched(cx, MemoryStore(Rc::new(RefCell::new(vec![left]))));
+    assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the countdown goes on");
+    assert_eq!(s.held(), 1);
+    if click {
+        s.main.click_undo();
+    } else {
+        s.main.run("fini.undo");
+    }
+    assert_eq!(s.held(), 0, "cancelled");
+    assert_eq!(s.main.toast().as_deref(), Some("Send cancelled"));
+    s.end();
+}
+
+#[gpui::test]
+fn cmp_29_u_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
+    undo_after_relaunch(cx, false);
+}
+
+#[gpui::test]
+fn cmp_29_the_toast_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
+    undo_after_relaunch(cx, true);
 }

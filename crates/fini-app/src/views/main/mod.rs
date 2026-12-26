@@ -19,6 +19,8 @@ use gpui::{
 };
 use model::{Dialog, Overlay, Pane, Placement, WindowModel};
 
+pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<crate::compose::engine::QuitState>);
+
 pub struct MainView {
     pub model: WindowModel,
     pub origin: Option<AnyWindowHandle>,
@@ -34,6 +36,9 @@ pub struct MainView {
     blinking: bool,
     /// The toast whose time is running, by its id.
     toast_timed: u64,
+    /// Every send and its state, and the quit in progress, as of this
+    /// window's last compose tick ([`crate::views::compose::tick_app`]).
+    pub waiting: Option<Waiting>,
     /// The platform is closing this window (its close button): a close it
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
@@ -118,6 +123,7 @@ impl MainView {
             cmd_gen: 0,
             blinking: false,
             toast_timed: 0,
+            waiting: None,
             platform_closing: false,
             close_reason: None,
             minimised: false,
