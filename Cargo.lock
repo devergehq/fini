@@ -2128,6 +2128,7 @@ dependencies = [
  "objc2-service-management",
  "objc2-user-notifications",
  "objc2-web-kit",
+ "raw-window-handle",
  "regex",
  "security-framework-sys",
  "serde",

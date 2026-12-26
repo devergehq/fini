@@ -781,14 +781,14 @@ fn open_scene(cx: &mut App, shared: SharedRef, req: CaptureRequest) {
     }
     if req.scene == "compose" {
         let model = compose_window(&shared);
-        crate::app::open_main(cx, model).detach();
+        crate::app::open_main(cx, model, "design capture").detach();
         cx.activate(true);
         return capture_after(cx, req, false);
     }
     let model = scene_model(shared, &req.scene);
     // No metadata panel for the raw and html-mail scenes.
     let no_panel = prepare_reader(&req.scene);
-    crate::app::open_main(cx, model).detach();
+    crate::app::open_main(cx, model, "design capture").detach();
     cx.activate(true);
     capture_after(cx, req, !no_panel);
 }

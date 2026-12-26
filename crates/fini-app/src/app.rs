@@ -15,8 +15,9 @@ use crate::state::session::{SavedWindow, Session};
 use crate::keymap::user::KeymapFile;
 use crate::views::main::model::{Request, SharedRef, WindowModel};
 use crate::views::main::MainView;
+use fini_platform::appevents::{AppEvent, NativeWindow};
 use gpui::{
-    point, px, size, Action, App, AppContext, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TaskExt, TitlebarOptions, Window,
+    point, px, size, Action, AnyWindowHandle, App, AppContext, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TaskExt, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
 use std::time::Instant;
@@ -38,6 +39,23 @@ pub struct DisabledCommand {
     pub arg: Option<String>,
 }
 
+/// Fini › Hide Fini (`app.hide`) and Hide Others (`app.hide_others`). An action
+/// of their own, handled by the app, so they work from every window, Settings
+/// included, and from none.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fini, no_json)]
+pub struct HideApp {
+    pub others: bool,
+}
+
+fn hide_action(id: &str) -> Option<HideApp> {
+    match id {
+        "app.hide" => Some(HideApp { others: false }),
+        "app.hide_others" => Some(HideApp { others: true }),
+        _ => None,
+    }
+}
+
 /// A context no element ever declares: bindings in it only label menus.
 pub const MENU_ONLY_CONTEXT: &str = "FiniMenuOnly";
 
@@ -56,6 +74,9 @@ pub struct FiniGlobal {
     /// A reopened viewer is on its way (`open_window` is asynchronous): a
     /// second reopen meanwhile opens nothing (D173).
     pub reopening: bool,
+    /// Threads a notification click asked for with no viewer open: the viewer
+    /// on its way shows them (REQ-TRI-42).
+    pub open_when_ready: Vec<fini_triage::ThreadKey>,
 }
 
 impl Global for FiniGlobal {}
@@ -69,7 +90,8 @@ pub fn init(cx: &mut App, shared: SharedRef) {
     crate::icons::register_fonts(cx);
     // Held, queued and overdue sends are ticked by the app, not by drawing (D168).
     crate::views::compose::start_ticker(cx, &shared);
-    cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![], last_viewer: None, reopening: false });
+    cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
+    cx.on_action(|a: &HideApp, cx| if a.others { cx.hide_other_apps() } else { cx.hide() });
     cx.intercept_keystrokes(|ev, window, cx| {
         let Some(Some(view)) = window.root::<MainView>() else { return };
         let stroke = Stroke::from_gpui(&ev.keystroke);
@@ -254,8 +276,15 @@ pub fn open(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static
     };
     let mut opts = window_options(m.kind, bounds);
     opts.display_id = display;
+    let viewer = m.kind == WindowKind::Viewer;
     PLACED.with(|p| p.borrow_mut().push((m.kind, bounds, opts.display_id)));
-    cx.open_window(opts, move |window, cx| cx.new(|cx| MainView::new(m, origin, window, cx))).detach_and_log_err(cx);
+    cx.open_window(opts, move |window, cx| {
+        if viewer {
+            log_opened(window, "New Viewer Window");
+        }
+        cx.new(|cx| MainView::new(m, origin, window, cx))
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Carry out what a window asked for.
@@ -273,6 +302,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::Close if view.platform_closing => {}
             Request::Close => {
                 if view.model.kind == WindowKind::Viewer {
+                    view.close_reason = Some("Close Window command");
                     remember_viewer(cx, &view.model, window);
                 }
                 window.remove_window()
@@ -286,6 +316,8 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             }
             Request::ToggleFullScreen => window.toggle_fullscreen(),
             Request::Minimize => window.minimize_window(),
+            Request::Hide => cx.hide(),
+            Request::HideOthers => cx.hide_other_apps(),
             Request::Quit => cx.quit(),
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
@@ -324,7 +356,9 @@ fn gpui_item(i: &BuiltItem) -> MenuItem {
     let id = i.command.clone().unwrap_or_default();
     let arg = i.arg.clone();
     let title = i.display_title();
-    let item = if i.enabled {
+    let item = if let Some(hide) = hide_action(&id).filter(|_| i.enabled) {
+        MenuItem::action(title, hide)
+    } else if i.enabled {
         MenuItem::action(title, RunCommand { id, arg })
     } else {
         MenuItem::action(title, DisabledCommand { id, arg }).disabled(true)
@@ -364,6 +398,9 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
     cx.clear_key_bindings();
     cx.bind_keys(keys.into_iter().map(|(k, id, arg)| {
         let k: &'static str = Box::leak(k.into_boxed_str());
+        if let Some(hide) = hide_action(&id) {
+            return KeyBinding::new(k, hide, Some(MENU_ONLY_CONTEXT));
+        }
         KeyBinding::new(k, RunCommand { id, arg }, Some(MENU_ONLY_CONTEXT))
     }));
     cx.global_mut::<FiniGlobal>().menu_keys = sig;
@@ -392,7 +429,9 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     cx.global_mut::<FiniGlobal>().last_menus = Some(built);
 }
 
-pub fn open_main(cx: &mut App, model: WindowModel) -> gpui::Task<gpui::Result<WindowHandle<MainView>>> {
+/// Open a window at its saved frame. `why` is what the log says opened it, if
+/// it is a main window.
+pub fn open_main(cx: &mut App, model: WindowModel, why: &'static str) -> gpui::Task<gpui::Result<WindowHandle<MainView>>> {
     let (w, h) = model.kind.default_size();
     let mut bounds = Bounds::centered(None, size(px(w), px(h)), cx);
     if let Some(f) = model.frame {
@@ -404,6 +443,10 @@ pub fn open_main(cx: &mut App, model: WindowModel) -> gpui::Task<gpui::Result<Wi
     }
     let opts = window_options(model.kind, bounds);
     cx.open_window(opts, move |window, cx| {
+        // Relaunch opens saved thread and compose windows here too.
+        if model.kind == WindowKind::Viewer {
+            log_opened(window, why);
+        }
         let view = cx.new(|cx| MainView::new(model, None, window, cx));
         // The menu bar is built from a window's state. Build it as the window opens,
         // not on the first change: 0.1.2 showed an empty menu bar until a click.
@@ -447,26 +490,53 @@ pub fn frame_of(window: &Window) -> Frame {
     to_frame(window.bounds())
 }
 
+/// The number the log gives a window, the same in each of its lines.
+pub fn log_id(window: &Window) -> u64 {
+    window.window_handle().window_id().as_u64()
+}
+
+fn log_opened(window: &Window, why: &'static str) {
+    tracing::info!(window = log_id(window), reason = why, "main window: opened");
+}
+
+/// `front` (the windows in the platform's front-to-back order), then any of
+/// `all` it leaves out: macOS promises an order only for windows on screen,
+/// and a minimised viewer missing from it must not look closed.
+pub fn front_first(front: Option<Vec<AnyWindowHandle>>, all: Vec<AnyWindowHandle>) -> Vec<AnyWindowHandle> {
+    let mut out = front.unwrap_or_default();
+    for w in all {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
 /// The open viewer (main) windows, frontmost first where the platform
-/// knows the order.
+/// knows the order; minimised ones included.
 pub fn viewer_windows(cx: &mut App) -> Vec<WindowHandle<MainView>> {
-    let order = cx.window_stack().unwrap_or_else(|| cx.windows());
-    order
+    front_first(cx.window_stack(), cx.windows())
         .into_iter()
         .filter_map(|w| w.downcast::<MainView>())
         .filter(|h| h.read(cx).is_ok_and(|v| v.model.kind == WindowKind::Viewer))
         .collect()
 }
 
-/// A Dock click with no window showing (REQ-WIN-26, D173): bring the
-/// frontmost viewer back if one is open but minimised, or reopen one. It
-/// reopens the last viewer closed, at its frame, with its view, account
-/// filter and selection, on the running hub: sync, the send ticker and the update check never stopped,
-/// so nothing starts twice and nobody is asked to sign in again.
+/// A Dock click with no window showing (REQ-WIN-26, D173).
 pub fn reopen_main(cx: &mut App) {
+    let viewers = viewer_windows(cx).len();
+    tracing::info!(viewers, "Dock click with no window showing");
+    show_main(cx, "Dock click");
+}
+
+/// Bring the frontmost viewer back if one is open, minimised or not, or
+/// reopen one. It reopens the last viewer closed, at its frame, with its
+/// view, account filter and selection, on the running hub: sync, the send
+/// ticker and the update check never stopped, so nothing starts twice and
+/// nobody is asked to sign in again. `why` goes to the log.
+pub fn show_main(cx: &mut App, why: &'static str) {
     if let Some(h) = viewer_windows(cx).into_iter().next() {
-        let _ = h.update(cx, |_, window, _| window.activate_window());
-        cx.activate(true);
+        bring_forward(cx, h, why);
         return;
     }
     let Some(g) = cx.try_global::<FiniGlobal>() else { return };
@@ -479,18 +549,90 @@ pub fn reopen_main(cx: &mut App) {
         None => WindowModel::new(shared, WindowKind::Viewer),
     };
     cx.global_mut::<FiniGlobal>().reopening = true;
-    let opening = open_main(cx, model);
+    let opening = open_main(cx, model, why);
     cx.spawn(async move |cx| {
         let opened = opening.await;
         cx.update(|cx| {
-            cx.global_mut::<FiniGlobal>().reopening = false;
-            if let Ok(h) = opened {
-                let _ = h.update(cx, |_, window, _| window.activate_window());
+            let g = cx.global_mut::<FiniGlobal>();
+            g.reopening = false;
+            let threads = std::mem::take(&mut g.open_when_ready);
+            match opened {
+                Ok(h) => {
+                    let _ = h.update(cx, |_, window, _| window.activate_window());
+                    crate::integration::runtime::open_threads(cx, &threads);
+                }
+                Err(e) => tracing::error!(reason = why, error = %e, "main window: could not be opened"),
             }
             cx.activate(true);
         });
     })
     .detach();
+}
+
+/// Bring an open viewer to the front, out of the Dock if it is minimised.
+pub fn bring_forward(cx: &mut App, h: WindowHandle<MainView>, why: &'static str) {
+    let minimised = h.update(cx, |_, window, _| {
+        window.activate_window();
+        let native = NativeWindow::of(window).filter(|n| n.is_minimised());
+        tracing::info!(window = log_id(window), reason = why, minimised = native.is_some(), "main window: brought forward");
+        native
+    });
+    if let Ok(Some(native)) = minimised {
+        // Outside this update: AppKit calls back into the window as it restores.
+        cx.spawn(async move |_| native.restore()).detach();
+    }
+    cx.activate(true);
+}
+
+/// Hear what macOS says about the app's windows and GPUI does not pass on.
+pub fn watch_app_events(cx: &mut App) {
+    use futures::StreamExt;
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    fini_platform::appevents::watch(move |e| {
+        let _ = tx.unbounded_send(e);
+    });
+    cx.spawn(async move |cx| {
+        while let Some(e) = rx.next().await {
+            cx.update(|cx| on_app_event(cx, e));
+        }
+    })
+    .detach();
+}
+
+fn is_minimised(window: &Window) -> bool {
+    NativeWindow::of(window).is_some_and(|n| n.is_minimised())
+}
+
+/// Whether a Dock click has to bring a viewer back, given which of the open
+/// viewers are minimised: none is showing.
+pub fn no_viewer_showing(minimised: &[bool]) -> bool {
+    minimised.iter().all(|m| *m)
+}
+
+pub fn on_app_event(cx: &mut App, e: AppEvent) {
+    let viewers = viewer_windows(cx);
+    match e {
+        // macOS brings what is showing forward. That is enough unless it is
+        // only Settings, a compose window or the like: the click is also how
+        // a closed or minimised viewer comes back (D173).
+        AppEvent::DockClickWithWindowShowing => {
+            let minimised: Vec<bool> = viewers.iter().map(|h| h.update(cx, |_, window, _| is_minimised(window)).unwrap_or(false)).collect();
+            tracing::info!(viewers = viewers.len(), minimised = minimised.iter().filter(|m| **m).count(), "Dock click with a window showing");
+            if no_viewer_showing(&minimised) {
+                show_main(cx, "Dock click");
+            }
+        }
+        AppEvent::Hidden => tracing::info!(viewers = viewers.len(), reason = "app hidden", "main window: hidden"),
+        AppEvent::Shown => tracing::info!(viewers = viewers.len(), reason = "app shown again", "main window: restored"),
+        // Which window it was is not said, and it may not be a viewer.
+        AppEvent::Minimised | AppEvent::Restored => {
+            for h in viewers {
+                let _ = h.update(cx, |v, window, _| {
+                    v.note_minimised(is_minimised(window), log_id(window));
+                });
+            }
+        }
+    }
 }
 
 /// `keyboard.preset` as a [`crate::keymap::Preset`].
