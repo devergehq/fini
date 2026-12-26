@@ -495,6 +495,52 @@ fn src_02_src_11_live_provider_only_result_draws_its_row_and_opens_into_the_read
     }
 }
 
+/// The mock lists two threads that never synced, "one" and "two"; opening
+/// "one" fails with `status`.
+fn two_results_one_failing(w: &World, status: u16) {
+    let list = serde_json::json!({"threads": [{"id": "one", "snippet": "s", "historyId": "1"}, {"id": "two", "snippet": "s", "historyId": "1"}], "resultSizeEstimate": 2});
+    w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1);
+    for (id, date) in [("one", 3_000), ("two", 2_000)] {
+        // The list's own look at each thread, then the reader's.
+        w.mock("a").script(Some("GET"), &format!("/threads/{id}"), 200, &thread_body(&t(id, date)), None, 1);
+    }
+    w.mock("a").script(Some("GET"), "/threads/one", status, "{\"error\":{\"code\":0,\"message\":\"no\"}}", None, 1000);
+}
+
+fn asks_for(w: &World, thread: &str) -> usize {
+    w.mock("a").requests().iter().filter(|r| r.path.ends_with(&format!("/threads/{thread}"))).count()
+}
+
+/// Let `n` of the 200 ms ticks pass, with time for each answer to arrive.
+fn ticks(vcx: &mut VisualTestContext, n: usize) {
+    for _ in 0..n {
+        vcx.executor().advance_clock(live::ENSURE_TICK);
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(15));
+        vcx.executor().advance_clock(live::POLL);
+        vcx.run_until_parked();
+    }
+}
+
+/// A result that fails to load is not asked for again while it stays selected;
+/// selecting it again asks once more.
+#[gpui::test]
+fn src_11_a_result_that_fails_to_load_is_asked_for_once_per_selection(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    two_results_one_failing(&w, 400);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "s");
+    wait(&view, vcx, "both rows", |v| v.model.rows().len() == 2);
+    let listed = asks_for(&w, "one");
+    ticks(vcx, 25);
+    assert_eq!(asks_for(&w, "one") - listed, 1, "asked once in 25 ticks (5 s)");
+    vcx.simulate_keystrokes("j");
+    ticks(vcx, 3);
+    vcx.simulate_keystrokes("k");
+    ticks(vcx, 10);
+    assert_eq!(asks_for(&w, "one") - listed, 2, "and once more when selected again");
+}
+
 // ---- D177: answers while the query is typed --------------------------------
 
 fn eyebrow(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> Option<String> {

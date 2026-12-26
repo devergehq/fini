@@ -8,6 +8,7 @@
 //! focus off the window's root, so `J`, `K`, `E`, `H` and `⌘K` reach the
 //! keymap on the first press (REQ-RDR-06).
 
+pub mod fetch;
 pub mod select;
 pub mod source;
 pub mod state;
@@ -187,7 +188,9 @@ pub fn remote_arrived(thread: fini_core::ids::ThreadId, messages: Vec<fini_core:
     {
         let sh = shared();
         let mut s = sh.borrow_mut();
-        s.remote.fetching.remove(&thread);
+        if let Some(m) = messages.first() {
+            s.remote.results.arrived(&(m.account_id.clone(), thread.clone()));
+        }
         for (a, id, bytes) in raw {
             s.remote.raw.insert((a, id), bytes);
         }
@@ -206,12 +209,58 @@ pub fn take_wanted_bodies() -> Vec<(fini_core::ids::AccountId, fini_core::ids::M
     std::mem::take(&mut shared().borrow_mut().remote.wanted)
 }
 
+/// Ask for a message's source unless it is on its way or gone. `user`: the
+/// user just opened it, so an earlier failure doesn't count. False when it
+/// will not come.
+pub fn want_body(account: &fini_core::ids::AccountId, id: &fini_core::ids::MessageId, user: bool) -> bool {
+    let sh = shared();
+    let r = &mut sh.borrow_mut().remote;
+    let k = (account.clone(), id.clone());
+    if r.bodies.wants(&k, user) {
+        r.bodies.start(k.clone());
+        r.wanted.push(k.clone());
+    }
+    r.bodies.in_flight(&k)
+}
+
+/// Sources that could not be fetched. The reader says so
+/// ([`fetch::Asks::has_failed`]); the caller redraws.
+pub fn bodies_failed(failed: &[(fini_core::ids::AccountId, fini_core::ids::MessageId, fetch::Why)]) {
+    let sh = shared();
+    let r = &mut sh.borrow_mut().remote;
+    for (a, m, why) in failed {
+        let ok = r.synced.get(a).copied();
+        r.bodies.failed(&(a.clone(), m.clone()), *why, ok);
+    }
+}
+
+/// When each account last synced. An account that has synced since a failure
+/// is back online: what failed is asked for again if it is on screen.
+pub fn accounts_synced(ok: std::collections::HashMap<fini_core::ids::AccountId, u64>) {
+    if shared().borrow().remote.synced == ok {
+        return;
+    }
+    let on_screen: std::collections::HashSet<_> = states().iter().flat_map(|s| s.borrow().cards.iter().map(|c| (c.account.clone(), c.id.clone())).collect::<Vec<_>>()).collect();
+    let due = {
+        let sh = shared();
+        let r = &mut sh.borrow_mut().remote;
+        // A due result is asked for by the search that has it selected.
+        r.results.synced(&ok, |_| true);
+        let due = r.bodies.synced(&ok, |k| on_screen.contains(k));
+        r.synced = ok;
+        due
+    };
+    for (a, m) in due {
+        want_body(&a, &m, false);
+    }
+}
+
 /// Sources arrived: every reader showing one of these messages reloads its thread.
-/// Each message is asked for once per launch.
 pub fn bodies_arrived(ids: &[(fini_core::ids::AccountId, fini_core::ids::MessageId)]) {
     if ids.is_empty() {
         return;
     }
+    ids.iter().for_each(|k| shared().borrow_mut().remote.bodies.arrived(k));
     for st in states() {
         let mut st = st.borrow_mut();
         if st.cards.iter().any(|c| ids.iter().any(|(a, m)| *a == c.account && *m == c.id)) {
@@ -291,14 +340,11 @@ pub fn set_ink(ink: fini_render::render::ReaderInk) -> bool {
     true
 }
 
-/// A provider fetch failed: a later open may try again.
-pub fn remote_failed(thread: &fini_core::ids::ThreadId) {
-    shared().borrow_mut().remote.fetching.remove(thread);
-}
-
-/// Whether the reader holds, or is fetching, `thread` from a provider.
-pub fn remote_known(thread: &fini_core::ids::ThreadId) -> bool {
+/// A search result could not be fetched: it is asked for again when it is
+/// selected again, or once its account is back online.
+pub fn remote_failed(account: &fini_core::ids::AccountId, thread: &fini_core::ids::ThreadId, why: fetch::Why) {
     let sh = shared();
-    let s = sh.borrow();
-    s.remote.threads.contains_key(thread) || s.remote.fetching.contains(thread)
+    let r = &mut sh.borrow_mut().remote;
+    let ok = r.synced.get(account).copied();
+    r.results.failed(&(account.clone(), thread.clone()), why, ok);
 }

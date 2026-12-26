@@ -137,11 +137,13 @@ pub fn utc_minute(ms: i64) -> String {
 pub struct RemoteThreads {
     pub threads: HashMap<fini_core::ids::ThreadId, Vec<Message>>,
     pub raw: HashMap<(AccountId, MessageId), Vec<u8>>,
-    /// Threads being fetched, so one open asks once.
-    pub fetching: std::collections::HashSet<fini_core::ids::ThreadId>,
+    /// The search-result threads asked for.
+    pub results: super::fetch::Asks<fini_core::ids::ThreadId>,
     /// Synced messages opened without a stored source, for the integration to fetch
     /// (REQ-PRV-40); taken by [`crate::reader::take_wanted_bodies`].
     pub wanted: Vec<(AccountId, MessageId)>,
-    /// Every source asked for, so one message is asked for once.
-    pub asked: std::collections::HashSet<(AccountId, MessageId)>,
+    /// The message sources asked for.
+    pub bodies: super::fetch::Asks<MessageId>,
+    /// When each account last synced (ms), as the integration last told.
+    pub synced: HashMap<AccountId, u64>,
 }

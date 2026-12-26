@@ -501,7 +501,7 @@ fn att_07_dropped_files_attach_to_compose_or_open_a_new_one() {
     let sub = dir.path().join("Folder");
     std::fs::create_dir_all(&sub).unwrap();
     assert_eq!(att::drop_files(&mut w, DropTarget::List, &[sub]), 0);
-    assert!(w.toast.as_deref().unwrap().contains("Zip"));
+    assert!(w.banners().iter().any(|b| b.text.contains("Zip")));
 }
 
 // ---- REQ-ATT-08 ---------------------------------------------------------

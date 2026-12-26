@@ -109,13 +109,9 @@ impl UiLoop {
             self.applied = self.shared.borrow().settings.clone();
             apply_settings(&self.hub, &self.applied);
         }
-        // Bodies the reader opened without a stored source: fetch them (REQ-PRV-40).
-        let wanted = crate::reader::take_wanted_bodies();
-        if !wanted.is_empty() {
-            self.hub.request(super::engine::Cmd::FetchBodies(wanted));
-        }
-        let arrived = std::mem::take(&mut *self.hub.bodies_arrived.lock().unwrap());
-        crate::reader::bodies_arrived(&arrived);
+        // Bodies the reader opened without a stored source: fetch them, and
+        // show what came or failed (REQ-PRV-40).
+        let sources = exchange_sources(&self.hub, cx);
         // List times say "9:41", "Yesterday" or "Tue": they change with the date
         // and the time zone. Compared here, not timed, so that a Mac that sleeps
         // through midnight or travels is right within a pass of waking.
@@ -128,7 +124,7 @@ impl UiLoop {
         };
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
-        let redraw = g != self.seen || !opens.is_empty() || !arrived.is_empty() || day != self.day;
+        let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day;
         (self.seen, self.day) = (g, day);
         if redraw {
             open_threads(cx, &opens);
@@ -209,6 +205,28 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     })
     .detach();
     Boot { hub, human, writer_lock, login_launch }
+}
+
+/// Message sources, between the UI and the sync side: hand the readers what
+/// arrived or failed, finish what waited for it, ask again for what an account
+/// back online can now answer, and request what is wanted (REQ-PRV-40). Returns
+/// whether something came back, for the window to be drawn.
+fn exchange_sources(hub: &Hub, cx: &mut gpui::App) -> bool {
+    let arrived = std::mem::take(&mut *hub.bodies_arrived.lock().unwrap());
+    let failed = std::mem::take(&mut *hub.bodies_failed.lock().unwrap());
+    crate::reader::bodies_arrived(&arrived);
+    crate::reader::bodies_failed(&failed);
+    let settled = !arrived.is_empty() || !failed.is_empty();
+    if settled {
+        crate::attachments::sources_settled(cx, &arrived, &failed);
+    }
+    let synced = hub.status.lock().unwrap().iter().filter_map(|(a, s)| Some((a.clone(), s.last_ok_ms?))).collect();
+    crate::reader::accounts_synced(synced);
+    let wanted = crate::reader::take_wanted_bodies();
+    if !wanted.is_empty() {
+        hub.request(super::engine::Cmd::FetchBodies(wanted));
+    }
+    settled
 }
 
 /// Run the sync loop: one tick a second (each account syncs on its own

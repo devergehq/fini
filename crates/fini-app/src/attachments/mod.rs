@@ -18,11 +18,12 @@ pub mod tnef;
 use crate::areas::{with_area, Area, Slot};
 use crate::menus::model::MenuState;
 use crate::state::compose::Draft;
-use crate::views::main::model::{Pane, Request, WindowModel};
+use crate::views::main::model::{notice, Pane, Request, WindowModel};
 use crate::views::main::MainView;
 use cache::Cache;
 use gpui::{AnyElement, Context};
 use handoff::{Handoff, Opened};
+use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_store::attachments::AttachmentRecord;
 use std::path::PathBuf;
 
@@ -76,6 +77,33 @@ pub struct Confirm {
     pub app: Option<String>,
 }
 
+/// A command waiting for its message's source to be fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub account: AccountId,
+    pub message: MessageId,
+    pub thread: ThreadId,
+    cmd: &'static str,
+    arg: Option<String>,
+    /// The chip it was pressed on: its file name, and which of that name.
+    chip: Option<(String, usize)>,
+    /// What to name if it can't be fetched.
+    what: String,
+}
+
+impl Waiting {
+    fn failed(&self, w: &WindowModel) {
+        notice(&w.shared, format!("Could not download {}", self.what));
+    }
+}
+
+/// What the reader says under a message while its file is fetched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub message: MessageId,
+    pub line: String,
+}
+
 /// Where files were dropped (REQ-ATT-07).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropTarget {
@@ -89,8 +117,10 @@ pub struct AttachmentsArea {
     pub services: Option<Services>,
     pub strip: Strip,
     pub confirm: Option<Confirm>,
-    /// Attachments whose bytes must be fetched before the command can run.
-    pub downloads: Vec<String>,
+    /// The command that runs once its message's source is here.
+    pub waiting: Option<Waiting>,
+    /// Drawn by the reader: a toast has no place on screen in a mail window.
+    pub note: Option<Note>,
     pub now_ms: i64,
     /// Save As… asked for a save panel: (attachment id, default folder).
     pub save_panel: Option<(String, PathBuf)>,
@@ -187,13 +217,101 @@ impl AttachmentsArea {
         let s = self.services.as_ref()?;
         match s.cache.get(&mut r, now).ok().flatten() {
             Some(b) => Some((r, b.to_vec())),
-            None => {
-                if !self.downloads.contains(&r.id) {
-                    self.downloads.push(r.id.clone());
-                }
-                None
-            }
+            None => None,
         }
+    }
+
+    /// The bytes of `ids`; when some are neither in memory nor cached, `None`,
+    /// and `cmd` runs once the message's source has been fetched.
+    fn bytes_or_wait(&mut self, w: &WindowModel, ids: &[String], cmd: &'static str, arg: Option<&str>) -> Option<Vec<(AttachmentRecord, Vec<u8>)>> {
+        let items: Vec<_> = ids.iter().filter_map(|id| self.bytes(id)).collect();
+        if items.len() == ids.len() {
+            return Some(items);
+        }
+        let missing: Vec<&AttachmentRecord> = ids.iter().filter(|id| !items.iter().any(|(r, _)| r.id == **id)).filter_map(|id| self.strip.records.iter().find(|r| r.id == *id)).collect();
+        let (r, thread) = (missing.first()?, w.focused_thread()?);
+        let p = Waiting {
+            account: r.account.clone(),
+            message: r.message.clone(),
+            thread,
+            cmd,
+            arg: arg.map(str::to_string),
+            chip: if ids.len() == 1 { self.chip_name(&ids[0]) } else { None },
+            what: if missing.len() == 1 { r.filename.clone() } else { format!("{} attachments", missing.len()) },
+        };
+        if crate::reader::want_body(&p.account, &p.message, true) {
+            self.note = Some(Note { message: p.message.clone(), line: "Downloading…".into() });
+            self.waiting = Some(p);
+        } else {
+            p.failed(w);
+        }
+        None
+    }
+
+    /// A chip by its file name and which of that name it is: ids differ
+    /// between the store's records and those read from the source.
+    fn chip_name(&self, id: &str) -> Option<(String, usize)> {
+        let chips = self.strip.chips();
+        let i = chips.iter().position(|r| r.id == id)?;
+        Some((chips[i].filename.clone(), chips[..i].iter().filter(|r| r.filename == chips[i].filename).count()))
+    }
+
+    fn chip_named(&self, (name, nth): &(String, usize)) -> Option<usize> {
+        self.strip.chips().iter().enumerate().filter(|(_, r)| r.filename == *name).nth(*nth).map(|(i, _)| i)
+    }
+
+    /// Whether the strip has the message's own source behind it.
+    pub fn has_source(&self) -> bool {
+        !self.raw.is_empty()
+    }
+
+    /// Show the strip's message from its source if that is here now, keeping
+    /// the focused file in focus.
+    fn from_source(&mut self, w: &WindowModel, thread: &ThreadId, message: &MessageId) -> bool {
+        let focused = self.focused_id().and_then(|id| self.chip_name(&id));
+        if !self.show_message(w, thread, message) {
+            return false;
+        }
+        self.strip.focused = focused.and_then(|f| self.chip_named(&f));
+        true
+    }
+
+    /// Message sources arrived or could not be fetched: run the command that
+    /// waited for one of them, if its message is still open, or say that the
+    /// file could not be downloaded. True when something changed.
+    pub fn settled(&mut self, w: &mut WindowModel, arrived: &[(AccountId, MessageId)], failed: &[(AccountId, MessageId, crate::reader::fetch::Why)]) -> bool {
+        let Some(p) = self.waiting.clone() else { return false };
+        let ours = |a: &AccountId, m: &MessageId| *a == p.account && *m == p.message;
+        let lost = failed.iter().any(|(a, m, _)| ours(a, m));
+        if !lost && !arrived.iter().any(|(a, m)| ours(a, m)) {
+            return false;
+        }
+        (self.waiting, self.note) = (None, None);
+        if lost {
+            p.failed(w);
+            return true;
+        }
+        if w.focused_thread().as_ref() != Some(&p.thread) || self.strip.records.first().is_none_or(|r| r.message != p.message) || self.confirm.is_some() {
+            return true; // the user has moved on
+        }
+        let chip = self.from_source(w, &p.thread, &p.message).then(|| p.chip.as_ref().map(|c| self.chip_named(c)));
+        let kept = self.strip.focused;
+        match chip {
+            // Its source has no such file, or can't be read.
+            None | Some(Some(None)) => {
+                p.failed(w);
+                return true;
+            }
+            Some(Some(i)) => self.strip.focused = i,
+            Some(None) => {}
+        }
+        // Quick Look is a toggle: one opened meanwhile is left alone.
+        let showing = self.services.as_ref().is_some_and(|s| s.handoff.quick_look.is_some());
+        if !(showing && p.cmd.starts_with("fini.attachment.quick_look")) {
+            self.run(w, p.cmd, p.arg.as_deref());
+        }
+        self.strip.focused = kept;
+        true
     }
 
     fn focused_id(&self) -> Option<String> {
@@ -201,10 +319,8 @@ impl AttachmentsArea {
     }
 
     fn open(&mut self, w: &mut WindowModel, id: &str, app: Option<&str>, confirmed: bool) {
-        let Some((r, b)) = self.bytes(id) else {
-            w.toast = Some("Downloading…".into());
-            return;
-        };
+        let cmd = if app.is_some() { "fini.attachment.open_with" } else { "fini.attachment.open" };
+        let Some((r, b)) = self.bytes_or_wait(w, &[id.to_string()], cmd, app).and_then(|v| v.into_iter().next()) else { return };
         let a = self.strip.assessment(&r);
         let Some(s) = self.services.as_mut() else { return };
         let res = match app {
@@ -215,11 +331,11 @@ impl AttachmentsArea {
             Ok(Opened::NeedsConfirm(text)) => self.confirm = Some(Confirm { text, record: r.id.clone(), app: app.map(str::to_string) }),
             Ok(Opened::Preview) => w.toast = Some(format!("Previewing {} in Fini", r.filename)),
             Ok(Opened::Opened(_)) => {}
-            Err(e) => w.toast = Some(format!("Could not open {}: {e}", r.filename)),
+            Err(e) => notice(&w.shared, format!("Could not open {}: {e}", r.filename)),
         }
     }
 
-    fn quick_look(&mut self, w: &mut WindowModel, start: usize) {
+    fn quick_look(&mut self, w: &mut WindowModel, start: usize, cmd: &'static str) {
         if let Some(s) = self.services.as_mut() {
             if s.handoff.quick_look.is_some() {
                 // The same command again closes the panel; focus returns to the chip.
@@ -231,11 +347,7 @@ impl AttachmentsArea {
             }
         }
         let ids: Vec<String> = self.strip.chips().iter().map(|r| r.id.clone()).collect();
-        let items: Vec<(AttachmentRecord, Vec<u8>)> = ids.iter().filter_map(|id| self.bytes(id)).collect();
-        if items.len() < ids.len() {
-            w.toast = Some("Downloading…".into());
-            return;
-        }
+        let Some(items) = self.bytes_or_wait(w, &ids, cmd, None) else { return };
         if let Some(s) = self.services.as_mut() {
             let _ = s.handoff.quick_look(&items, start);
         }
@@ -273,7 +385,7 @@ impl AttachmentsArea {
 pub fn drop_files(w: &mut WindowModel, target: DropTarget, paths: &[PathBuf]) -> usize {
     let (dirs, files): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| p.is_dir());
     if !dirs.is_empty() {
-        w.toast = Some(format!("Folders can't be attached. Zip “{}” first?", dirs[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        notice(&w.shared, format!("Folders can't be attached. Zip “{}” first?", dirs[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     }
     let names: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     if names.is_empty() {
@@ -296,6 +408,19 @@ pub fn drop_files(w: &mut WindowModel, target: DropTarget, paths: &[PathBuf]) ->
     names.len()
 }
 
+/// Tell every window which message sources arrived or could not be fetched
+/// ([`AttachmentsArea::settled`]).
+pub fn sources_settled(cx: &mut gpui::App, arrived: &[(AccountId, MessageId)], failed: &[(AccountId, MessageId, crate::reader::fetch::Why)]) {
+    for win in cx.windows() {
+        let Some(h) = win.downcast::<MainView>() else { continue };
+        let _ = h.update(cx, |v, _, cx| {
+            if area(&mut v.model, |a, w| a.settled(w, arrived, failed)).unwrap_or(false) {
+                cx.notify();
+            }
+        });
+    }
+}
+
 /// Run a closure on the window's attachments area.
 pub fn area<R>(w: &mut WindowModel, f: impl FnOnce(&mut AttachmentsArea, &mut WindowModel) -> R) -> Option<R> {
     with_area::<AttachmentsArea, _>(w, f)
@@ -307,6 +432,18 @@ impl Area for AttachmentsArea {
     }
 
     fn run(&mut self, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> bool {
+        if cmd.starts_with("fini.attachment.") {
+            // A newer command replaces one still waiting, and what was said of it.
+            if !matches!(cmd, "fini.attachment.next" | "fini.attachment.previous" | "fini.attachment.leave" | "fini.attachment.focus_strip") {
+                (self.waiting, self.note) = (None, None);
+            }
+            // The source may have come since the strip was read from the store.
+            if !self.has_source() {
+                if let (Some(t), Some(m)) = (w.focused_thread(), self.strip.records.first().map(|r| r.message.clone())) {
+                    self.from_source(w, &t, &m);
+                }
+            }
+        }
         let n = self.strip.chips().len();
         if self.confirm.is_some() {
             // The confirmation is modal: Escape cancels; only its button confirms.
@@ -358,26 +495,22 @@ impl Area for AttachmentsArea {
                 if n == 0 {
                     return false;
                 }
-                self.quick_look(w, start);
+                self.quick_look(w, start, "fini.attachment.quick_look");
             }
             "fini.attachment.quick_look_all" => {
                 if n == 0 {
                     return false;
                 }
-                self.quick_look(w, 0);
+                self.quick_look(w, 0, "fini.attachment.quick_look_all");
             }
             "fini.attachment.save" => {
                 let Some(id) = self.focused_id() else { return false };
-                match self.bytes(&id) {
-                    Some((r, b)) => {
-                        if let Some(s) = self.services.as_mut() {
-                            match s.handoff.save(&r, &b) {
-                                Ok((_, toast)) => w.toast = Some(toast),
-                                Err(e) => w.toast = Some(format!("Could not save: {e}")),
-                            }
-                        }
+                let Some((r, b)) = self.bytes_or_wait(w, &[id], "fini.attachment.save", None).and_then(|v| v.into_iter().next()) else { return true };
+                if let Some(s) = self.services.as_mut() {
+                    match s.handoff.save(&r, &b) {
+                        Ok((_, toast)) => w.toast = Some(toast),
+                        Err(e) => notice(&w.shared, format!("Could not save: {e}")),
                     }
-                    None => w.toast = Some("Downloading…".into()),
                 }
             }
             "fini.attachment.save_as" => {
@@ -391,22 +524,18 @@ impl Area for AttachmentsArea {
                     return false;
                 }
                 let ids: Vec<String> = self.strip.chips().iter().map(|r| r.id.clone()).collect();
-                let items: Vec<_> = ids.iter().filter_map(|id| self.bytes(id)).collect();
-                if items.len() < ids.len() {
-                    w.toast = Some("Downloading…".into());
-                    return true;
-                }
+                let Some(items) = self.bytes_or_wait(w, &ids, "fini.attachment.save_all", arg) else { return true };
                 if let Some(s) = self.services.as_mut() {
                     let dir = arg.map(PathBuf::from).unwrap_or_else(|| s.handoff.last_folder.clone());
                     match s.handoff.save_all(&items, &dir) {
                         Ok(p) => w.toast = Some(format!("Saved {} attachments to {}", p.len(), dir.display())),
-                        Err(e) => w.toast = Some(format!("Could not save: {e}")),
+                        Err(e) => notice(&w.shared, format!("Could not save: {e}")),
                     }
                 }
             }
             "fini.attachment.copy" => {
                 let Some(id) = self.focused_id() else { return false };
-                if let Some((r, b)) = self.bytes(&id) {
+                if let Some((r, b)) = self.bytes_or_wait(w, &[id], "fini.attachment.copy", None).and_then(|v| v.into_iter().next()) {
                     if let Some(s) = self.services.as_mut() {
                         let _ = s.handoff.copy(&r, &b);
                     }
@@ -438,6 +567,10 @@ impl Area for AttachmentsArea {
             Slot::Overlay => crate::views::attachments::overlay(self, w, cx),
             _ => None,
         }
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

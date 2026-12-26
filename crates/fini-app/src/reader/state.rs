@@ -159,6 +159,8 @@ pub struct Card {
     pub date_ms: i64,
     /// `Reply-To` names another domain than `From` (REQ-RDR-24).
     pub reply_to_mismatch: bool,
+    /// Its source is not here: the card shows the snippet.
+    pub missing: bool,
     pub body: Option<OpenedBody>,
     pub toggle: DarkToggle,
     /// Bumped whenever the body re-renders and its strips are painted anew.
@@ -253,6 +255,11 @@ pub enum Effect {
 /// The reader of one window.
 #[derive(Default)]
 pub struct ReaderState {
+    /// The thread the user has open; unlike `thread` it is kept while the
+    /// cards are being built again.
+    shown: Option<ThreadId>,
+    /// What came of a file asked for on a message shown here.
+    pub file_note: Option<crate::attachments::Note>,
     /// The reading column's scroll, and the inline draft it last scrolled
     /// into view for (an opened reply shows whole, D145).
     pub scroll: gpui::ScrollHandle,
@@ -477,7 +484,10 @@ impl ReaderState {
         if let Some(t) = self.tracker.as_mut() {
             t.thread_closed();
         }
-        *self = ReaderState { tracker: self.tracker.take(), paints: self.paints, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
+        // The same thread shown afresh (a source arrived, a setting changed)
+        // is not the user opening it again.
+        let opened = self.shown != thread;
+        *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
         self.thread = thread.clone();
         let Some(thread) = thread else { return vec![] };
         let sh = shared();
@@ -489,6 +499,7 @@ impl ReaderState {
         {
             let s = sh.borrow();
             for (m, st) in messages.iter().zip(&plan.cards) {
+                let mut gap = false;
                 let raw = s
                     .source
                     .raw_for(&m.account_id, &m.id)
@@ -496,6 +507,7 @@ impl ReaderState {
                     .unwrap_or_else(|| {
                         // Not stored yet (backfilled mail keeps metadata only): show the
                         // snippet and ask for the source (REQ-PRV-40).
+                        gap = true;
                         missing.push((m.account_id.clone(), m.id.clone()));
                         synthesise(m)
                     });
@@ -510,6 +522,7 @@ impl ReaderState {
                     snippet: m.snippet.clone(),
                     date_ms: m.date_ms,
                     reply_to_mismatch: mismatch,
+                    missing: gap,
                     body: None,
                     toggle: s.dark_default,
                     generation: 0,
@@ -521,13 +534,8 @@ impl ReaderState {
                 });
             }
         }
-        {
-            let mut s = sh.borrow_mut();
-            for k in missing {
-                if s.remote.asked.insert(k.clone()) {
-                    s.remote.wanted.push(k);
-                }
-            }
+        for (a, m) in missing {
+            super::want_body(&a, &m, opened);
         }
         self.focus = plan.focus;
         for c in self.cards.iter_mut().filter(|c| c.state == CardState::Expanded) {

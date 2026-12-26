@@ -117,6 +117,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     }
     {
         let mut s = area.state.borrow_mut();
+        s.file_note = w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<crate::attachments::AttachmentsArea>()?.note.clone());
         let opened = s.thread != thread;
         let mut marked = s.show(thread.clone(), messages, dark, now);
         if opened && s.raw.is_none() && crate::reader::shared().borrow().raw_on_open {
@@ -203,6 +204,9 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             if let Some(sm) = summary {
                 col = col.child(summary_block(&t, &sm));
             }
+            if n == 0 && result_failed(tid) {
+                col = col.child(notice(&t, "reader-load-failed-0".into(), LOAD_FAILED.into(), true));
+            }
             let earlier = if lift { n - 1 } else { n };
             if earlier > 0 {
                 let mut stack = div().id("thread-stack").debug_selector(|| "thread-stack".into()).flex().flex_col().gap(px(8.));
@@ -280,6 +284,27 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         root = root.child(d);
     }
     root.into_any_element()
+}
+
+/// What the reader says when a message's source could not be fetched.
+const LOAD_FAILED: &str = "This message could not be loaded";
+
+/// Whether the search result `t` could not be fetched, from any account.
+fn result_failed(t: &ThreadId) -> bool {
+    let sh = crate::reader::shared();
+    let s = sh.borrow();
+    s.remote.results.any_failed(t)
+}
+
+/// One plain line about a message; a failure has the remote-content banner's colours.
+fn notice(t: &Theme, selector: String, line: String, failed: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .role(Role::Status)
+        .aria_label(line.clone())
+        .when(failed, |d| d.p(px(SPACING[2])).rounded(px(RADIUS_CHIP)).bg(t.hsla("bg.warning.tint")))
+        .child(text(t, line, if failed { "warning.text" } else { "text.secondary" }, "font.ui"))
 }
 
 /// Text in the design's own type: Inter, or JetBrains Mono for header values.
@@ -652,11 +677,15 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
                 .child(text(t, SIMPLIFIED_CHIP, "text.secondary", "font.ui")),
         );
     }
+    if c.missing && crate::reader::shared().borrow().remote.bodies.has_failed(&(c.account.clone(), c.id.clone())) {
+        card = card.child(notice(t, format!("reader-load-failed-{i}"), LOAD_FAILED.into(), true));
+    }
     let body_text = c.body_text();
     // In a thread every card keeps room for the focus ring's indent, so
     // moving focus never lays an email out again.
     let html_w = if multi && html_w > 0.0 { html_w - FOCUS_RING_INDENT } else { html_w };
     let body = body_view(&mut s, i, t, area, body_text, (body_max, html_w), cx);
+    let file_note = s.file_note.clone().filter(|n| n.message == msg_id);
     drop(s);
     let mut body_col = div().flex().flex_col().gap(px(14.)).child(body);
     if !atts.is_empty() {
@@ -711,6 +740,9 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         }
         body_col = body_col.child(row);
     }
+    if let Some(n) = file_note {
+        body_col = body_col.child(notice(t, format!("attachment-note-{i}"), n.line, false));
+    }
     card = card.child(body_col);
     card.into_any_element()
 }
@@ -719,7 +751,9 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
 /// source in memory; key focus moves to the reader so the strip's keys apply.
 fn focus_chip(this: &mut MainView, thread: &ThreadId, message: &MessageId, k: usize) -> bool {
     let ok = crate::attachments::area(&mut this.model, |a, w| {
-        let shown = a.strip.records.first().is_some_and(|r| &r.message == message) || a.show_message(w, thread, message);
+        let same = a.strip.records.first().is_some_and(|r| &r.message == message);
+        // Chip k here is chip k of the message's source, not of the store's records.
+        let shown = (same && a.has_source()) || a.show_message(w, thread, message) || same;
         if shown && k < a.strip.chips().len() {
             a.strip.focused = Some(k);
             true
