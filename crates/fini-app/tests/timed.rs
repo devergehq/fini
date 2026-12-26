@@ -66,6 +66,13 @@ fn worst(v: &[Duration]) -> Duration {
     v.iter().copied().max().unwrap()
 }
 
+/// For a budget on one key press: a single pause of the machine does not count,
+/// slowness that most presses have does.
+fn median(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[v.len() / 2]
+}
+
 /// Cheap stand-in for "random": a fixed LCG, so failures reproduce.
 fn picks(n: usize, k: usize) -> Vec<usize> {
     let mut x: u64 = 0x2545_F491_4F6C_DD1D;
@@ -180,22 +187,27 @@ fn key_06_e_removes_row_and_focuses_next_within_a_frame() {
     let _alone = alone();
     let mb = {
         let mut b = Builder::default().account("dev", "DEV", "d@example.com");
-        for i in 0..1000 {
+        // Seven presses, the last on 1,000 rows.
+        for i in 0..1006 {
             b = b.thread("dev", &format!("t{i:04}"), "S", "x", MailClass::Important, &[]);
         }
         b.build()
     };
     let mut m = viewer(shared_with(mb));
     m.cursor = 10;
-    let target = m.focused_thread().unwrap();
-    let next = m.rows()[11].thread.clone();
-    let t = Instant::now();
-    press(&mut m, "e");
-    let rows = m.rows();
-    let elapsed = t.elapsed();
-    assert!(!rows.iter().any(|r| r.thread == target));
-    assert_eq!(m.focused_thread(), Some(next));
-    assert!(elapsed < Duration::from_millis(16), "{elapsed:?}");
+    let mut times = vec![];
+    for _ in 0..7 {
+        let target = m.focused_thread().unwrap();
+        let next = m.rows()[11].thread.clone();
+        let t = Instant::now();
+        press(&mut m, "e");
+        let rows = m.rows();
+        times.push(t.elapsed());
+        assert!(rows.len() >= 999 && !rows.iter().any(|r| r.thread == target));
+        assert_eq!(m.focused_thread(), Some(next));
+    }
+    eprintln!("key_06 E {times:?}");
+    assert!(median(times.clone()) < Duration::from_millis(16), "the median of {times:?}");
     // S, U, J, K act on the focused thread too.
     let f = m.focused_thread().unwrap();
     press(&mut m, "s");
