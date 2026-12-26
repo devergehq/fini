@@ -12,7 +12,7 @@ env:
 jobs:
   macos: # the name ci.yml uses, so that master's cache is found
     runs-on: macos-15
-    timeout-minutes: 75
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       max-parallel: 1 # leave the other runners to pull requests and master
@@ -20,17 +20,23 @@ jobs:
         include:
           - { package: fini-sync, test: sync, minutes: 15 }
           - { package: fini-sendd, test: lock_protocol, minutes: 8 }
+          - { package: usr_08, test: history, minutes: 0 }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust
           save-if: false
-      - run: cargo test -p ${{ matrix.package }} --test ${{ matrix.test }} --no-run
+      - if: matrix.test == 'history'
+        run: bash .github/history.sh
+      - if: matrix.test != 'history'
+        run: cargo test -p ${{ matrix.package }} --test ${{ matrix.test }} --no-run
       - name: Loop
+        if: matrix.test != 'history'
         env:
           P: ${{ matrix.package }}
           T: ${{ matrix.test }}
