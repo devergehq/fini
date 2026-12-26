@@ -625,17 +625,19 @@ impl Mailbox {
                         other => has(&Label::User(other.to_string())),
                     }
             }
-            // Local search: subject, or a message's sender name or address
-            // (REQ-USR-28 searches "for a sender's name").
-            View::Search(q) => {
-                let q = q.to_lowercase();
-                t.subject.to_lowercase().contains(&q)
-                    || t.messages.iter().filter_map(|m| self.messages.get(m)).any(|m| {
-                        m.from.email.to_lowercase().contains(&q) || m.from.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&q))
-                    })
-            }
+            View::Search(q) => self.matches_query(t, &q.to_lowercase()),
             View::Allowed | View::AgentDrafts | View::Outbox | View::Attachments => false,
         }
+    }
+
+    /// Local search: subject, or a message's sender name or address
+    /// (REQ-USR-28 searches "for a sender's name"). `q` is in lower case.
+    fn matches_query(&self, t: &Thread, q: &str) -> bool {
+        t.subject.to_lowercase().contains(q)
+            || t.messages
+                .iter()
+                .filter_map(|m| self.messages.get(m))
+                .any(|m| m.from.email.to_lowercase().contains(q) || m.from.name.as_deref().is_some_and(|n| n.to_lowercase().contains(q)))
     }
 
     /// The rows of a view under an account filter, newest first, with the
@@ -671,13 +673,16 @@ impl Mailbox {
                 .collect();
         }
         let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id)).collect();
-        if matches!(view, View::Search(_)) {
-            // Matching a query needs no class facts: narrow first, then sort
-            // and work out facts only for the hits (REQ-USR-28).
-            let none = Facts { class: None, labels: BTreeSet::new() };
-            threads.retain(|t| self.belongs_with(view, t, &none));
+        if let View::Search(q) = view {
+            let q = q.to_lowercase();
+            threads.retain(|t| self.matches_query(t, &q));
         }
         threads.sort_by(|a, b| b.last_date_ms.cmp(&a.last_date_ms).then(a.id.cmp(&b.id)));
+        if matches!(view, View::Search(_)) {
+            // Every thread left is a row: a search asks nothing of a thread's
+            // class or labels (REQ-USR-28).
+            return threads.iter().map(|t| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false }).collect();
+        }
         let facts: Vec<Facts> = threads.iter().map(|t| self.facts(t)).collect();
         let mut out = Vec::new();
         if view.is_inbox_view() {
@@ -860,12 +865,7 @@ impl Mailbox {
 
     /// The Edit menu's Undo title ("Undo Done"; REQ-MNU-06).
     pub fn undo_title(&self) -> String {
-        match self.undo.peek() {
-            Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-            Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-            Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-            None => "Undo".into(),
-        }
+        undo_title_of(self.undo.peek())
     }
 
     /// Reconnect: flush the offline queue to the provider in order.
@@ -878,6 +878,16 @@ impl Mailbox {
                 self.provider.apply(&a, &d);
             }
         }
+    }
+}
+
+/// The Edit menu's title for undoing `entry`.
+pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    match entry {
+        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
+        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
+        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
+        None => "Undo".into(),
     }
 }
 

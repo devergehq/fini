@@ -10,12 +10,13 @@ use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
 use super::{addr, contacts::ContactBook, mime, quote};
 use crate::state::mailbox::DraftMarks;
+use crate::state::toast::Toast;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::{HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
 use fini_provider::{Provider, ProviderError};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ const WILL_RETRY: &str = " — will retry";
 pub const UNREACHED: &str = "Could not reach Gmail — will retry";
 /// "Send Now and Quit" waits this long for the provider.
 pub const QUIT_WAIT_MS: i64 = 10_000;
+/// How many confirmed sends are remembered, for a window that says so late.
+const CONFIRMED_KEPT: usize = 32;
 
 /// How compose reaches one account's provider: drafts and send-as through
 /// the `Provider` trait, sending through fini-send's `SendProvider`.
@@ -131,6 +134,9 @@ pub struct ComposeEngine {
     store: Box<dyn SendStore>,
     /// Composers of sends in their hold, to reopen on Undo.
     held: HashMap<String, Composer>,
+    /// Keys of the latest sends the provider confirmed, oldest first: only
+    /// these may be called sent. At most [`CONFIRMED_KEPT`].
+    confirmed: VecDeque<String>,
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
@@ -223,6 +229,7 @@ impl ComposeEngine {
             sends,
             store,
             held: HashMap::new(),
+            confirmed: VecDeque::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
             gone_drafts: Default::default(),
@@ -822,6 +829,8 @@ impl ComposeEngine {
             next_try_ms: release,
         };
         tracing::info!(account = %entry.account, key = %key, release_in_ms = release - now, "send: held");
+        // A draft's key comes back when it is cancelled and sent again.
+        self.confirmed.retain(|k| *k != key);
         self.sends.push(entry);
         self.persist();
         self.held.insert(key.clone(), c);
@@ -857,6 +866,22 @@ impl ComposeEngine {
         c.calendar_reply = s.snapshot.calendar_reply.clone();
         c.plain_only = c.calendar_reply.is_some();
         c
+    }
+
+    /// The newest send in its hold that can still go out.
+    pub fn counting_down(&self) -> Option<&StoredSend> {
+        self.sends.iter().filter(|s| s.state == SendState::Held && !self.account_removed(s)).max_by_key(|s| s.release_at_ms)
+    }
+
+    /// What a window that followed the send `key` says once its hold is over
+    /// (REQ-CMP-28). A send that is gone is "sent" only if the provider
+    /// confirmed it; one called off says nothing.
+    pub fn after_hold(&self, key: &str) -> Option<Toast> {
+        match self.sends.iter().find(|s| s.key == key) {
+            Some(s) if s.state == SendState::Sending => Some(Toast::on_its_way(key)),
+            Some(_) => Some("Message in Outbox".into()),
+            None => self.confirmed.iter().any(|k| k == key).then(|| "Message sent".into()),
+        }
     }
 
     pub fn held_keys(&self) -> Vec<String> {
@@ -1175,6 +1200,10 @@ impl ComposeEngine {
                         let s = self.sends.remove(pos);
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
                         crate::reader::invite::mail_ended(&AccountId::new(s.account.clone()), &s.key, true);
+                        self.confirmed.push_back(s.key.clone());
+                        if self.confirmed.len() > CONFIRMED_KEPT {
+                            self.confirmed.pop_front();
+                        }
                         if let Some(d) = s.draft {
                             self.forget_known(&d);
                             self.jobs.push(Job::DeleteDraft { account: AccountId::new(s.account), draft: d });
