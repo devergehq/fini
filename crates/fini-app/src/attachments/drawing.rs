@@ -196,6 +196,8 @@ pub struct Drawing {
     pub rows: u32,
     /// Something in it would come from elsewhere, and was left out.
     pub blocked: bool,
+    /// The page goes on below its last row here.
+    pub cut: bool,
 }
 
 /// Ends a process from another thread, also in the middle of an answer.
@@ -246,7 +248,7 @@ impl Drawing {
                 }
             }
         });
-        let mut d = Drawing { child, input, answers, cols: 0, rows: 0, blocked: false };
+        let mut d = Drawing { child, input, answers, cols: 0, rows: 0, blocked: false, cut: false };
         let head = [&[if kind == Kind::Html { b'H' } else { b'S' }][..], &width.to_le_bytes(), &scale.to_bits().to_le_bytes(), &(file.len() as u32).to_le_bytes()].concat();
         let a = d.ask(&[&head, file])?;
         let [1, blocked, size @ ..] = &a[..] else { return None };
@@ -254,7 +256,7 @@ impl Drawing {
         if cols == 0 || rows == 0 || cols > MOST_COLS {
             return None;
         }
-        (d.cols, d.rows, d.blocked) = (cols, rows.min(MOST_ROWS), *blocked == 1);
+        (d.cols, d.rows, d.blocked, d.cut) = (cols, rows.min(MOST_ROWS), *blocked == 1, rows > MOST_ROWS);
         Some(d)
     }
 

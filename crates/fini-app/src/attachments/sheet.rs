@@ -15,6 +15,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 pub const BLOCKED: &str = "Remote content is blocked";
+pub const CUT: &str = "Only the first part is shown.";
+pub const BLOCKED_AND_CUT: &str = "Remote content is blocked. Only the first part is shown.";
 pub const NO_LINKS: &str = "Links don't open in a preview";
 pub const CANNOT: &str = "This file can't be shown.";
 
@@ -63,6 +65,7 @@ pub struct Sheet {
     pub rows: u32,
     pub scale: f32,
     pub blocked: bool,
+    pub cut: bool,
     /// A link was clicked.
     pub link: bool,
     /// The strips on screen and near it; `None` while one is being painted.
@@ -86,6 +89,7 @@ impl Sheet {
             rows: 0,
             scale: 1.0,
             blocked: false,
+            cut: false,
             link: false,
             strips: BTreeMap::new(),
             scroll: ScrollHandle::new(),
@@ -94,9 +98,11 @@ impl Sheet {
 
     /// The sheet's one line under the title.
     pub fn line(&self) -> Option<&'static str> {
-        match (self.link, self.blocked) {
-            (true, _) => Some(NO_LINKS),
-            (_, true) => Some(BLOCKED),
+        match (self.link, self.blocked, self.cut) {
+            (true, ..) => Some(NO_LINKS),
+            (_, true, true) => Some(BLOCKED_AND_CUT),
+            (_, true, _) => Some(BLOCKED),
+            (_, _, true) => Some(CUT),
             _ => None,
         }
     }

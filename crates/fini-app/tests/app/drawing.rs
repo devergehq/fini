@@ -1,7 +1,7 @@
 //! REQ-ATT-36: the process that draws an HTML or SVG attachment, on files that
 //! mean harm and on files that ask for others.
 
-use fini_app::attachments::drawing::{Drawing, Kind, MOST_BYTES};
+use fini_app::attachments::drawing::{Drawing, Kind, MOST_BYTES, MOST_ROWS};
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -73,6 +73,16 @@ fn att_36_edges_blend_into_white() {
         let darkest = p.rgba.chunks(4).map(|c| c[0]).min().unwrap();
         assert!(darkest >= 0xe8 - 2, "{kind:?}: no pixel is darker than the colour drawn: {darkest}");
         assert_eq!(p.rgba[p.rgba.len() - 4..], [255; 4], "{kind:?}: the page is white");
+    }
+}
+
+/// A page longer than the longest picture is cut there, and says so.
+#[test]
+fn att_36_a_page_too_long_is_cut() {
+    for (px, cut) in [(MOST_ROWS - 100, false), (MOST_ROWS + 100, true)] {
+        let mut d = open(Kind::Html, format!("<body style='margin:0'><div style='height:{px}px'>x</div>").as_bytes()).unwrap();
+        assert_eq!((d.rows == MOST_ROWS, d.cut), (cut, cut), "{} rows", d.rows);
+        assert!(d.paint(d.rows - 1, 1).is_some(), "its last row is drawn");
     }
 }
 

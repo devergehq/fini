@@ -114,7 +114,7 @@ fn open(shared: &SharedSheet, view: &Entity<MainView>, width: f32, scale: f32, c
             let mut s = shared.borrow_mut();
             match drawn {
                 Some(d) => {
-                    (s.cols, s.rows, s.blocked, s.stage) = (d.cols, d.rows, d.blocked, Stage::Shown);
+                    (s.cols, s.rows, s.blocked, s.cut, s.stage) = (d.cols, d.rows, d.blocked, d.cut, Stage::Shown);
                     s.drawing = Some(Arc::new(Mutex::new(d)));
                 }
                 None => s.stage = Stage::Failed,

@@ -2124,7 +2124,7 @@ fn att_36_open_with_shows_the_sheet_too(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn att_36_the_sheets_one_line(cx: &mut TestAppContext) {
-    use fini_app::attachments::sheet::{BLOCKED, NO_LINKS};
+    use fini_app::attachments::sheet::{BLOCKED, BLOCKED_AND_CUT, CUT, NO_LINKS};
     let (mut o, desk) = with_parts(cx, PAGE_PART, "att36-line");
     click(&mut o, "attachment-0-1");
     let line = |o: &mut Opened| sheet_of(o).unwrap().borrow().line();
@@ -2139,6 +2139,14 @@ fn att_36_the_sheets_one_line(cx: &mut TestAppContext) {
     assert_eq!(line(&mut o), Some(NO_LINKS));
     assert_eq!(o.vcx.opened_url(), None);
     assert!(desk.calls().is_empty(), "{:?}", desk.calls());
+
+    let long = "--m\r\nContent-Type: text/html; name=\"long.html\"\r\nContent-Disposition: attachment; filename=\"long.html\"\r\n\r\n<div style=\"height:300000px\">x</div>\r\n";
+    for (part, says) in [(long.to_string(), CUT), (long.replace("x</div>", "<img src=\"https://example.com/a.png\"></div>"), BLOCKED_AND_CUT)] {
+        let (mut o, _) = with_parts(cx, &part, "att36-cut");
+        click(&mut o, "attachment-0-1");
+        assert_eq!(sheet_of(&mut o).unwrap().borrow().line(), Some(says));
+        assert!(has(&mut o, "attachment-sheet-line"));
+    }
 }
 
 #[gpui::test]
