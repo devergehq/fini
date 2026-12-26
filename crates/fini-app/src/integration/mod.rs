@@ -6,6 +6,7 @@
 //!   and [`OutboxSink`], triage's `LabelSink` over sync's outbox.
 //! - [`mirror`]: the triage model into the shell's `Mailbox`.
 //! - [`runtime`]: the one async executor, [`spawn`], and [`boot`].
+//! - [`saved`]: each account's triage state in its store, across relaunches.
 //! - [`search`]: live search over the hub's providers ([`search::HubBackend`]).
 
 pub mod engine;
@@ -13,6 +14,7 @@ pub mod item;
 pub mod mirror;
 pub mod offline;
 pub mod runtime;
+pub mod saved;
 pub mod search;
 
 pub use engine::{Cmd, Hub, Integration, Notifier, OutboxSink, PlatformNotifier, RecordingNotifier};

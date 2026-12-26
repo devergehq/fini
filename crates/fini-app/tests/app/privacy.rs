@@ -94,7 +94,7 @@ fn sec_12_reader_runs_no_script_posts_no_form_and_loads_no_file_url() {
     let mut st = ReaderState::default();
     st.show(Some(ThreadId::new("t1")), messages, false, Instant::now());
     assert!(st.cards[0].is_html(), "rendered as HTML through the sandboxed path");
-    assert!(st.ensure_bitmap(0).is_some(), "Blitz painted the body");
+    assert!(paint_body(&mut st, 0), "Blitz painted the body");
     let text = st.cards[0].body_text();
     assert!(text.contains("Visible text"), "{text}");
     for ran in ["ONLOAD-RAN", "SCRIPT-RAN", "ERROR-RAN"] {
@@ -110,7 +110,7 @@ fn sec_12_reader_runs_no_script_posts_no_form_and_loads_no_file_url() {
 
     // The user allows remote content: only the plan's http(s) URL is fetched.
     st.choose(0, RemoteChoice::LoadOnce);
-    let _ = st.ensure_bitmap(0);
+    let _ = paint_body(&mut st, 0);
     let urls = fetched.0.lock().unwrap().clone();
     assert!(urls.iter().all(|u| u.starts_with("https://") || u.starts_with("http://")), "{urls:?}");
     assert!(!urls.iter().any(|u| u.contains("etc/hosts") || u.contains("etc/passwd") || u.starts_with("fini") || u.contains("/collect")), "{urls:?}");
@@ -268,7 +268,7 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
         st.show(Some(t.clone()), msgs, false, Instant::now());
         for i in 0..st.cards.len() {
             st.expand(i, false);
-            let _ = st.ensure_bitmap(i);
+            let _ = paint_body(&mut st, i);
         }
     }
     assert!(fetched.0.lock().unwrap().is_empty(), "remote content blocked by default: {:?}", fetched.0.lock().unwrap());
@@ -327,7 +327,7 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
     st.show(None, vec![], false, Instant::now());
     st.show(Some(sale), msgs, false, Instant::now());
     st.choose(0, RemoteChoice::AlwaysFromSender);
-    let _ = st.ensure_bitmap(0);
+    let _ = paint_body(&mut st, 0);
     let remote: BTreeSet<String> = fetched.0.lock().unwrap().iter().map(|u| host(u)).collect();
     assert!(remote.contains("cdn.shop.example"), "{remote:?}");
     for h in &remote {
@@ -341,4 +341,10 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
     let has_local = panel.auth_rows.iter().flatten().chain(panel.local_only.iter()).any(|r| r.local.is_some());
     assert!(has_local, "local DKIM/DMARC beside the provider's: {panel:?}");
     integration::runtime::uninstall();
+}
+
+/// Paint the whole of card `i`'s HTML body, as scrolling through it does.
+fn paint_body(st: &mut fini_app::reader::state::ReaderState, i: usize) -> bool {
+    let Some((_, h)) = st.cards[i].painted_size() else { return false };
+    (0..h.div_ceil(fini_app::views::reader::strips::STRIP_ROWS)).all(|n| st.strip(i, n).is_some())
 }

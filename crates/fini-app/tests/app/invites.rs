@@ -175,6 +175,35 @@ fn att_41_add_then_answer_then_email_only_on_a_click_and_undo_takes_it_back(cx: 
     assert!(r.drawn("invite-0-button-1"), "Email my answer is offered again");
 }
 
+/// The To and From lines of an emailed answer, exactly. To is the organiser's
+/// address alone, so a comma or an accent in their name can neither split it
+/// into two recipients nor go out unencoded. From is the account's own name,
+/// quoted or encoded (D183).
+#[gpui::test]
+fn att_41_emailed_answer_has_exact_to_and_from_lines_for_any_name(cx: &mut TestAppContext) {
+    let r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    let (eng, client) = (fini_app::compose::engine(&r.shared), AccountId::new("client"));
+    let mut e = eng.borrow_mut();
+    let me = fini_mime::invite::Person { name: String::new(), email: "patrick@client.example".into() };
+    let names = [("Example, Pat", "\"Example, Pat\" <patrick@client.example>"), ("Zoë Example", "=?utf-8?B?Wm/DqyBFeGFtcGxl?=\r\n <patrick@client.example>")];
+    for organiser in ["Haddad, Omar", "Zoë Ångström", "Haddad, Zoë"] {
+        for (mine, from) in names {
+            let mut i = (*INVITES[4].invite()).clone();
+            i.organizer.as_mut().unwrap().name = organiser.into();
+            let l = invite::letter(&i, &me, fini_mime::invite::Answer::Yes, 0, &dc::melbourne()).unwrap();
+            e.set_from_names(vec![(me.email.clone(), Some(mine.into()))]);
+            e.hold_invite_reply(&client, &me.email, l).unwrap();
+            let raw = String::from_utf8(e.sends.last().unwrap().rfc822.clone()).unwrap();
+            let head = format!("\r\n{}\r\n", raw.split("\r\n\r\n").next().unwrap());
+            for (line, want) in [("From", from), ("To", "<omar@suppliers.example>")] {
+                assert!(head.contains(&format!("\r\n{line}: {want}\r\n")), "{organiser} / {mine}: {line}\n{head}");
+                assert_eq!(head.matches(&format!("\r\n{line}: ")).count(), 1, "one {line} line");
+            }
+            assert!(!head.contains("\r\nCc:") && !head.contains("\r\nBcc:"), "nobody else is written to\n{head}");
+        }
+    }
+}
+
 /// The vendor invite added, answered Yes and emailed, with the Outbox in a
 /// store that outlives a relaunch. Returns the send's key.
 fn emailed(r: &mut Rig, outbox: &MemoryStore) -> String {

@@ -229,9 +229,11 @@ pub fn undo_done_of(w: &mut WindowModel, thread: &fini_core::ids::ThreadId) -> O
     Some(undone)
 }
 
-/// Mirror the model into the window's mailbox, keep the cursor on a row
-/// (the next one after a removal), push the badge and wake the sync side.
+/// Save what was decided (D187), mirror the model into the window's mailbox,
+/// keep the cursor on a row (the next one after a removal), push the badge and
+/// wake the sync side.
 pub fn after_change(hub: &Hub, w: &mut WindowModel) {
+    hub.save_triage();
     mirror(hub, &mut w.shared.borrow_mut().mailbox);
     let n = w.rows().len();
     if w.cursor >= n {

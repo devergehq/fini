@@ -2335,3 +2335,311 @@ fn tri_49_allowed_tab_lists_senders_and_moves_or_blocks_them_on_the_live_hub() {
     assert!(!world.gmail("me").label_names("a1").contains("INBOX"));
     integration::runtime::uninstall();
 }
+
+// ───────────────────────── triage state across a relaunch (REQ-TRI-47, D187) ─────────────────────────
+
+/// A message from `email` arrives on "me" and syncs in; the second pass hands
+/// the labels it was given to Gmail.
+fn arrive(world: &mut World, id: &str, email: &str) {
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver(id, ("Someone", email), &format!("Hello {id}"), "", None, d);
+    world.tick();
+    world.tick();
+}
+
+/// "me" with the Screener on and its first sync done: what arrives now is screened.
+fn screened_world(tweak: impl Fn(&mut AccountInfo)) -> World {
+    let mut world = World::with(&[("me", "ME")], |i| {
+        i.account.screener_on = true;
+        tweak(i);
+    });
+    world.tick();
+    world
+}
+
+/// The user's decision on a thread waiting in the Screener.
+fn decide(hub: &Arc<Hub>, thread: &str, cmds: &[&str]) {
+    let mut w = viewer(hub);
+    w.go(View::Screener);
+    put_cursor_on(&mut w, thread);
+    for c in cmds {
+        w.run(c);
+        if let Some(i) = row_ids(&w).iter().position(|t| t == thread) {
+            w.cursor = i;
+        }
+    }
+}
+
+/// Block, Allow and "Always for this sender" still decide a sender's next mail
+/// after Fini quits and starts again: a new engine and hub over the same store.
+#[test]
+fn tri_47_block_allow_and_always_for_this_sender_survive_a_relaunch() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("b1", "blocked@x.example"), ("a1", "allowed@x.example"), ("s1", "always@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    decide(&hub, "th-b1", &["fini.screener.block"]);
+    decide(&hub, "th-a1", &["fini.screener.allow_notifications"]);
+    decide(&hub, "th-s1", &["fini.classify.marketing", "fini.classify.sender"]);
+    world.tick();
+
+    world.relaunch();
+    world.tick();
+    for (id, who) in [("b2", "blocked@x.example"), ("a2", "allowed@x.example"), ("s2", "always@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-b2"), vec![View::ScreenedOut], "the blocked sender stays blocked");
+    assert_eq!(listed_in(&hub, "th-a2"), vec![View::Other, View::Notifications], "the allowed sender keeps their lane");
+    assert_eq!(listed_in(&hub, "th-s2"), vec![View::Other, View::Marketing], "always for this sender still holds");
+    integration::runtime::uninstall();
+}
+
+/// The bytes saved for "me" under `key`.
+fn saved_bytes(world: &World, key: &str) -> Option<Vec<u8>> {
+    use fini_sync::SyncStore;
+    world.accts[0].store.saved_state(&AccountId::new("me"), key).unwrap()
+}
+
+/// The saved state is written with the decision, not at the next sync or at
+/// quit: Fini killed right after it still has it. The same holds for Undo.
+#[test]
+fn tri_47_a_crash_right_after_a_decision_or_its_undo_loses_nothing() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    arrive(&mut world, "u1", "undone@x.example");
+    let hub = world.hub();
+    decide(&hub, "th-b1", &["fini.screener.block"]);
+    decide(&hub, "th-u1", &["fini.screener.block", "fini.undo"]);
+    // No tick, no flush: the process is gone.
+    world.relaunch();
+    world.tick();
+    arrive(&mut world, "b2", "blocked@x.example");
+    arrive(&mut world, "u2", "undone@x.example");
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-b2"), vec![View::ScreenedOut], "the block was saved with the key press");
+    assert_eq!(listed_in(&hub, "th-u2"), vec![View::Screener], "and so was the undo");
+    integration::runtime::uninstall();
+}
+
+/// The Screener is seeded from history at every launch. A blocked sender whose
+/// mail was read is in that history, and stays blocked.
+#[test]
+fn tri_47_seeding_at_launch_does_not_overwrite_a_restored_block() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    echo_label_removed(world.gmail("me"), "b1", "UNREAD");
+    world.tick();
+    decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+    world.relaunch();
+    world.tick();
+    let hub = world.hub();
+    {
+        let t = hub.triage.lock().unwrap();
+        let me = t.screener.account(&AccountId::new("me")).unwrap();
+        let who = SenderKey::Address("blocked@x.example".into());
+        assert!(me.screened_in.contains(&who), "the launch did seed this sender");
+        assert_eq!(me.decision(&who), Some(fini_triage::Decision::Out));
+    }
+    arrive(&mut world, "b2", "blocked@x.example");
+    assert_eq!(listed_in(&hub, "th-b2"), vec![View::ScreenedOut]);
+    integration::runtime::uninstall();
+}
+
+/// Saved state Fini cannot use, damaged or from a newer version, does not stop
+/// the launch: mail loads, the old bytes are kept as a copy, and what is decided
+/// next is saved.
+#[test]
+fn tri_47_unreadable_saved_state_is_kept_and_does_not_stop_the_launch() {
+    use fini_app::integration::saved::{KEPT_PREFIX, STATE_KEY};
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    for bad in [&b"{\"version\":1,\"screener\":"[..], b"{\"version\":99,\"screener\":{}}", b""] {
+        let mut world = screened_world(|_| {});
+        arrive(&mut world, "b1", "blocked@x.example");
+        let me = AccountId::new("me");
+        world.accts[0].store.save_state(&me, STATE_KEY, Some(bad)).unwrap();
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.hub().triage.lock().unwrap().inbox.message_count(), 1, "the mail loaded");
+        let kept: Vec<String> = world.accts[0].store.saved_keys(&me).into_iter().filter(|k| k.starts_with(KEPT_PREFIX)).collect();
+        assert_eq!(kept.len(), 1, "one copy");
+        assert_eq!(saved_bytes(&world, &kept[0]).as_deref(), Some(bad), "byte for byte");
+        decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+        world.relaunch();
+        world.tick();
+        arrive(&mut world, "b2", "blocked@x.example");
+        assert_eq!(listed_in(&world.hub(), "th-b2"), vec![View::ScreenedOut], "saving works again");
+        assert_eq!(saved_bytes(&world, &kept[0]).as_deref(), Some(bad), "the copy is still there");
+    }
+    integration::runtime::uninstall();
+}
+
+/// State an earlier version saved, without fields added since, still loads.
+#[test]
+fn tri_47_older_saved_state_without_newer_fields_loads() {
+    use fini_app::integration::saved::STATE_KEY;
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    let old = br#"{"version":1,"memory":[{"account":"me","key":{"kind":"address","value":"always@x.example"},"class":"marketing"}]}"#;
+    world.accts[0].store.save_state(&AccountId::new("me"), STATE_KEY, Some(old)).unwrap();
+    world.relaunch();
+    world.tick();
+    arrive(&mut world, "s1", "always@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-s1"), vec![View::Other, View::Marketing]);
+    integration::runtime::uninstall();
+}
+
+/// A store that cannot be read at launch is not taken for an empty one: a
+/// decision made meanwhile does not replace the saved ones, and joins them once
+/// the store answers.
+#[test]
+fn tri_47_a_failed_read_never_replaces_the_saved_state() {
+    use fini_app::integration::saved::STATE_KEY;
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    arrive(&mut world, "c1", "second@x.example");
+    decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+    let before = saved_bytes(&world, STATE_KEY).expect("saved");
+    world.accts[0].store.fail_state_reads(true);
+    world.relaunch();
+    world.tick();
+    decide(&world.hub(), "th-c1", &["fini.screener.block"]);
+    world.accts[0].store.fail_state_reads(false);
+    assert_eq!(saved_bytes(&world, STATE_KEY), Some(before), "untouched while it could not be read");
+    world.tick();
+    world.relaunch();
+    world.tick();
+    for (id, who) in [("b2", "blocked@x.example"), ("c2", "second@x.example")] {
+        arrive(&mut world, id, who);
+        assert_eq!(listed_in(&world.hub(), &format!("th-{id}")), vec![View::ScreenedOut], "{who}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Removing an account forgets its decisions, in memory and in the store: a
+/// change still unsaved is not written back after the wipe, and the account
+/// added again starts clean.
+#[test]
+fn tri_47_removing_an_account_removes_its_saved_state() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    let (hub, me) = (world.hub(), AccountId::new("me"));
+    decide(&hub, "th-b1", &["fini.screener.block"]);
+    assert!(!world.accts[0].store.saved_keys(&me).is_empty());
+    hub.triage.lock().unwrap().mark_unsaved(&me);
+    hub.disconnect(me.clone());
+    world.accts[0].store.wipe(&me);
+    hub.save_triage();
+    world.tick();
+    hub.save_triage();
+    assert_eq!(world.accts[0].store.saved_keys(&me), Vec::<String>::new(), "nothing written after the wipe");
+
+    let a = &world.accts[0];
+    world.integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+    world.tick();
+    arrive(&mut world, "b2", "blocked@x.example");
+    assert_eq!(listed_in(&hub, "th-b2"), vec![View::Screener], "the old block is gone");
+    integration::runtime::uninstall();
+}
+
+/// A Local-only account's classes and Screener marks are nowhere but in Fini,
+/// so they come back from the saved state; nothing is written to Gmail for them.
+#[test]
+fn tri_47_local_only_classes_survive_a_relaunch() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|i| i.account.state_storage = fini_core::StateStorage::LocalOnly);
+    arrive(&mut world, "l1", "person@x.example");
+    arrive(&mut world, "l2", "waiting@x.example");
+    decide(&world.hub(), "th-l1", &["fini.screener.allow_notifications"]);
+    world.tick();
+    world.relaunch();
+    world.tick();
+    assert_eq!(listed_in(&world.hub(), "th-l1"), vec![View::Other, View::Notifications]);
+    assert_eq!(listed_in(&world.hub(), "th-l2"), vec![View::Screener], "still waiting for a decision");
+    assert!(!world.gmail("me").label_names("l1").iter().any(|l| l.starts_with("Fini/")));
+    integration::runtime::uninstall();
+}
+
+/// Every key saved for "me", with its bytes.
+fn all_saved(world: &World) -> BTreeMap<String, Vec<u8>> {
+    let keys = world.accts[0].store.saved_keys(&AccountId::new("me"));
+    keys.into_iter().map(|k| (k.clone(), saved_bytes(world, &k).unwrap())).collect()
+}
+
+/// "me", Local only, with mail let in ("l1") and mail waiting in the Screener ("l2", "l3").
+fn local_only_world() -> World {
+    let mut world = screened_world(|i| i.account.state_storage = fini_core::StateStorage::LocalOnly);
+    for id in ["l1", "l2", "l3"] {
+        arrive(&mut world, id, &format!("{id}@x.example"));
+    }
+    decide(&world.hub(), "th-l1", &["fini.screener.allow_notifications"]);
+    world
+}
+
+/// An action on a Local-only account writes the labels of the mail it touched
+/// and no others: the mailbox may hold tens of thousands.
+#[test]
+fn tri_47_an_action_saves_only_the_local_only_labels_it_changed() {
+    let _shared = timing_shared();
+    let world = local_only_world();
+    let hub = world.hub();
+    let before = all_saved(&world);
+    assert_eq!(before.keys().filter(|k| k.starts_with("triage.labels:")).count(), 3, "{:?}", before.keys());
+    let mut w = viewer(&hub);
+    w.go(View::Notifications);
+    put_cursor_on(&mut w, "th-l1");
+    w.run("fini.mute");
+    let after = all_saved(&world);
+    let changed: Vec<&String> = after.iter().filter(|(k, v)| before.get(*k) != Some(v)).map(|(k, _)| k).collect();
+    assert_eq!(changed, ["triage.labels:l1"], "one message's record, and no decision");
+    assert_eq!(after.len(), before.len());
+    integration::runtime::uninstall();
+}
+
+/// One damaged label record is kept as a copy; the rest are restored.
+#[test]
+fn tri_47_one_unreadable_label_record_does_not_cost_the_others() {
+    use fini_app::integration::saved::KEPT_PREFIX;
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    world.accts[0].store.save_state(&AccountId::new("me"), "triage.labels:l2", Some(b"[\"Fini/")).unwrap();
+    world.relaunch();
+    world.tick();
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-l1"), vec![View::Other, View::Notifications]);
+    assert_eq!(listed_in(&hub, "th-l3"), vec![View::Screener]);
+    let kept: Vec<Vec<u8>> = all_saved(&world).into_iter().filter(|(k, _)| k.starts_with(KEPT_PREFIX) && k.ends_with(":l2")).map(|(_, v)| v).collect();
+    assert_eq!(kept, [b"[\"Fini/".to_vec()]);
+    integration::runtime::uninstall();
+}
+
+/// A Local-only mailbox that loaded while its store could not be read takes its
+/// saved labels back when the store answers, and nothing is written over them.
+#[test]
+fn tri_47_local_only_labels_come_back_when_a_failed_read_recovers() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    let before = all_saved(&world);
+    world.accts[0].store.fail_state_reads(true);
+    world.relaunch();
+    world.tick();
+    world.accts[0].store.fail_state_reads(false);
+    assert_eq!(all_saved(&world), before, "untouched while it could not be read");
+    world.tick();
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-l1"), vec![View::Other, View::Notifications]);
+    assert_eq!(listed_in(&hub, "th-l2"), vec![View::Screener]);
+    let labels = |m: BTreeMap<String, Vec<u8>>| m.into_iter().filter(|(k, _)| k.starts_with("triage.labels:")).collect::<Vec<_>>();
+    assert_eq!(labels(all_saved(&world)), labels(before));
+    integration::runtime::uninstall();
+}
