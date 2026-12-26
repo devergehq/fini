@@ -128,6 +128,7 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
     let shown = Shown::read(hub, &t);
     // Asked before anything below writes to the mailbox.
     let last = mb.untouched().map(|s| (s.mail, s.parts));
+    mb.name_changes();
     for id in &shown.removed {
         mb.accounts.retain(|a| a.id() != id);
         let _ = mb.registry.remove(id);
@@ -357,6 +358,7 @@ fn take_all(t: &Triage, mb: &mut Mailbox) -> usize {
         }
     });
     mb.index_threads();
+    mb.took_everything();
     mb.threads.len()
 }
 
@@ -371,7 +373,8 @@ fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> 
     // Compose's Draft markers come off; it puts them on again after this.
     for id in mb.marked() {
         if let Some(m) = mb.messages.get(&id) {
-            let k = MessageKey { account: m.account_id.clone(), message: id };
+            let (of, k) = (ThreadKey { account: m.account_id.clone(), thread: m.thread_id.clone() }, MessageKey { account: m.account_id.clone(), message: id });
+            mb.name(&of);
             mb.messages.share(t.inbox.message_shared(&k)?);
         }
     }
@@ -385,6 +388,7 @@ fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> 
             continue;
         };
         let x = taken(k, st, &msgs, &mut newest)?;
+        mb.name(k);
         // In the model's order: by account, then id.
         match mb.threads.binary_search_by(|t| (&t.account_id, &t.id).cmp(&(&k.account, &k.thread))) {
             Ok(i) => mb.threads[i] = x.thread,
