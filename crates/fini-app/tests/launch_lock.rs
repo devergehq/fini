@@ -290,18 +290,19 @@ fn tri_42_a_notification_clicked_during_the_wait_opens_its_mail_after_the_start(
     wait(cx, Duration::from_secs(1));
     assert!(cx.windows().is_empty(), "not early");
     m.first_ends(cx);
-    // The click is looked at first with, as a rule, no mail there. The mail comes from
-    // the sync worker, in its own time.
+    // The click is looked at first with, as a rule, no mail there.
     wait(cx, Duration::from_millis(500));
-    let mut open = None;
-    for _ in 0..200 {
-        wait(cx, Duration::from_millis(250));
-        open = mail_windows(cx, WindowKind::Viewer)[0].read_with(cx, |v, _| v.model.focused_thread()).unwrap();
-        if open.as_ref() == Some(&key.thread) {
-            break;
-        }
+    // The sync worker takes real time, and this app's clock stands still
+    // meanwhile: a busy Mac does not use up the time a click is kept.
+    let hub = runtime::hub().unwrap();
+    let there = || hub.triage.lock().unwrap().inbox.thread(&key).is_some();
+    let began = std::time::Instant::now();
+    while !there() {
+        assert!(began.elapsed() < Duration::from_secs(120), "no mail came");
         std::thread::sleep(Duration::from_millis(20));
     }
+    wait(cx, Duration::from_secs(1));
+    let open = mail_windows(cx, WindowKind::Viewer)[0].read_with(cx, |v, _| v.model.focused_thread()).unwrap();
     assert_eq!(open, Some(key.thread));
     over(cx);
 }
