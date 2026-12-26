@@ -131,7 +131,7 @@ impl GmailProvider {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(|e| ProviderError::Offline(e.to_string()))?;
+            let resp = req.send().await.map_err(|e| { eprintln!("NET {path}: {e:?}"); ProviderError::Offline(e.to_string()) })?;
             let status = resp.status();
             let retry_after = resp
                 .headers()

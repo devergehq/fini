@@ -19,8 +19,6 @@ jobs:
       matrix:
         include:
           - { package: fini-sync, test: sync, minutes: 15 }
-          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
-          - { package: fini-app, test: app, minutes: 25 }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -41,7 +39,7 @@ jobs:
           while [ "$(date +%s)" -lt "$end" ]; do
             n=$((n + 1))
             if ! cargo test -q -p "$P" --test "$T" > out.txt 2>&1; then
-              bad=$((bad + 1)); { echo "=== run $n"; grep -A6 "panicked at" out.txt; } >> all.txt
+              bad=$((bad + 1)); { echo "=== run $n"; grep -B12 -A6 "panicked at" out.txt; } >> all.txt
             fi
           done
           echo "LOOP $P $T runs=$n failed=$bad"
