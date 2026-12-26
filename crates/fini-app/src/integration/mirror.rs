@@ -567,8 +567,11 @@ mod tests {
                 assert_eq!(kept.rows(&v, f), afresh.rows(&v, f), "{at}: rows of {v:?} for {f:?}");
                 assert_eq!((kept.count(&v, f), kept.unread_in(&v, f)), (afresh.count(&v, f), afresh.unread_in(&v, f)), "{at}: counts of {v:?} for {f:?}");
                 // The cursor stays or moves, now and then onto nothing.
-                for _ in 0..2 {
-                    let keep = afresh.threads.get(d.to(30)).map(|t| t.id.clone());
+                for among in [2, 30] {
+                    if among == 30 && d.to(2) == 0 {
+                        continue;
+                    }
+                    let keep = afresh.threads.get(d.to(among)).map(|t| t.id.clone());
                     let mut want = afresh.rows(&v, f);
                     want.retain(|r| r.critical_band || afresh.is_unread(&r.thread) || Some(&r.thread) == keep.as_ref());
                     assert_eq!(*kept.unread_rows(&v, f, keep.as_ref()), want, "{at}: unread rows of {v:?} for {f:?}, keeping {keep:?}");
@@ -686,6 +689,11 @@ mod tests {
                         }
                     }
                 }
+                if d.to(6) == 0 {
+                    let a = ids[d.to(ids.len())].clone();
+                    let sender = fini_rules::SenderKey::Address(format!("s{}@mail.example", d.to(12)));
+                    hub.triage.lock().unwrap().screen_in(&a, &sender, MailClass::Important, 1_700_000_000_000);
+                }
                 if d.to(12) == 0 {
                     let mut order: Vec<_> = ids.iter().map(|a| (a.clone(), 1 + d.to(6) as u8)).collect();
                     let by = d.to(order.len());
@@ -728,7 +736,7 @@ mod tests {
                     same_lists(&now, &before, &ids, &mut d, &format!("seed {seed}, step {step}"));
                     seen[8] += usize::from((1..now.threads.len()).contains(&(now.threads_looked_at() - looked)));
                 }
-                if late.mail_differs(&before).is_none() {
+                if late.mail_differs(&before).is_none() && late.senders_rev == before.senders_rev {
                     let looked = late.threads_looked_at();
                     same_lists(&late, &before, &ids, &mut d, &format!("seed {seed}, step {step}: the window that lags"));
                     seen[9] += usize::from((1..late.threads.len()).contains(&(late.threads_looked_at() - looked)));
@@ -739,14 +747,36 @@ mod tests {
                 seen[4] += now.threads.iter().filter(|t| t.messages.len() > 1).count();
                 // The window's own edit goes with the next mirror.
                 if d.to(3) == 0 {
-                    if let Some(m) = now.messages.values_mut().nth(d.to(n + 1)) {
-                        m.subject = "edited in the window".into();
-                        m.labels.clear();
+                    let nth = d.to(n + 1);
+                    for mb in [&mut now, &mut before] {
+                        if let Some(m) = mb.messages.values_mut().nth(nth) {
+                            m.subject = "edited in the window".into();
+                            m.labels.clear();
+                        }
                     }
+                    same_lists(&now, &before, &ids, &mut d, &format!("seed {seed}, step {step}: edited"));
                 }
             }
         }
         assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second: {seen:?}");
+    }
+
+    /// Threads the window put in an order of its own are in no place a change
+    /// could be looked up by, so the lists are worked out again.
+    #[test]
+    fn markers_on_threads_in_another_order_are_in_the_lists() {
+        use crate::state::mailbox::{DraftMarks, View};
+        let hub = Hub::new(Triage::with_defaults());
+        for i in 0..5 {
+            hub.triage.lock().unwrap().ingest(fini_rules::MailItem::new(Message::fixture(&format!("m{i}"), &format!("t{i}"), "me")), 0);
+        }
+        let mut mb = Mailbox::default();
+        mirror(&hub, &mut mb);
+        mb.threads.reverse();
+        mb.index_threads();
+        assert_eq!((mb.rows(&View::AllMail, &[]).len(), mb.rows(&View::Drafts, &[]).len()), (5, 0));
+        mb.mark_drafts(DraftMarks { ended: [].into(), replies: ["t0", "t4"].map(|t| (AccountId::new("me"), t.into())).into() });
+        assert_eq!(mb.rows(&View::Drafts, &[]).len(), 2);
     }
 
     /// One change takes one thread from the model, whatever the mailbox holds.

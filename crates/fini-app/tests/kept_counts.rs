@@ -753,5 +753,8 @@ fn a_change_looks_only_at_its_own_threads_for_the_lists(cx: &mut TestAppContext)
     important(&hub, "new", NOW + 60_000, true);
     let n = since(&mut app);
     assert!((1..=2).contains(&n), "new mail: {n}");
+    important(&hub, "t40", NOW + 120_000, true);
+    let n = since(&mut app);
+    assert!((1..=2).contains(&n), "an answer that brings an old thread to the top: {n}");
     close(app);
 }

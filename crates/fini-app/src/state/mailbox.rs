@@ -1069,10 +1069,9 @@ impl Mailbox {
         kept.counts.clear();
         kept.inbox = None;
         kept.unread_counts = None;
-        // Searches look at words, which a change of the mail may bring.
         let same_allowed = c.from[3] == c.to[3];
         let stays = |(view, _): &Shows, r: &mut KeptRows| {
-            std::mem::take(&mut r.asked) && !matches!(view, View::Search(_)) && (*view != View::Allowed || same_allowed)
+            std::mem::take(&mut r.asked) && (*view != View::Allowed || same_allowed)
         };
         kept.rows.retain(|k, r| stays(k, r));
         kept.unread_rows.retain(|k, (_, r)| stays(k, r));
@@ -1115,11 +1114,9 @@ impl Mailbox {
             let place = |i: usize| -> Place { (std::cmp::Reverse(date(i)), &self.threads[i].id, &self.threads[i].account_id) };
             let Ok(p) = sorted.binary_search_by(|(i, _)| place(*i).cmp(&old)) else { return false };
             sorted.remove(p);
-            for ((view, ..), rows) in lists(&mut kept.rows, &mut kept.unread_rows) {
-                // Its rows are senders.
-                if *view != View::Allowed {
-                    take_out(rows, |r| self.at(&r.account, &r.thread).map_or(std::cmp::Ordering::Less, |i| place(i).cmp(&old)));
-                }
+            for (_, rows) in lists(&mut kept.rows, &mut kept.unread_rows) {
+                // The Allowed list's rows are senders, so nothing is found there.
+                take_out(rows, |r| self.at(&r.account, &r.thread).map_or(std::cmp::Ordering::Less, |i| place(i).cmp(&old)));
             }
         }
 
