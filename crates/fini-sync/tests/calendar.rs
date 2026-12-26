@@ -28,6 +28,8 @@ const ME: &str = "pat@client.example";
 async fn account() -> (Arc<MockGmail>, GoogleAccount) {
     let mock = MockGmail::start_empty().await;
     mock.register_client("client-1", "secret");
+    // Google names the account whenever `openid email` is granted.
+    mock.with(|s| s.consent_email = Some(ME.into()));
     let a = google_account_parts(GoogleAccountSpec {
         account: AccountId::new("client"),
         address: ME.into(),
@@ -42,8 +44,6 @@ async fn account() -> (Arc<MockGmail>, GoogleAccount) {
     .unwrap();
     a.auth.reauthenticate().await.unwrap();
     mock.with(|s| {
-        // Google names the account whenever `openid email` is granted.
-        s.consent_email = Some(ME.into());
         s.events.push(json!({"id":"ev1","iCalUID":"u-1","htmlLink":"https://www.google.com/calendar/event?eid=1","attendees":[
             {"email":"ava@example.com","responseStatus":"accepted"},{"email":ME,"self":true,"responseStatus":"needsAction"}]}));
     });

@@ -287,6 +287,8 @@ impl Provider for FakeGmail {
 struct FakeAuth {
     gmail: Arc<FakeGmail>,
     flows: AtomicUsize,
+    /// Set to have the next sign-in be for another account.
+    other: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -302,6 +304,9 @@ impl AccountAuth for FakeAuth {
     }
     async fn reauthenticate(&self) -> Result<(), ReauthError> {
         self.flows.fetch_add(1, Ordering::SeqCst);
+        if let Some(why) = self.other.lock().unwrap().take() {
+            return Err(ReauthError::OtherAccount(why));
+        }
         self.gmail.revoked.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -388,7 +393,7 @@ impl World {
         let mut accts = vec![];
         for (id, short) in accounts {
             let gmail = Arc::new(FakeGmail::default());
-            let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0) });
+            let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
             let mut info = account(id, short);
             tweak(&mut info);
             let store = Arc::new(MemorySyncStore::new());
@@ -749,7 +754,7 @@ fn usr_03_critical_among_300_is_in_the_top_band_and_survives_restart(cx: &mut Te
     // Restart: a new integration over the same Gmail account.
     let gmail = world.accts[0].gmail.clone();
     let mut again = World::new(&[]);
-    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0) });
+    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
     again.integ.add_account(account("dev", "DEV"), gmail.clone(), Arc::new(MemorySyncStore::new()), auth, again.clock.clone());
     again.tick();
     let mut w = viewer(&again.hub());
@@ -917,9 +922,16 @@ fn usr_14_revoked_token_shows_auth_needed_and_one_key_reauthenticates() {
     assert!(w.shared.borrow().mailbox.accounts[0].needs_reauth());
     assert!(w.banners().iter().any(|b| b.critical && b.account.as_ref().is_some_and(|a| a.as_str() == "dev")));
     w.focus = Pane::List;
+    // Signed in to another account: the window says so, and still asks.
+    *world.accts[0].auth.other.lock().unwrap() = Some("Nothing was changed.".into());
     keys(&mut w, "shift-r");
     world.tick();
-    assert_eq!(world.accts[0].auth.flows.load(Ordering::SeqCst), 1, "one key opened the OAuth flow");
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert!(w.banners().iter().any(|b| b.text == "Nothing was changed."));
+    assert!(w.shared.borrow().mailbox.accounts[0].needs_reauth());
+    keys(&mut w, "shift-r");
+    world.tick();
+    assert_eq!(world.accts[0].auth.flows.load(Ordering::SeqCst), 2, "one key opened the OAuth flow");
     let state = hub.status.lock().unwrap().get(&AccountId::new("dev")).unwrap().state.clone();
     assert_eq!(state, SyncState::Ok);
     integration::runtime::uninstall();
@@ -1265,7 +1277,7 @@ fn set_21_app_applies_settings_poll_interval_to_every_account_focused_or_not() {
     assert!(w.integ.accounts.values().all(|l| l.sync.poll_interval_ms() == 300_000), "hidden accounts");
     // An account added afterwards syncs at the same interval.
     let gmail = Arc::new(FakeGmail::default());
-    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0) });
+    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
     w.integ.add_account(account("new", "NEW"), gmail, Arc::new(MemorySyncStore::new()), auth, w.clock.clone());
     let n = w.integ.accounts.get_mut(&AccountId::new("new")).unwrap();
     n.sync.set_focused(false);

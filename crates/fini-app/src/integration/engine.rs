@@ -579,6 +579,9 @@ impl Integration {
     pub async fn reauthenticate(&mut self, account: &AccountId) {
         let Some(l) = self.accounts.get_mut(account) else { return };
         let outcome = l.sync.reauthenticate().await;
+        if let ReauthOutcome::OtherAccount(why) = &outcome {
+            self.hub.triage.lock().unwrap().banners.push(why.clone());
+        }
         self.hub.reauth_log.lock().unwrap().push((account.clone(), outcome));
         self.after_sync(account, 0).await;
     }
