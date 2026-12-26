@@ -16,6 +16,7 @@ use crate::areas::Area;
 use crate::integration::engine::{key_for, Cmd, Hub};
 use crate::integration::mirror::{mark_drafts, mirror_shared};
 use crate::state::mailbox::View;
+use crate::state::toast::{Toast, Undoes};
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
 use fini_core::triage::TriageAction;
@@ -65,6 +66,51 @@ fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 
+/// Triage's toast, tied to the entry its action pushed on the undo stack;
+/// `None` when it pushed none, because it changed nothing. `before` is the
+/// newest entry's id from before the action.
+fn toast_naming(t: &Triage, before: Option<u64>, toast: fini_triage::Toast) -> Option<Toast> {
+    let pushed = t.peek_undo_id().filter(|id| Some(*id) > before)?;
+    Some(Toast::new(toast.text, Some(Undoes::Entry(pushed))))
+}
+
+/// Whether triage's newest action changed mail in thread `k`.
+fn newest_changed(t: &Triage, k: &ThreadKey) -> bool {
+    matches!(t.peek_undo(), Some(fini_core::UndoEntry::Triage { deltas, .. }) if deltas.iter().any(|(a, d)| {
+        a == &k.account && t.inbox.message(&MessageKey { account: a.clone(), message: d.message.clone() }).is_some_and(|m| m.thread_id == k.thread)
+    }))
+}
+
+/// The newest entries of the two undo stacks a window has on live mail:
+/// triage's, and the window mailbox's own (sends in their hold and discarded
+/// drafts; without a live hub, everything).
+fn newest_ids(w: &WindowModel) -> (Option<u64>, Option<u64>) {
+    let triage = live_hub().and_then(|h| h.triage.lock().unwrap().peek_undo_id());
+    (triage, w.shared.borrow().mailbox.undo.peek_id())
+}
+
+/// The id of the entry `U` undoes: the newest of both stacks (REQ-TRI-25).
+pub fn newest_undo(w: &WindowModel) -> Option<u64> {
+    let (triage, own) = newest_ids(w);
+    triage.max(own)
+}
+
+/// Whether that entry is triage's to undo, not compose's.
+pub fn triage_is_newest(w: &WindowModel) -> bool {
+    let (triage, own) = newest_ids(w);
+    triage > own
+}
+
+/// The Edit menu's Undo title: what `U` undoes (REQ-MNU-06).
+pub fn undo_title(w: &WindowModel) -> String {
+    if triage_is_newest(w) {
+        if let Some(hub) = live_hub() {
+            return crate::state::mailbox::undo_title_of(hub.triage.lock().unwrap().peek_undo());
+        }
+    }
+    w.shared.borrow().mailbox.undo_title()
+}
+
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
@@ -80,6 +126,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
         "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
     ];
+    const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam", "fini.screener.block"];
     if ON_THREADS.contains(&cmd) && keys.is_empty() {
         return Some(true);
     }
@@ -88,6 +135,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // the queue and sync lines show what reached the provider.
         tracing::info!(command = cmd, threads = keys.len(), "triage: action");
     }
+    let before = t.peek_undo_id();
     let toast = match cmd {
         // E follows Settings › Inbox › Done does (REQ-SET-09).
         "fini.done" => {
@@ -141,13 +189,20 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         "fini.redo" => t.redo(now),
         _ => return None,
     };
+    let history = matches!(cmd, "fini.undo" | "fini.redo");
+    let toast = toast.and_then(|x| if history { Some(Toast::new(x.text, None)) } else { toast_naming(&t, before, x) });
+    // Block leaves the sender's Critical mail where it is.
+    let taken = TAKE_AWAY.contains(&cmd) && toast.is_some() && keys.iter().any(|k| newest_changed(&t, k));
     drop(t);
-    if let Some(toast) = toast {
-        w.toast = Some(toast.text);
-    }
+    // Nothing changed: the selection, the toast and the window stay.
+    let Some(toast) = toast else { return Some(true) };
+    w.toast = Some(toast);
     after_change(hub, w);
-    if !matches!(cmd, "fini.undo" | "fini.redo") {
+    if !history {
         w.selection.clear();
+    }
+    if taken {
+        w.thread_taken();
     }
     Some(true)
 }
@@ -169,13 +224,17 @@ fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
     tracing::info!(command = cmd, "triage: allowed sender");
     let toast = {
         let mut t = hub.triage.lock().unwrap();
-        match class {
+        let before = t.peek_undo_id();
+        let toast = match class {
             Some(c) => t.move_sender(&sender.account, &sender.key, c, now),
             None => t.screen_out(&sender.account, &sender.key, now),
-        }
+        };
+        toast_naming(&t, before, toast)
     };
-    w.toast = Some(toast.text);
-    after_change(hub, w);
+    if toast.is_some() {
+        w.toast = toast;
+        after_change(hub, w);
+    }
     true
 }
 
@@ -197,11 +256,16 @@ pub fn act_live(w: &mut WindowModel, action: TriageAction, threads: &[fini_core:
             return Some(false);
         }
         tracing::info!(action = %action.toast_name(), threads = keys.len(), "triage: action");
-        t.act(action, &keys, now)
+        let before = t.peek_undo_id();
+        let toast = t.act(action, &keys, now);
+        toast_naming(&t, before, toast)
     };
-    w.toast = Some(toast.text);
-    after_change(&hub, w);
-    Some(true)
+    let changed = toast.is_some();
+    if changed {
+        w.toast = toast;
+        after_change(&hub, w);
+    }
+    Some(changed)
 }
 
 /// Undo Send after Send and Done (05 D5): when the next entry on triage's
@@ -214,12 +278,7 @@ pub fn undo_done_of(w: &mut WindowModel, thread: &fini_core::ids::ThreadId) -> O
     let undone = {
         let mut t = hub.triage.lock().unwrap();
         let Some(k) = key_for(&t, thread) else { return Some(false) };
-        let is_done = match t.peek_undo() {
-            Some(fini_core::UndoEntry::Triage { action: TriageAction::Done | TriageAction::DoneLabel, deltas }) => deltas.iter().any(|(a, d)| {
-                a == &k.account && t.inbox.message(&MessageKey { account: a.clone(), message: d.message.clone() }).is_some_and(|m| m.thread_id == k.thread)
-            }),
-            _ => false,
-        };
+        let is_done = matches!(t.peek_undo(), Some(fini_core::UndoEntry::Triage { action: TriageAction::Done | TriageAction::DoneLabel, .. })) && newest_changed(&t, &k);
         is_done && t.undo(now).is_some()
     };
     if undone {

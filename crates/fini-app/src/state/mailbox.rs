@@ -289,7 +289,7 @@ pub struct AgentPresence {
 pub struct Mailbox {
     pub accounts: Vec<AccountEntry>,
     pub threads: Vec<Thread>,
-    pub messages: BTreeMap<MessageId, Message>,
+    pub messages: super::messages::Messages,
     /// Messages with attachments: count per message of real files only
     /// (REQ-ATT-40): no invites, inline images or cloud links.
     pub attachments: BTreeMap<MessageId, u8>,
@@ -358,6 +358,54 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// Everything a mirror fills in, as text, to compare two mailboxes. Every
+    /// field is named: a new one has to be added here or left out on purpose.
+    #[cfg(test)]
+    pub(crate) fn all_mirrored(&self) -> String {
+        let Mailbox {
+            accounts,
+            threads,
+            messages,
+            attachments,
+            invites,
+            online,
+            offline_by_choice,
+            allowed,
+            screener_waiting,
+            senders_rev,
+            generation,
+            shown,
+            marks,
+            tags,
+            possibly_critical,
+            notices,
+            registry,
+            index,
+            redo,
+            // The window's own, or a mirror leaves them alone.
+            saved_searches: _,
+            queue: _,
+            undo: _,
+            mcp_enabled: _,
+            agents_paused: _,
+            agents: _,
+            critical_waiting: _,
+            critical_done_today: _,
+            summaries: _,
+            starred_by: _,
+            provider: _,
+            // They count edits, and what was worked out from the fields above.
+            mirrored_rev: _,
+            rev: _,
+            rows_cache: _,
+            counts_cache: _,
+        } = self;
+        let index: BTreeMap<_, _> = index.iter().collect();
+        let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
+    }
+
     /// What a real launch starts with: no accounts, no mail, and online. Offline
     /// is a sync state, and with no account there is nothing to be offline from
     /// (the mirror agrees: no sync status counts as online).
@@ -865,12 +913,7 @@ impl Mailbox {
 
     /// The Edit menu's Undo title ("Undo Done"; REQ-MNU-06).
     pub fn undo_title(&self) -> String {
-        match self.undo.peek() {
-            Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-            Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-            Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-            None => "Undo".into(),
-        }
+        undo_title_of(self.undo.peek())
     }
 
     /// Reconnect: flush the offline queue to the provider in order.
@@ -883,6 +926,16 @@ impl Mailbox {
                 self.provider.apply(&a, &d);
             }
         }
+    }
+}
+
+/// The Edit menu's title for undoing `entry`.
+pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    match entry {
+        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
+        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
+        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
+        None => "Undo".into(),
     }
 }
 
