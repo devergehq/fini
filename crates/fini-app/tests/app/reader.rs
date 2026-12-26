@@ -2127,3 +2127,40 @@ fn a_dangerous_file_opens_only_when_open_anyway_was_chosen(cx: &mut TestAppConte
         assert_eq!(desk.calls().iter().any(|c| matches!(c, Call::Open(_))), opens, "{keys}");
     }
 }
+
+// ------------------------------------------------------------- a long file name on its chip
+
+/// Every part of a chip lies inside it, and the chip inside the message.
+#[gpui::test]
+fn a_long_file_name_stays_inside_the_message(cx: &mut TestAppContext) {
+    let part = |name: &str| format!("--m\r\nContent-Type: application/pdf; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\nx\r\n");
+    let names = ["statement_of_work_with_every_page_".repeat(6) + ".pdf", "minutes of the meeting with all the notes ".repeat(5) + ".pdf", "notes.pdf".into(), "plan.pdf".into(), "x".repeat(300)];
+    let mut o = open(cx, &[teams_invite(&names.iter().map(|n| part(n)).collect::<String>())], "long-names");
+    for wide in [1300., 520.] {
+        o.vcx.simulate_resize(size(px(wide), px(900.)));
+        o.view.update(o.vcx, |v, cx| {
+            v.model.stacked_open = true;
+            cx.notify();
+        });
+        redraw(&mut o);
+        redraw(&mut o);
+        let pane = o.vcx.debug_bounds("reader").unwrap();
+        let mut chips = vec![];
+        for (id, name, size) in [
+            ("attachment-0-1", "attachment-name-0-1", "attachment-size-0-1"),
+            ("attachment-0-2", "attachment-name-0-2", "attachment-size-0-2"),
+            ("attachment-0-3", "attachment-name-0-3", "attachment-size-0-3"),
+            ("attachment-0-4", "attachment-name-0-4", "attachment-size-0-4"),
+            ("attachment-0-5", "attachment-name-0-5", "attachment-size-0-5"),
+        ] {
+            let chip = o.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} at {wide}"));
+            assert!(chip.left() >= pane.left() && chip.right() <= pane.right(), "{id} at {wide}: {chip:?} in {pane:?}");
+            let (name, size) = (o.vcx.debug_bounds(name).unwrap(), o.vcx.debug_bounds(size).unwrap());
+            assert!(name.size.width > px(20.) && name.right() <= size.left() && size.right() <= chip.right(), "{id} at {wide}: {name:?}, {size:?} in {chip:?}");
+            chips.push(chip);
+        }
+        assert_eq!(chips[2].top(), chips[3].top(), "short ones stand side by side");
+        assert!(chips[2].right() < chips[3].left() && chips[2].size.width < px(200.), "and are as wide as their names");
+        assert!(chips[0].bottom() <= chips[1].top() && chips[1].bottom() <= chips[2].top(), "long ones on lines of their own");
+    }
+}

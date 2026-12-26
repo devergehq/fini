@@ -1002,13 +1002,15 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     if !files.is_empty() {
         let mut row = div().id("compose-attachments").role(Role::List).aria_label("Attachments").flex().flex_wrap().gap(px(SPACING[2])).pt(px(12.));
         for (i, a) in files.iter().enumerate() {
-            let sel = format!("attachment-{}", a.name);
+            let (sel, full) = (format!("attachment-{}", a.name), a.name.clone());
             row = row.child(
                 div()
                     .id(SharedString::from(format!("attachment-{i}")))
                     .debug_selector(move || sel.clone())
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(a.name.clone()))
+                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1019,8 +1021,8 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                     .border_1()
                     .border_color(h(t, "border.subtle"))
                     .child(crate::icons::icon("paperclip", 13.0, h(t, "text.secondary")))
-                    .child(txt(t, a.name.clone(), 12.0, 400.0, h(t, "text.primary")))
-                    .child(txt(t, fini_mime::raw::size_label(a.bytes.len()), 11.0, 400.0, h(t, "text.tertiary")))
+                    .child(crate::views::attachments::chip_name(txt(t, a.name.clone(), 12.0, 400.0, h(t, "text.primary"))))
+                    .child(txt(t, fini_mime::raw::size_label(a.bytes.len()), 11.0, 400.0, h(t, "text.tertiary")).flex_none())
                     .child(remove_x(t, "attachment-remove", &format!("Remove {}", a.name), "fini.compose.remove_attachment", Some(i.to_string()), cx)),
             );
         }

@@ -817,3 +817,112 @@ fn pixels_the_edges_in_an_email_mix_with_the_ground_behind_it() {
         assert!(off <= 2, "{name}: an edge is off by {off}");
     }
 }
+
+/// How GPUI shortens a file's name on its chip, in the app's own font: the
+/// ending stays, and no letter or emoji is cut in two.
+#[test]
+fn a_long_file_name_is_shortened_in_the_middle_and_keeps_its_ending() {
+    use gpui::{font, TextRun, TruncateFrom};
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = fini_app::design_capture::shared("inbox", false);
+    cx.update(|cx| {
+        fini_app::app::init(cx, shared);
+        let mut w = cx.text_system().line_wrapper(font("Inter"), px(12.));
+        let mut short = |name: &str, wide: f32| {
+            let run = TextRun { len: name.len(), font: font("Inter"), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            w.truncate_line(name.to_string().into(), px(wide), "…", &[run], TruncateFrom::Middle).0.to_string()
+        };
+        let (family, accent) = ("👨‍👩‍👧‍👦", "e\u{301}");
+        for (name, ending) in [
+            ("statement_of_work_".repeat(9) + "final.pdf", ".pdf"),
+            ("W".repeat(120) + ".xlsx", ".xlsx"),
+            ("見積書".repeat(40) + ".pdf", ".pdf"),
+            (family.repeat(40) + ".png", ".png"),
+            (accent.repeat(150) + ".txt", ".txt"),
+            ("no ending ".repeat(20), ""),
+            (format!("a.{}", "x".repeat(200)), "xxx"),
+        ] {
+            for wide in [120., 200., 380.] {
+                let s = short(&name, wide);
+                let (front, back) = s.split_once('…').unwrap_or_else(|| panic!("{wide}: not shortened: {s}"));
+                assert!(!front.is_empty() && name.starts_with(front) && name.ends_with(back) && s.ends_with(ending), "{wide}: {s}");
+                for whole in [family, accent] {
+                    if name.starts_with(whole) {
+                        assert_eq!(front.replace(whole, ""), "", "{wide}: only whole ones: {s}");
+                        assert_eq!(back.replace(whole, ""), ending, "{wide}: only whole ones: {s}");
+                    }
+                }
+            }
+        }
+        assert_eq!(short("agenda.pdf", 200.), "agenda.pdf", "one that fits stays as it is");
+    });
+}
+
+/// Long file names on the chips of the reader and of compose, and the whole
+/// name while the mouse is over one, offscreen for the PR (made-up names).
+#[test]
+fn shots_long_file_names() {
+    let names = ["Statement_of_work_with_every_page_and_appendix_signed_by_both_sides_December_2026_final_version_3.pdf", "Minutes of the meeting with all the notes, the open questions and the list of who was there.docx", "plan.pdf", "budget.xlsx"];
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    for scene in ["reader", "narrow", "compose"] {
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+            Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+        });
+        let compose = scene == "compose";
+        let shared = fini_app::design_capture::shared(if compose { "compose" } else { "invite" }, false);
+        let s2 = shared.clone();
+        cx.update(|cx| fini_app::app::init(cx, s2));
+        let (model, wide, high) = if compose {
+            let model = fini_app::design_capture::compose_window(&shared);
+            let eng = fini_app::compose::engine(&shared);
+            let id = *eng.borrow().hosts.values().next().expect("a composer");
+            let mut e = eng.borrow_mut();
+            let files = &mut e.get_mut(id).unwrap().attachments;
+            for n in names {
+                let mut f = files[0].clone();
+                f.name = n.into();
+                files.push(f);
+            }
+            files.remove(0);
+            (model, 600., 721.)
+        } else {
+            fini_app::design_capture::prepare_reader("invite");
+            let mut model = fini_app::design_capture::scene_model(shared.clone(), "invite");
+            model.stacked_open = true;
+            let thread = model.focused_thread().unwrap();
+            let id = shared.borrow().mailbox.thread_messages(&thread)[0].id.clone();
+            let parts: String = names.iter().map(|n| format!("--m\r\nContent-Type: application/octet-stream; name=\"{n}\"\r\nContent-Disposition: attachment; filename=\"{n}\"\r\n\r\nx\r\n")).collect();
+            let mut src = fini_app::reader::source::MemorySource::default();
+            src.insert(id, format!("From: Sam <sam@client.example>\r\nTo: pat@example.com\r\nSubject: Files\r\nMessage-ID: <f@client.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nHello, here are the files.\r\n{parts}--m--\r\n").into_bytes());
+            fini_app::reader::configure(|s| s.source = Box::new(src));
+            if scene == "narrow" { (model, 520., 700.) } else { (model, 1440., 900.) }
+        };
+        let handle = cx.open_window(size(px(wide), px(high)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap();
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+        }
+        cx.run_until_parked();
+        let out = root().join("target/design-diff/shots");
+        std::fs::create_dir_all(&out).unwrap();
+        cx.capture_screenshot(handle.into()).expect("headless render").save(out.join(format!("long-names-{scene}.png"))).unwrap();
+        for y in (0..high as u32).step_by(6) {
+            // Down the pane until a chip has a tooltip.
+            let at = gpui::point(px(if scene == "reader" { 920. } else { 90. }), px(y as f32));
+            cx.update_window(handle.into(), |_, window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at, pressed_button: None, modifiers: Default::default() }), cx)).unwrap();
+            cx.advance_clock(std::time::Duration::from_millis(600));
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            if std::env::var("HOVER_Y").is_ok_and(|v| v.split(',').any(|p| p == format!("{scene}:{y}"))) {
+                cx.capture_screenshot(handle.into()).expect("headless render").save(out.join(format!("long-names-{scene}-hover.png"))).unwrap();
+            }
+        }
+        cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+        cx.run_until_parked();
+        fini_app::integration::runtime::uninstall();
+    }
+}

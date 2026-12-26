@@ -753,12 +753,15 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
             let size = size_label(size as usize);
             let icon = if invite { "calendar" } else { "file-text" };
             let (t1, m1, t2, m2) = (thread_id.clone(), msg_id.clone(), thread_id.clone(), msg_id.clone());
+            let full = name.clone();
             row = row.child(
                 div()
                     .id(("attachment", i * 100 + k))
                     .debug_selector(move || format!("attachment-{i}-{k}"))
                     .role(Role::Button)
                     .aria_label(format!("{name}, {size}"))
+                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -771,8 +774,8 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
                     .border_color(t.hsla("border.subtle"))
                     .cursor_pointer()
                     .child(crate::icons::icon(icon, 16., t.hsla("text.secondary")))
-                    .child(tx(name, 12., 15., 400., t.hsla("text.primary"), false))
-                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false))
+                    .child(crate::views::attachments::chip_name(tx(name, 12., 15., 400., t.hsla("text.primary"), false)).probe(format!("attachment-name-{i}-{k}")))
+                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false).flex_none().probe(format!("attachment-size-{i}-{k}")))
                     // A click opens the file, through the risk check (REQ-ATT-12,
                     // REQ-ATT-39); the chip keeps focus, so Space is Quick Look
                     // and Enter opens again (D166).
