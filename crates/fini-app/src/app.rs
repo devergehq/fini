@@ -39,11 +39,22 @@ pub struct DisabledCommand {
     pub arg: Option<String>,
 }
 
-/// Fini › Hide Fini (`app.hide`). An action of its own, handled by the app, so
-/// it works from every window, Settings included, and from none.
+/// Fini › Hide Fini (`app.hide`) and Hide Others (`app.hide_others`). An action
+/// of their own, handled by the app, so they work from every window, Settings
+/// included, and from none.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = fini, no_json)]
-pub struct HideApp;
+pub struct HideApp {
+    pub others: bool,
+}
+
+fn hide_action(id: &str) -> Option<HideApp> {
+    match id {
+        "app.hide" => Some(HideApp { others: false }),
+        "app.hide_others" => Some(HideApp { others: true }),
+        _ => None,
+    }
+}
 
 /// A context no element ever declares: bindings in it only label menus.
 pub const MENU_ONLY_CONTEXT: &str = "FiniMenuOnly";
@@ -80,7 +91,7 @@ pub fn init(cx: &mut App, shared: SharedRef) {
     // Held, queued and overdue sends are ticked by the app, not by drawing (D168).
     crate::views::compose::start_ticker(cx, &shared);
     cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
-    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|a: &HideApp, cx| if a.others { cx.hide_other_apps() } else { cx.hide() });
     cx.intercept_keystrokes(|ev, window, cx| {
         let Some(Some(view)) = window.root::<MainView>() else { return };
         let stroke = Stroke::from_gpui(&ev.keystroke);
@@ -252,6 +263,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::ToggleFullScreen => window.toggle_fullscreen(),
             Request::Minimize => window.minimize_window(),
             Request::Hide => cx.hide(),
+            Request::HideOthers => cx.hide_other_apps(),
             Request::Quit => cx.quit(),
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
@@ -290,8 +302,8 @@ fn gpui_item(i: &BuiltItem) -> MenuItem {
     let id = i.command.clone().unwrap_or_default();
     let arg = i.arg.clone();
     let title = i.display_title();
-    let item = if i.enabled && id == "app.hide" {
-        MenuItem::action(title, HideApp)
+    let item = if let Some(hide) = hide_action(&id).filter(|_| i.enabled) {
+        MenuItem::action(title, hide)
     } else if i.enabled {
         MenuItem::action(title, RunCommand { id, arg })
     } else {
@@ -332,8 +344,8 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
     cx.clear_key_bindings();
     cx.bind_keys(keys.into_iter().map(|(k, id, arg)| {
         let k: &'static str = Box::leak(k.into_boxed_str());
-        if id == "app.hide" {
-            return KeyBinding::new(k, HideApp, Some(MENU_ONLY_CONTEXT));
+        if let Some(hide) = hide_action(&id) {
+            return KeyBinding::new(k, hide, Some(MENU_ONLY_CONTEXT));
         }
         KeyBinding::new(k, RunCommand { id, arg }, Some(MENU_ONLY_CONTEXT))
     }));
@@ -363,7 +375,8 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     cx.global_mut::<FiniGlobal>().last_menus = Some(built);
 }
 
-/// Open a main window at its saved frame. `why` is what the log says opened it.
+/// Open a window at its saved frame. `why` is what the log says opened it, if
+/// it is a main window.
 pub fn open_main(cx: &mut App, model: WindowModel, why: &'static str) -> gpui::Task<gpui::Result<WindowHandle<MainView>>> {
     let (w, h) = model.kind.default_size();
     let mut bounds = Bounds::centered(None, size(px(w), px(h)), cx);
@@ -376,7 +389,10 @@ pub fn open_main(cx: &mut App, model: WindowModel, why: &'static str) -> gpui::T
     }
     let opts = window_options(model.kind, bounds);
     cx.open_window(opts, move |window, cx| {
-        log_opened(window, why);
+        // Relaunch opens saved thread and compose windows here too.
+        if model.kind == WindowKind::Viewer {
+            log_opened(window, why);
+        }
         let view = cx.new(|cx| MainView::new(model, None, window, cx));
         // The menu bar is built from a window's state. Build it as the window opens,
         // not on the first change: 0.1.2 showed an empty menu bar until a click.
@@ -529,15 +545,26 @@ pub fn watch_app_events(cx: &mut App) {
     .detach();
 }
 
+fn is_minimised(window: &Window) -> bool {
+    NativeWindow::of(window).is_some_and(|n| n.is_minimised())
+}
+
+/// Whether a Dock click has to bring a viewer back, given which of the open
+/// viewers are minimised: none is showing.
+pub fn no_viewer_showing(minimised: &[bool]) -> bool {
+    minimised.iter().all(|m| *m)
+}
+
 pub fn on_app_event(cx: &mut App, e: AppEvent) {
     let viewers = viewer_windows(cx);
     match e {
         // macOS brings what is showing forward. That is enough unless it is
         // only Settings, a compose window or the like: the click is also how
-        // a closed viewer comes back (D173).
+        // a closed or minimised viewer comes back (D173).
         AppEvent::DockClickWithWindowShowing => {
-            tracing::info!(viewers = viewers.len(), "Dock click with a window showing");
-            if viewers.is_empty() {
+            let minimised: Vec<bool> = viewers.iter().map(|h| h.update(cx, |_, window, _| is_minimised(window)).unwrap_or(false)).collect();
+            tracing::info!(viewers = viewers.len(), minimised = minimised.iter().filter(|m| **m).count(), "Dock click with a window showing");
+            if no_viewer_showing(&minimised) {
                 show_main(cx, "Dock click");
             }
         }
@@ -547,8 +574,7 @@ pub fn on_app_event(cx: &mut App, e: AppEvent) {
         AppEvent::Minimised | AppEvent::Restored => {
             for h in viewers {
                 let _ = h.update(cx, |v, window, _| {
-                    let now = NativeWindow::of(window).is_some_and(|n| n.is_minimised());
-                    v.note_minimised(now, log_id(window));
+                    v.note_minimised(is_minimised(window), log_id(window));
                 });
             }
         }

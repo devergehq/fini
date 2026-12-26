@@ -222,24 +222,44 @@ fn win_26_dock_click_with_a_viewer_open_changes_nothing(cx: &mut TestAppContext)
     assert_eq!(cx.update(|cx| cx.active_window()), Some(compose.into()), "the compose window keeps the front");
 }
 
-/// ⌘H reaches the app from the mail window, and Fini › Hide Fini is an action
-/// the app itself handles, so it also works from Settings.
+/// With other windows showing, a Dock click brings a viewer back when none is
+/// showing: every one closed or minimised. GPUI's test platform cannot
+/// minimise, so this is the decision alone.
+#[test]
+fn win_26_a_minimised_viewer_does_not_count_as_showing() {
+    assert!(app::no_viewer_showing(&[]), "all closed");
+    assert!(app::no_viewer_showing(&[true]), "the only one is minimised");
+    assert!(app::no_viewer_showing(&[true, true]), "both are minimised");
+    assert!(!app::no_viewer_showing(&[false]), "one is showing");
+    assert!(!app::no_viewer_showing(&[true, false]), "one of two is showing");
+}
+
+/// ⌘H and ⌥⌘H reach the app from the mail window, and Fini › Hide Fini and
+/// Hide Others are actions the app itself handles, so they also work from
+/// Settings.
 #[gpui::test]
-fn win_26_cmd_h_and_the_menu_item_hide_the_app(cx: &mut TestAppContext) {
+fn win_26_hide_keys_and_menu_items_hide_fini_or_the_others(cx: &mut TestAppContext) {
     let (shared, view, vcx) = running(cx);
     let mut m = WindowModel::new(shared, WindowKind::Viewer);
     m.key(fini_app::keymap::Stroke::parse("cmd-h").unwrap(), std::time::Instant::now());
     assert!(m.requests.iter().any(|r| matches!(r, fini_app::views::main::model::Request::Hide)), "⌘H asks the app to hide: {:?}", m.requests);
+    m.requests.clear();
+    m.key(fini_app::keymap::Stroke::parse("cmd-alt-h").unwrap(), std::time::Instant::now());
+    assert!(m.requests.iter().any(|r| matches!(r, fini_app::views::main::model::Request::HideOthers)), "⌥⌘H asks for the others to hide: {:?}", m.requests);
     let _ = (view, vcx);
     let menus = cx.update(|cx| {
         app::refresh_menus(cx, &m);
         cx.get_menus()
     });
-    let item = menus.expect("menus").into_iter().flat_map(|m| m.items).find_map(|i| match i {
-        gpui::OwnedMenuItem::Action { name, action, .. } if name == "Hide Fini" => Some(action),
-        _ => None,
-    });
-    assert!(item.expect("Fini › Hide Fini").as_any().is::<app::HideApp>());
+    let items: Vec<_> = menus.expect("menus").into_iter().flat_map(|m| m.items).collect();
+    for (title, others) in [("Hide Fini", false), ("Hide Others", true)] {
+        let action = items.iter().find_map(|i| match i {
+            gpui::OwnedMenuItem::Action { name, action, .. } if name == title => Some(action),
+            _ => None,
+        });
+        let action = action.unwrap_or_else(|| panic!("Fini › {title}"));
+        assert_eq!(action.as_any().downcast_ref::<app::HideApp>(), Some(&app::HideApp { others }), "{title}");
+    }
     // Hidden, then a Dock click: macOS reports no window showing.
     let before = viewers(cx);
     cx.update(|cx| app::on_app_event(cx, AppEvent::Hidden));
@@ -299,19 +319,48 @@ fn win_26_notification_click_with_only_a_compose_window_leaves_it_alone(cx: &mut
     assert_eq!(open[0].read_with(cx, |v, _| v.model.focused_thread()).unwrap(), Some(want));
 }
 
+/// This thread's log from now until the second value is dropped.
+fn log_ring(dir: &std::path::Path) -> (ActivityRing, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
+    let subscriber = |ring: &ActivityRing| fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir).unwrap(), ring.clone());
+    let ring = ActivityRing::new(500);
+    // With a single subscriber, tracing settles a callsite's interest from
+    // whichever test's thread meets it first. A second one alive stops that.
+    let second = tracing::Dispatch::new(subscriber(&ActivityRing::new(1)));
+    let on = tracing::subscriber::set_default(subscriber(&ring));
+    (ring, (on, second))
+}
+
+fn window_lines(ring: &ActivityRing) -> Vec<String> {
+    ring.lines().into_iter().map(|l| l.text).filter(|t| t.contains("window")).collect()
+}
+
+/// Relaunch reopens saved compose and thread windows the way it does the
+/// main one; only the main window is logged as one.
+#[gpui::test]
+fn win_26_reopened_compose_and_thread_windows_are_not_logged_as_main_windows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _view, _vcx) = running(cx);
+    let (ring, _on) = log_ring(dir.path());
+    let s = shared.clone();
+    cx.update(|cx| {
+        app::open_main(cx, WindowModel::compose_window(s.clone(), Draft::new(AccountId::new("dev"), None)), "launch").detach();
+        app::open_main(cx, WindowModel::thread_window(s, fini_core::ids::ThreadId::new("t1")), "launch").detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(main_windows(cx), 3, "both opened");
+    assert_eq!(window_lines(&ring), Vec::<String>::new());
+    cx.update(|cx| app::open_main(cx, WindowModel::new(shared, WindowKind::Viewer), "launch").detach());
+    cx.run_until_parked();
+    let lines = window_lines(&ring);
+    assert!(lines.len() == 1 && lines[0].contains("main window: opened"), "a viewer is: {lines:#?}");
+}
+
 /// Every way a main window comes and goes leaves one line with its reason,
 /// and none of them says anything about the mail (REQ-WIN-26).
 #[gpui::test]
 fn win_26_the_log_says_why_the_main_window_came_and_went(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let subscriber = |ring: &ActivityRing| {
-        fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir.path()).unwrap(), ring.clone())
-    };
-    let ring = ActivityRing::new(500);
-    // With a single subscriber, tracing settles a callsite's interest from
-    // whichever test's thread meets it first. A second one alive stops that.
-    let _second = tracing::Dispatch::new(subscriber(&ActivityRing::new(1)));
-    let _on = tracing::subscriber::set_default(subscriber(&ring));
+    let (ring, _on) = log_ring(dir.path());
 
     let (shared, view, mut vcx) = running(cx);
     let want = some_thread(&shared, &view, cx);
@@ -335,7 +384,7 @@ fn win_26_the_log_says_why_the_main_window_came_and_went(cx: &mut TestAppContext
     click_notification(cx, &want);
     cx.run_until_parked();
 
-    let lines: Vec<String> = ring.lines().into_iter().map(|l| l.text).filter(|t| t.contains("window")).collect();
+    let lines = window_lines(&ring);
     let steps = [
         ("main window: hidden", "reason=minimised"),
         ("main window: restored", "no longer minimised"),

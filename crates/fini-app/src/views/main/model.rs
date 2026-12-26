@@ -132,6 +132,7 @@ pub enum Request {
     ToggleFullScreen,
     Minimize,
     Hide,
+    HideOthers,
     Quit,
     AgentActivity,
     /// Window › Sync Activity (REQ-WIN-24).
@@ -1517,6 +1518,7 @@ impl WindowModel {
             }
             "window.minimize" => self.requests.push(Request::Minimize),
             "app.hide" => self.requests.push(Request::Hide),
+            "app.hide_others" => self.requests.push(Request::HideOthers),
             "app.quit" => self.requests.push(Request::Quit),
             "window.close" => self.close_window(),
             "fini.compose.spellcheck_toggle" => self.spellcheck = !self.spellcheck,
