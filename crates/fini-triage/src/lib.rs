@@ -9,6 +9,7 @@
 //! - [`screener`]: screened-in lists, decisions and seeding.
 //! - [`snooze`], [`notify`], [`counts`], [`nav`], [`state`].
 
+mod changes;
 pub mod counts;
 pub mod engine;
 pub mod model;
