@@ -178,6 +178,7 @@ fn snapshot(c: &Composer) -> Snapshot {
         subject: c.subject.clone(),
         body: c.body.clone(),
         reply_thread: c.reply_thread.as_ref().map(|t| t.to_string()),
+        calendar_reply: c.calendar_reply.clone(),
     }
 }
 
@@ -803,6 +804,8 @@ impl ComposeEngine {
         c.thread = s.thread.as_deref().map(ThreadId::new);
         c.reply_thread = s.snapshot.reply_thread.as_deref().map(ThreadId::new);
         c.sig = SigState::Converted;
+        c.calendar_reply = s.snapshot.calendar_reply.clone();
+        c.plain_only = c.calendar_reply.is_some();
         c
     }
 

@@ -210,6 +210,38 @@ fn att_41_an_answer_that_goes_out_after_a_relaunch_is_not_offered_again(cx: &mut
 }
 
 #[gpui::test]
+fn att_41_undo_after_a_relaunch_drops_the_answer_and_offers_it_again(cx: &mut TestAppContext) {
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    let outbox = MemoryStore::default();
+    let key = emailed(&mut r, &outbox);
+    // Relaunched: only what the Outbox's file holds is left of the send.
+    let file = serde_json::to_string(&*outbox.0.borrow()).unwrap();
+    *outbox.0.borrow_mut() = serde_json::from_str(&file).unwrap();
+    *desk().borrow_mut() = invite::Desk::default();
+    desk().borrow_mut().set_zone(dc::melbourne());
+    r.shared.borrow_mut().mailbox.undo.remove_send_hold(&fini_core::ids::DraftId::new(key));
+    let eng = fini_app::compose::engine(&r.shared);
+    *eng.borrow_mut() = fini_app::compose::engine::ComposeEngine::with_store(Box::new(outbox.clone()));
+    assert!(fini_app::compose::tick_engine(&r.shared, &eng), "the hold is resumed");
+    r.vcx.update(|w, cx| {
+        let v = w.root::<MainView>().flatten().unwrap();
+        v.update(cx, |v, cx| v.run("fini.undo", None, w, cx));
+    });
+    r.settle();
+    assert!(outbox.0.borrow().is_empty(), "nothing is left to send");
+    assert_eq!(eng.borrow().composers.len(), 0, "no draft opens");
+    assert!(r.drawn("invite-0-button-1"), "Email my answer is offered again");
+}
+
+/// An Outbox file written before the calendar part was kept still loads.
+#[test]
+fn att_41_an_older_outbox_entry_still_loads() {
+    let old = r#"{"from":"a@x.example","to":"b@x.example","cc":"","bcc":"","subject":"s","body":"b","reply_thread":null}"#;
+    let s: fini_app::compose::store::Snapshot = serde_json::from_str(old).unwrap();
+    assert_eq!((s.subject.as_str(), s.calendar_reply), ("s", None));
+}
+
+#[gpui::test]
 fn att_41_an_answer_that_goes_out_while_the_desk_is_in_use_is_recorded(cx: &mut TestAppContext) {
     let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
     let key = emailed(&mut r, &MemoryStore::default());
