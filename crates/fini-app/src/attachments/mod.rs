@@ -42,6 +42,9 @@ pub struct Strip {
     pub records: Vec<AttachmentRecord>,
     /// The focused chip; `None` while focus is in the body.
     pub focused: Option<usize>,
+    /// Each file's own risk where its bytes are here, by record id: what an
+    /// archive holds shows only then (REQ-ATT-14).
+    pub read: std::collections::HashMap<String, risk::Assessment>,
     /// Risk raise for this message (REQ-ATT-38).
     pub dmarc_failed: bool,
     pub in_screener: bool,
@@ -61,11 +64,8 @@ impl Strip {
     }
     /// The chip's risk, with its reasons (base assessment raised for the message).
     pub fn assessment(&self, r: &AttachmentRecord) -> risk::Assessment {
-        let mut base = risk::assess(&r.filename, &r.declared_type, None);
-        if r.risk == fini_store::attachments::Risk::Dangerous && base.level != fini_store::attachments::Risk::Dangerous {
-            base.level = r.risk;
-        }
-        risk::raised(&base, self.dmarc_failed, self.in_screener)
+        let own = self.read.get(&r.id).cloned().unwrap_or_else(|| risk::of_record(r));
+        risk::raised(&own, self.dmarc_failed, self.in_screener)
     }
 }
 
@@ -141,6 +141,7 @@ impl AttachmentsArea {
             self.strip.focused = None;
         }
         self.raw.clear();
+        self.strip.read.clear();
         self.strip.records = records.into_iter().filter(|r| r.disposition != fini_store::attachments::Disposition::CloudLink).collect();
         self.strip.html = html;
     }
@@ -152,6 +153,7 @@ impl AttachmentsArea {
         if !same {
             self.strip.focused = None;
         }
+        self.strip.read = chips.iter().map(|(r, b)| (r.id.clone(), risk::assess(&r.filename, &r.declared_type, Some(b)))).collect();
         self.raw = chips.iter().map(|(r, b)| (r.id.clone(), b.clone())).collect();
         self.strip.records = chips.into_iter().map(|(r, _)| r).collect();
         self.strip.html = html;
@@ -169,7 +171,17 @@ impl AttachmentsArea {
         let chips = meta::from_raw(&m.account_id, &m.id, thread, &sender, m.date_ms, &raw);
         let html = fini_mime::message::ParsedMessage::parse(&raw).html_bodies.into_iter().next().unwrap_or_default();
         self.show_raw(chips, html);
+        self.judge_sender(w);
         true
+    }
+
+    /// Read again what the message adds to its files' risk (REQ-ATT-38): the
+    /// sender may have been allowed since the strip was filled.
+    fn judge_sender(&mut self, w: &WindowModel) {
+        let Some(id) = self.strip.records.first().map(|r| r.message.clone()) else { return };
+        let m = w.shared.borrow().mailbox.messages.get(&id).cloned();
+        self.strip.in_screener = m.as_ref().is_some_and(crate::reader::sender::in_screener);
+        self.strip.dmarc_failed = m.and_then(|m| crate::reader::sender::facts_here(&m)).is_some_and(|f| f.auth == fini_core::security::phishing::Auth::Fail);
     }
 
     /// Load the strip for the focused thread's newest message: from its raw
@@ -321,6 +333,7 @@ impl AttachmentsArea {
     fn open(&mut self, w: &mut WindowModel, id: &str, app: Option<&str>, confirmed: bool) {
         let cmd = if app.is_some() { "fini.attachment.open_with" } else { "fini.attachment.open" };
         let Some((r, b)) = self.bytes_or_wait(w, &[id.to_string()], cmd, app).and_then(|v| v.into_iter().next()) else { return };
+        self.judge_sender(w);
         let a = self.strip.assessment(&r);
         let Some(s) = self.services.as_mut() else { return };
         let res = match app {

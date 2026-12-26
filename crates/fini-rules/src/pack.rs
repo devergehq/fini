@@ -30,7 +30,9 @@ use crate::rule::{ci_regex, RuleError};
 use regex::Regex;
 use fini_core::MailClass;
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The shipped pack files, embedded so a fresh install can write them out
 /// to the user's packs directory. File name → contents.
@@ -53,6 +55,12 @@ pub const SHIPPED_PACKS: &[(&str, &str)] = &[
     ("vercel.toml", include_str!("../packs/vercel.toml")),
     ("xero.toml", include_str!("../packs/xero.toml")),
 ];
+
+/// [`PackSet::domains`] of the shipped packs.
+pub fn shipped_domains() -> Vec<String> {
+    static D: OnceLock<Vec<String>> = OnceLock::new();
+    D.get_or_init(|| PackSet::shipped().domains().into_iter().map(str::to_owned).collect()).clone()
+}
 
 #[derive(Deserialize, Debug, Clone)]
 struct HeaderSpec {
@@ -320,6 +328,12 @@ impl PackSet {
 
     pub fn notification(&self, it: &MailItem) -> Option<&NotificationRule> {
         self.notifications.iter().find(|n| n.matches(it))
+    }
+
+    /// Every domain the packs name as a service's own.
+    pub fn domains(&self) -> BTreeSet<&str> {
+        let d = self.detectors.iter().flat_map(|d| &d.sender_domains);
+        d.chain(self.notifications.iter().flat_map(|n| &n.from_domains)).map(String::as_str).collect()
     }
 
     pub fn services(&self) -> Vec<&str> {

@@ -4,7 +4,7 @@
 
 use fini_core::mail::Address;
 use fini_core::security::auth::*;
-use fini_core::security::phishing::{auth_banner, reply_gate, ReplyGate};
+use fini_core::security::phishing::{check, reply_question, Auth, KnownSenders, SenderFacts, SenderNotice};
 
 const GMAIL: &str = include_str!("../fixtures/auth/gmail-base.txt");
 const EXCHANGE: &str = include_str!("../fixtures/auth/exchange-base.txt");
@@ -118,21 +118,23 @@ fn sec_13_provider_verdict_m1_m2_m3() {
 /// domain, and one-key Reply opens a confirmation instead of a reply.
 #[test]
 fn sec_15_dmarc_fail_banner_and_reply_confirmation() {
-    let from = Address::new(Some("Example Bank"), "alerts@example.com");
-    let v = provider_verdict(&build(GMAIL, &[]), &google());
-    let banner = auth_banner(&v, &from).expect("banner");
-    assert_eq!(banner.claimed_domain, "example.com");
-    assert!(banner.text.contains("example.com"));
-    assert!(matches!(reply_gate(Some(&banner)), ReplyGate::Confirm(_)));
+    let line = |v: &ProviderVerdict| {
+        let f = SenderFacts { from: Address::new(Some("Example Bank"), "alerts@example.com"), auth: Auth::from(v), ..Default::default() };
+        check(&f, &KnownSenders::default(), false)
+    };
+    let banner = line(&provider_verdict(&build(GMAIL, &[]), &google())).expect("banner");
+    assert_eq!(banner, SenderNotice::Unconfirmed { domain: "example.com".into() });
+    assert!(banner.is_red() && banner.text().contains("example.com"));
+    assert!(reply_question(Some(&banner)).unwrap().contains("example.com"));
 
     let ok = parse_headers("Received: from a by mx.google.com with ESMTPS id 1\nAuthentication-Results: mx.google.com; dkim=pass; spf=pass; dmarc=pass header.from=example.com\n\n");
-    assert_eq!(auth_banner(&provider_verdict(&ok, &google()), &from), None);
-    assert_eq!(reply_gate(None), ReplyGate::Reply);
+    assert_eq!(line(&provider_verdict(&ok, &google())), None);
+    assert_eq!(reply_question(None), None);
     let both = parse_headers("Received: from a by mx.google.com with ESMTPS id 1\nAuthentication-Results: mx.google.com; dkim=fail; spf=fail\n\n");
-    assert!(auth_banner(&provider_verdict(&both, &google()), &from).is_some());
+    assert!(line(&provider_verdict(&both, &google())).is_some());
     // A forged pass below the boundary never lifts the banner (claimed headers never count).
     let forged = provider_verdict(&build(GMAIL, &[FORGED_PASS_G]), &google());
-    assert!(auth_banner(&forged, &from).is_some());
+    assert!(line(&forged).is_some());
 }
 
 #[test]

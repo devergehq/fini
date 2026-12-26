@@ -2345,6 +2345,11 @@ impl MainView {
         if let Dialog::Revoke { typed, .. } = d {
             sheet = sheet.child(div().id("dialog-input").role(Role::TextInput).aria_label("Account address").child(label(t, typed.clone(), "text.primary", "font.ui")));
         }
+        let confirm = match d {
+            Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. } => "Remove",
+            Dialog::ReplyAnyway { .. } => "Reply Anyway",
+            Dialog::MarkAllDone { .. } => "OK",
+        };
         let destructive = matches!(d, Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. });
         sheet = sheet.child(
             div()
@@ -2360,12 +2365,12 @@ impl MainView {
                         .id("dialog-confirm")
                         .debug_selector(|| "dialog-confirm".into())
                         .role(Role::Button)
-                        .aria_label(if destructive { "Remove" } else { "OK" })
+                        .aria_label(confirm)
                         .when(!enabled, |d| d.aria_description("disabled"))
                         .px(px(SPACING[2]))
                         .rounded(px(RADIUS_INPUT))
                         .bg(if destructive { h(t, "danger.fill") } else { t.accent_hsla(AccentRole::DefaultButton) })
-                        .child(label(t, if destructive { "Remove" } else { "OK" }, if destructive { "danger.on" } else { "accent.on" }, "font.ui"))
+                        .child(label(t, confirm, if destructive { "danger.on" } else { "accent.on" }, "font.ui"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.model.dialog_confirm();
                             this.after_change(window, cx);

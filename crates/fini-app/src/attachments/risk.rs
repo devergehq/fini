@@ -222,6 +222,16 @@ pub fn list_archive(ext: &str, bytes: &[u8]) -> Listing {
     }
 }
 
+/// The risk of a file by itself: its name and type, or what was found in it
+/// when it was read.
+pub fn of_record(r: &fini_store::attachments::AttachmentRecord) -> Assessment {
+    let mut base = assess(&r.filename, &r.declared_type, None);
+    if rank(r.risk) > rank(base.level) {
+        base.level = r.risk;
+    }
+    base
+}
+
 /// REQ-ATT-38: raise one level for a DMARC failure or a Screener first-time
 /// sender, never lower. A DMARC failure is permanent for that message; the
 /// Screener raise ends when the sender is accepted (the caller stops passing it).

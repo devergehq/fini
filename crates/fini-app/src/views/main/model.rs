@@ -173,6 +173,8 @@ pub enum Dialog {
     EmptySpam { account: AccountId, label: String, count: u32 },
     MarkAllDone { critical: Vec<ThreadId>, others: Vec<ThreadId>, include_critical: bool },
     Revoke { account: AccountId, address: String, typed: String },
+    /// Reply to a sender the provider could not confirm (REQ-SEC-15).
+    ReplyAnyway { question: String, message: MessageId, all: bool, arg: Option<String> },
 }
 
 impl Dialog {
@@ -184,6 +186,7 @@ impl Dialog {
                 let n = others.len() + if *include_critical { critical.len() } else { 0 };
                 format!("Mark {n} threads done?")
             }
+            Dialog::ReplyAnyway { question, .. } => question.clone(),
             Dialog::Revoke { address, .. } => format!("Revoke access and remove {address}? Type the address to confirm."),
         }
     }
@@ -309,6 +312,8 @@ pub struct WindowModel {
     pub zoom: Zoom,
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
+    /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
+    pub reply_anyway: Option<MessageId>,
     pub toast: Option<Toast>,
     /// The send whose toast this window shows, or will again once a newer
     /// toast ends, by its Outbox key.
@@ -382,6 +387,7 @@ impl WindowModel {
             zoom: Zoom::default(),
             full_screen: false,
             dialog: None,
+            reply_anyway: None,
             toast: None,
             following: None,
             requests: vec![],
@@ -1078,6 +1084,16 @@ impl WindowModel {
 
     /// Feed one keystroke. Returns whether Fini consumed it.
     pub fn key(&mut self, stroke: Stroke, now: Instant) -> bool {
+        // A question R asked is answered from the keyboard too, and no other
+        // plain key reaches the mail behind it (REQ-SEC-15).
+        if matches!(self.dialog, Some(Dialog::ReplyAnyway { .. })) && !stroke.cmd && !stroke.ctrl {
+            match stroke.key.as_str() {
+                "enter" => drop(self.dialog_confirm()),
+                "escape" => self.dialog_cancel(),
+                _ => {}
+            }
+            return true;
+        }
         self.settle_cursor();
         self.chord.expire(now);
         let ctx = self.context();
@@ -2281,6 +2297,11 @@ impl WindowModel {
                 }
             }
             Dialog::Revoke { account, address, .. } => self.requests.push(Request::RemoveAccount { account, address }),
+            Dialog::ReplyAnyway { message, all, arg, .. } => {
+                self.reply_anyway = Some(message);
+                self.run_arg(if all { "fini.reply_all" } else { "fini.reply" }, arg.as_deref());
+                self.reply_anyway = None;
+            }
         }
         true
     }

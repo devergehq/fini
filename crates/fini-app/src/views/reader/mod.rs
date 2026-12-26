@@ -22,7 +22,9 @@ use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{canvas, div, px, AnyElement, Hsla, Bounds, ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
 use fini_core::ids::{MessageId, ThreadId};
+use fini_core::security::phishing::{Auth, SenderNotice};
 use fini_mime::metadata::Method;
+use fini_store::attachments::Risk;
 use fini_mime::raw::RawMode;
 use fini_render::darkmode::DarkToggle;
 use fini_render::export::BROWSER_WARNING;
@@ -123,6 +125,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         if opened && s.raw.is_none() && crate::reader::shared().borrow().raw_on_open {
             s.toggle_raw();
         }
+        crate::reader::sender::refresh(&mut s, &w.shared);
         marked.extend(s.tick(now));
         s.set_dark(dark);
         if mark_read(w, &marked) {
@@ -546,7 +549,15 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     // In a narrow pane each line stays one line and ellipsises; the To list
     // gives way before the time does. The full text is in the label and the
     // column's tooltip.
-    let full = if to.is_empty() { format!("{name_line}\n{time}") } else { format!("{name_line}\nto {to} · {time}") };
+    let mut full = if to.is_empty() { format!("{name_line}\n{time}") } else { format!("{name_line}\nto {to} · {time}") };
+    // One line about the sender at most: amber here, red above the body (D192).
+    let (red, amber) = match c.notice.clone() {
+        Some(n) if n.is_red() => (Some(n.text()), None),
+        n => (None, n),
+    };
+    if let Some(n) = &amber {
+        full = format!("{full}\n{}", n.text());
+    }
     let mut to_line = div().font_family("Inter").text_size(px(12.)).line_height(px(15.)).font_weight(gpui::FontWeight(400.)).text_color(t.hsla("text.tertiary")).flex().flex_row().min_w_0().overflow_hidden().whitespace_nowrap();
     if !to.is_empty() {
         to_line = to_line.child(div().min_w_0().truncate().debug_selector(move || format!("reader-to-list-{i}")).child(format!("to {to}"))).child(div().flex_none().child(" · "));
@@ -565,17 +576,21 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         .gap(px(2.))
         .child(tx(name_line, 13., 16., 500., t.hsla("text.primary"), false).truncate().probe(format!("reader-from-name-{i}")))
         .child(to_line.probe(format!("reader-to-{i}")));
-    if c.reply_to_mismatch {
+    if let Some(n) = amber {
         // Its own line under the to-line, inside the text column, so it never
         // squeezes the addresses beside it.
-        let rt = c.parsed.header("Reply-To").map(|h| h.value.clone()).unwrap_or_default();
-        let l = format!("Reply-To: {rt}");
+        let l = n.text();
+        let (sel, says) = match &n {
+            // The address alone is drawn: a long name must not push it out of sight.
+            SenderNotice::ReplyToElsewhere { .. } => ("reply-to-mismatch", format!("Reply goes to another domain: {}", c.parsed.header("Reply-To").map_or("", |h| &h.value))),
+            _ => ("sender-notice", l.clone()),
+        };
         column = column.child(
             div()
-                .id(("reply-to-mismatch", i))
-                .debug_selector(move || format!("reply-to-mismatch-{i}"))
+                .id((sel, i))
+                .debug_selector(move || format!("{sel}-{i}"))
                 .role(Role::Alert)
-                .aria_label(format!("Reply goes to another domain: {rt}"))
+                .aria_label(says)
                 .mt(px(2.))
                 .self_start()
                 .max_w_full()
@@ -643,10 +658,12 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         .get_or_insert_with(|| {
             crate::attachments::meta::from_raw(&c.account, &c.id, &thread_id, "", c.date_ms, &c.parsed.raw)
                 .into_iter()
-                .map(|(r, _)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r)))
+                .map(|(r, b)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r), crate::attachments::risk::assess(&r.filename, &r.declared_type, Some(&b))))
                 .collect()
         })
         .clone();
+    let unconfirmed = c.facts.as_ref().is_some_and(|f| f.auth == Auth::Fail);
+    let in_screener = c.in_screener;
     let msg_id = c.id.clone();
     // Flat on the pane as the frame draws one message; in a longer thread
     // the focused message carries a focus-ring rule at its left.
@@ -661,6 +678,20 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         .when(i == 0 && part == Part::Whole, |d| d.mt(px(-8.)))
         .when(multi && i == focus && part == Part::Whole, |d| d.pl(px(FOCUS_RING_INDENT - 2.)).border_l_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
         .when(part == Part::Whole, |d| d.child(header));
+    if let Some(l) = red {
+        let bg = crate::theme::tokens::COMPOSITES.iter().find(|c| c.0 == "banner.critical").map_or("bg.critical.tint", |c| c.2);
+        card = card.child(
+            div()
+                .id(("sender-banner", i))
+                .debug_selector(move || format!("sender-banner-{i}"))
+                .role(Role::Alert)
+                .aria_label(l.clone())
+                .p(px(SPACING[2]))
+                .rounded(px(RADIUS_CHIP))
+                .bg(t.hsla(bg))
+                .child(text(t, l, "critical.text", "font.ui")),
+        );
+    }
     if has_actions {
         card = card.child(actions);
     }
@@ -716,16 +747,25 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let mut body_col = div().flex().flex_col().gap(px(14.)).child(body);
     if !atts.is_empty() {
         let mut row = div().flex().flex_wrap().gap(px(8.));
-        for (k, (name, size, invite)) in atts.into_iter().enumerate() {
+        for (k, (name, size, invite, risk)) in atts.into_iter().enumerate() {
             let size = size_label(size as usize);
-            let icon = if invite { "calendar" } else { "file-text" };
+            // What the file is, raised for its message (REQ-ATT-12, REQ-ATT-38).
+            let risk = crate::attachments::risk::raised(&risk, unconfirmed, in_screener);
+            let why = risk.tooltip();
+            let mark = match risk.level {
+                Risk::Dangerous => Some(("critical.text", "bg.critical.tint")),
+                Risk::Caution => Some(("warning.text", "bg.warning.tint")),
+                Risk::None => None,
+            };
+            let icon = if mark.is_some() { "triangle-alert" } else if invite { "calendar" } else { "file-text" };
             let (t1, m1, t2, m2) = (thread_id.clone(), msg_id.clone(), thread_id.clone(), msg_id.clone());
             row = row.child(
                 div()
                     .id(("attachment", i * 100 + k))
                     .debug_selector(move || format!("attachment-{i}-{k}"))
                     .role(Role::Button)
-                    .aria_label(format!("{name}, {size}"))
+                    .aria_label(if mark.is_some() { format!("{name}, {size}, {why}") } else { format!("{name}, {size}") })
+                    .when_some(mark, |d, (_, bg)| d.bg(t.hsla(bg)).tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(why.clone())).into()))
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -737,8 +777,8 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
                     .border_1()
                     .border_color(t.hsla("border.subtle"))
                     .cursor_pointer()
-                    .child(crate::icons::icon(icon, 16., t.hsla("text.secondary")))
-                    .child(tx(name, 12., 15., 400., t.hsla("text.primary"), false))
+                    .child(div().when(mark.is_some(), |d| d.debug_selector(move || format!("attachment-risk-{i}-{k}"))).child(crate::icons::icon(icon, 16., t.hsla(mark.map_or("text.secondary", |m| m.0)))))
+                    .child(tx(name, 12., 15., 400., t.hsla(mark.map_or("text.primary", |m| m.0)), false))
                     .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false))
                     // A click opens the file, through the risk check (REQ-ATT-12,
                     // REQ-ATT-39); the chip keeps focus, so Space is Quick Look
