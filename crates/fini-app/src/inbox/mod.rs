@@ -234,33 +234,37 @@ pub fn undo_done_of(w: &mut WindowModel, thread: &fini_core::ids::ThreadId) -> O
 /// wake the sync side.
 pub fn after_change(hub: &Hub, w: &mut WindowModel) {
     hub.save_triage();
+    hub.bump();
     mirror(hub, &mut w.shared.borrow_mut().mailbox);
     let n = w.rows().len();
     if w.cursor >= n {
         w.cursor = n.saturating_sub(1);
     }
     hub.update_badge();
-    hub.bump();
 }
 
 /// The reader opened `thread` (REQ-RDR-29): mark it read in the triage
 /// model, which queues one change for the provider and pushes no undo
-/// entry, then mirror it into the window. Returns whether anything changed.
+/// entry, then put its messages in the window's mailbox: mirroring goes
+/// through all the mail, and this runs after every Done, for the next thread.
+/// Returns whether anything changed.
 pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::ThreadId) -> bool {
-    let changed = {
-        let mut t = hub.triage.lock().unwrap();
-        let Some(k) = key_for(&t, thread) else { return false };
-        t.mark_read_quietly(std::slice::from_ref(&k))
-    };
-    if !changed {
+    let mut t = hub.triage.lock().unwrap();
+    let Some(k) = key_for(&t, thread) else { return false };
+    if !t.mark_read_quietly(std::slice::from_ref(&k)) {
         return false;
     }
+    let before = hub.bump();
     // A borrowed mailbox catches up at the next mirror the bump triggers.
     if let Ok(mut s) = w.shared.try_borrow_mut() {
-        mirror(hub, &mut s.mailbox);
+        s.mailbox.refresh_messages(t.inbox.thread_messages(&k));
+        // Only if nothing else waits to be mirrored.
+        if s.mailbox.generation == Some(before) {
+            s.mailbox.generation = Some(before + 1);
+        }
     }
+    drop(t);
     hub.update_badge();
-    hub.bump();
     true
 }
 

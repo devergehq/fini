@@ -216,8 +216,9 @@ impl Hub {
         })
     }
 
-    pub fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+    /// Say that the model changed. Returns the generation before it.
+    pub fn bump(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn generation(&self) -> u64 {

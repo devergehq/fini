@@ -65,7 +65,11 @@ pub fn mirror_if_changed(hub: &Hub, shared: &SharedRef, seen: u64) -> u64 {
     // keep mirroring, so removing the last account empties the list.
     let any = !hub.triage.lock().unwrap().inbox.accounts.is_empty();
     if g != seen && (any || hub.mirrored.load(std::sync::atomic::Ordering::SeqCst)) {
-        mirror(hub, &mut shared.borrow_mut().mailbox);
+        let mb = &mut shared.borrow_mut().mailbox;
+        // The window mirrors its own changes as it makes them.
+        if seen == 0 || mb.generation != Some(g) {
+            mirror(hub, mb);
+        }
         hub.mirrored.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     g

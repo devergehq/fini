@@ -2643,3 +2643,63 @@ fn tri_47_local_only_labels_come_back_when_a_failed_read_recovers() {
     assert_eq!(labels(all_saved(&world)), labels(before));
     integration::runtime::uninstall();
 }
+
+/// A mirror goes through all the mail. A Done makes one: marking the next
+/// thread read, which follows it, takes only that thread, and the UI loop does
+/// not repeat what the window has already done.
+#[test]
+fn a_done_mirrors_the_mail_once() {
+    let mut world = World::new(&[("dev", "DEV")]);
+    for i in 0..4 {
+        world.deliver("dev", &format!("m{i}"), MailClass::Important);
+    }
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    let shared = w.shared.clone();
+    let loop_pass = |seen| integration::runtime::mirror_if_changed(&hub, &shared, seen);
+    let mut seen = loop_pass(0);
+    // A mirror clears the row chips, so this one is gone after a mirror.
+    let mark = fini_core::ids::ThreadId::new("not-a-thread");
+    let set = || assert!(shared.borrow_mut().mailbox.tags.insert(mark.clone(), "mark".into()).is_none(), "mirrored since the last time");
+    let mirrored = || !shared.borrow().mailbox.tags.contains_key(&mark);
+    // What the window holds is what a full mirror would give it.
+    let exact = || {
+        let mut full = Mailbox::default();
+        mirror(&hub, &mut full);
+        let s = shared.borrow();
+        assert_eq!(s.mailbox.messages, full.messages);
+        assert_eq!(s.mailbox.rows(&View::Inbox, &[]), full.rows(&View::Inbox, &[]));
+    };
+
+    set();
+    let done = row_ids(&w)[0].clone();
+    w.run("fini.done");
+    assert!(mirrored() && !row_ids(&w).contains(&done), "the Done itself");
+    set();
+    let next = w.rows()[0].thread.clone();
+    assert!(shared.borrow().mailbox.is_unread(&next));
+    assert!(fini_app::inbox::mark_read_quietly(&hub, &w, &next));
+    assert!(!shared.borrow().mailbox.is_unread(&next), "the next thread shows as read at once");
+    exact();
+    let before = seen;
+    seen = loop_pass(seen);
+    assert_ne!(seen, before, "the loop still sees a change, and redraws");
+    assert!(!mirrored(), "neither the mark-read nor the loop mirrored again");
+
+    // A change made elsewhere is mirrored.
+    hub.bump();
+    seen = loop_pass(seen);
+    assert!(mirrored());
+    // Also when the window marks a thread read before the loop has seen it.
+    set();
+    world.deliver("dev", "new", MailClass::Important);
+    world.tick();
+    let last = w.rows()[1].thread.clone();
+    assert!(fini_app::inbox::mark_read_quietly(&hub, &w, &last));
+    assert!(!mirrored());
+    loop_pass(seen);
+    assert!(mirrored(), "the new mail is not lost");
+    exact();
+    integration::runtime::uninstall();
+}

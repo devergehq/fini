@@ -29,6 +29,8 @@ pub fn shell_health(s: &SyncState) -> Health {
 
 /// Rebuild the mailbox's accounts, threads and messages from the hub.
 pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
+    // Read before the model: a change made meanwhile bumps it past this.
+    mb.generation = Some(hub.generation());
     let t = hub.triage.lock().unwrap();
     let status = hub.status.lock().unwrap().clone();
     for id in hub.removed.lock().unwrap().iter() {
