@@ -52,6 +52,15 @@ pub trait Provider: Send + Sync {
     async fn list_messages(&self, page_token: Option<&str>) -> ProviderResult<Page<MessageRef>>;
     /// Metadata for the given messages (batched by the implementation).
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<MessageMeta>>;
+    /// One message's metadata now. `Ok(None)` only when the provider says that this
+    /// message does not exist: Fini then removes it.
+    async fn look_up(&self, _id: &str) -> ProviderResult<Option<MessageMeta>> {
+        Err(ProviderError::Protocol("no look-up of one message".into()))
+    }
+    /// One page of the messages that have the system label `label`, Trash and Spam too.
+    async fn list_labelled(&self, _label: &str, _page_token: Option<&str>) -> ProviderResult<Page<MessageRef>> {
+        Err(ProviderError::Protocol("no listing by label".into()))
+    }
     /// The raw RFC 5322 bytes of one message, fetched on demand.
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>>;
     /// One page of message references matching a provider search `query` (`None`: all
