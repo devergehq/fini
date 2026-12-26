@@ -469,7 +469,8 @@ mod tests {
                             let mut m = Message::fixture(&format!("m{id}"), thread.thread.as_str(), a.as_str());
                             m.from = fini_core::Address::new(Some("Sender"), &format!("s{}@mail.example", d.to(12)));
                             m.subject = subjects[d.to(subjects.len())].into();
-                            m.date_ms = 1_700_000_000_000 + d.to(40) as i64 * 60_000;
+                            // Few dates, so that messages of one thread share one.
+                            m.date_ms = 1_700_000_000_000 + d.to(8) as i64 * 60_000;
                             let k = MessageKey { account: a.clone(), message: m.id.clone() };
                             t.ingest(fini_rules::MailItem::new(m), 1_700_000_000_000);
                             // Named by a detector or a pack, which gives the row its chip.
@@ -493,7 +494,7 @@ mod tests {
                                 if d.to(2) == 0 {
                                     st.class_override = [None, Some(MailClass::Critical), Some(MailClass::Marketing)][d.to(3)];
                                 } else {
-                                    st.resurfaced_ms = Some(1_700_000_000_000 + d.to(80) as i64 * 60_000);
+                                    st.resurfaced_ms = Some(1_700_000_000_000 + d.to(16) as i64 * 60_000);
                                 }
                             }
                         }
