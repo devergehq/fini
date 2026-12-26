@@ -150,6 +150,10 @@ impl PlatformServices for FakePlatform {
         s.posted.push(n.clone());
         Ok(())
     }
+    fn withdraw_notification(&self, id: &str) -> Result<()> {
+        self.log("withdraw_notification").posted.retain(|p| p.id != id);
+        Ok(())
+    }
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()> {
         drop(self.log("set_notification_click_handler"));
         *self.click.lock().unwrap() = Some(handler);

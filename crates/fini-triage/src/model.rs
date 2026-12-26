@@ -272,6 +272,30 @@ impl Inbox {
         self.messages.get_mut(k).map(|m| &mut Arc::make_mut(m).labels)
     }
 
+    /// The message is deleted for good: it leaves its thread, and the last one
+    /// takes the thread with it. Returns the thread it was in.
+    pub fn remove_message(&mut self, k: &MessageKey) -> Option<ThreadKey> {
+        let thread = ThreadKey { account: k.account.clone(), thread: self.messages.get(k)?.thread_id.clone() };
+        self.message_changed(k);
+        self.messages.remove(k);
+        self.meta.remove(k);
+        if self.moved.remove(k) {
+            // It changed threads: the older ones may still name it.
+            self.threads.retain(|t, st| {
+                if t.account == k.account {
+                    st.messages.retain(|m| *m != k.message);
+                }
+                !st.messages.is_empty()
+            });
+        } else if let Some(st) = self.threads.get_mut(&thread) {
+            st.messages.retain(|m| *m != k.message);
+            if st.messages.is_empty() {
+                self.threads.remove(&thread);
+            }
+        }
+        Some(thread)
+    }
+
     /// Say that a message, its metadata or its place in its thread changed.
     fn message_changed(&mut self, k: &MessageKey) {
         match self.messages.get(k) {

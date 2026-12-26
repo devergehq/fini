@@ -98,6 +98,8 @@ pub struct AccountSync {
     new_mail: Vec<String>,
     /// Messages whose metadata this engine fetched since the last `take_arrivals`.
     arrived: Vec<String>,
+    /// Messages `history.list` said are deleted since the last `take_removed`.
+    removed: Vec<String>,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
     /// Local DKIM/DMARC re-verification at sync (REQ-SEC-14); `None` turns it off.
@@ -134,6 +136,7 @@ impl AccountSync {
             raw: None,
             new_mail: Vec::new(),
             arrived: Vec::new(),
+            removed: Vec::new(),
             next_poll_ms: 0,
             local_auth: None,
             rejected: Vec::new(),
@@ -164,6 +167,12 @@ impl AccountSync {
     /// a backfill, a resync or new mail), as opposed to mail already held at launch.
     pub fn take_arrivals(&mut self) -> Vec<String> {
         std::mem::take(&mut self.arrived)
+    }
+
+    /// Messages the provider said are deleted for good since the last call.
+    /// One that is only missing from the store is not among them.
+    pub fn take_removed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.removed)
     }
 
     /// Re-verify DKIM signatures and DMARC alignment of every newly synced message with
@@ -759,7 +768,8 @@ impl AccountSync {
                     }
                 }
                 Change::MessageDeleted { provider_message_id } => {
-                    self.store.remove_message(&self.account, &provider_message_id)
+                    self.store.remove_message(&self.account, &provider_message_id);
+                    self.removed.push(provider_message_id);
                 }
                 Change::LabelsAdded { provider_message_id, mailbox_ids } => {
                     label_ids.extend(mailbox_ids.iter().cloned());

@@ -391,7 +391,12 @@ fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> 
         mb.name(k);
         // In the model's order: by account, then id.
         match mb.threads.binary_search_by(|t| (&t.account_id, &t.id).cmp(&(&k.account, &k.thread))) {
-            Ok(i) => mb.threads[i] = x.thread,
+            Ok(i) => {
+                let was = std::mem::replace(&mut mb.threads[i], x.thread);
+                for id in was.messages.iter().filter(|id| !st.messages.contains(id)) {
+                    mb.messages.remove(id);
+                }
+            }
             Err(i) => {
                 mb.threads.insert(i, x.thread);
                 new = true;
@@ -604,7 +609,7 @@ mod tests {
         use fini_triage::{MessageKey, ThreadKey};
         let labels = [Label::Inbox, Label::Unread, Label::Starred, Label::Draft, Label::Sent, Label::Screener, Label::Muted, Label::Trash, Label::User("Work".into())];
         let subjects = ["Lunch", "Invoice 12", "Weekly report", ""];
-        let mut seen = [0usize; 10];
+        let mut seen = [0usize; 12];
         for seed in 1..=18u64 {
             // Ids are shared by accounts in one mailbox of three, message ids in two.
             let (own_threads, own_messages) = (seed % 3 > 0, seed % 3 == 1);
@@ -627,7 +632,7 @@ mod tests {
                     let key = |d: &mut Dice| MessageKey { account: a.clone(), message: MessageId::new(format!("m{}", d.to(n + 1))) };
                     let thread_id = |a: &AccountId, i: usize| ThreadId::new(if own_threads { format!("{a}-t{i}") } else { format!("t{i}") });
                     let thread = ThreadKey { account: a.clone(), thread: thread_id(&a, d.to(25)) };
-                    match d.to(10) {
+                    match d.to(11) {
                         0..=3 => {
                             // Now and then the id and the thread of another account's message.
                             let id = if !own_messages && d.to(6) == 0 { d.to(n + 1) } else { n };
@@ -671,6 +676,16 @@ mod tests {
                                 } else {
                                     hits.clear();
                                 }
+                            }
+                        }
+                        // Deleted for good at the provider.
+                        10 => {
+                            let k = key(&mut d);
+                            let more = t.inbox.message(&k).map(|m| t.inbox.thread_messages(&ThreadKey { account: a.clone(), thread: m.thread_id.clone() }).len() > 1);
+                            t.inbox.remove_message(&k);
+                            assert!(t.inbox.message(&k).is_none());
+                            if let Some(more) = more {
+                                seen[if more { 10 } else { 11 }] += 1;
                             }
                         }
                         // The reader marks a thread read in the model and the window at once.
@@ -758,7 +773,7 @@ mod tests {
                 }
             }
         }
-        assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second: {seen:?}");
+        assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second, one message of several and the last one deleted: {seen:?}");
     }
 
     /// A thread that moved twice before anyone looked comes out of the place the

@@ -545,3 +545,51 @@ fn cmp_31_an_idle_app_sends_a_waiting_message_when_its_account_returns(cx: &mut 
     tick(&mut r);
     assert_eq!(server.sent.lock().unwrap().len(), 1);
 }
+
+/// The conversation is deleted for good while a reply to it is being written:
+/// the text stays, and is saved as a draft of its own.
+#[gpui::test]
+fn a_reply_outlives_the_conversation_it_answers(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let ids: Vec<String> = r.shared.borrow().mailbox.thread_messages(&t).iter().map(|m| m.id.to_string()).collect();
+    ids.iter().for_each(|id| r.mock.external_delete(id));
+    r.clock.advance(60_000);
+    r.tick();
+    assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "the conversation is gone");
+    let text = r.view.update(r.vcx, |v, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone()));
+    assert_eq!(text.as_deref(), Some("Half-written reply"));
+    for status in [404, 400] {
+        // Google does not document which of the two it answers.
+        if status == 400 {
+            r.mock.script(None, "/drafts", 400, "{}", None, 1);
+        }
+        r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        pump(&r);
+    }
+    let saved = r.mock.with(|s| s.messages.values().filter(|m| String::from_utf8_lossy(&m.raw).contains("Half-written reply, more")).count());
+    assert_eq!(saved, 1, "one draft, however often it is saved");
+    assert!(r.mock.with(|s| s.messages.values().any(|m| String::from_utf8_lossy(&m.raw).contains("Half-written reply, more, more"))));
+    let eng = fini_app::compose::engine(&r.shared);
+    assert!(eng.borrow().notices.is_empty(), "{:?}", eng.borrow().notices);
+}
+
+/// Each save of a draft replaces its message in Gmail: the one before leaves
+/// the open conversation with the next sync.
+#[gpui::test]
+fn older_versions_of_a_draft_do_not_pile_up_in_its_conversation(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let answered = r.shared.borrow().mailbox.thread_messages(&t).len();
+    for _ in 0..4 {
+        r.view.update(r.vcx, |v, _| v.model.edit(Some(" more")));
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        pump(&r);
+        r.clock.advance(60_000);
+        r.tick();
+        assert_eq!(r.shared.borrow().mailbox.thread_messages(&t).len(), answered + 1);
+    }
+}

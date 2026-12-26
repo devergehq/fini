@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
     fn post(&mut self, n: &NotificationRequest);
+    /// Take a thread's notification off the screen, if it is still there.
+    fn withdraw(&mut self, k: &ThreadKey);
 }
 
 /// The notification's id: the thread it opens when clicked.
@@ -61,6 +63,9 @@ impl Notifier for PlatformNotifier {
         // Settings › Notifications shows `notification_status`.
         let _ = self.0.post_notification(&u);
     }
+    fn withdraw(&mut self, k: &ThreadKey) {
+        let _ = self.0.withdraw_notification(&notification_id(k));
+    }
 }
 
 /// Route notification clicks to `hub`: the clicked thread is queued in
@@ -82,6 +87,9 @@ pub struct RecordingNotifier(pub Arc<Mutex<Vec<NotificationRequest>>>);
 impl Notifier for RecordingNotifier {
     fn post(&mut self, n: &NotificationRequest) {
         self.0.lock().unwrap().push(n.clone());
+    }
+    fn withdraw(&mut self, k: &ThreadKey) {
+        self.0.lock().unwrap().retain(|n| n.thread != *k);
     }
 }
 
@@ -635,6 +643,22 @@ impl Integration {
 
     async fn after_sync(&mut self, id: &AccountId, now_ms: i64) {
         let l = self.accounts.get_mut(id).unwrap();
+        // 0. Mail deleted for good: before the refused changes, so that one to
+        // a message that is gone is not said to be refused.
+        let removed: BTreeSet<String> = l.sync.take_removed().into_iter().collect();
+        if !removed.is_empty() {
+            let read: Vec<ThreadKey> = {
+                let mut t = self.hub.triage.lock().unwrap();
+                let mut threads = BTreeSet::new();
+                for m in removed {
+                    l.seen.remove(&m);
+                    threads.extend(t.inbox.remove_message(&fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m) }));
+                }
+                // With unread mail left, its notification still leads there.
+                threads.into_iter().filter(|k| !t.inbox.is_unread(k)).collect()
+            };
+            read.iter().for_each(|k| self.notifier.withdraw(k));
+        }
         // 1. Refused changes: revert locally and in the cache, raise a banner.
         let refused: Vec<RejectedOp> = l.sync.take_rejections();
         if !refused.is_empty() {
