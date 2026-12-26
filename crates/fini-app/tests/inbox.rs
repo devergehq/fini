@@ -3223,15 +3223,20 @@ fn tri_26_undo_is_withdrawn_when_another_window_acts(cx: &mut TestAppContext) {
     s.end();
 }
 
-/// Done closes a thread window: the toast shows in the window it came from.
+/// A thread window that closes while its toast still offers an Undo leaves
+/// it to the window it came from.
 #[gpui::test]
 fn tri_26_a_closing_window_leaves_its_toast_behind(cx: &mut TestAppContext) {
     let _shared = timing_shared();
     let mut s = Stage::new(cx);
     let main = s.main.handle.into();
     let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
+    assert_eq!(s.main.toast(), None);
     // The window is gone once this has run: do not look at it again.
-    thread.handle.update(cx, |v, w, cx| v.run("fini.done", None, w, cx)).unwrap();
+    thread.handle.update(cx, |v, w, cx| {
+        v.run("fini.done", None, w, cx);
+        v.run("window.close", None, w, cx);
+    }).unwrap();
     s.cx.run_until_parked();
     assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
     s.main.click_undo();
