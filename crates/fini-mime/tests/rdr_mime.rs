@@ -3,7 +3,7 @@
 
 use fini_mime::authres::AuthStatus;
 use fini_mime::headers::parse_header_section;
-use fini_mime::localauth::{verify_at_sync, LocalAuthResult, TxtSource};
+use fini_mime::localauth::{verify_at_sync, LocalAuthResult, TxtSource, MOST_SIGNATURES};
 use fini_mime::metadata::{Method, MetadataPanel, ProviderFacts, NONE_VALUE, PROVIDER_ONLY};
 use fini_mime::raw::{RawMode, RawSource};
 use fini_mime::received::{received_chain, total_transit_secs};
@@ -288,6 +288,71 @@ fn rdr_20_altered_body_local_fail_highlighted_spf_provider_only_no_dns_on_open()
     let spf = rows.iter().find(|r| r.method == Method::Spf).unwrap();
     assert_eq!(spf.note, Some(PROVIDER_ONLY));
     assert_eq!(spf.local, None);
+}
+
+/// `signed` under `n` more signatures, whose keys are not in DNS.
+fn with_others(signed: &str, n: usize) -> String {
+    let own = &signed[..signed.find("From: ").unwrap()];
+    assert!(own.contains("s=ed1;"), "{own}");
+    (0..n).map(|i| own.replace("s=ed1;", &format!("s=other{i};"))).collect::<String>() + signed
+}
+
+#[test]
+fn rdr_20_signatures_beyond_the_most_are_ignored() {
+    let signed = signed_message("Hello\r\n");
+    let d = dns();
+    let local = verify_at_sync(with_others(&signed, MOST_SIGNATURES - 1).as_bytes(), &d);
+    assert_eq!(local.dkim.len(), MOST_SIGNATURES);
+    assert_eq!(local.dmarc, Some(AuthStatus::Pass), "the last one checked is the good one");
+
+    // One more, or more than the parser keeps: the good one does not count.
+    for n in [MOST_SIGNATURES, 40] {
+        let d = dns();
+        let local = verify_at_sync(with_others(&signed, n).as_bytes(), &d);
+        assert_eq!(local.dkim.len(), MOST_SIGNATURES);
+        assert!(local.dkim.iter().all(|s| s.status != AuthStatus::Pass && s.selector != "ed1"));
+        assert_eq!(local.dmarc, Some(AuthStatus::Fail), "{n}");
+        assert_eq!(d.queries.get(), MOST_SIGNATURES + 2, "the keys, and DMARC for example.com and com");
+    }
+    // Without a good signature, all of them checked: a failure, as before.
+    let d = dns();
+    let altered = signed.replace("Hello", "Hallo");
+    assert_eq!(verify_at_sync(with_others(&altered, 3).as_bytes(), &d).dmarc, Some(AuthStatus::Fail));
+}
+
+#[test]
+fn rdr_20_a_domain_dns_cannot_hold_is_not_looked_up() {
+    let long = |n: usize| format!("{}example.com", "a.".repeat(n));
+    for domain in [long(20_000), long(122), format!("{}.example.com", "a".repeat(64)), "example..com".to_string()] {
+        let raw = format!("From: a@{domain}\r\nDKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d={domain}; s=x; h=from; bh=aGk=; b=aGk=\r\n\r\nhi\r\n");
+        let d = dns();
+        let local = verify_at_sync(raw.as_bytes(), &d);
+        assert_eq!(d.queries.get(), 0);
+        assert_eq!((local.dkim.len(), local.dmarc, local.dmarc_domain), (0, None, None));
+    }
+}
+
+/// The names the check itself uses, and no more (RFC 9989 §4.10).
+#[test]
+fn rdr_20_dmarc_asks_for_eight_names_at_most() {
+    struct Names(std::cell::RefCell<Vec<String>>);
+    impl TxtSource for Names {
+        fn txt(&self, name: &str) -> Option<Vec<String>> {
+            self.0.borrow_mut().push(name.into());
+            (name == "_dmarc.example.com").then(|| vec!["v=DMARC1; p=reject".into()])
+        }
+    }
+    let ask = |domain: &str| {
+        let n = Names(Default::default());
+        let local = verify_at_sync(format!("From: a@{domain}\r\n\r\nhi\r\n").as_bytes(), &n);
+        assert_eq!(local.dmarc, Some(AuthStatus::Fail), "the record of example.com is found from {domain}");
+        n.0.into_inner()
+    };
+    assert_eq!(ask("mail.example.com"), ["_dmarc.mail.example.com", "_dmarc.example.com", "_dmarc.com"]);
+    assert_eq!(ask("a.b.c.d.e.f.example.com").len(), 8);
+    let most = ask("a.b.c.d.e.f.g.h.i.j.example.com");
+    assert_eq!(most.len(), 8);
+    assert_eq!(most[..2], ["_dmarc.a.b.c.d.e.f.g.h.i.j.example.com", "_dmarc.f.g.h.i.j.example.com"]);
 }
 
 // ---- REQ-RDR-22 --------------------------------------------------------------------------

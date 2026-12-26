@@ -456,7 +456,7 @@ impl WindowModel {
         // saved: at launch the accounts may not be mirrored in yet.
         m.filter = w.filter.iter().map(|a| AccountId::new(a.as_str())).collect();
         if let Some(sel) = &w.selection {
-            if let Some(i) = m.rows().iter().position(|r| r.thread.as_str() == sel) {
+            if let Some(i) = m.list().iter().position(|r| r.thread.as_str() == sel) {
                 m.put_cursor(i);
             }
         }
@@ -1328,7 +1328,7 @@ impl WindowModel {
             "fini.previous" => self.move_cursor(-1),
             "fini.first" => self.set_cursor(0),
             "fini.last" => {
-                let n = self.rows().len();
+                let n = self.list().len();
                 self.set_cursor(n.saturating_sub(1))
             }
             "fini.select" => {
@@ -1884,7 +1884,7 @@ impl WindowModel {
     }
 
     fn clamp_cursor(&mut self) {
-        let n = self.rows().len();
+        let n = self.list().len();
         if self.cursor >= n {
             self.cursor = n.saturating_sub(1);
         }
@@ -1906,7 +1906,7 @@ impl WindowModel {
         if self.focus == Pane::Sidebar {
             return;
         }
-        let n = self.rows().len() as isize;
+        let n = self.list().len() as isize;
         if n == 0 {
             return;
         }
@@ -2010,7 +2010,7 @@ impl WindowModel {
     /// Clicking a row selects only it (unless ⌘-clicking) and focuses it.
     pub fn click_row(&mut self, i: usize, toggle: bool) {
         if toggle {
-            if let Some(r) = self.rows().get(i) {
+            if let Some(r) = self.list().get(i) {
                 if !self.selection.remove(&r.thread) {
                     self.selection.insert(r.thread.clone());
                 }
@@ -2113,7 +2113,7 @@ impl WindowModel {
 
     /// Right-click: select the clicked row first if it was not selected (REQ-MNU-10).
     pub fn context_click_row(&mut self, i: usize) -> Vec<Option<crate::menus::ContextItem>> {
-        let Some(r) = self.rows().get(i).cloned() else { return vec![] };
+        let Some(r) = self.list().get(i).cloned() else { return vec![] };
         if !self.selection.contains(&r.thread) {
             self.selection.clear();
         }
