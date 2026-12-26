@@ -112,7 +112,7 @@ fn remove_account_drops_its_threads_and_keeps_the_others() {
 }
 
 /// Saving while mail is still loading keeps restored state whose mail has not
-/// loaded yet (D186), and an undo of a restored class is not undone by it.
+/// loaded yet (D187), and an undo of a restored class is not undone by it.
 #[test]
 fn tri_47_saving_before_the_mail_has_loaded_loses_nothing() {
     let mut t = triage();

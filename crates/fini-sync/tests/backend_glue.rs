@@ -373,7 +373,7 @@ async fn set_21_configured_poll_interval_used_while_unfocused() {
     assert_eq!(sync.poll_interval_ms(), 300_000);
 }
 
-/// The app's saved state (D186) is on disk when `save_state` returns, comes back
+/// The app's saved state (D187) is on disk when `save_state` returns, comes back
 /// from a reopened store per account and key, and `None` deletes it.
 #[test]
 fn tri_47_saved_state_survives_reopening_the_store() {

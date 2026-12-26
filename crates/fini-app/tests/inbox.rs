@@ -2336,7 +2336,7 @@ fn tri_49_allowed_tab_lists_senders_and_moves_or_blocks_them_on_the_live_hub() {
     integration::runtime::uninstall();
 }
 
-// ───────────────────────── triage state across a relaunch (REQ-TRI-47, D186) ─────────────────────────
+// ───────────────────────── triage state across a relaunch (REQ-TRI-47, D187) ─────────────────────────
 
 /// A message from `email` arrives on "me" and syncs in; the second pass hands
 /// the labels it was given to Gmail.

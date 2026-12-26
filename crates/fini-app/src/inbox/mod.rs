@@ -229,7 +229,7 @@ pub fn undo_done_of(w: &mut WindowModel, thread: &fini_core::ids::ThreadId) -> O
     Some(undone)
 }
 
-/// Save what was decided (D186), mirror the model into the window's mailbox,
+/// Save what was decided (D187), mirror the model into the window's mailbox,
 /// keep the cursor on a row (the next one after a removal), push the badge and
 /// wake the sync side.
 pub fn after_change(hub: &Hub, w: &mut WindowModel) {

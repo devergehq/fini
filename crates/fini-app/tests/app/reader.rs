@@ -185,9 +185,12 @@ fn rdr_07_palette_over_reader_drawn_whole_body_never_blank(cx: &mut TestAppConte
         // The body is the Blitz bitmap, sized to its content (no inner scroll), with text painted.
         let st = state();
         let st = st.borrow();
-        let bm = st.cards[0].bitmap.as_ref().expect("painted");
-        assert_eq!((bm.width as f32, bm.height as f32), (f32::from(body0.size.width), f32::from(body0.size.height)));
-        let inked = (0..bm.height).step_by(2).any(|y| (0..bm.width).step_by(2).any(|x| bm.pixel(x, y)[0] < 128 && bm.pixel(x, y)[3] > 0));
+        let (w, h) = st.cards[0].painted_size().expect("an HTML body");
+        assert_eq!((w as f32, h as f32), (f32::from(body0.size.width), f32::from(body0.size.height)));
+        let drawn: Vec<_> = st.cards[0].strips.values().map(|s| s.as_ref().expect("painted")).collect();
+        assert!(drawn.iter().all(|d| d.size(0).width.0 as u32 == w));
+        assert_eq!(drawn.iter().map(|d| d.size(0).height.0 as u32).sum::<u32>(), h, "all of it");
+        let inked = drawn.iter().any(|d| d.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[2] < 128 && p[3] > 0));
         assert!(inked, "text painted into the bitmap");
     }
     // Open: every frame has the palette whole and the body drawn, unrepainted.
@@ -1638,7 +1641,7 @@ fn rdr_37_shrunk_email_selects_what_is_drawn_under_the_mouse(cx: &mut TestAppCon
     let raws = vec![html("Vendor <news@vendor.com>", "Wide", "", wide)];
     let mut o = open_retina(cx, &raws, "rdr37-zoom", 1440.);
     let b = o.vcx.debug_bounds("reader-body-0").unwrap();
-    let laid = state().borrow().cards[0].bitmap.as_ref().unwrap().width as f32 / 2.;
+    let laid = state().borrow().cards[0].painted_size().unwrap().0 as f32 / 2.;
     let zoom = f32::from(b.size.width) / laid;
     assert!(zoom < 0.7, "the test needs a shrunk email: {zoom}");
     let word = at(b, (8. + 620.) * zoom, (8. + 30.) * zoom);
@@ -1704,4 +1707,100 @@ fn rdr_37_selected_text_stays_readable() {
             }
         }
     }
+}
+
+// ---- REQ-RDR-38 (D186): a body is drawn as strips ----------------------------------------------
+
+/// `n` lines, 100 px each, with a link in each.
+fn lines(n: usize) -> String {
+    (0..n).map(|i| format!("<div style=\"height:100px;font-size:20px\"><a href=\"https://example.org/{i}\">line{i}</a> words</div>")).collect()
+}
+
+fn strips_kept() -> Vec<u32> {
+    state().borrow().cards[0].strips.keys().copied().collect()
+}
+
+fn wheel(o: &mut Opened, dy: f32) {
+    let p = o.vcx.debug_bounds("reader").unwrap().center();
+    scroll(o, p, ScrollDelta::Pixels(point(px(0.), px(dy))), Modifiers::none());
+    o.vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn rdr_38_long_email_draws_what_is_on_screen_and_keeps_little(cx: &mut TestAppContext) {
+    let n = 1500;
+    let (mb, src) = mailbox(&[html("Vendor <news@vendor.com>", "Long", "", &lines(n))]);
+    let mut o = open_scaled(cx, mb, src, "rdr38-long", false, 2.0, 1400.);
+    redraw(&mut o);
+    let (_, h) = state().borrow().cards[0].painted_size().unwrap();
+    let last = (h - 1) / fini_app::views::reader::strips::STRIP_ROWS;
+    assert!(last > 1000, "a long one: {last}");
+    let on_screen = 900 * 2 / fini_app::views::reader::strips::STRIP_ROWS + 2;
+    let most = (on_screen + 2 * fini_app::views::reader::strips::NEAR) as usize;
+    let first = strips_kept();
+    assert!(first[0] == 0 && first.len() <= on_screen as usize, "only what is on screen is painted: {first:?}");
+    // Down through the email, a screen at a time for a while and then in leaps.
+    for step in [700., 700., 700., 700., 700., 700., 20_000., 20_000., 60_000.] {
+        wheel(&mut o, -step);
+        let kept = strips_kept();
+        assert!(!kept.is_empty() && kept.len() <= most, "{} strips kept", kept.len());
+    }
+    // The end is drawn, and a link there is the link drawn there.
+    wheel(&mut o, -1_000_000.);
+    assert_eq!(strips_kept().last(), Some(&last));
+    assert!(state().borrow().cards[0].strips.values().all(|s| s.is_some()));
+    let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let foot = at(b, 20., f32::from(b.size.height) - 82.);
+    assert_eq!(hover_at(&mut o, foot), fini_render::render::Hover::Link);
+    o.vcx.simulate_click(foot, Modifiers::none());
+    assert_eq!(o.vcx.opened_url(), Some(format!("https://example.org/{}", n - 1)));
+    // Drawn again where it is, nothing is painted; back at the top, it is.
+    let paints = state().borrow().paints;
+    redraw(&mut o);
+    assert_eq!(state().borrow().paints, paints);
+    wheel(&mut o, 1_000_000.);
+    assert_eq!(strips_kept()[0], 0);
+    assert!(strips_kept().len() <= most);
+}
+
+#[gpui::test]
+fn rdr_38_scrolling_back_paints_nothing_and_a_new_width_paints_anew(cx: &mut TestAppContext) {
+    let (mb, src) = mailbox(&[html("Vendor <news@vendor.com>", "Long", "", &lines(60))]);
+    let mut o = open_scaled(cx, mb, src, "rdr38-short", false, 1.0, 1400.);
+    redraw(&mut o);
+    let whole = state().borrow().cards[0].painted_size().unwrap().1.div_ceil(fini_app::views::reader::strips::STRIP_ROWS);
+    // A strip next to the screen stays, so scrolling back paints nothing.
+    wheel(&mut o, -1500.);
+    let paints = state().borrow().paints;
+    wheel(&mut o, 1500.);
+    assert_eq!(state().borrow().paints, paints, "scrolling back over it");
+    assert!((strips_kept().len() as u32) < whole);
+    // Laid out again: every strip is new.
+    o.vcx.simulate_resize(size(px(2000.), px(900.)));
+    redraw(&mut o);
+    assert!(state().borrow().paints > paints);
+}
+
+#[gpui::test]
+fn rdr_38_the_tallest_body_draws_from_top_to_end(cx: &mut TestAppContext) {
+    let tall = format!("<p>top words</p><div style=\"height:9000000000px\"></div>{}", lines(3));
+    let (mb, src) = mailbox(&[html("Vendor <news@vendor.com>", "Tall", "", &tall)]);
+    let mut o = open_scaled(cx, mb, src, "rdr38-tallest", false, 2.0, 1400.);
+    redraw(&mut o);
+    let (_, h) = state().borrow().cards[0].painted_size().unwrap();
+    assert_eq!(h, u32::MAX, "the test needs the tallest there is");
+    let screen = 900 * 2 / fini_app::views::reader::strips::STRIP_ROWS + 2;
+    assert!(strips_kept()[0] == 0 && strips_kept().len() as u32 <= screen, "{:?}", strips_kept());
+    // To the end, and on past it, one step at a time.
+    for dy in [-3e9, -3e9, -1e6, -700.] {
+        let paints = state().borrow().paints;
+        wheel(&mut o, dy);
+        let painted = state().borrow().paints - paints;
+        // This far down a place on screen is only known to a few strips.
+        assert!(painted <= 2 * screen as u64, "{painted} strips painted in one step");
+        assert!(strips_kept().len() as u32 <= 2 * (screen + fini_app::views::reader::strips::NEAR));
+    }
+    assert_eq!(strips_kept().last(), Some(&((h - 1) / fini_app::views::reader::strips::STRIP_ROWS)));
+    wheel(&mut o, 9e9);
+    assert_eq!(strips_kept()[0], 0, "and back at the top");
 }

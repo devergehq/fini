@@ -2,7 +2,7 @@
 //! times, Screener decisions, sender memory, thread overrides, and for
 //! Local-only accounts the `fini/*` labels that never reach the provider
 //! (REQ-TRI-47). The store keeps each account's [`AccountState`] as JSON
-//! (D186); this crate defines it and marks the accounts whose state changed.
+//! (D187); this crate defines it and marks the accounts whose state changed.
 
 use crate::engine::Triage;
 use crate::model::{MessageMeta, ThreadKey};
@@ -53,7 +53,7 @@ pub struct TriageState {
 /// could not read what this one writes.
 pub const ACCOUNT_STATE_VERSION: u32 = 1;
 
-/// One account's triage state as the store keeps it (D186): everything the
+/// One account's triage state as the store keeps it (D187): everything the
 /// user decided that Gmail's labels do not hold. Fields added later take a
 /// default, so state an earlier version saved still loads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

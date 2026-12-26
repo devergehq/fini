@@ -1,4 +1,4 @@
-//! Each account's triage state in its store (REQ-TRI-47, D186): Screener
+//! Each account's triage state in its store (REQ-TRI-47, D187): Screener
 //! decisions, "Always for this sender", thread classes, snooze times and a
 //! Local-only account's `Fini/*` labels. Read when the account is added,
 //! before its mail loads; written as soon as a decision is made, so a crash

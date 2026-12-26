@@ -59,7 +59,6 @@ pub fn quit_cleanup() {
 
 pub struct ReaderArea {
     pub state: Rc<RefCell<ReaderState>>,
-    pub(crate) images: Rc<RefCell<crate::views::reader::ImageCache>>,
     /// The metadata panel's measured height down to its Thread row (D153);
     /// 0 until the first layout.
     pub(crate) metadata_fit: Rc<std::cell::Cell<f32>>,
@@ -70,7 +69,7 @@ impl Default for ReaderArea {
         let state = Rc::new(RefCell::new(ReaderState::default()));
         state.borrow_mut().metadata = shared().borrow().metadata_on_open;
         shared().borrow_mut().windows.push(Rc::downgrade(&state));
-        ReaderArea { state, images: Rc::default(), metadata_fit: Rc::default() }
+        ReaderArea { state, metadata_fit: Rc::default() }
     }
 }
 

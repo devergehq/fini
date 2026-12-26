@@ -148,7 +148,7 @@ pub struct NewAccount {
 /// State both halves read. Lock order: `saved`, then `triage`, then `badge`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
-    /// Where each account's triage state is kept (D186).
+    /// Where each account's triage state is kept (D187).
     pub saved: Mutex<super::saved::SavedStates>,
     pub badge: Mutex<Option<BadgeController>>,
     /// Each account's sync status, for the sidebar and banners (REQ-USR-14).

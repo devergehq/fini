@@ -1,9 +1,10 @@
-//! Reader state without GPUI: the cards of the open thread, their opened
-//! bodies, and the panels (metadata, raw source, link confirmation, "Open in
-//! browser" warning). The view in `crate::views::reader` only draws this and
+//! Reader state, drawing nothing itself: the cards of the open thread, their
+//! opened bodies, and the panels (metadata, raw source, link confirmation,
+//! "Open in browser" warning). The view in `crate::views::reader` only draws this and
 //! turns clicks into calls here.
 
 use super::source::{synthesise, BodySource, MemorySource};
+use crate::views::reader::strips::STRIP_ROWS;
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::MetadataPanel;
 use fini_mime::raw::{RawMode, RawSource};
@@ -17,11 +18,15 @@ use fini_render::links::{classify, LinkAction};
 use fini_render::reader::{Body, OpenedBody, ReaderSettings, Services};
 use fini_render::readstate::{MarkRead, ReadTracker};
 use fini_render::remote::{RemoteChoice, RemotePolicy, TrackerList};
-use fini_render::render::{BlitzEngine, Bitmap, HtmlEngine, RENDER_DEADLINE};
+use fini_render::render::{BlitzEngine, HtmlEngine, RENDER_DEADLINE};
 use fini_render::thread::{layout, CardState};
+use gpui::RenderImage;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Reader collaborators shared by every window of the app.
@@ -156,9 +161,12 @@ pub struct Card {
     pub reply_to_mismatch: bool,
     pub body: Option<OpenedBody>,
     pub toggle: DarkToggle,
-    /// Bumped whenever the body re-renders; the view caches its image by it.
+    /// Bumped whenever the body re-renders and its strips are painted anew.
     pub generation: u64,
-    pub bitmap: Option<Bitmap>,
+    /// The strips of the HTML body painted and kept, by number from the top:
+    /// those on screen and next to it ([`ReaderState::keep_strips`]). None
+    /// for one that could not be painted.
+    pub strips: BTreeMap<u32, Option<Arc<RenderImage>>>,
     pub text: Option<String>,
     /// The body's sideways scroll in a column narrower than [`MIN_BODY_WIDTH`].
     pub scroll_x: gpui::ScrollHandle,
@@ -267,8 +275,8 @@ pub struct ReaderState {
     pub tracker: Option<ReadTracker>,
     /// The appearance bodies were opened in.
     pub dark: Option<bool>,
-    /// Number of bitmap paints (each a full Blitz paint): a redraw that reuses
-    /// the cached image does not add one.
+    /// Number of strips painted by Blitz: a redraw that reuses
+    /// those kept does not add one.
     pub paints: u64,
     /// Where a drag over a text body started: (card, paragraph).
     pub drag: Option<(usize, usize)>,
@@ -346,7 +354,7 @@ fn services<'a>(s: &'a ReaderShared, gate: &'a PlanGate<'a>) -> Services<'a> {
 impl Card {
     fn invalidate(&mut self) {
         self.generation += 1;
-        self.bitmap = None;
+        self.strips.clear();
         self.text = None;
     }
 
@@ -360,6 +368,14 @@ impl Card {
             self.toggle = s.dark_default;
             self.body = Some(b);
             self.invalidate();
+        }
+    }
+
+    /// The size in device px the HTML body is drawn at, whole.
+    pub fn painted_size(&self) -> Option<(u32, u32)> {
+        match self.body.as_ref().map(|b| &b.body) {
+            Some(Body::Html(r)) => Some(r.painted_size()),
+            _ => None,
         }
     }
 
@@ -497,7 +513,7 @@ impl ReaderState {
                     body: None,
                     toggle: s.dark_default,
                     generation: 0,
-                    bitmap: None,
+                    strips: BTreeMap::new(),
                     text: None,
                     scroll_x: Default::default(),
                     hover: Default::default(),
@@ -574,19 +590,27 @@ impl ReaderState {
         }
     }
 
-    /// Paint a card's whole body into its bitmap, once per generation.
-    pub fn ensure_bitmap(&mut self, i: usize) -> Option<&Bitmap> {
+    /// Strip `n` of card `i`'s HTML body, [`STRIP_ROWS`] rows of device px
+    /// from the top: painted when it is first drawn, once per generation.
+    pub fn strip(&mut self, i: usize, n: u32) -> Option<Arc<RenderImage>> {
         let c = self.cards.get_mut(i)?;
-        if c.bitmap.is_none() {
-            if let Some(Body::Html(r)) = c.body.as_mut().map(|b| &mut b.body) {
-                let h = r.height();
-                if let Ok(b) = r.paint(0.0, h) {
-                    c.bitmap = Some(b);
-                    self.paints += 1;
-                }
-            }
+        if let Some(kept) = c.strips.get(&n) {
+            return kept.clone();
         }
-        self.cards.get(i)?.bitmap.as_ref()
+        let Some(Body::Html(r)) = c.body.as_mut().map(|b| &mut b.body) else { return None };
+        let (y, h) = (n.checked_mul(STRIP_ROWS)?, r.painted_size().1);
+        let image = (y < h).then(|| r.paint_rows(y, STRIP_ROWS.min(h - y)).ok()).flatten().map(|b| crate::views::reader::to_render_image(&b));
+        self.paints += 1;
+        c.strips.insert(n, image.clone());
+        image
+    }
+
+    /// Let go of card `i`'s strips outside `near`, so that what is kept of a
+    /// long email is what is on screen and next to it. Those let go.
+    pub fn keep_strips(&mut self, i: usize, near: Range<u32>) -> Vec<Arc<RenderImage>> {
+        let Some(c) = self.cards.get_mut(i) else { return vec![] };
+        let far: Vec<u32> = c.strips.keys().copied().filter(|n| !near.contains(n)).collect();
+        far.iter().filter_map(|n| c.strips.remove(n).flatten()).collect()
     }
 
     /// Lay card `i`'s HTML body out at `width` logical px, the column it is

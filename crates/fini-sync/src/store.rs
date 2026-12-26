@@ -112,7 +112,7 @@ pub trait SyncStore: Send + Sync {
     fn set_local_auth(&self, _account: &AccountId, _id: &str, _result: &LocalAuthResult) {}
 
     /// Bytes the app keeps for the account under `key` (its triage state,
-    /// D186). A failed read is an error, never "nothing saved": the caller must
+    /// D187). A failed read is an error, never "nothing saved": the caller must
     /// not write over what it could not read.
     fn saved_state(&self, account: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String>;
     /// Keeps `value` under `key`; `None` deletes it. On disk when this returns.

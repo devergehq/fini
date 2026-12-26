@@ -198,7 +198,7 @@ pub struct Triage {
     pub(crate) pending_overrides: Vec<crate::state::ThreadOverride>,
     /// Restored Local-only labels by (account, message), until the message loads.
     pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
-    /// Accounts whose saved state is out of date (D186).
+    /// Accounts whose saved state is out of date (D187).
     pub(crate) unsaved: BTreeSet<AccountId>,
 }
 
@@ -372,7 +372,7 @@ impl Triage {
         }
     }
 
-    /// Mark the accounts whose saved state an action changed (D186): what
+    /// Mark the accounts whose saved state an action changed (D187): what
     /// `x` records, and on a Local-only account any `Fini/*` label, which
     /// only Fini holds.
     fn note_state(&mut self, x: &Extras, deltas: &[(AccountId, LabelDelta)]) {
