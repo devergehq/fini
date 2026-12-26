@@ -45,6 +45,22 @@ impl Store {
         })
     }
 
+    /// Put (`Some`) or delete (`None`) several keys at once: all of them, or none.
+    pub fn put_states(&self, account: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), StoreError> {
+        let a = account.clone();
+        self.writer().call(move |c| {
+            let tx = c.transaction()?;
+            for (k, v) in &changes {
+                match v {
+                    Some(v) => tx.execute("INSERT INTO account_state VALUES (?1,?2,?3) ON CONFLICT(account_id,key) DO UPDATE SET value=?3", params![a.as_str(), k, v])?,
+                    None => tx.execute("DELETE FROM account_state WHERE account_id=?1 AND key=?2", params![a.as_str(), k])?,
+                };
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn get_state(&self, account: &AccountId, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let (a, k) = (account.clone(), key.to_owned());
         self.read(move |c| Ok(c.query_row("SELECT value FROM account_state WHERE account_id=?1 AND key=?2", params![a.as_str(), k], |r| r.get(0)).optional()?))
