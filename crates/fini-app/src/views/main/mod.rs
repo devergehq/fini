@@ -2,6 +2,7 @@
 //! and behaviour live in [`model::WindowModel`].
 
 pub mod a11y;
+pub mod copy;
 pub mod model;
 
 use crate::app::{self, RunCommand};

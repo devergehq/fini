@@ -546,6 +546,8 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: In a compose window, Format shows Bold ⌘B, Italic ⌘I, Insert Link ⇧⌘K, Plain Text Only ⇧⌘T and Show HTML Preview ⌥⌘P, and Message shows Send and Done ⇧⌘⏎, Choose From Address ⇧⌘M, Show Cc Field ⇧⌘C and Show Bcc Field ⇧⌘B; with the list focused, all of them are disabled.
 - **REQ-MNU-23** Message › Reject Agent Draft with Reason… (`⇧⌫` in Agent Drafts) asks for an optional reason and reports the outcome `rejected` with that reason to the authoring agent.
   Acceptance: Selecting a draft by `bob` in Agent Drafts, pressing `⇧⌫` and entering "wrong tone" removes the draft from the queue, and `bob` receives a `draft_reviewed` event with outcome `rejected` and reason "wrong tone".
+- **REQ-MNU-24** Copy on conversations (`⌘C` in the list, Edit › Copy, the palette) puts each one's subject, sender and Gmail web link on the clipboard, one line each, in the list's order with a blank line between conversations. The link opens the conversation in its own account; an account that is not Gmail has no link line. Text selected in the message being read is copied instead (REQ-RDR-37).
+  Acceptance: Selecting two conversations and pressing `⌘C` gives two blocks of three lines (subject, `Name <address>`, `https://mail.google.com/mail/?authuser=…#all/…`) separated by one blank line; a subject holding a line break still takes one line.
 
 ## Cross-file dependencies
 

@@ -1499,7 +1499,11 @@ fn rdr_37_double_click_a_word_triple_click_a_paragraph_and_a_click_clears(cx: &m
     release(&mut o, at(b, 300., 60.), 1);
     assert_eq!(selected(), None, "a click clears it");
     assert!(state().borrow().html_selection.is_none());
-    assert_eq!(copied(&mut o, "cmd-c"), "before", "nothing selected, nothing copied");
+    assert_eq!(
+        copied(&mut o, "cmd-c"),
+        "Subject 1\nVendor <vendor@example.com>\nhttps://mail.google.com/mail/?authuser=me%40example.com#all/t1",
+        "no text selected: the conversation is copied (REQ-MNU-24)"
+    );
     // A shaky click is still a click.
     press(&mut o, word, 1);
     release(&mut o, at(b, 97., 29.), 1);
@@ -1587,8 +1591,9 @@ fn rdr_37_edit_copy_is_still_the_conversations_with_no_text_selected(cx: &mut Te
     release(&mut o, at(b, 300., 60.), 1);
     assert_eq!(selected(), None);
     assert!(copy_enabled(&mut o), "a conversation is selected");
-    menu_copied(&mut o);
+    let text = menu_copied(&mut o);
     assert_eq!(copy_commands(&mut o), 1, "it goes to the conversation's command");
+    assert_eq!(text.lines().count(), 3, "subject, sender and link are on the clipboard (REQ-MNU-24): {text:?}");
 }
 
 /// With a reply open no conversation is selected, so only the text enables it.
