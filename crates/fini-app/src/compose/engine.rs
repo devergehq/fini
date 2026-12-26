@@ -131,6 +131,8 @@ pub struct ComposeEngine {
     store: Box<dyn SendStore>,
     /// Composers of sends in their hold, to reopen on Undo.
     held: HashMap<String, Composer>,
+    /// Keys of holds that were cancelled, edited or discarded, not sent.
+    called_off: HashSet<String>,
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
@@ -222,6 +224,7 @@ impl ComposeEngine {
             sends,
             store,
             held: HashMap::new(),
+            called_off: HashSet::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
             gone_drafts: Default::default(),
@@ -804,6 +807,7 @@ impl ComposeEngine {
             next_try_ms: release,
         };
         tracing::info!(account = %entry.account, key = %key, release_in_ms = release - now, "send: held");
+        self.called_off.remove(&key);
         self.sends.push(entry);
         self.persist();
         self.held.insert(key.clone(), c);
@@ -814,6 +818,7 @@ impl ComposeEngine {
     pub fn cancel_hold(&mut self, key: &str) -> Option<(ComposerId, Option<ThreadId>)> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state == SendState::Held)?;
         let s = self.sends.remove(pos);
+        self.called_off.insert(key.to_string());
         self.persist();
         let c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
         let id = c.id;
@@ -837,6 +842,16 @@ impl ComposeEngine {
         c.reply_thread = s.snapshot.reply_thread.as_deref().map(ThreadId::new);
         c.sig = SigState::Converted;
         c
+    }
+
+    /// What a window that counted `key` down says when its hold has ended:
+    /// nothing when it was called off, since another window did that.
+    pub fn hold_ended(&self, key: &str) -> Option<&'static str> {
+        match self.sends.iter().find(|s| s.key == key).map(|s| &s.state) {
+            Some(SendState::Queued { .. } | SendState::Overdue) => Some("Message in Outbox"),
+            _ if self.called_off.contains(key) => None,
+            _ => Some("Message sent"),
+        }
     }
 
     pub fn held_keys(&self) -> Vec<String> {
@@ -970,6 +985,7 @@ impl ComposeEngine {
             }
             "edit" => {
                 let s = self.sends.remove(pos);
+                self.called_off.insert(key.to_string());
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
                 self.persist();
                 let c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
@@ -980,6 +996,7 @@ impl ComposeEngine {
             }
             _ => {
                 let s = self.sends.remove(pos);
+                self.called_off.insert(key.to_string());
                 tracing::info!(account = %s.account, key = %s.key, "send: discarded");
                 self.held.remove(key);
                 self.persist();

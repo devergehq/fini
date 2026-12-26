@@ -319,13 +319,26 @@ pub fn start_ticker(cx: &mut gpui::App, shared: &crate::views::main::model::Shar
 /// window open the engine ticks alone. Returns whether the engine still waits.
 pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRef) -> bool {
     let eng = crate::compose::engine(shared);
+    // What the windows show of the engine, before any of them ticks it.
+    let state = |eng: &EngineRef| {
+        let e = eng.borrow();
+        (e.sends.iter().map(|s| (s.key.clone(), s.state.clone())).collect::<Vec<_>>(), e.quit.clone())
+    };
+    let before = state(&eng);
     let mut ran = false;
     for h in cx.windows().into_iter().filter_map(|w| w.downcast::<MainView>()) {
         let r = h.update(cx, |v, window, cx| {
             if !Rc::ptr_eq(&v.model.shared, shared) {
                 return false;
             }
-            v.run("fini.compose.tick", None, window, cx);
+            let toast = v.model.toast.clone();
+            v.model.run_arg("fini.compose.tick", None);
+            // The rest of a window draws only when a tick changed it.
+            if v.model.compose.is_some() || v.model.view == crate::state::mailbox::View::Outbox || !v.model.requests.is_empty() || state(&eng) != before {
+                v.after_change(window, cx);
+            } else if v.model.toast != toast {
+                cx.notify();
+            }
             true
         });
         ran |= r.unwrap_or(false);
