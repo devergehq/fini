@@ -202,9 +202,8 @@ fn set_07_accounts_pane_send_as_orchid_and_imap_alias(cx: &mut TestAppContext) {
     vcx.simulate_input("billing@imap.example");
     vcx.simulate_keystrokes("enter");
     assert!(h.shared.borrow().settings.account("i").unwrap().from_addresses().contains(&"billing@imap.example".to_string()));
-    // Default From is a pop-up (settings-accounts frame): open it to choose.
-    click(&mut vcx, "ctl-from");
-    assert!(has(&mut vcx, "from-1"));
+    // Default From is drawn (settings-accounts frame) but greyed: nothing reads it yet.
+    assert!(has(&mut vcx, "ctl-from") && has(&mut vcx, "greyed-set-row-default-from-address"));
 }
 
 #[gpui::test]
@@ -365,12 +364,15 @@ fn set_12_recording_shows_spotlight_conflict(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn set_23_menu_bar_toggle_disabled_when_keep_running_off(cx: &mut TestAppContext) {
-    let h = setup(cx, "set23", |_| {});
+    let h = setup(cx, "set23", |s| s.set("general.keep_running", json!(false)).unwrap());
     let (_sh, mut vcx) = open(cx);
-    click(&mut vcx, "ctl-general.keep_running");
     assert!(!h.shared.borrow().settings.general.menu_bar_extra_shown());
-    click(&mut vcx, "ctl-general.menu_bar_extra"); // disabled: no effect
-    assert!(!h.shared.borrow().settings.general.menu_bar_extra);
+    let before = h.shared.borrow().settings.general.menu_bar_extra;
+    // Both are greyed until something in Fini acts on them.
+    click(&mut vcx, "ctl-general.menu_bar_extra");
+    click(&mut vcx, "ctl-general.keep_running");
+    assert_eq!(h.shared.borrow().settings.general.menu_bar_extra, before);
+    assert!(!h.shared.borrow().settings.general.keep_running);
 }
 
 fn msg(id: &str, list_id: Option<&str>, class: MailClass, days_ago: i64, now: i64) -> MailItem {
@@ -405,7 +407,15 @@ fn agt_25_preview_button_lists_matches_and_saves_nothing(cx: &mut TestAppContext
     cx.update(|cx| sv::set_preview_source(cx, Rc::new(move |_| (Pipeline::shipped(), (*c2).clone(), now))));
     let (h, mut vcx) = open(cx);
     pane(&mut vcx, Pane::InboxTriage);
+    // The button is greyed until rules can be saved, so the sheet is opened here.
     click(&mut vcx, "rules-open");
+    assert!(!has(&mut vcx, "rule-sheet"), "a click opens nothing");
+    h.update(&mut vcx, |v, _, cx| {
+        v.rule = Some(fini_app::settings::rules::RuleDraft { field: fini_app::settings::rules::Field::Header, header: "List-Id".into(), value: String::new(), class: MailClass::Notification });
+        cx.notify();
+    })
+    .unwrap();
+    vcx.run_until_parked();
     click(&mut vcx, "field-RuleValue");
     vcx.simulate_input("vercel");
     click(&mut vcx, "rule-preview");
@@ -717,13 +727,10 @@ fn every_settings_pane_opens_from_the_capture_scene(cx: &mut TestAppContext) {
 fn settings_panes_follow_their_frames(cx: &mut TestAppContext) {
     let _h = setup(cx, "panes-frames", |s| fini_app::design_capture::settings_pane(s, "inbox"));
     let (_w, mut vcx) = open(cx);
-    // Views in the sidebar: one line that opens to the checklist.
+    // Views in the sidebar: one line, greyed until the sidebar follows it.
     assert!(has(&mut vcx, "views-summary"), "views summarised");
-    assert!(!has(&mut vcx, "view-important"), "checklist closed");
     click(&mut vcx, "views-summary");
-    assert!(has(&mut vcx, "view-important"), "checklist open");
-    click(&mut vcx, "views-collapse");
-    assert!(has(&mut vcx, "views-summary"));
+    assert!(!has(&mut vcx, "view-important"), "greyed: the checklist stays closed");
     // A radio choice is a pop-up: its options appear only once opened.
     assert!(has(&mut vcx, "ctl-inbox.done_action"));
     assert!(!has(&mut vcx, "opt-inbox.done_action-1"), "options closed");
@@ -926,4 +933,97 @@ fn set_15_a_stored_when_unlocked_shows_always_and_stays_in_the_file(cx: &mut Tes
     click(&mut vcx, "ctl-notify.preview");
     click(&mut vcx, "opt-notify.preview-1");
     assert_eq!(file(&h)["notify"]["preview"], json!("never"));
+}
+
+/// Every control nothing acts on yet is drawn greyed, says so, and changes
+/// nothing for the mouse; every other one is drawn live.
+#[gpui::test]
+fn set_03_controls_nothing_reads_are_greyed_and_a_click_changes_nothing(cx: &mut TestAppContext) {
+    let h = setup(cx, "greyed", accounts);
+    let (sh, mut vcx) = open(cx);
+    let before = h.shared.borrow().settings.clone();
+    let mut greyed = 0;
+    for p in Pane::ALL {
+        pane(&mut vcx, p);
+        assert_eq!(has(&mut vcx, "settings-pane-note"), p == Pane::AgentsMcp, "{p:?}: the pane's line");
+        for c in fini_app::settings::schema::controls(p) {
+            let id = format!("greyed-{}", c.row_id());
+            let fixed = c.key == Some("privacy.block_trackers");
+            assert_eq!(has(&mut vcx, &id), c.not_yet || fixed, "{p:?} › {}", c.label);
+            if !c.not_yet {
+                continue;
+            }
+            greyed += 1;
+            match p {
+                Pane::AgentsMcp => assert_eq!(c.help, None, "{}: said once, above the rows", c.label),
+                _ => assert_eq!(c.help, Some("Not in this version yet"), "{}", c.label),
+            }
+            // Across the control, so that every segment and both steps are tried.
+            let b = vcx.debug_bounds(sel(id)).unwrap();
+            for i in 1..12 {
+                let at = gpui::point(b.origin.x + b.size.width * (i as f32 / 12.), b.center().y);
+                vcx.simulate_click(at, Modifiers::none());
+            }
+            vcx.run_until_parked();
+            let opened = sh.read_with(&vcx, |v, _| (v.open_popup.clone(), v.rule.is_some(), v.editing.is_some())).unwrap();
+            assert_eq!(opened, (None, false, false), "{} opens nothing", c.label);
+        }
+    }
+    assert!(greyed > 80, "only {greyed} greyed");
+    assert!(has(&mut vcx, "settings-body"));
+    let mut after = h.shared.borrow().settings.clone();
+    after.extra = before.extra.clone(); // the pane Settings remembers
+    assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
+    pane(&mut vcx, Pane::Accounts);
+    assert!(has(&mut vcx, "accounts-not-yet"), "one line under the accounts");
+}
+
+/// The keyboard changes no greyed control, and what is stored for one stays.
+#[gpui::test]
+fn set_03_the_keyboard_changes_no_greyed_control(cx: &mut TestAppContext) {
+    let h = setup(cx, "greyedkeys", |s| {
+        s.set("compose.default_reply", json!("reply_all")).unwrap();
+        s.set("mcp.enabled", json!(true)).unwrap();
+        s.set("inbox.undo_depth", json!(120)).unwrap();
+    });
+    let (sh, mut vcx) = open(cx);
+    let mut tried = std::collections::BTreeSet::new();
+    for p in Pane::ALL {
+        pane(&mut vcx, p);
+        let n = sh.read_with(&vcx, |v, _| v.kb_controls().len()).unwrap();
+        for _ in 0..n {
+            vcx.simulate_keystrokes("tab");
+            let c = sh.read_with(&vcx, |v, _| v.kb_control()).unwrap().unwrap();
+            if !c.not_yet {
+                continue;
+            }
+            let key = c.key.unwrap();
+            let before = h.shared.borrow().settings.get(key);
+            for k in ["space", "right", "left", "left"] {
+                vcx.simulate_keystrokes(k);
+                assert_eq!(h.shared.borrow().settings.get(key), before, "{key} after {k}");
+            }
+            tried.insert(key);
+        }
+        vcx.simulate_keystrokes("escape");
+    }
+    let all: std::collections::BTreeSet<_> = fini_app::settings::schema::CONTROLS.iter().filter(|c| c.not_yet && c.kind != fini_app::settings::schema::Kind::Text).filter_map(|c| c.key).collect();
+    assert_eq!(tried, all, "every greyed control the keyboard reaches was tried");
+    // A live change saves the file with the stored values in it.
+    pane(&mut vcx, Pane::Appearance);
+    click(&mut vcx, "opt-appearance.density-0");
+    let f = file(&h);
+    assert_eq!((&f["compose"]["default_reply"], &f["mcp"]["enabled"], &f["inbox"]["undo_depth"]), (&json!("reply_all"), &json!(true), &json!(120)));
+}
+
+/// A search shows no dead button for a setting that belongs to an account.
+#[gpui::test]
+fn set_05_a_search_draws_account_settings_as_a_pointer_to_their_pane(cx: &mut TestAppContext) {
+    let _h = setup(cx, "searchacct", accounts);
+    let (_sh, mut vcx) = open(cx);
+    vcx.simulate_input("resync");
+    vcx.run_until_parked();
+    assert!(has(&mut vcx, "search-pane-accounts") && has(&mut vcx, "search-pane-advanced"));
+    assert!(!has(&mut vcx, "btn-set-row-full-resync-"), "no button that does nothing");
+    assert!(has(&mut vcx, "greyed-set-row-full-resync-all-accounts-"), "the greyed one stays greyed");
 }
