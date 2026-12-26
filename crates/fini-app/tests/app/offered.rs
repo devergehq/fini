@@ -97,8 +97,10 @@ fn prepare(m: &mut WindowModel, cmd: &str) -> bool {
         "fini.history.back" => &["fini.go_to.sent"],
         "fini.history.forward" => &["fini.go_to.sent", "fini.history.back"],
         "fini.view.zoom_reset" => &["fini.view.zoom_in"],
+        "fini.undone" => &["fini.done"],
         _ => &[],
     };
+    let at = m.focused_thread();
     for c in before {
         m.run(c);
     }
@@ -107,6 +109,11 @@ fn prepare(m: &mut WindowModel, cmd: &str) -> bool {
         "fini.account.all" => {
             let first = m.shared.borrow().mailbox.accounts[0].id().clone();
             m.filter = vec![first];
+        }
+        // Done took the conversation out of the inbox: stand on it in All mail.
+        "fini.undone" => {
+            m.go(View::AllMail);
+            m.cursor = m.rows().iter().position(|r| Some(&r.thread) == at.as_ref()).unwrap_or(0);
         }
         "text.undo" | "text.redo" => {
             m.key(fini_app::keymap::Stroke::key("a"), Instant::now());
