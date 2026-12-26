@@ -17,6 +17,7 @@ pub mod nav;
 pub mod notify;
 pub mod queue;
 pub mod screener;
+mod senders;
 pub mod snooze;
 pub mod state;
 pub mod view;
