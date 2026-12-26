@@ -469,3 +469,84 @@ fn tri_28_one_pass_counts_what_the_views_list_over_a_mixed_mailbox() {
     assert!(c.views.values().chain(c.accounts.values()).all(|n| *n > 0), "{c:?}");
     assert!(!t.inbox.view_threads(&View::ScreenedOut, &AccountFilter::All).is_empty(), "a blocked sender");
 }
+
+/// Over changes made by chance, asked now and then and per filter, the kept
+/// counts are what counting view by view gives, also when two accounts use the
+/// same thread and message ids.
+#[test]
+fn tri_28_kept_counts_are_what_all_the_mail_gives() {
+    use fini_core::{LabelDelta, TriageAction as A};
+    const LABELS: [Label; 8] = [Label::Inbox, Label::Unread, Label::Starred, Label::Snoozed, Label::Muted, Label::Screener, Label::Trash, Label::Sent];
+    let (mut above_zero, mut few, mut twice) = ([0usize; 12], 0, 0);
+    for seed in 1..=30u64 {
+        let mut x = seed * 0x9E37_79B9;
+        let mut d = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        let mut t = triage();
+        let accounts = [PERSONAL, DEVERGE, CLIENT];
+        for step in 0..100 {
+            let a: fini_core::AccountId = accounts[d(3)].into();
+            // The same few ids on every account.
+            let (thread, id) = (format!("t{}", d(8)), format!("m{}", d(40)));
+            let k = key(a.as_str(), &thread);
+            match d(12) {
+                0..=3 => {
+                    let mut it = msg(a.as_str(), &thread, &id, &format!("s{}@new.example", d(6)), "Hello", NOW - d(5) as i64 * MIN);
+                    if d(3) == 0 {
+                        it = it.attach("Services Agreement.pdf");
+                    }
+                    t.ingest(it, NOW);
+                }
+                4..=6 => {
+                    let (add, remove) = (LABELS[d(8)].clone(), LABELS[d(8)].clone());
+                    t.inbox.apply_delta(&a, &LabelDelta { message: id.as_str().into(), add: [add].into(), remove: [remove].into() });
+                }
+                7 | 8 => {
+                    let action = [A::Done, A::Reclassify(MailClass::Critical), A::Reclassify(MailClass::Important), A::Reclassify(MailClass::Marketing), A::Reclassify(MailClass::Notification), A::Mute][d(6)].clone();
+                    t.act(action, &[k], NOW);
+                }
+                9 => drop(t.inbox.markers_mut(&MessageKey { account: a.clone(), message: id.as_str().into() }).map(Vec::clear)),
+                10 => drop(t.inbox.thread_mut(&k).map(|t| t.class_override = [None, Some(MailClass::Critical)][d(2)])),
+                _ => drop(t.undo(NOW)),
+            }
+            twice += usize::from(t.inbox.id_in_two_accounts(&key(a.as_str(), &thread)));
+            // Asked only now and then, so that several changes are taken at once.
+            if d(3) == 0 {
+                let before = t.inbox.times_counted();
+                for f in [AccountFilter::All, AccountFilter::one(PERSONAL), AccountFilter::Only([PERSONAL.into(), CLIENT.into()].into_iter().collect())] {
+                    assert_eq!(t.inbox.sidebar_counts(&f), counts_view_by_view(&t.inbox, &f), "seed {seed}, step {step}, {f:?}");
+                }
+                few += usize::from(t.inbox.times_counted() - before < t.inbox.thread_keys().count());
+                let c = t.inbox.sidebar_counts(&AccountFilter::All);
+                let figures = c.views.values().chain(c.accounts.values()).chain([&c.critical]);
+                above_zero.iter_mut().zip(figures).for_each(|(seen, n)| *seen += usize::from(*n > 0));
+            }
+        }
+    }
+    assert!(above_zero.iter().all(|n| *n > 50) && few > 300 && twice > 300, "figures {above_zero:?}, kept {few}, ids used twice {twice}");
+}
+
+/// A change looks at its own thread, whatever the filter; no change, at none.
+#[test]
+fn tri_28_a_change_counts_only_its_own_thread() {
+    let mut t = triage();
+    for i in 0..60 {
+        t.ingest(important(PERSONAL, &format!("t{i}"), NOW + i), NOW);
+    }
+    let looked = |t: &Triage| {
+        for f in [AccountFilter::All, AccountFilter::one(PERSONAL), AccountFilter::one(CLIENT)] {
+            t.inbox.sidebar_counts(&f);
+        }
+        t.inbox.times_counted()
+    };
+    let start = looked(&t);
+    assert_eq!(looked(&t), start, "nothing changed");
+    let unread = |t: &Triage| t.inbox.sidebar_counts(&AccountFilter::All).view(&View::Important);
+    assert_eq!(unread(&t), 60);
+    t.act(TriageAction::Done, &[key(PERSONAL, "t7")], NOW);
+    assert_eq!((looked(&t), unread(&t)), (start + 1, 59), "a Done");
+    t.ingest(important(CLIENT, "t7", NOW), NOW);
+    assert_eq!((looked(&t), unread(&t)), (start + 2, 60), "new mail, under an id another account uses too");
+}
