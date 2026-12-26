@@ -49,6 +49,9 @@ pub enum ReauthError {
     Refused(AuthFailure),
     /// The sign-in was abandoned or timed out; the account stays in `needs_reauth`.
     NotCompleted(String),
+    /// The sign-in finished, but not provably for this account: nothing was
+    /// changed. Holds what to tell the user.
+    OtherAccount(String),
 }
 
 /// An account's credentials as sync needs them.
@@ -69,6 +72,7 @@ pub struct GmailAuth {
     pub endpoints: GoogleEndpoints,
     pub opener: Arc<dyn BrowserOpener>,
     pub clock: Arc<dyn Clock>,
+    /// The account's address; `None` only while it is being added.
     pub login_hint: Option<String>,
 }
 
@@ -89,6 +93,13 @@ impl AccountAuth for GmailAuth {
         let client = self.creds.client();
         match oauth::sign_in(&self.http, &self.endpoints, &client, self.opener.as_ref(), &opts, oauth::LOOPBACK_TIMEOUT).await {
             Ok(r) => {
+                if let Some(own) = &self.login_hint {
+                    match r.tokens.id_token.as_deref().and_then(oauth::id_token_email) {
+                        Some(e) if e == own.trim().to_lowercase() => {}
+                        Some(e) => return Err(ReauthError::OtherAccount(format!("You signed in as {e}, so nothing was changed. Sign in again and choose {own}."))),
+                        None => return Err(ReauthError::OtherAccount(format!("Google didn't say which account you signed in to, so nothing was changed. Sign in again and choose {own}."))),
+                    }
+                }
                 self.creds.install(&r.tokens, self.clock.now_ms() / 1000).await;
                 Ok(())
             }

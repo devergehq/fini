@@ -5,8 +5,6 @@ use fini_mime::invite::{join_link, one_line};
 use crate::credentials::GoogleCredentials;
 use crate::oauth::{self, AuthFlowError, AuthRequestOptions, BrowserOpener, GoogleEndpoints, TokenError};
 use async_trait::async_trait;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use fini_core::HumanCaller;
 use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, EventTime, NewEvent, Response, Upcoming};
 use reqwest::{Method, StatusCode};
@@ -26,13 +24,6 @@ pub struct GoogleCalendar {
     pub address: String,
     /// Unix seconds.
     pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
-}
-
-/// The `email` claim of an ID token that came straight from Google's token
-/// endpoint over TLS (so its signature is not checked again).
-fn id_token_email(jwt: &str) -> Option<String> {
-    let payload = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?.trim_end_matches('=')).ok()?;
-    serde_json::from_slice::<Value>(&payload).ok()?["email"].as_str().map(str::to_lowercase)
 }
 
 fn event(v: &Value) -> Option<CalendarEvent> {
@@ -209,7 +200,7 @@ impl CalendarApi for GoogleCalendar {
         };
         // Installing tokens replaces the ones mail runs on, so they must be
         // this account's and still cover mail (REQ-PRV-31).
-        let email = r.id_token.as_deref().and_then(id_token_email);
+        let email = r.id_token.as_deref().and_then(oauth::id_token_email);
         if let Some(e) = email.as_ref().filter(|e| **e != self.address.to_lowercase()) {
             return Consent::WrongAccount(e.clone());
         }
@@ -278,16 +269,6 @@ impl CalendarApi for GoogleCalendar {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_id_token_without_an_email_names_nobody() {
-        use base64::Engine;
-        let jwt = |claims: &str| format!("h.{}.s", super::URL_SAFE_NO_PAD.encode(claims));
-        assert_eq!(super::id_token_email(&jwt(r#"{"email":"Pat@Client.example"}"#)).as_deref(), Some("pat@client.example"));
-        for bad in [jwt(r#"{"sub":"1"}"#), jwt(r#"{"email":null}"#), jwt("x"), "x".into()] {
-            assert_eq!(super::id_token_email(&bad), None);
-        }
-    }
-
     #[test]
     fn rfc3339_times_are_instants() {
         for s in ["1970-01-01T00:00:00Z", "2028-02-29T23:59:59Z", "2026-12-31T13:00:00Z", "2027-01-01T00:00:00Z"] {

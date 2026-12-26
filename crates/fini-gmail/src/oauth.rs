@@ -393,6 +393,13 @@ pub trait BrowserOpener: Send + Sync {
     async fn open(&self, url: &Url);
 }
 
+/// The account an ID token names, in lower case. The token came straight from the
+/// token endpoint over TLS, so its signature needs no check (OpenID Connect §3.1.3.7).
+pub fn id_token_email(jwt: &str) -> Option<String> {
+    let payload = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?.trim_end_matches('=')).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&payload).ok()?["email"].as_str().map(str::to_lowercase)
+}
+
 /// The outcome of an interactive sign-in.
 #[derive(Debug, Clone)]
 pub struct SignInResult {
@@ -427,4 +434,18 @@ pub async fn sign_in(
             other => AuthFlowError::Token(other.to_string()),
         })?;
     Ok(SignInResult { tokens, logged_auth_url })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_id_token_without_an_email_names_nobody() {
+        let jwt = |claims: &str| format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims));
+        assert_eq!(id_token_email(&jwt(r#"{"email":"Pat@Client.example"}"#)).as_deref(), Some("pat@client.example"));
+        for bad in [jwt(r#"{"sub":"1"}"#), jwt(r#"{"email":null}"#), jwt("x"), "x".into()] {
+            assert_eq!(id_token_email(&bad), None);
+        }
+    }
 }

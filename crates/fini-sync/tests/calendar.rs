@@ -48,11 +48,11 @@ async fn account() -> (Arc<MockGmail>, GoogleAccount) {
 async fn account_in(secrets: Arc<MemorySecretStore>) -> (Arc<MockGmail>, GoogleAccount) {
     let mock = MockGmail::start_empty().await;
     mock.register_client("client-1", "secret");
+    // Google names the account whenever `openid email` is granted.
+    mock.with(|s| s.consent_email = Some(ME.into()));
     let a = compose(&mock, secrets, false);
     a.auth.reauthenticate().await.unwrap();
     mock.with(|s| {
-        // Google names the account whenever `openid email` is granted.
-        s.consent_email = Some(ME.into());
         s.events.push(json!({"id":"ev1","iCalUID":"u-1","htmlLink":"https://www.google.com/calendar/event?eid=1","attendees":[
             {"email":"ava@example.com","responseStatus":"accepted"},{"email":ME,"self":true,"responseStatus":"needsAction"}]}));
     });

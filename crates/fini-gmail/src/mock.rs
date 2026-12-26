@@ -589,10 +589,12 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 let rt = s.next("1//mock-rt-");
                 s.refresh_tokens.insert(rt.clone(), client_id);
                 let at = s.issue_access_token();
+                // Google returns one when `openid` was asked for, naming the account when `email` was.
+                let asked = |x: &str| ac.scope.split_whitespace().any(|s| s == x);
+                let id_token = s.consent_email.as_ref().filter(|_| asked("openid") && asked("email")).map(|e| format!("h.{}.s", URL_SAFE_NO_PAD.encode(serde_json::json!({ "email": e }).to_string())));
                 let scope = s.consent_scope.clone().unwrap_or(ac.scope);
                 s.token_scopes.insert(rt.clone(), scope.clone());
                 s.token_scopes.insert(at.clone(), scope.clone());
-                let id_token = s.consent_email.as_ref().map(|e| format!("h.{}.s", URL_SAFE_NO_PAD.encode(serde_json::json!({ "email": e }).to_string())));
                 return ok(&TokenResponse {
                     access_token: at,
                     expires_in: 3599,
