@@ -228,7 +228,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
   Acceptance: Pressing `C` three times opens three windows, and the Drafts view shows three distinct drafts once text has been typed in each.
 - **REQ-CMP-03** `Cmd-Shift-O` in an inline composer moves that draft into a compose window without losing text, recipients, attachments or cursor position.
   Acceptance: After typing a body and adding a recipient and an attachment inline, `Cmd-Shift-O` shows a window with identical content, and the inline composer is gone.
-- **REQ-CMP-04** Leaving a thread with an open inline draft keeps the draft and marks the thread row with a draft indicator. Reopening the thread restores the composer.
+- **REQ-CMP-04** Leaving a thread with an open inline draft keeps the draft and marks the thread row with a draft indicator, which stays through syncs until the draft is sent or discarded. Reopening the thread restores the composer.
   Acceptance: Type in an inline reply, press `Esc` then `J`, then return to the thread: the row shows the draft marker and the composer reopens with the text intact.
 
 ### Reply, reply-all, forward

@@ -14,7 +14,7 @@ pub mod present;
 
 use crate::areas::Area;
 use crate::integration::engine::{key_for, Cmd, Hub};
-use crate::integration::mirror::mirror;
+use crate::integration::mirror::{mark_drafts, mirror_shared};
 use crate::state::mailbox::View;
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
@@ -235,7 +235,7 @@ pub fn undo_done_of(w: &mut WindowModel, thread: &fini_core::ids::ThreadId) -> O
 pub fn after_change(hub: &Hub, w: &mut WindowModel) {
     hub.save_triage();
     hub.bump();
-    mirror(hub, &mut w.shared.borrow_mut().mailbox);
+    mirror_shared(hub, &w.shared);
     let n = w.rows().len();
     if w.cursor >= n {
         w.cursor = n.saturating_sub(1);
@@ -258,6 +258,7 @@ pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::Th
     // A borrowed mailbox catches up at the next mirror the bump triggers.
     if let Ok(mut s) = w.shared.try_borrow_mut() {
         s.mailbox.refresh_messages(t.inbox.thread_messages(&k));
+        mark_drafts(&w.shared, &mut s.mailbox);
         // Only if nothing else waits to be mirrored.
         if s.mailbox.generation == Some(before) {
             s.mailbox.generation = Some(before + 1);

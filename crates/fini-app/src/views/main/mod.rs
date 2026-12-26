@@ -2318,6 +2318,7 @@ impl MainView {
                 .child(
                     div()
                         .id("dialog-confirm")
+                        .debug_selector(|| "dialog-confirm".into())
                         .role(Role::Button)
                         .aria_label(if destructive { "Remove" } else { "OK" })
                         .when(!enabled, |d| d.aria_description("disabled"))
