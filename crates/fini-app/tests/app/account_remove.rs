@@ -1,5 +1,6 @@
 //! "Revoke Access and Remove…" in the main window does what Settings' − does
-//! (REQ-MNU-12, REQ-PRV-29, REQ-SEC-28). The real store and sync side against
+//! (REQ-MNU-12, REQ-PRV-29, REQ-SEC-28), and a saved reply keeps its Draft
+//! marker while mail syncs (REQ-CMP-04). The real store and sync side against
 //! the local Gmail mock; no network.
 
 use fini_app::accounts::{self, AddAccount, Connector};
@@ -8,12 +9,15 @@ use fini_app::integration::engine::Integration;
 use fini_app::integration::runtime;
 use fini_app::keymap::{Keymap, Platform, Preset};
 use fini_app::state::fixture::Builder;
+use fini_app::state::compose::ComposeFocus;
 use fini_app::state::layout::WindowKind;
+use fini_app::state::mailbox::View;
 use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
 use fini_app::views::main::MainView;
 use fini_app::views::settings as sv;
+use fini_core::ids::ThreadId;
 use fini_core::secret::MemorySecretStore;
-use fini_core::SecretStore;
+use fini_core::{Label, SecretStore};
 use fini_provider::{AccountId, ProviderKind};
 use fini_store::{Store, StorePaths};
 use fini_sync::test_support::{MockGmail, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET};
@@ -229,4 +233,69 @@ fn mnu_08_empty_trash_and_spam_are_not_offered(cx: &mut TestAppContext) {
     assert!(offered.is_empty(), "{offered:?}");
     r.run("fini.empty_trash", None);
     assert!(r.view.read_with(r.vcx, |v, _| v.model.dialog.is_none()));
+}
+
+// ---- the Draft marker ---------------------------------------------------
+
+/// Reply to the first received conversation, type, and return its id.
+fn reply(r: &mut Rig) -> ThreadId {
+    let t = r.view.update(r.vcx, |v, _| {
+        v.model.go(View::AllMail);
+        let mb = v.model.shared.clone();
+        let received = |t: &ThreadId| mb.borrow().mailbox.thread_messages(t).iter().all(|m| !m.labels.contains(&Label::Draft) && !m.labels.contains(&Label::Sent));
+        let (i, t) = v.model.rows().into_iter().map(|r| r.thread).enumerate().find(|(_, t)| received(t)).expect("a received conversation");
+        v.model.place_cursor(i, Some(t.clone()));
+        t
+    });
+    r.run("fini.reply", None);
+    r.view.update(r.vcx, |v, _| {
+        v.model.compose.as_mut().expect("a composer").draft.focus = ComposeFocus::Body;
+        v.model.edit(Some("Half-written reply"));
+    });
+    r.run("fini.compose.tick", None);
+    t
+}
+
+/// Whether the conversation carries the Draft marker after mail synced.
+fn marked(r: &mut Rig, t: &ThreadId) -> bool {
+    r.integ.hub.bump();
+    r.tick();
+    r.shared.borrow().mailbox.thread_messages(t).iter().any(|m| m.labels.contains(&Label::Draft))
+}
+
+fn pump(r: &Rig) {
+    runtime::runtime().block_on(fini_app::compose::pump(&fini_app::compose::engine(&r.shared)));
+}
+
+#[gpui::test]
+fn cmp_04_the_draft_marker_outlives_a_sync_until_the_draft_is_discarded(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.close", None);
+    assert!(marked(&mut r, &t), "kept while the save is on its way");
+    pump(&r);
+    assert!(marked(&mut r, &t), "and once it is saved");
+    // Every other conversation is unmarked.
+    let others = r.shared.borrow().mailbox.messages.values().filter(|m| m.thread_id != t && m.labels.contains(&Label::Draft)).count();
+    let synced = r.mock.with(|s| s.messages.values().filter(|m| m.thread_id != t.as_str() && m.labels.contains("DRAFT")).count());
+    assert_eq!(others, synced);
+    r.run("fini.reply", None); // reopens it
+    r.run("fini.compose.discard", None);
+    assert!(!marked(&mut r, &t), "gone at once");
+    pump(&r);
+    assert!(!marked(&mut r, &t), "and it stays gone");
+}
+
+#[gpui::test]
+fn cmp_04_the_draft_marker_goes_when_the_reply_is_sent_and_comes_back_on_undo(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.save", None);
+    pump(&r);
+    assert!(marked(&mut r, &t));
+    r.run("fini.send", None);
+    assert!(!fini_app::compose::engine(&r.shared).borrow().held_keys().is_empty(), "the send is held");
+    assert!(!marked(&mut r, &t), "a held send is no draft");
+    r.run("fini.undo_send", None);
+    assert!(marked(&mut r, &t), "cancelled: it is a draft again");
 }

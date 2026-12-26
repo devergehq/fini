@@ -6,7 +6,7 @@
 //! [`spawn`]. GPUI's own executors stay for UI timers.
 
 use super::engine::{Hub, Integration};
-use super::mirror::mirror;
+use super::mirror::mirror_shared;
 use crate::views::main::model::SharedRef;
 use fini_core::caller::HumanCaller;
 use fini_triage::Triage;
@@ -65,7 +65,7 @@ pub fn mirror_if_changed(hub: &Hub, shared: &SharedRef, seen: u64) -> u64 {
     // keep mirroring, so removing the last account empties the list.
     let any = !hub.triage.lock().unwrap().inbox.accounts.is_empty();
     if g != seen && (any || hub.mirrored.load(std::sync::atomic::Ordering::SeqCst)) {
-        mirror(hub, &mut shared.borrow_mut().mailbox);
+        mirror_shared(hub, shared);
         hub.mirrored.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     g
