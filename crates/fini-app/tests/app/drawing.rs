@@ -204,6 +204,11 @@ fn att_36_closing_the_sheet_ends_a_drawing_under_way() {
             go.send(()).unwrap();
         }
         let stop = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        if !closed_first {
+            // Long enough for the drawing to have begun.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!stop.ended(), "it is still drawing");
+        }
         drop(sheet);
         assert!(stop.ended(), "closed first: {closed_first}");
         assert!(work.join().unwrap().is_none());
