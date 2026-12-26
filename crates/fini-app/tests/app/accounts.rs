@@ -173,6 +173,12 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
     tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &account)).await;
     assert!(e.secrets.get(&fini_sync::google_refresh_token_key(&account)).unwrap().is_some());
 
+    // Its triage state is in the store too (REQ-TRI-47, D187).
+    let state = |k| e.store.saved_state(&AccountId::new(account.as_str()), k).unwrap();
+    integ.hub.triage.lock().unwrap().screen_out(&account, &fini_rules::SenderKey::Address("x@y.example".into()), 0);
+    integ.hub.save_triage();
+    assert!(state(fini_app::integration::saved::STATE_KEY).is_some());
+
     // −: out of Settings and compose at once; the integration drops it on its next pass.
     let wipe = accounts::remove(&account, &e.connector, &mut settings, &integ.hub, &compose);
     assert!(settings.account(account.as_str()).is_none());
@@ -187,6 +193,7 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
     assert!(!e.mock.has_grant(MOCK_CLIENT_ID), "revoked at Google: {report:?}");
     assert!(e.secrets.get(&fini_sync::google_refresh_token_key(&account)).unwrap().is_none());
     assert!(e.store.messages(&AccountId::new(account.as_str())).is_empty(), "store rows wiped");
+    assert!(state(fini_app::integration::saved::STATE_KEY).is_none(), "triage state wiped, and not written back");
 }
 
 /// With the store open, each inbox message's source is sealed into the raw cache
