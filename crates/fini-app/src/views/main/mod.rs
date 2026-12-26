@@ -686,8 +686,7 @@ impl MainView {
             .py(px(20.))
             .overflow_hidden()
             .when(self.model.focus == Pane::Sidebar, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)));
-        let counts = self.model.sidebar_count_labels();
-        let critical = self.model.sidebar_critical();
+        let (counts, critical) = self.model.sidebar_figures();
         let entries = self.model.sidebar();
         let ui = t.font("font.ui").family;
         let mono = t.font("font.mono");

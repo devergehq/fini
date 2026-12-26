@@ -979,15 +979,25 @@ impl WindowModel {
     /// What each sidebar row shows as its count: unread for views and
     /// accounts, the saved search's count for a saved search (REQ-SRC-20).
     pub fn sidebar_count_labels(&self) -> Vec<Option<String>> {
-        let counts = self.sidebar_counts();
-        self.sidebar()
+        self.sidebar_figures().0
+    }
+
+    /// The labels of [`Self::sidebar_count_labels`] and the number of
+    /// [`Self::sidebar_critical`] from one count of the mail. A frame takes
+    /// both from here: counting goes through every thread.
+    pub fn sidebar_figures(&self) -> (Vec<Option<String>>, usize) {
+        let live = self.live_counts();
+        let counts = self.counts_by_row(live.as_ref());
+        let labels = self
+            .sidebar()
             .iter()
             .enumerate()
             .map(|(i, (_, v))| match v {
                 Some(View::Search(q)) => self.saved_counts.get(q).filter(|c| c.as_str() != "0").cloned(),
                 _ => counts.get(i).copied().flatten().filter(|n| *n > 0).map(|n| n.to_string()),
             })
-            .collect()
+            .collect();
+        (labels, live.map_or(0, |c| c.critical))
     }
 
     /// Byte ranges of row `i`'s subject and snippet to highlight.
@@ -1974,11 +1984,22 @@ impl WindowModel {
     /// (REQ-TRI-28), aligned with it; `None` where no count is drawn. The
     /// counts come from `Triage::inbox.sidebar_counts`.
     pub fn sidebar_counts(&self) -> Vec<Option<usize>> {
+        self.counts_by_row(self.live_counts().as_ref())
+    }
+
+    /// The live hub's counts for this window's account filter.
+    fn live_counts(&self) -> Option<fini_triage::SidebarCounts> {
+        use fini_triage::AccountFilter;
+        let hub = crate::inbox::live_hub()?;
+        let filter = if self.filter.is_empty() { AccountFilter::All } else { AccountFilter::Only(self.filter.iter().cloned().collect()) };
+        let c = hub.triage.lock().unwrap().inbox.sidebar_counts(&filter);
+        Some(c)
+    }
+
+    fn counts_by_row(&self, live: Option<&fini_triage::SidebarCounts>) -> Vec<Option<usize>> {
         let rows = self.sidebar();
-        if let Some(hub) = crate::inbox::live_hub() {
-            use fini_triage::{AccountFilter, View as TView};
-            let filter = if self.filter.is_empty() { AccountFilter::All } else { AccountFilter::Only(self.filter.iter().cloned().collect()) };
-            let c = hub.triage.lock().unwrap().inbox.sidebar_counts(&filter);
+        if let Some(c) = live {
+            use fini_triage::View as TView;
             return rows
                 .iter()
                 .enumerate()
@@ -2008,12 +2029,7 @@ impl WindowModel {
     /// The Critical row of the sidebar: unread critical threads in the filter,
     /// drawn in `critical.text` when greater than zero (REQ-TRI-28).
     pub fn sidebar_critical(&self) -> usize {
-        if let Some(hub) = crate::inbox::live_hub() {
-            use fini_triage::AccountFilter;
-            let filter = if self.filter.is_empty() { AccountFilter::All } else { AccountFilter::Only(self.filter.iter().cloned().collect()) };
-            return hub.triage.lock().unwrap().inbox.sidebar_counts(&filter).critical;
-        }
-        0
+        self.live_counts().map_or(0, |c| c.critical)
     }
 
     // ---- dialogs -------------------------------------------------------
