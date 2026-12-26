@@ -10,6 +10,7 @@ mod activity;
 mod attachments;
 mod compose;
 mod compose_ui;
+mod drawing;
 mod failed_downloads;
 mod keymap;
 mod launch;

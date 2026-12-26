@@ -20,6 +20,7 @@ pub mod appevents;
 pub mod badge;
 pub mod capture;
 pub mod clock;
+pub mod contain;
 pub mod credsplit;
 pub mod dirs;
 pub mod fake;

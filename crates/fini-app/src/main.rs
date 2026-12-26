@@ -8,6 +8,11 @@ use fini_app::settings;
 use fini_app::state::session;
 
 fn main() {
+    // The process that draws an attachment is this program too: before
+    // anything of the app starts.
+    if std::env::args_os().nth(1).is_some_and(|a| a == fini_app::attachments::drawing::ARGUMENT) {
+        fini_app::attachments::drawing::run();
+    }
     let application = gpui_platform::application().with_assets(fini_app::icons::Assets);
     // A Dock click (or a second launch) with no window showing reopens the
     // viewer; macOS itself brings a visible one forward (REQ-WIN-26, D173).

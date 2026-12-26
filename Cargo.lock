@@ -2015,6 +2015,7 @@ dependencies = [
  "fini-store",
  "fini-sync",
  "fini-triage",
+ "flate2",
  "futures",
  "gpui",
  "gpui_platform",

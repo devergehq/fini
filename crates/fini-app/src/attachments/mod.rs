@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod cloud;
 pub mod desktop;
+pub mod drawing;
 pub mod download;
 pub mod handoff;
 pub mod meta;

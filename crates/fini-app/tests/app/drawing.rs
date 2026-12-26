@@ -1,0 +1,186 @@
+//! REQ-ATT-36: the process that draws an HTML or SVG attachment, on files that
+//! mean harm and on files that ask for others.
+
+use fini_app::attachments::drawing::{Drawing, Kind, MOST_BYTES};
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn open(kind: Kind, file: &[u8]) -> Option<Drawing> {
+    Drawing::open(Path::new(env!("CARGO_BIN_EXE_fini-app")), kind, file, 400, 1.0, |_| {})
+}
+
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+fn gone(pid: u32) -> bool {
+    let t = Instant::now();
+    while alive(pid) {
+        if t.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// How many pixels are about this colour.
+fn count(d: &mut Drawing, colour: [u8; 3]) -> usize {
+    let p = d.paint(0, d.rows).expect("a picture");
+    p.rgba.chunks(4).filter(|c| (0..3).all(|i| c[i].abs_diff(colour[i]) < 40)).count()
+}
+
+fn svg(inside: &str) -> String {
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"200\" height=\"100\">{inside}</svg>")
+}
+
+const GREEN: [u8; 3] = [0, 128, 0];
+const RED: [u8; 3] = [255, 0, 0];
+
+#[test]
+fn att_36_html_and_svg_are_drawn() {
+    let mut h = open(Kind::Html, b"<p style='background:green;height:50px'>hello</p>").unwrap();
+    assert!(count(&mut h, GREEN) > 5_000 && !h.blocked);
+    let plain = svg("<rect width='200' height='100' fill='green'/>");
+    let mut s = open(Kind::Svg, plain.as_bytes()).unwrap();
+    assert!(count(&mut s, GREEN) > 15_000 && !s.blocked);
+    let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    z.write_all(plain.as_bytes()).unwrap();
+    assert!(count(&mut open(Kind::Svg, &z.finish().unwrap()).unwrap(), GREEN) > 15_000, "svgz");
+}
+
+#[test]
+fn att_36_what_cannot_be_drawn_is_refused() {
+    assert!(open(Kind::Svg, b"not a drawing").is_none());
+    assert!(open(Kind::Svg, b"").is_none());
+    assert!(open(Kind::Html, &vec![b' '; MOST_BYTES + 1]).is_none(), "too large");
+    let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+    z.write_all(svg("").as_bytes()).unwrap();
+    z.write_all(&vec![b' '; MOST_BYTES]).unwrap();
+    assert!(open(Kind::Svg, &z.finish().unwrap()).is_none(), "too large once unpacked");
+}
+
+/// None of these may end the app, and the next file is drawn as ever.
+#[test]
+fn att_36_a_file_that_means_harm_ends_only_its_own_process() {
+    let mut lol = String::from("<!DOCTYPE svg [<!ENTITY a0 \"<rect width='1' height='1'/>\">");
+    for i in 1..12 {
+        lol += &format!("<!ENTITY a{i} \"{}\">", format!("&a{};", i - 1).repeat(10));
+    }
+    lol += "]>";
+    let uses: String = (1..12).map(|i| format!("<g id='u{i}'>{}</g>", format!("<use xlink:href='#u{}'/>", i - 1).repeat(10))).collect();
+    let files = [
+        ("deep svg", Kind::Svg, svg(&("<g>".repeat(200_000) + &"</g>".repeat(200_000)))),
+        ("entities in entities", Kind::Svg, lol + &svg("&a11;")),
+        ("use of use", Kind::Svg, svg(&format!("<defs><rect id='u0' width='1' height='1'/>{uses}</defs><use xlink:href='#u11'/>"))),
+        ("huge drawing", Kind::Svg, "<svg xmlns='http://www.w3.org/2000/svg' width='2000000000' height='2000000000'><rect width='100%' height='100%'/></svg>".into()),
+        ("huge page", Kind::Html, "<div style='width:900000px;height:90000000px;background:red'>x</div>".into()),
+        ("deep html", Kind::Html, "<div>".repeat(200_000)),
+    ];
+    for (name, kind, file) in files {
+        let t = Instant::now();
+        let mut pid = 0;
+        let drawn = open(kind, file.as_bytes()).map(|mut d| {
+            pid = d.pid();
+            d.paint(0, 100).is_some()
+        });
+        println!("RESULT {name}: {drawn:?} in {:?}", t.elapsed());
+        assert!(pid == 0 || gone(pid), "{name}");
+    }
+    assert!(open(Kind::Html, b"<p>fine</p>").is_some());
+}
+
+#[test]
+fn att_36_no_file_of_this_mac_is_drawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("red.svg");
+    std::fs::write(&at, svg("<rect id='r' width='200' height='50' fill='red'/>")).unwrap();
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(200, 50, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let pic = dir.path().join("red.png");
+    std::fs::write(&pic, png.get_ref()).unwrap();
+    let up = "../".repeat(30);
+    for p in [&at, &pic] {
+        let abs = p.display().to_string();
+        for to in [abs.clone(), format!("file://{abs}"), format!("{up}{}", &abs[1..])] {
+            for ask in [
+                format!("<image href='{to}' width='200' height='50'/>"),
+                format!("<image xlink:href='{to}' width='200' height='50'/>"),
+                format!("<use href='{to}#r'/>"),
+                format!("<rect width='200' height='50' style='fill:url({to}#r)'/>").replace("fill:url", "stroke:none;fill:url"),
+            ] {
+                let file = svg(&format!("{ask}<rect y='50' width='200' height='50' fill='green'/>"));
+                let mut d = open(Kind::Svg, file.as_bytes()).unwrap_or_else(|| panic!("{ask}: not drawn"));
+                assert_eq!(count(&mut d, RED), 0, "{ask}");
+                assert!(count(&mut d, GREEN) > 5_000, "{ask}: the rest is drawn");
+                assert!(d.blocked, "{ask}: said");
+            }
+            let page = format!("<img src='{to}' width=200 height=50><div style='background:url({to});height:50px'></div><p style='background:green;height:50px'>x</p>");
+            let mut d = open(Kind::Html, page.as_bytes()).unwrap();
+            assert_eq!(count(&mut d, RED), 0, "{page}");
+            assert!(count(&mut d, GREEN) > 5_000, "{page}: the rest is drawn");
+        }
+    }
+}
+
+#[test]
+fn att_36_links_are_found_and_remote_content_is_said() {
+    let mut d = open(Kind::Html, b"<a href='https://example.com/' style='display:block;height:40px'>a link</a><p style='height:60px'>text</p>").unwrap();
+    assert!(d.link_at(20.0, 15.0) && !d.link_at(20.0, 90.0) && !d.blocked);
+    assert!(open(Kind::Html, b"<img src='https://example.com/a.png'>text").unwrap().blocked);
+    assert!(open(Kind::Svg, svg("<image href='https://example.com/a.png' width='9' height='9'/>").as_bytes()).unwrap().blocked);
+    assert!(!open(Kind::Svg, svg("<a href='https://example.com/'><rect width='9' height='9'/></a>").as_bytes()).unwrap().blocked, "a link is no content");
+}
+
+#[test]
+fn att_36_the_process_ends_with_the_sheet() {
+    let d = open(Kind::Html, b"<p>x</p>").unwrap();
+    let pid = d.pid();
+    assert!(alive(pid));
+    drop(d);
+    assert!(gone(pid));
+}
+
+/// The app believes no size it is told, and does not wait for ever.
+#[cfg(unix)]
+#[test]
+fn att_36_a_wrong_answer_or_none_is_the_end_of_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, says) in [
+        ("huge answer", r"printf '\377\377\377\377'"),
+        ("too wide", r"printf '\012\000\000\000\001\000\377\377\377\000\001\000\000\000'"),
+        ("no rows", r"printf '\012\000\000\000\001\000\001\000\000\000\000\000\000\000'"),
+        ("short answer", r"printf '\003\000\000\000\001\000\001'"),
+        ("no answer", ":"),
+    ] {
+        let p = dir.path().join("answers");
+        std::fs::write(&p, format!("#!/bin/sh\n{says}\nexec /bin/sleep 60\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Instant::now();
+        assert!(Drawing::open(&p, Kind::Html, b"x", 400, 1.0, |_| {}).is_none(), "{name}");
+        assert!(t.elapsed() < Duration::from_secs(50), "{name}: ended by the app, not by itself");
+    }
+}
+
+/// The app may be killed: its end of the pipe closes, nothing else is said.
+#[test]
+fn att_36_the_process_ends_when_the_app_is_gone() {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fini-app"))
+        .arg(fini_app::attachments::drawing::ARGUMENT)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(c.stdin.take());
+    let t = Instant::now();
+    while c.try_wait().unwrap().is_none() {
+        if t.elapsed() > Duration::from_secs(30) {
+            c.kill().unwrap();
+            panic!("still there");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
