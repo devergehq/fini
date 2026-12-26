@@ -336,9 +336,11 @@ fn mnu_08_the_shortcut_table_leaves_out_hidden_commands(cx: &mut TestAppContext)
     let _h = setup(cx, "mnu08", |_| {});
     let (_sh, mut vcx) = open(cx);
     pane(&mut vcx, Pane::Keyboard);
-    for (cmd, listed) in [("fini.star", true), ("fini.print", false)] {
+    for (cmd, listed) in [("fini.star", true), ("fini.print", false), ("fini.compose", true)] {
         click(&mut vcx, "field-ShortcutFilter");
-        vcx.simulate_keystrokes("cmd-a");
+        for _ in 0..20 {
+            vcx.simulate_keystrokes("backspace");
+        }
         vcx.simulate_input(cmd);
         vcx.simulate_keystrokes("enter");
         assert_eq!(has(&mut vcx, &format!("bind-{cmd}")), listed, "{cmd}");
