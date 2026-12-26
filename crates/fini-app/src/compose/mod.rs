@@ -21,6 +21,7 @@ pub mod original;
 pub mod quote;
 pub mod quote_remote;
 pub mod signature;
+pub mod sig_fetch;
 pub mod sig_images;
 pub mod sig_render;
 pub mod spell;
@@ -98,7 +99,8 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
 }
 
 /// Seed Settings' signature rows from the send-as lists that arrived since
-/// the last call, then hand compose Settings' signatures (D174). Returns
+/// the last call, then hand compose Settings' signatures (D174) and the
+/// name each From address is sent under (D183). Returns
 /// whether Settings changed.
 pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
     // Called from inside a borrow of the shell (a command run while the
@@ -106,14 +108,16 @@ pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
     let Ok(mut s) = shared.try_borrow_mut() else { return false };
     let seeds = eng.borrow_mut().take_seeds();
     let mut changed = false;
-    let rows = {
+    let (rows, names) = {
         for (account, list) in &seeds {
             changed |= s.settings.apply_send_as(account.as_str(), list);
         }
-        s.settings.compose_signatures()
+        (s.settings.compose_signatures(), s.settings.from_names())
     };
     drop(s);
-    eng.borrow_mut().set_signatures(rows);
+    let mut e = eng.borrow_mut();
+    e.set_signatures(rows);
+    e.set_from_names(names);
     changed
 }
 

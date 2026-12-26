@@ -113,6 +113,14 @@ impl AccountSettings {
         v
     }
 
+    /// The name `address` is sent under (D183): the one typed in Settings,
+    /// else the provider's; `None` when there is neither. Never the
+    /// account's own label ("Deverge").
+    pub fn from_name(&self, address: &str) -> Option<String> {
+        let find = |v: &[Alias]| v.iter().find(|a| a.address.eq_ignore_ascii_case(address.trim())).map(|a| a.name.trim().to_string());
+        find(&self.from_names).or_else(|| find(&self.send_as).filter(|n| !n.is_empty())).or_else(|| find(&self.aliases)).filter(|n| !n.is_empty())
+    }
+
     /// The account's default From: the chosen one, else the primary address.
     pub fn default_from(&self) -> String {
         self.default_from.clone().filter(|f| self.from_addresses().contains(f)).unwrap_or_else(|| self.address.clone())
@@ -250,10 +258,14 @@ impl Settings {
     pub fn apply_send_as(&mut self, id: &str, list: &[SendAsAlias]) -> bool {
         let before = (self.account(id).map(|a| a.send_as.clone()), self.compose.signatures.clone());
         if let Some(a) = self.account_mut(id) {
+            // A name found before stays when this read brought none (the
+            // Sent lookup can fail while the list loads, D183).
+            let old = std::mem::take(&mut a.send_as);
+            let kept = |email: &str| old.iter().find(|o| o.address.eq_ignore_ascii_case(email)).map(|o| o.name.clone());
             a.send_as = list
                 .iter()
                 .filter(|s| s.verified || s.is_primary)
-                .map(|s| Alias { address: s.email.clone(), name: s.display_name.clone().unwrap_or_default() })
+                .map(|s| Alias { address: s.email.clone(), name: s.display_name.clone().filter(|n| !n.trim().is_empty()).or_else(|| kept(&s.email)).unwrap_or_default() })
                 .collect();
         }
         for s in list.iter().filter(|s| s.verified || s.is_primary) {
@@ -264,6 +276,27 @@ impl Settings {
             }
         }
         before != (self.account(id).map(|a| a.send_as.clone()), self.compose.signatures.clone())
+    }
+
+    /// Type the name one From address is sent under (D183). One line; empty
+    /// sends the address alone.
+    pub fn set_from_name(&mut self, id: &str, address: &str, name: &str) -> Result<(), String> {
+        let a = self.account_mut(id).ok_or_else(|| format!("unknown account {id}"))?;
+        let name = name.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        if a.from_name(address).unwrap_or_default() == name {
+            return Ok(());
+        }
+        match a.from_names.iter_mut().find(|x| x.address.eq_ignore_ascii_case(address)) {
+            Some(x) => x.name = name,
+            None => a.from_names.push(Alias { address: address.into(), name }),
+        }
+        Ok(())
+    }
+
+    /// Every From address with the name it is sent under (`None`: the
+    /// address alone), for compose (D183).
+    pub fn from_names(&self) -> Vec<(String, Option<String>)> {
+        self.accounts.iter().flat_map(|a| a.from_addresses().into_iter().map(|x| (x.clone(), a.from_name(&x)))).collect()
     }
 
     fn signature_row(&self, address: &str) -> Option<&SignatureRow> {
