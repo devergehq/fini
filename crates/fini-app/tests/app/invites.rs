@@ -13,6 +13,7 @@ use fini_core::HumanCaller;
 use fini_mime::invite::When;
 use fini_provider::calendar::{CalendarError, CalendarEvent, Consent, Response};
 use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+use fini_app::integration::runtime::UiLoop;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ struct Rig<'a> {
     vcx: &'a mut VisualTestContext,
     shared: SharedRef,
     cal: Arc<OfflineCalendar>,
+    ui: UiLoop,
 }
 
 /// The reader showing fixture invite `n` in Client's mail, with `cal` as Client's calendar.
@@ -40,7 +42,8 @@ fn open<'a>(cx: &'a mut TestAppContext, n: usize, cal: OfflineCalendar) -> Rig<'
     let vcx = Box::leak(Box::new(VisualTestContext::from_window(handle.into(), cx)));
     vcx.simulate_resize(size(px(1440.), px(944.)));
     vcx.run_until_parked();
-    let mut r = Rig { vcx, shared, cal };
+    let ui = UiLoop::new(fini_app::integration::hub().unwrap(), shared.clone());
+    let mut r = Rig { vcx, shared, cal, ui };
     r.settle();
     r
 }
@@ -52,9 +55,21 @@ impl Rig<'_> {
             std::thread::sleep(Duration::from_millis(5));
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
+            self.pass();
         }
-        self.vcx.update(|w, _| w.refresh());
+    }
+    /// A pass of the app's UI loop: it draws the window only if it has to.
+    fn pass(&mut self) -> bool {
+        let drew = gpui::TestAppContext::update(self.vcx, |cx| self.ui.pass(cx, 0));
         self.vcx.run_until_parked();
+        drew
+    }
+    /// Pass until there is nothing to do, and see that the window is then left alone.
+    fn idle(&mut self) {
+        self.settle();
+        for _ in 0..5 {
+            assert!(!self.pass(), "an idle window is left alone");
+        }
     }
     fn click(&mut self, sel: &'static str) {
         let b = self.vcx.debug_bounds(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
@@ -116,8 +131,8 @@ fn prv_31_declined_or_closed_consent_sends_no_answer(cx: &mut TestAppContext) {
         r.click("invite-0-button-1");
         r.click("consent-continue");
         assert!(r.drawn("consent-declined"));
-        r.vcx.update(|_, cx| cx.refresh_windows());
         desk().borrow_mut().consent_close();
+        r.vcx.update(|_, cx| cx.refresh_windows());
         r.settle();
     }
     assert!(r.calls().iter().all(|c| c == "consent"), "{:?}", r.calls());
@@ -280,6 +295,59 @@ fn att_41_an_answer_that_goes_out_while_the_desk_is_in_use_is_recorded(cx: &mut 
     drop(busy);
     r.settle();
     assert!(r.drawn("invite-0-button-0") && !r.drawn("invite-0-button-1"));
+}
+
+/// The permission given elsewhere (Settings, another window, a token Google
+/// renewed) reaches an open card: it looks its event up without a click.
+#[gpui::test]
+fn prv_31_an_idle_card_sees_the_permission_given_elsewhere(cx: &mut TestAppContext) {
+    let mut r = open(cx, 0, OfflineCalendar::new(false, vec![event("quarterly", "patrick@client.example", Response::Accepted)]));
+    r.idle();
+    assert!(r.calls().is_empty() && r.drawn("invite-0-button-2"), "Yes, Maybe and No");
+    let cal = r.cal.clone();
+    fini_app::integration::runtime::spawn(async move { fini_provider::calendar::CalendarApi::request_access(&*cal).await });
+    r.idle();
+    assert_eq!(r.calls(), ["consent", "list quarterly"]);
+    assert!(!r.drawn("invite-0-button-2"), "Change answer alone");
+}
+
+/// The account's aliases are read in the background; the card names the one
+/// the invite went to.
+#[gpui::test]
+fn att_22_an_idle_card_is_drawn_again_when_the_aliases_arrive(cx: &mut TestAppContext) {
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    r.idle();
+    let hub = fini_app::integration::hub().unwrap();
+    hub.aliases.lock().unwrap().insert(AccountId::new("client"), vec!["billing@deverge.example".into()]);
+    assert!(r.pass(), "drawn by the next pass");
+    r.idle();
+}
+
+/// An invite's times are the Mac's, so another time zone draws them again,
+/// also one with the same UTC offset today.
+#[gpui::test]
+fn att_22_an_idle_card_follows_the_time_zone(cx: &mut TestAppContext) {
+    let mut r = open(cx, 0, OfflineCalendar::new(true, vec![event("quarterly", "patrick@client.example", Response::NeedsAction)]));
+    r.idle();
+    desk().borrow_mut().set_zone(jiff::tz::TimeZone::get("Australia/Brisbane").unwrap());
+    assert!(r.pass(), "drawn by the next pass");
+    r.idle();
+}
+
+/// "Emailing in a moment", "in the Outbox" and the finished answer follow the
+/// send without a click.
+#[gpui::test]
+fn att_41_an_idle_card_follows_the_emailed_answer(cx: &mut TestAppContext) {
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    let key = emailed(&mut r, &MemoryStore::default());
+    let hub = fini_app::integration::hub().unwrap();
+    let frames = || hub.triage.lock().unwrap().inbox.times_counted();
+    let held = frames();
+    accepted(&r, &key);
+    assert_eq!(frames(), held);
+    r.settle();
+    assert!(frames() > held, "drawn after the send went");
+    r.idle();
 }
 
 #[gpui::test]

@@ -81,7 +81,7 @@ impl ShownAccount {
     }
 }
 
-/// Everything [`mirror`] reads: revisions for the mail, values for the rest.
+/// Everything the windows draw from the hub: revisions for the mail, values for the rest.
 /// The window is out of date when this differs from what it was mirrored from,
 /// so a change shows whether or not whoever made it said so.
 #[derive(Clone, PartialEq, Debug)]
@@ -94,6 +94,10 @@ pub struct Shown {
     notices: Vec<String>,
     removed: BTreeSet<AccountId>,
     order: Vec<(AccountId, u8)>,
+    /// Whether each account has the calendar permission, for an invite's card (REQ-ATT-23).
+    calendars: BTreeMap<AccountId, bool>,
+    /// Aliases read so far: the card names the one an invite went to.
+    aliases: BTreeMap<AccountId, Vec<String>>,
 }
 
 impl Shown {
@@ -111,6 +115,8 @@ impl Shown {
             notices: t.banners.clone(),
             removed: hub.removed.lock().unwrap().clone(),
             order: hub.account_order.lock().unwrap().clone(),
+            calendars: hub.calendars.lock().unwrap().iter().map(|(id, c)| (id.clone(), c.granted())).collect(),
+            aliases: hub.aliases.lock().unwrap().iter().filter(|(_, a)| !a.is_empty()).map(|(id, a)| (id.clone(), a.clone())).collect(),
         }
     }
 }
