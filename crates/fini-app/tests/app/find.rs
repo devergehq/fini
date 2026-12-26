@@ -94,6 +94,11 @@ struct Opened<'a> {
 }
 
 fn open_all(cx: &mut TestAppContext, threads: &[Vec<Option<Vec<u8>>>]) -> Opened<'static> {
+    open_marking(cx, threads, MarkRead::Manually)
+}
+
+/// With Mark as read set before the reader opens: it takes the setting then.
+fn open_marking(cx: &mut TestAppContext, threads: &[Vec<Option<Vec<u8>>>], mark_read: MarkRead) -> Opened<'static> {
     let (mb, src) = mailbox(threads);
     let fetches = Arc::new(AtomicUsize::new(0));
     let f = CountingFetcher(fetches.clone());
@@ -102,7 +107,7 @@ fn open_all(cx: &mut TestAppContext, threads: &[Vec<Option<Vec<u8>>>]) -> Opened
         s.fetcher = Box::new(f);
         s.scale = 1.0;
         s.deadline = Duration::from_secs(30);
-        s.mark_read = MarkRead::Manually;
+        s.mark_read = mark_read;
         s.policy.mode = RemoteMode::Ask;
     });
     let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mb, Keymap::defaults(Platform::Mac, Preset::Fini))));
@@ -296,7 +301,11 @@ fn src_13_quoted_history_opens_only_for_a_match_in_it(cx: &mut TestAppContext) {
     o.seen(0, "reader-body-0");
     assert_eq!(o.keys("cmd-g").at, Some(3));
     assert_eq!(o.keys("cmd-g").at, Some(1));
-    // Going back from the start reaches the last of a closed quote.
+}
+
+/// Going back from the first match reaches the last one, in a closed quote.
+#[gpui::test]
+fn src_13_previous_opens_the_quote_it_goes_back_into(cx: &mut TestAppContext) {
     let mut o = open(cx, &[quoting("The escrow clause.", "Your escrow, as I wrote, and escrow again.")]);
     o.find("escrow");
     assert_eq!((o.keys("cmd-shift-g").at, o.count().1), (Some(3), 3));
@@ -321,11 +330,26 @@ fn src_13_typing_stays_put_and_folds_what_it_opened(cx: &mut TestAppContext) {
     assert_eq!(o.open_cards(), [false, true, true]);
 }
 
+/// `word` beside a remote picture whose address has the word too.
+fn picture(word: &str) -> Vec<u8> {
+    html(&format!("<p>{word}</p><img src=\"https://img.vendor.example/escrow.png\" width=\"30\" height=\"20\">"))
+}
+
+/// The second match is shown; more letters keep it, though the first has them too.
+#[gpui::test]
+fn src_13_typing_on_keeps_a_later_match(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html("<p>escrow one</p><p>escrow two</p><p>escrow three</p>")]);
+    o.find("escr");
+    assert_eq!(o.keys("cmd-g").at, Some(2));
+    let s = o.find("escrow");
+    assert_eq!((s.at, s.total), (Some(2), 3));
+    assert_eq!(o.find("escrow t").text(), "1 of 2", "still the second line, now the first match");
+}
+
 /// Opening Find, looking and stepping ask for nothing remote, and paint
 /// nothing again to tint a match.
 #[gpui::test]
 fn src_13_nothing_remote_is_loaded_and_nothing_painted_again(cx: &mut TestAppContext) {
-    let picture = |w: &str| html(&format!("<p>{w}</p><img src=\"https://img.vendor.example/escrow.png\" width=\"30\" height=\"20\">"));
     let mut o = open(cx, &[picture("the escrow clause"), picture("escrow and escrow")]);
     let paints = o.state.borrow().paints;
     assert_eq!(o.find("escrow").total, 3, "an address is not text");
@@ -334,7 +358,11 @@ fn src_13_nothing_remote_is_loaded_and_nothing_painted_again(cx: &mut TestAppCon
     assert_eq!(o.keys("cmd-g").at, Some(1));
     assert_eq!(o.open_cards(), [true, true]);
     assert_eq!(o.fetches.load(Ordering::SeqCst), 0);
-    // Where pictures always load, looking still loads none.
+}
+
+/// Where pictures always load, looking still loads none.
+#[gpui::test]
+fn src_13_looking_loads_nothing_where_pictures_always_load(cx: &mut TestAppContext) {
     let mut o = open(cx, &[picture("the escrow clause"), html("<p>escrow</p>")]);
     reader::set_remote_mode(RemoteMode::Always);
     o.redraw();
@@ -395,32 +423,39 @@ fn unread(o: &Opened, n: usize) -> Vec<usize> {
     (1..=n).filter(|k| s.mailbox.messages[&MessageId::new(format!("t1-m{k}"))].is_unread()).collect()
 }
 
-/// Mark as read is about opening the conversation. A match shown in a folded
-/// message marks what a click on that message would: nothing.
+/// The first message is folded and unread, as one that came in after the
+/// conversation was opened; it has the word. Open it and give what is unread.
+fn unread_after(cx: &mut TestAppContext, setting: MarkRead, open: impl FnOnce(&mut Opened)) -> Vec<usize> {
+    let two = [Some(html("<p>the escrow clause</p>")), Some(html("<p>Latest.</p>"))];
+    let mut o = open_marking(cx, &[two.to_vec()], setting);
+    o.shared.borrow_mut().mailbox.messages.get_mut(&MessageId::new("t1-m1")).unwrap().labels.insert(Label::Unread);
+    o.redraw();
+    assert_eq!((unread(&o, 2), o.open_cards()), (vec![1], vec![false, true]));
+    open(&mut o);
+    assert_eq!(o.open_cards(), [true, true]);
+    unread(&o, 2)
+}
+
+/// Mark as read is about opening the conversation: a click on a folded message
+/// in it marks nothing, whatever the setting, and so a match shown there.
 #[gpui::test]
-fn src_13_showing_a_match_marks_read_what_a_click_would(cx: &mut TestAppContext) {
-    for setting in [MarkRead::Manually, MarkRead::WhenOpened] {
-        let mut left = vec![];
-        for by_find in [false, true] {
-            let mut o = open(cx, &[html("<p>the escrow clause</p>"), html("<p>Latest.</p>")]);
-            reader::configure(|s| s.mark_read = setting);
-            // Unread after it was opened, as one that has just come in is.
-            o.shared.borrow_mut().mailbox.messages.get_mut(&MessageId::new("t1-m1")).unwrap().labels.insert(Label::Unread);
-            o.redraw();
-            assert_eq!(unread(&o, 2), [1]);
-            if by_find {
-                o.find("escrow");
-            } else {
-                let l = o.vcx.debug_bounds("reader-card-line-0").unwrap();
-                o.vcx.simulate_click(l.center(), Modifiers::none());
-                o.redraw();
-            }
-            assert_eq!(o.open_cards(), [true, true]);
-            left.push(unread(&o, 2));
-        }
-        assert_eq!(left[0], left[1], "{setting:?}");
-    }
-    reader::configure(|s| s.mark_read = MarkRead::default());
+fn src_13_a_click_on_a_folded_message_marks_nothing(cx: &mut TestAppContext) {
+    let left = unread_after(cx, MarkRead::WhenOpened, |o| {
+        let l = o.vcx.debug_bounds("reader-card-line-0").unwrap();
+        o.vcx.simulate_click(l.center(), Modifiers::none());
+        o.redraw();
+    });
+    assert_eq!(left, [1]);
+}
+
+#[gpui::test]
+fn src_13_nor_does_a_match_shown_in_one(cx: &mut TestAppContext) {
+    assert_eq!(unread_after(cx, MarkRead::WhenOpened, |o| assert_eq!(o.find("escrow").at, Some(1))), [1]);
+}
+
+#[gpui::test]
+fn src_13_nor_when_marking_is_manual(cx: &mut TestAppContext) {
+    assert_eq!(unread_after(cx, MarkRead::Manually, |o| assert_eq!(o.find("escrow").at, Some(1))), [1]);
 }
 
 #[gpui::test]
@@ -466,7 +501,7 @@ fn src_13_a_new_width_keeps_the_match(cx: &mut TestAppContext) {
     o.keys("cmd-g");
     let y = |o: &Opened| o.state.borrow_mut().find_places(0, 0.0, 1e6).iter().find(|(now, _)| *now).unwrap().1;
     let was = y(&o);
-    o.vcx.simulate_resize(size(px(1150.), px(900.)));
+    o.vcx.simulate_resize(size(px(1800.), px(900.)));
     o.redraw();
     assert_eq!(o.count(), (Some(2), 2));
     let now = y(&o);
@@ -490,4 +525,24 @@ fn src_13_find_next_is_grey_without_a_match(cx: &mut TestAppContext) {
     assert!(active(&mut o));
     o.find("zebra");
     assert!(!active(&mut o));
+}
+
+/// In a narrow pane mail keeps a readable width and scrolls sideways
+/// (REQ-RDR-35), to the match too.
+#[gpui::test]
+fn src_13_a_match_off_to_the_side_is_scrolled_to(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html("<p>escrow first</p><p style=\"margin-left:430px\">escrow</p>")]);
+    o.vcx.simulate_resize(size(px(1072.), px(900.)));
+    o.redraw();
+    let view = o.vcx.debug_bounds("reader-body-scroll-0").expect("scrolls sideways");
+    let x = |o: &Opened| -f32::from(o.state.borrow().cards[0].scroll_x.offset().x);
+    o.find("escrow");
+    assert_eq!(x(&o), 0.0);
+    assert_eq!(o.keys("cmd-g").at, Some(2));
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let r = o.state.borrow_mut().find_places(0, 0.0, 1e6).into_iter().find(|(now, _)| *now).unwrap().1;
+    let (l, right) = (body.left() + px(r.x0), body.left() + px(r.x1));
+    assert!(x(&o) > 0.0 && l >= view.left() && right <= view.right(), "{l:?}..{right:?} in {view:?}");
+    o.keys("cmd-g");
+    assert_eq!(x(&o), 0.0, "and back");
 }

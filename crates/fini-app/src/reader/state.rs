@@ -559,8 +559,7 @@ impl ReaderState {
             .map(|(c, _)| c.id.to_string())
             .collect();
         let read = tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect();
-        // After what to mark read was decided: what Find opens again is not
-        // the user opening the conversation.
+        // What Find opens again is not the user opening it: marked read above.
         if let Some(f) = finding {
             self.find_resume(f);
         }
