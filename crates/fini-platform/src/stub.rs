@@ -2,7 +2,7 @@
 //! `fini-mcp`'s tests use it so they run on Linux CI (REQ-PLT-03).
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::{
@@ -45,7 +45,7 @@ impl PlatformServices for StubPlatform {
     fn unregister_send_agent(&self) -> Result<ServiceStatus> {
         no("send agent")
     }
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>> {
+    fn default_mail_handler(&self) -> Result<Option<crate::MailHandler>> {
         no("default mail handler")
     }
     fn make_default_mail_handler(&self) -> Result<()> {

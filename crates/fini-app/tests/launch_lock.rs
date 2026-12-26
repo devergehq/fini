@@ -8,7 +8,7 @@ use fini_app::compose::store::{JsonFileStore, SendState, SendStore, Snapshot, St
 use fini_app::integration::engine::notification_id;
 use fini_app::integration::runtime;
 use fini_app::launch::handover::{self, Line, Waiting};
-use fini_app::launch::{self, Launch, MailSource};
+use fini_app::launch::{self, links, Launch, MailSource};
 use fini_app::state::layout::WindowKind;
 use fini_app::views::main::model::SharedRef;
 use fini_app::views::main::MainView;
@@ -323,6 +323,65 @@ fn plt_25_a_draft_kept_during_the_wait_is_opened_by_the_second_fini(cx: &mut Tes
     assert_eq!(mail_windows(cx, WindowKind::Compose).len(), 1, "in a window of its own");
     assert!(eng.borrow().sends.is_empty(), "and nothing is sent");
     over(cx);
+}
+
+/// A link that starts Fini, and one that comes while it waits for the lock:
+/// macOS delivers both before there is a window or an account.
+#[gpui::test]
+fn plt_10_a_link_that_comes_during_the_start_opens_after_it(cx: &mut TestAppContext) {
+    for waits in [false, true] {
+        let mut m = mac();
+        if !waits {
+            drop(m.first.take());
+        }
+        let mut cx = TestAppContext::build(gpui::TestDispatcher::new(0), None);
+        let (mut receive, queue) = links::receiver();
+        receive(vec!["mailto:ana@x.example?subject=Hi".into()]);
+        cx.update(|cx| links::watch(cx, queue));
+        m.start(&mut cx);
+        if waits {
+            wait(&mut cx, Duration::from_secs(1));
+            assert!(cx.windows().is_empty(), "nothing opens while the first Fini has the lock");
+            m.first_ends(&mut cx);
+        }
+        // Accounts come from the sync worker, in real time.
+        let began = std::time::Instant::now();
+        while mail_windows(&mut cx, WindowKind::Compose).is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(120), "no compose window came");
+            std::thread::sleep(Duration::from_millis(20));
+            wait(&mut cx, Duration::from_millis(50));
+        }
+        wait(&mut cx, Duration::from_secs(1));
+        assert_eq!(mail_windows(&mut cx, WindowKind::Viewer).len(), 1, "one main window");
+        let compose = mail_windows(&mut cx, WindowKind::Compose);
+        assert_eq!(compose.len(), 1);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(compose[0].into()), "in front of it");
+        let eng = fini_app::compose::engine(&m.shared());
+        let drafts: Vec<_> = eng.borrow().composers.values().map(|c| (c.to.clone(), c.subject.clone(), c.from.is_empty())).collect();
+        assert_eq!(drafts, [("ana@x.example".to_string(), "Hi".to_string(), false)]);
+        over(&mut cx);
+    }
+    let _ = cx;
+}
+
+/// ⌘Q on a Fini that waits: its links open nowhere, and nothing is written.
+#[gpui::test]
+fn plt_10_a_waiting_fini_that_is_quit_opens_no_link(cx: &mut TestAppContext) {
+    let mut m = mac();
+    let (mut receive, queue) = links::receiver();
+    cx.update(|cx| links::watch(cx, queue));
+    m.start(cx);
+    let before = m.files();
+    receive(vec!["mailto:ana@x.example".into()]);
+    wait(cx, Duration::from_secs(1));
+    cx.update(|cx| cx.dispatch_action(&handover::Quit));
+    cx.run_until_parked();
+    receive(vec!["mailto:ben@x.example".into()]);
+    m.first_ends(cx);
+    wait(cx, Duration::from_secs(1));
+    assert!(!m.has_started() && cx.windows().is_empty());
+    cx.quit();
+    assert!(m.files() == before);
 }
 
 #[gpui::test]

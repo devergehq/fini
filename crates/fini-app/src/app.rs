@@ -264,6 +264,11 @@ pub fn placements() -> Vec<(WindowKind, Bounds<gpui::Pixels>, Option<gpui::Displ
 }
 
 pub fn open(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static, origin: Option<gpui::AnyWindowHandle>) {
+    opening(cx, model, origin).detach_and_log_err(cx);
+}
+
+/// [`open`], for who needs the window.
+pub fn opening(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static, origin: Option<gpui::AnyWindowHandle>) -> gpui::Task<gpui::Result<WindowHandle<MainView>>> {
     let shared = shared(cx);
     let m = model(shared);
     let (w, h) = m.kind.default_size();
@@ -289,7 +294,6 @@ pub fn open(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static
         }
         cx.new(|cx| MainView::new(m, origin, window, cx))
     })
-    .detach_and_log_err(cx);
 }
 
 /// Carry out what a window asked for.
@@ -358,6 +362,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
                     cx.defer(move |cx| crate::update::check_now(cx, h));
                 }
             }
+            Request::MakeDefaultMail => cx.defer(crate::platform::default_mail::make),
             Request::About => {
                 let _ = window.prompt(gpui::PromptLevel::Info, &about_title(), Some(&about_detail()), &["OK"], cx);
             }
@@ -530,6 +535,11 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     cx.global_mut::<FiniGlobal>().last_menus = Some(built);
 }
 
+/// Fini came to the front: the default mail app may have changed meanwhile.
+pub fn default_mail_again(cx: &mut App) {
+    cx.defer(crate::platform::default_mail::look);
+}
+
 /// Open a window at its saved frame. `why` is what the log says opened it, if
 /// it is a main window.
 pub fn open_main(cx: &mut App, model: WindowModel, why: &'static str) -> gpui::Task<gpui::Result<WindowHandle<MainView>>> {
@@ -593,10 +603,16 @@ pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
     if models.is_empty() {
         models.push((WindowModel::new(shared.clone(), WindowKind::Viewer), "launch"));
     }
+    let mut opening = vec![];
     for (mut m, why) in models {
         m.nothing_open = nothing_open;
-        open_main(cx, m, why).detach();
+        opening.push(open_main(cx, m, why));
     }
+    cx.spawn(async move |cx| {
+        futures::future::join_all(opening).await;
+        cx.update(crate::launch::links::ready);
+    })
+    .detach();
     for (_, d) in kept {
         open(cx, move |s| WindowModel::compose_window(s, d), None);
     }

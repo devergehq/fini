@@ -14,6 +14,7 @@ mod dialog_keys;
 mod failed_downloads;
 mod keymap;
 mod launch;
+mod links;
 mod menus;
 mod nav_unread;
 mod offered;
