@@ -33,7 +33,7 @@ Rust 1.100.1.
 | Fidelity | Not scored; needs the corpus and a scorer. | ≥ 34/40 | **open (hard)** |
 | Overlay | By construction: the body is a bitmap drawn as a GPUI image, with no native view above or below GPUI. | palette whole, no flash | pass by design, needs a 120 Hz recording in fini-app |
 | Keys | By construction: there is no web view to take first responder, so keys always reach GPUI. | 5 keys, first press | pass by design, needs a fini-app UI test (REQ-RDR-06) |
-| Text selection | Not implemented. Blitz gives hit-testing (`RenderedBody::link_at`) but Fini has to build selection over the layout. | works, ⌘C copies | **open (hard)**, work item for the reader view |
+| Text selection | Built over Blitz's text layout (`fini_render::select`, REQ-RDR-37, D184); rectangles match the painted ink (tests `rdr_37_*`). | works, ⌘C copies | pass |
 | Accessibility | `RenderedBody::text()` returns the body in document order (test `rdr_28_body_text_in_document_order`). Exposing it to VoiceOver is GPUI/fini-app work. | text in reading order | **open (hard)**, the logic is there |
 | Thread scroll | Not measured; needs the reader view. A bitmap card cannot draw outside its GPUI bounds. | no pixel outside pane | pass by design, unmeasured |
 | Script isolation | N/A for Blitz: it has no JS engine, and the sanitiser strips scripts anyway (`rdr_04`). | — | n/a |
@@ -76,6 +76,6 @@ and re-decide. REQ-RDR-30 and REQ-RDR-31 apply only if WebView is chosen.
 - [ ] Patrick exports the 20-message corpus as `.eml` (list in 04).
 - [ ] Render each message through `fini-render` and screenshot it beside Apple Mail; blind-score 0–2.
 - [ ] Measure open-time p95 and memory on an M1 with the corpus.
-- [ ] Text selection over the Blitz layout in the reader view.
+- [x] Text selection over the Blitz layout in the reader view (D184).
 - [ ] VoiceOver exposure of `RenderedBody::text()` in fini-app.
 - [ ] Record the final decision and screenshots here.

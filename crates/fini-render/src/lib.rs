@@ -9,6 +9,7 @@ pub mod fetch;
 pub mod net;
 pub mod remote;
 pub mod render;
+pub mod select;
 pub mod darkmode;
 pub mod links;
 pub mod reader;
