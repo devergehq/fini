@@ -170,7 +170,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### D10. `mailto:` opens a prefilled compose window and never sends
 
-**Chosen:** a `mailto:` URL (RFC 6068), delivered by the system once Fini is the default mail app (14 REQ-PLT-10), opens a compose window with To (the path plus any `to=`), Cc, Bcc, Subject and Body filled from the URL, percent-decoded. From is the *Default account for new mail*. `body` becomes plain Markdown text in the body, above the signature. Other header fields (including `in-reply-to` and any attachment-like field) are ignored. Nothing is ever sent without a human pressing Send in that window.
+**Chosen:** a `mailto:` URL (RFC 6068), delivered by the system once Fini is the default mail app (14 REQ-PLT-10), opens a compose window with To (the path plus any `to=`), Cc, Bcc, Subject and Body filled from the URL, percent-decoded. From is the *Default account for new mail*. `body` becomes the text above the signature. It is somebody else's text, so it is sent as the characters themselves: Markdown and HTML in it stay unformatted and load no picture, also after edits around it; what the user types beside it is Markdown as always. Line breaks in To, Cc, Bcc and Subject become spaces, and control characters and characters that reverse the reading order are dropped. A field that is not UTF-8 is left out, and a link over 100 KB is not opened. Other header fields (including `in-reply-to` and any attachment-like field) are ignored. Nothing is ever sent without a human pressing Send in that window.
 
 **Rejected:** *honouring arbitrary headers from the URL.* RFC 6068 warns against it; a web page could set `From` or reply-threading headers.
 
@@ -367,7 +367,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### `mailto:`
 
-- **REQ-CMP-50** A `mailto:` URL (RFC 6068) opens a compose window with To, Cc, Bcc, Subject and Body prefilled and From set to the *Default account for new mail*; other header fields are ignored, and nothing is sent automatically.
+- **REQ-CMP-50** A `mailto:` URL (RFC 6068) opens a compose window with To, Cc, Bcc, Subject and Body prefilled and From set to the *Default account for new mail*; other header fields are ignored, the body is sent as written rather than as Markdown, and nothing is sent automatically. A `mailto:` link clicked in a message opens the same window.
   Acceptance: `open "mailto:a@x.com?subject=Hi&body=Test"` opens a compose window with To `a@x.com`, Subject "Hi" and body "Test", and after 60 s with no input nothing has been sent and no Outbox entry exists; `mailto:a@x.com?from=evil@x.com` leaves From at the default account.
 
 ### Spelling
