@@ -22,36 +22,70 @@ impl Token {
     }
 }
 
-/// `Name <email>` or the bare address.
+/// `Name <email>` or the bare address. A name holding a character that
+/// means something in a list is quoted, so that [`parse_list`] reads the same
+/// one address back: names come from received mail too.
 pub fn display(a: &Address) -> String {
     match &a.name {
+        Some(n) if n.contains(|c: char| matches!(c, ',' | ';' | '<' | '>' | '"' | '\\') || c.is_control()) => {
+            let n: String = n.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            format!("{} <{}>", quoted(&n), a.email)
+        }
         Some(n) if !n.is_empty() => format!("{n} <{}>", a.email),
         _ => a.email.clone(),
     }
 }
 
-/// Split on `,`, `;` and newlines outside quotes and angle brackets.
-fn split(s: &str) -> Vec<String> {
-    let (mut out, mut cur, mut q, mut angle) = (vec![], String::new(), false, false);
-    for c in s.chars() {
-        match c {
-            '"' => {
-                q = !q;
-                cur.push(c)
+/// An RFC 5322 quoted string.
+pub fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The name written as `s`: a quoted string without its quotes and
+/// backslashes, anything else as it is.
+fn unquoted(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix('"') {
+        let (mut out, mut chars) = (String::new(), rest.chars());
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' if chars.as_str().is_empty() => return out.trim().to_string(),
+                '"' => break,
+                _ => out.push(c),
             }
-            '<' if !q => {
-                angle = true;
-                cur.push(c)
-            }
-            '>' if !q => {
-                angle = false;
-                cur.push(c)
-            }
-            ',' | ';' | '\n' | '\r' if !q && !angle => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
         }
     }
-    out.push(cur);
+    s.trim_matches('"').trim().to_string()
+}
+
+/// Byte ranges of the separators in a list: each `,`, `;` and newline outside
+/// quotes and angle brackets. In quotes, a backslash takes the next character
+/// as it is.
+fn separators(s: &str) -> Vec<std::ops::Range<usize>> {
+    let (mut out, mut q, mut angle) = (vec![], false, false);
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if q => {
+                chars.next();
+            }
+            '"' => q = !q,
+            '<' if !q => angle = true,
+            '>' if !q => angle = false,
+            ',' | ';' | '\n' | '\r' if !q && !angle => out.push(i..i + c.len_utf8()),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn split(s: &str) -> Vec<String> {
+    let (mut out, mut at) = (vec![], 0);
+    for r in separators(s) {
+        out.push(&s[at..r.start]);
+        at = r.end;
+    }
+    out.push(&s[at..]);
     out.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }
 
@@ -71,7 +105,7 @@ fn parse_one(t: &str) -> Token {
     if let (Some(a), Some(b)) = (t.rfind('<'), t.rfind('>')) {
         if a < b {
             let email = t[a + 1..b].trim().to_string();
-            let name = t[..a].trim().trim_matches('"').trim().to_string();
+            let name = unquoted(t[..a].trim());
             if valid_email(&email) {
                 return Token::Valid(Address { name: (!name.is_empty()).then_some(name), email });
             }
@@ -85,25 +119,10 @@ fn parse_one(t: &str) -> Token {
     }
 }
 
-/// Byte index just past the last separator outside quotes and angle brackets.
-fn pending_start(s: &str) -> usize {
-    let (mut q, mut angle, mut at) = (false, false, 0);
-    for (i, c) in s.char_indices() {
-        match c {
-            '"' => q = !q,
-            '<' if !q => angle = true,
-            '>' if !q => angle = false,
-            ',' | ';' | '\n' | '\r' if !q && !angle => at = i + c.len_utf8(),
-            _ => {}
-        }
-    }
-    at
-}
-
 /// A recipient field as it is edited: the committed list (tokens) and the
 /// text still being typed after it, which is never judged until committed.
 pub fn split_pending(s: &str) -> (&str, &str) {
-    s.split_at(pending_start(s))
+    s.split_at(separators(s).last().map_or(0, |r| r.end))
 }
 
 /// Commit what is being typed (comma, Enter, Tab or leaving the field): the
