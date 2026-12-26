@@ -21,7 +21,7 @@ use fini_render::reader::Body;
 use fini_render::remote::RemoteMode;
 use fini_render::render::{Bitmap, BlitzEngine, HtmlEngine, LinkHit, RenderError, RenderRequest, RenderedBody};
 use fini_render::thread::CardState;
-use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Keystroke, px, size, Modifiers, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,12 +142,31 @@ fn open(cx: &mut TestAppContext, raws: &[Vec<u8>]) -> Opened<'static> {
     open_all(cx, &[raws.iter().cloned().map(Some).collect()])
 }
 
+/// Far more steps than any test here takes between two drawings.
+const MOST_STEPS: usize = 5_000;
+
 impl Opened<'_> {
     fn redraw(&mut self) {
         for _ in 0..3 {
             self.vcx.update(|w, _| w.refresh());
-            self.vcx.run_until_parked();
+            self.settle();
         }
+    }
+
+    /// Run what is waiting to run, with an end: reading that asked for itself
+    /// again and again would keep `run_until_parked` going for ever.
+    fn settle(&mut self) {
+        let mut steps = 0;
+        while self.vcx.executor().tick() {
+            steps += 1;
+            if steps > MOST_STEPS {
+                let s = self.state.borrow();
+                let (messages, read) = (s.cards.len(), s.find.as_ref().map(|f| f.read));
+                panic!("no end after {MOST_STEPS} steps; Find says {:?}, {read:?} texts read, {messages} messages", s.find_status().map(|s| s.text()));
+            }
+        }
+        // Timers, which a step does not wait for.
+        self.vcx.run_until_parked();
     }
 
     fn find(&mut self, q: &str) -> Status {
@@ -156,8 +175,12 @@ impl Opened<'_> {
         self.status()
     }
 
-    fn keys(&mut self, k: &str) -> Status {
-        self.vcx.simulate_keystrokes(k);
+    fn keys(&mut self, k: &'static str) -> Status {
+        for k in k.split_whitespace() {
+            let k = Keystroke::parse(k).expect("a key");
+            self.vcx.update(|w, cx| w.dispatch_keystroke(k, cx));
+            self.settle();
+        }
         self.redraw();
         self.status()
     }
