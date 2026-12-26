@@ -15,10 +15,11 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
+      max-parallel: 1 # leave the other runners to pull requests and master
       matrix:
         include:
-          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: fini-sync, test: sync, minutes: 15 }
+          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: fini-app, test: app, minutes: 25 }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
