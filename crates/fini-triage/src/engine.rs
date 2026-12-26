@@ -388,8 +388,18 @@ impl Triage {
         }
     }
 
-    /// Apply planned deltas locally, push one undo entry, queue them.
-    fn commit(&mut self, action: TriageAction, deltas: Vec<(AccountId, LabelDelta)>, thread_of: HashMap<MessageId, ThreadKey>, x: Extras, label: &str) {
+    /// Apply planned deltas locally, push one undo entry, queue them. An
+    /// action that changed nothing leaves both stacks and the queue alone:
+    /// whoever asks sees that by [`Triage::peek_undo_id`].
+    fn commit(&mut self, action: TriageAction, deltas: Vec<(AccountId, LabelDelta)>, thread_of: HashMap<MessageId, ThreadKey>, mut x: Extras, label: &str) {
+        // Only what is different now, for undo to put back.
+        x.overrides.retain(|(k, was)| self.inbox.thread(k).is_some_and(|t| t.class_override != *was));
+        x.memory.retain(|(a, s, was)| self.pipeline.memory.get(a, s) != *was);
+        x.snoozes.retain(|(k, was)| self.snoozes.get(k) != *was);
+        x.decisions.retain(|(a, s, was)| self.screener.account(a).and_then(|c| c.decision(s)) != *was);
+        if deltas.is_empty() && x.is_empty() {
+            return;
+        }
         self.note_state(&x, &deltas);
         for (a, d) in &deltas {
             self.inbox.apply_delta(a, d);
@@ -414,9 +424,14 @@ impl Triage {
 
     /// Run a triage action on threads. Applies at once, queues the provider
     /// change, pushes one undo entry (one for a bulk action) and shows the
-    /// toast (REQ-TRI-24, 25, 26).
+    /// toast (REQ-TRI-24, 25, 26). See [`Triage::commit`] for an action that
+    /// changes nothing.
     pub fn act(&mut self, action: TriageAction, keys: &[ThreadKey], now_ms: i64) -> Toast {
-        let mut x = Extras::default();
+        self.act_with(Extras::default(), action, keys, now_ms)
+    }
+
+    /// [`Triage::act`], with what the caller changed already in `x`.
+    fn act_with(&mut self, mut x: Extras, action: TriageAction, keys: &[ThreadKey], now_ms: i64) -> Toast {
         match &action {
             TriageAction::Reclassify(c) => {
                 for k in keys {
@@ -454,17 +469,12 @@ impl Triage {
     /// (REQ-TRI-15): a stage-1 thread override, and with `always` a
     /// stage-3 sender-memory entry for the sender or List-Id.
     pub fn reclassify(&mut self, k: &ThreadKey, class: MailClass, always: bool, now_ms: i64) -> Toast {
-        let toast = self.act(TriageAction::Reclassify(class), std::slice::from_ref(k), now_ms);
-        if always {
-            if let Some(sender) = self.latest_sender_key(k) {
-                let prev = self.pipeline.memory.remember(&k.account, sender.clone(), class);
-                if let Some(x) = self.undo.extras.back_mut() {
-                    x.memory.push((k.account.clone(), sender, prev));
-                }
-                self.mark_unsaved(&k.account);
-            }
+        let mut x = Extras::default();
+        if let Some(sender) = self.latest_sender_key(k).filter(|_| always) {
+            let prev = self.pipeline.memory.remember(&k.account, sender.clone(), class);
+            x.memory.push((k.account.clone(), sender, prev));
         }
-        toast
+        self.act_with(x, TriageAction::Reclassify(class), std::slice::from_ref(k), now_ms)
     }
 
     fn latest_sender_key(&self, k: &ThreadKey) -> Option<SenderKey> {
