@@ -1,9 +1,10 @@
-//! Reader state, drawing nothing itself: the cards of the open thread, their opened
-//! bodies, and the panels (metadata, raw source, link confirmation, "Open in
-//! browser" warning). The view in `crate::views::reader` only draws this and
+//! Reader state, drawing nothing itself: the cards of the open thread, their
+//! opened bodies, and the panels (metadata, raw source, link confirmation,
+//! "Open in browser" warning). The view in `crate::views::reader` only draws this and
 //! turns clicks into calls here.
 
 use super::source::{synthesise, BodySource, MemorySource};
+use crate::views::reader::strips::STRIP_ROWS;
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::MetadataPanel;
 use fini_mime::raw::{RawMode, RawSource};
@@ -17,7 +18,7 @@ use fini_render::links::{classify, LinkAction};
 use fini_render::reader::{Body, OpenedBody, ReaderSettings, Services};
 use fini_render::readstate::{MarkRead, ReadTracker};
 use fini_render::remote::{RemoteChoice, RemotePolicy, TrackerList};
-use fini_render::render::{BlitzEngine, HtmlEngine, PAINT_ROWS, RENDER_DEADLINE};
+use fini_render::render::{BlitzEngine, HtmlEngine, RENDER_DEADLINE};
 use fini_render::thread::{layout, CardState};
 use gpui::RenderImage;
 use std::cell::RefCell;
@@ -275,7 +276,7 @@ pub struct ReaderState {
     /// The appearance bodies were opened in.
     pub dark: Option<bool>,
     /// Number of strips painted by Blitz: a redraw that reuses
-    /// the cached image does not add one.
+    /// those kept does not add one.
     pub paints: u64,
     /// Where a drag over a text body started: (card, paragraph).
     pub drag: Option<(usize, usize)>,
@@ -589,7 +590,7 @@ impl ReaderState {
         }
     }
 
-    /// Strip `n` of card `i`'s HTML body, [`PAINT_ROWS`] rows of device px
+    /// Strip `n` of card `i`'s HTML body, [`STRIP_ROWS`] rows of device px
     /// from the top: painted when it is first drawn, once per generation.
     pub fn strip(&mut self, i: usize, n: u32) -> Option<Arc<RenderImage>> {
         let c = self.cards.get_mut(i)?;
@@ -597,8 +598,8 @@ impl ReaderState {
             return kept.clone();
         }
         let Some(Body::Html(r)) = c.body.as_mut().map(|b| &mut b.body) else { return None };
-        let (y, h) = (n.checked_mul(PAINT_ROWS)?, r.painted_size().1);
-        let image = (y < h).then(|| r.paint_rows(y, PAINT_ROWS.min(h - y)).ok()).flatten().map(|b| crate::views::reader::to_render_image(&b));
+        let (y, h) = (n.checked_mul(STRIP_ROWS)?, r.painted_size().1);
+        let image = (y < h).then(|| r.paint_rows(y, STRIP_ROWS.min(h - y)).ok()).flatten().map(|b| crate::views::reader::to_render_image(&b));
         self.paints += 1;
         c.strips.insert(n, image.clone());
         image

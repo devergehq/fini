@@ -346,5 +346,5 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
 /// Paint the whole of card `i`'s HTML body, as scrolling through it does.
 fn paint_body(st: &mut fini_app::reader::state::ReaderState, i: usize) -> bool {
     let Some((_, h)) = st.cards[i].painted_size() else { return false };
-    (0..h.div_ceil(fini_render::render::PAINT_ROWS)).all(|n| st.strip(i, n).is_some())
+    (0..h.div_ceil(fini_app::views::reader::strips::STRIP_ROWS)).all(|n| st.strip(i, n).is_some())
 }

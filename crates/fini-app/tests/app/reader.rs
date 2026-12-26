@@ -187,9 +187,10 @@ fn rdr_07_palette_over_reader_drawn_whole_body_never_blank(cx: &mut TestAppConte
         let st = st.borrow();
         let (w, h) = st.cards[0].painted_size().expect("an HTML body");
         assert_eq!((w as f32, h as f32), (f32::from(body0.size.width), f32::from(body0.size.height)));
-        let drawn = st.cards[0].strips[&0].as_ref().expect("painted");
-        assert_eq!((drawn.size(0).width.0 as u32, drawn.size(0).height.0 as u32), (w, h), "all of it");
-        let inked = drawn.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[2] < 128 && p[3] > 0);
+        let drawn: Vec<_> = st.cards[0].strips.values().map(|s| s.as_ref().expect("painted")).collect();
+        assert!(drawn.iter().all(|d| d.size(0).width.0 as u32 == w));
+        assert_eq!(drawn.iter().map(|d| d.size(0).height.0 as u32).sum::<u32>(), h, "all of it");
+        let inked = drawn.iter().any(|d| d.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[2] < 128 && p[3] > 0));
         assert!(inked, "text painted into the bitmap");
     }
     // Open: every frame has the palette whole and the body drawn, unrepainted.
@@ -1708,7 +1709,7 @@ fn rdr_37_selected_text_stays_readable() {
     }
 }
 
-// ---- REQ-RDR-38 (D185): a body is drawn as strips ----------------------------------------------
+// ---- REQ-RDR-38 (D186): a body is drawn as strips ----------------------------------------------
 
 /// `n` lines, 100 px each, with a link in each.
 fn lines(n: usize) -> String {
@@ -1732,9 +1733,9 @@ fn rdr_38_long_email_draws_what_is_on_screen_and_keeps_little(cx: &mut TestAppCo
     let mut o = open_scaled(cx, mb, src, "rdr38-long", false, 2.0, 1400.);
     redraw(&mut o);
     let (_, h) = state().borrow().cards[0].painted_size().unwrap();
-    let last = (h - 1) / fini_render::render::PAINT_ROWS;
-    assert!(last > 250, "a long one: {last}");
-    let on_screen = 900 * 2 / fini_render::render::PAINT_ROWS + 2;
+    let last = (h - 1) / fini_app::views::reader::strips::STRIP_ROWS;
+    assert!(last > 1000, "a long one: {last}");
+    let on_screen = 900 * 2 / fini_app::views::reader::strips::STRIP_ROWS + 2;
     let most = (on_screen + 2 * fini_app::views::reader::strips::NEAR) as usize;
     let first = strips_kept();
     assert!(first[0] == 0 && first.len() <= on_screen as usize, "only what is on screen is painted: {first:?}");
@@ -1767,15 +1768,15 @@ fn rdr_38_scrolling_back_paints_nothing_and_a_new_width_paints_anew(cx: &mut Tes
     let (mb, src) = mailbox(&[html("Vendor <news@vendor.com>", "Long", "", &lines(60))]);
     let mut o = open_scaled(cx, mb, src, "rdr38-short", false, 1.0, 1400.);
     redraw(&mut o);
-    let whole = state().borrow().cards[0].painted_size().unwrap().1.div_ceil(fini_render::render::PAINT_ROWS);
+    let whole = state().borrow().cards[0].painted_size().unwrap().1.div_ceil(fini_app::views::reader::strips::STRIP_ROWS);
     // A strip next to the screen stays, so scrolling back paints nothing.
-    wheel(&mut o, -1200.);
+    wheel(&mut o, -1500.);
     let paints = state().borrow().paints;
-    wheel(&mut o, 1200.);
+    wheel(&mut o, 1500.);
     assert_eq!(state().borrow().paints, paints, "scrolling back over it");
     assert!((strips_kept().len() as u32) < whole);
     // Laid out again: every strip is new.
-    o.vcx.simulate_resize(size(px(1250.), px(900.)));
+    o.vcx.simulate_resize(size(px(2000.), px(900.)));
     redraw(&mut o);
     assert!(state().borrow().paints > paints);
 }

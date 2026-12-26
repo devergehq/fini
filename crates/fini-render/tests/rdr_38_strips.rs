@@ -1,4 +1,4 @@
-//! REQ-RDR-38 (D185): an email is painted in strips of rows, and the strips
+//! REQ-RDR-38 (D186): an email is painted in strips of rows, and the strips
 //! together are the same picture as the email painted in one piece.
 
 use fini_render::net::LocalNet;
@@ -103,4 +103,24 @@ fn rdr_38_a_long_email_is_right_far_down() {
         let s = b.select(SelectBy::Word, (20.0, y), (20.0, y)).expect("a word");
         assert_eq!(b.copy(s.range), format!("row{i}"));
     }
+}
+
+/// A link in a box placed against the window, and the tint over its text, are
+/// where the box is drawn, also after a strip further down was painted.
+#[test]
+fn rdr_38_a_link_in_a_fixed_box_stays_where_it_is_drawn() {
+    let html = format!("{}<div style=\"position:fixed;top:40px;left:200px;width:120px;height:50px\"><a href=\"https://example.org/pinned\">pinned</a></div>", LINES.repeat(30));
+    let found = |painted: bool| {
+        let mut b = body(&html, 2.0);
+        if painted {
+            b.paint_rows(1200, 200).unwrap();
+        }
+        let link = b.link_at(210.0, 50.0).map(|l| l.href);
+        let r = b.select(SelectBy::Word, (210.0, 50.0), (210.0, 50.0)).map(|s| s.rects).unwrap_or_default();
+        (link, r.iter().map(|r| (r.x0, r.y0, r.x1, r.y1)).collect::<Vec<_>>())
+    };
+    let (link, tint) = found(false);
+    assert_eq!(link.as_deref(), Some("https://example.org/pinned"));
+    assert!(tint.len() == 1 && tint[0].1 >= 40.0 && tint[0].3 <= 90.0, "in its box: {tint:?}");
+    assert_eq!(found(true), (link, tint));
 }

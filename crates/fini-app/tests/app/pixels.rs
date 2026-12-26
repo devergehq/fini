@@ -483,3 +483,69 @@ fn rdr_37_shots_reader_selection_tints_only_the_text() {
         }
     }
 }
+
+/// One body at several places and sizes, side by side.
+struct Strips(Vec<(std::rc::Rc<std::cell::RefCell<fini_app::reader::state::ReaderState>>, f32, f32)>);
+
+impl gpui::Render for Strips {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{prelude::*, *};
+        div().size_full().bg(rgb(0xffffff)).children(self.0.iter().enumerate().map(|(k, (st, top, per_pt))| {
+            let rows = st.borrow().cards[0].painted_size().unwrap().1;
+            div()
+                .absolute()
+                .left(px(k as f32 * 20.))
+                .top(px(*top))
+                .w(px(20.))
+                .h(px(rows as f32 / per_pt))
+                .child(fini_app::views::reader::strips::layer(st, 0, rows, *per_pt))
+        }))
+    }
+}
+
+/// REQ-RDR-38 (D186): one strip ends where the next starts, wherever the body
+/// is scrolled to and however much it is shrunk: no line shows between them.
+#[test]
+fn pixels_no_line_between_the_strips_of_an_email() {
+    use fini_app::reader::{self, state::ReaderState};
+    use fini_core::ids::ThreadId;
+    let raw = "From: Vendor <news@vendor.example>\r\nTo: me@example.com\r\nSubject: Red\r\nMessage-ID: <red@vendor.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div style=\"height:400000px;background:rgba(204,0,0,.5)\"></div>\r\n";
+    let mb = fini_app::state::fixture::Builder::default().account("a1", "PER", "me@example.com").thread("a1", "t1", "Vendor", "Red", fini_core::class::MailClass::Important, &[]).build();
+    let messages: Vec<_> = mb.thread_messages(&ThreadId::new("t1")).into_iter().cloned().collect();
+    let mut src = reader::source::MemorySource::default();
+    src.insert(messages[0].id.clone(), raw.as_bytes().to_vec());
+    reader::configure(|s| {
+        s.source = Box::new(src);
+        s.scale = 2.0;
+        s.deadline = std::time::Duration::from_secs(30);
+    });
+    // Where each body's top is, and how much it is shrunk, in percent: a few
+    // where a strip's end and the next one's start, worked out apart, round
+    // to different pixels. See-through, so that an overlap shows too.
+    let places = [(-225481., 78.), (-294236., 77.), (-290139., 76.), (-233522., 73.), (-179926., 53.), (-246128., 83.), (-184278., 82.), (-214921., 82.)];
+    let columns: Vec<_> = places
+        .iter()
+        .map(|(top, percent)| {
+            let mut st = ReaderState::default();
+            st.show(Some(ThreadId::new("t1")), messages.clone(), false, std::time::Instant::now());
+            (std::rc::Rc::new(std::cell::RefCell::new(st)), *top, 2.0 / (percent / 100.0))
+        })
+        .collect();
+    let wide = columns.len() as u32 * 20;
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let handle: gpui::AnyWindowHandle = cx.open_window(size(px(wide as f32), px(1200.)), |_, cx| cx.new(|_| Strips(columns))).unwrap().into();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle).expect("headless render");
+    cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    let dpr = img.width() / wide;
+    for k in 0..wide / 20 {
+        let at = |y| img.get_pixel((k * 20 + 10) * dpr, y).0;
+        assert!(at(0)[0] > at(0)[1] + 50, "the body is drawn: {:?}", at(0));
+        for y in 0..img.height() {
+            assert!(at(y).iter().zip(at(0)).all(|(a, b)| a.abs_diff(b) <= 2), "column {k}, row {y}: {:?} among {:?}", at(y), at(0));
+        }
+    }
+}
