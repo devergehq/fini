@@ -124,9 +124,9 @@ pub fn shows_original(switched: bool) -> bool {
 }
 
 /// What the menus take from the reader: when it changes, they are built again.
-pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool)> {
+pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool, bool)> {
     let s = area(w)?.state.borrow();
-    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote()))
+    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote(), s.find_active()))
 }
 
 impl Area for ReaderArea {

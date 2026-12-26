@@ -43,7 +43,7 @@ pub struct MainView {
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
     /// What the menus were last built from in the reader.
-    menu_facts: Option<(fini_core::ids::ThreadId, usize, usize, bool)>,
+    menu_facts: Option<(fini_core::ids::ThreadId, usize, usize, bool, bool)>,
     /// What is closing this viewer, for the log.
     pub close_reason: Option<&'static str>,
     /// Minimised to the Dock, as last logged.
