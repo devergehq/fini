@@ -581,11 +581,12 @@ impl Triage {
         keys
     }
 
-    /// Changes whenever [`Triage::allowed_senders`] or
-    /// [`Inbox::screener_senders`] may answer differently. Both go through
-    /// the mail, so whoever shows them asks again only then.
-    pub fn senders_rev(&self) -> [u64; 3] {
-        [self.inbox.senders_rev(), self.screener.rev(), self.pipeline.memory.rev()]
+    /// Changes whenever [`Triage::allowed_senders`] (the first) or
+    /// [`Inbox::screener_senders`] (the second) may answer differently, so
+    /// that whoever shows them asks again only then.
+    pub fn senders_rev(&self) -> ([u64; 3], u64) {
+        let [names, waiting] = self.inbox.senders().revs();
+        ([names, self.screener.rev(), self.pipeline.memory.rev()], waiting)
     }
 
     /// Every allowed sender on the accounts `filter` allows, by name (the
@@ -593,20 +594,7 @@ impl Triage {
     /// holds; the lane is the decision's, else sender memory's, else `None`:
     /// the rules sort their mail.
     pub fn allowed_senders(&self, filter: &AccountFilter) -> Vec<AllowedSender> {
-        let mut names: HashMap<(AccountId, SenderKey), (i64, String)> = HashMap::new();
-        for (k, m) in self.inbox.messages() {
-            if m.labels.contains(&Label::Sent) {
-                continue;
-            }
-            let Some(meta) = self.inbox.meta(k) else { continue };
-            let Some(name) = m.from.name.clone().filter(|n| !n.trim().is_empty()) else { continue };
-            for key in [meta.sender_key.clone(), SenderKey::Address(m.from.email.trim().to_ascii_lowercase())] {
-                let e = names.entry((k.account.clone(), key)).or_insert((i64::MIN, String::new()));
-                if m.date_ms > e.0 {
-                    *e = (m.date_ms, name.clone());
-                }
-            }
-        }
+        let kept = self.inbox.senders();
         let mut out = vec![];
         for a in self.inbox.accounts.keys().filter(|a| filter.allows(a)) {
             for (key, d) in self.screener.allowed(a) {
@@ -614,7 +602,7 @@ impl Triage {
                     Some(Decision::In { class }) => Some(class),
                     _ => self.pipeline.memory.get(a, &key),
                 };
-                let name = names.get(&(a.clone(), key.clone())).map(|(_, n)| n.clone());
+                let name = kept.name(a, &key);
                 out.push(AllowedSender { account: a.clone(), key, name, lane, decided: d.is_some() });
             }
         }

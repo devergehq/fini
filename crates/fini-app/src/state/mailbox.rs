@@ -346,9 +346,9 @@ pub struct Mailbox {
     pub messages: Tracked<super::messages::Messages>,
     /// Messages with attachments: count per message of real files only
     /// (REQ-ATT-40): no invites, inline images or cloud links.
-    pub attachments: BTreeMap<MessageId, u8>,
+    pub attachments: Tracked<BTreeMap<MessageId, u8>>,
     /// Messages carrying a calendar invite (`text/calendar`, `.ics`).
-    pub invites: std::collections::BTreeSet<MessageId>,
+    pub invites: Tracked<BTreeSet<MessageId>>,
     pub saved_searches: Vec<String>,
     /// Mail can be reached: false while the user chose to be offline or no
     /// account can be reached.
@@ -372,7 +372,7 @@ pub struct Mailbox {
     /// Senders waiting in the Screener per account, read or unread (D171).
     pub screener_waiting: BTreeMap<AccountId, usize>,
     /// The [`fini_triage::Triage::senders_rev`] those two were read at.
-    pub senders_rev: Option<[u64; 3]>,
+    pub senders_rev: Option<([u64; 3], u64)>,
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
@@ -380,11 +380,15 @@ pub struct Mailbox {
     shown: Option<crate::integration::mirror::Shown>,
     /// The stamp at the end of that mirror: any other, and the window changed its own copy.
     mirrored_at: Stamp,
+    /// The same for what the stamp leaves out: `tags`, `attachments`, `invites`.
+    mirrored_beside: [u64; 3],
+    /// Threads the last mirror took from the model.
+    taken: usize,
     /// Compose's Draft markers on it; `None` until they are put on.
     marks: Option<DraftMarks>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
-    pub tags: BTreeMap<ThreadId, String>,
+    pub tags: Tracked<BTreeMap<ThreadId, String>>,
     /// The Critical lane's Waiting on you and Done today counts (D139);
     /// zero until reply tracking and done history land (M2).
     pub critical_waiting: usize,
@@ -412,6 +416,22 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// The first thing a mirror fills in from the mail that differs from `other`.
+    pub(crate) fn mail_differs(&self, other: &Mailbox) -> Option<&'static str> {
+        [
+            ("threads", *self.threads == *other.threads),
+            ("messages", *self.messages == *other.messages),
+            ("tags", *self.tags == *other.tags),
+            ("possibly critical", *self.possibly_critical == *other.possibly_critical),
+            ("attachments", *self.attachments == *other.attachments),
+            ("invites", *self.invites == *other.invites),
+            ("index", self.index == other.index),
+        ]
+        .into_iter()
+        .find(|(_, same)| !same)
+        .map(|(what, _)| what)
+    }
+
     /// Everything a mirror fills in, as text, to compare two mailboxes. Every
     /// field is named: a new one has to be added here or left out on purpose.
     #[cfg(test)]
@@ -451,6 +471,8 @@ impl Mailbox {
             provider: _,
             // They count edits, and what was worked out from the fields above.
             mirrored_at: _,
+            mirrored_beside: _,
+            taken: _,
             rev: _,
             kept: _,
             worked: _,
@@ -504,6 +526,34 @@ impl Mailbox {
         self.shown = Some(from);
         self.marks = None;
         self.mirrored_at = self.stamp();
+        self.mirrored_beside = self.beside();
+    }
+
+    fn beside(&self) -> [u64; 3] {
+        [self.tags.rev(), self.attachments.rev(), self.invites.rev()]
+    }
+
+    /// What the mail here was mirrored from, if nothing but compose's Draft
+    /// markers was written to it since.
+    pub(crate) fn untouched(&self) -> Option<&crate::integration::mirror::Shown> {
+        self.shown.as_ref().filter(|_| self.mirrored_at == self.stamp() && self.mirrored_beside == self.beside())
+    }
+
+    /// The messages compose's Draft markers are on.
+    pub(crate) fn marked(&self) -> Vec<MessageId> {
+        let Some(marks) = &self.marks else { return vec![] };
+        let last = |(a, t): &(AccountId, ThreadId)| self.thread(t).filter(|t| t.account_id == *a)?.messages.last().cloned();
+        marks.ended.iter().cloned().chain(marks.replies.iter().filter_map(last)).collect()
+    }
+
+    /// How many threads the last mirror took from the model: all of them, or
+    /// only those that changed.
+    pub fn threads_taken(&self) -> usize {
+        self.taken
+    }
+
+    pub(crate) fn took(&mut self, threads: usize) {
+        self.taken = threads;
     }
 
     /// Put compose's Draft markers on messages just taken from the hub.
@@ -541,8 +591,19 @@ impl Mailbox {
     /// Rebuild the thread index and re-sort accounts into registry order,
     /// taking each account's colour from the registry.
     pub fn reindex(&mut self) {
+        self.index_threads();
+        self.arrange_accounts();
+    }
+
+    /// Note where each thread is, after one came, went or changed places.
+    pub(crate) fn index_threads(&mut self) {
         self.touch();
         self.index = self.threads.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
+    }
+
+    /// Accounts in registry order, each with its colour from the registry.
+    pub(crate) fn arrange_accounts(&mut self) {
+        self.touch();
         let order: Vec<AccountId> = self.registry.ordered().iter().map(|a| a.id.clone()).collect();
         self.accounts.sort_by_key(|a| order.iter().position(|o| o == a.id()).unwrap_or(usize::MAX));
         for a in &mut self.accounts {

@@ -10,10 +10,11 @@ use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
 use html5ever::tree_builder::{Tracer, TreeBuilder};
 use html5ever::LocalName;
-use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
+use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// The deepest an element may be. Newsletters nest tables 20 to 40 deep, four
 /// elements each; browsers stop at 512.
@@ -31,13 +32,14 @@ const RAW: &[&str] = &["style", "script", "title", "textarea", "xmp", "iframe", 
 /// Run on in a line; what is left out of any other element is set off by a space.
 const IN_LINE: &[&str] = &["a", "abbr", "b", "big", "code", "em", "font", "i", "s", "small", "span", "strike", "strong", "sub", "sup", "tt", "u"];
 
-/// Counts what the tree builder holds open.
-struct Open(Cell<usize>);
+/// What the tree builder holds: open elements, and formatting (`<font>`,
+/// `<b>`) it opens again in the next paragraph. Most formatting is in both.
+struct Open(RefCell<Vec<*const Node>>);
 
 impl Tracer for Open {
     type Handle = Handle;
-    fn trace_handle(&self, _: &Handle) {
-        self.0.set(self.0.get() + 1);
+    fn trace_handle(&self, h: &Handle) {
+        self.0.borrow_mut().push(Rc::as_ptr(h));
     }
 }
 
@@ -54,10 +56,16 @@ struct Shallow {
 impl Shallow {
     fn open(&self) -> usize {
         self.open.get().unwrap_or_else(|| {
-            let n = Open(Cell::new(0));
-            self.tree.trace_handles(&n);
-            self.open.set(Some(n.0.get()));
-            n.0.get()
+            let held = Open(RefCell::default());
+            self.tree.trace_handles(&held);
+            let mut held = held.0.into_inner();
+            // Fewer than the limit, some twice: exactly how many is no matter.
+            if held.len() >= MOST {
+                held.sort_unstable();
+                held.dedup();
+            }
+            self.open.set(Some(held.len()));
+            held.len()
         })
     }
 
@@ -100,11 +108,14 @@ impl TokenSink for Shallow {
                 if IN_LINE.contains(&&*t.name) {
                     return TokenSinkResult::Continue;
                 }
+                // Opens nothing new: the count stands.
                 Token::CharacterTokens(StrTendril::from(" "))
             }
-            t => t,
+            t => {
+                self.open.set(None);
+                t
+            }
         };
-        self.open.set(None);
         self.tree.process_token(token, line)
     }
 
@@ -156,7 +167,7 @@ fn cut(document: &Handle) -> bool {
                     _ => None,
                 };
                 if c.children.borrow().is_empty() || name.is_some_and(|n| RAW.contains(&n)) {
-                    c.parent.set(Some(std::rc::Rc::downgrade(&h)));
+                    c.parent.set(Some(Rc::downgrade(&h)));
                     flat.push(c);
                 } else {
                     todo.extend(c.children.borrow_mut().drain(..).rev());

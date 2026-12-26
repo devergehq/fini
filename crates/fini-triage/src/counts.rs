@@ -60,15 +60,8 @@ impl Inbox {
     /// or unread: one per account and sender (address or List-Id), however
     /// many threads they sent (D171).
     pub fn screener_senders(&self, filter: &AccountFilter) -> usize {
-        let mut senders = std::collections::BTreeSet::new();
-        for k in self.view_threads(&View::Screener, filter) {
-            for (m, meta) in self.meta_for_thread(&k) {
-                if m.in_inbox() && m.labels.contains(&fini_core::Label::Screener) {
-                    senders.insert((k.account.clone(), meta.sender_key.clone()));
-                }
-            }
-        }
-        senders.len()
+        let kept = self.senders();
+        self.holding().filter(|a| filter.allows(a)).map(|a| kept.waiting(a)).sum()
     }
 
     /// Every count the sidebar and the Dock badge show, in one pass over the
