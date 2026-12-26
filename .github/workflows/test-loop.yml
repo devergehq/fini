@@ -18,6 +18,7 @@ jobs:
       max-parallel: 1 # leave the other runners to pull requests and master
       matrix:
         include:
+          - { package: usr_08, test: history, which: pair, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 1, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 2, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 3, minutes: 0 }

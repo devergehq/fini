@@ -4,11 +4,12 @@ set -euo pipefail
 COMMITS="00e672f 7db5832 71e7fb6 95a8db0 9a75792 734aba1 04c2b58 2be00a3"
 QUIET=30 PROGRAM=0 BUSY=0
 if [ "$1" = ends ]; then COMMITS="00e672f 04c2b58" QUIET=20 PROGRAM=8 BUSY=15; fi
+if [ "$1" = pair ]; then COMMITS="3a3d3a6 bb3c48b" QUIET=30 PROGRAM=10 BUSY=15; fi # PR 72, PR 73
 T=usr_08_done_reflects_within_one_frame_with_500ms_latency
 HERE="$PWD"; W="$RUNNER_TEMP/w"; B="$RUNNER_TEMP/bins"; O="$RUNNER_TEMP/out"; mkdir "$B" "$O"
 export CARGO_TARGET_DIR="$HERE/target"
 sysctl -n machdep.cpu.brand_string hw.ncpu
-git fetch -q origin pull/86/head # 2be00a3, should its branch be gone
+git fetch -q origin pull/86/head; git fetch -q origin pull/72/head; git fetch -q origin pull/73/head
 git worktree add -q --detach "$W" 04c2b58
 for c in $COMMITS; do
   git -C "$W" checkout -q -f --detach "$c"
@@ -25,7 +26,7 @@ for n in $(seq 1 "$QUIET"); do for c in $COMMITS; do [ ! -f "$B/$c" ] || one "$c
 for n in $(seq 1 "$PROGRAM"); do for c in $COMMITS; do "$B/$c" --nocapture > "$O/program.$c.$n" 2>&1 || true; done; done
 # Twice as many busy programs as cores.
 pids=(); for _ in $(seq 1 $(( $(sysctl -n hw.ncpu) * 2 ))); do yes > /dev/null & pids+=($!); done
-for n in $(seq 1 "$BUSY"); do one 04c2b58 busy "$n"; one 00e672f busy "$n"; done
+for n in $(seq 1 "$BUSY"); do for c in $COMMITS; do one "$c" busy "$n"; done; done
 kill "${pids[@]}"
 python3 - "$O" $COMMITS <<'P'
 import glob, statistics as st, sys
