@@ -115,6 +115,8 @@ fn rig<'a>(cx: &'a mut TestAppContext, parts: &[(&str, &str)], offline: bool) ->
     let handoff = Handoff::new(DecryptDir::start_session(paths.decrypt_parent()).unwrap(), Box::new(desk.clone()), downloads.clone());
 
     let hub = integ.hub.clone();
+    // As in the app: what a window says goes to the hub too, or the next mirror drops it.
+    runtime::install(hub.clone());
     reader::configure(|s| s.source = Box::new(HubSource(hub)));
     let mb = Builder::default().account("a", "A", "me@a.example").thread("a", "t1", "Sam Vendor", "Papers", MailClass::Important, &[]).thread("a", "t2", "Kim", "Other", MailClass::Important, &[]).build();
     let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mb, Keymap::defaults(Platform::Mac, Preset::Fini))));
@@ -134,6 +136,12 @@ fn rig<'a>(cx: &'a mut TestAppContext, parts: &[(&str, &str)], offline: bool) ->
     }
     r.open("t1");
     r
+}
+
+impl Drop for Rig<'_> {
+    fn drop(&mut self) {
+        runtime::uninstall();
+    }
 }
 
 impl Rig<'_> {
@@ -338,6 +346,28 @@ fn att_39_a_failed_download_names_the_file_and_can_be_pressed_again(cx: &mut Tes
     for (f, b) in [("notes.txt", "one"), ("plan.txt", "two")] {
         assert_eq!(std::fs::read_to_string(r.downloads.join(f)).unwrap().trim_end(), b);
     }
+}
+
+/// Mail that changes just as the download fails mirrors the hub into the
+/// windows in the same pass: the failure is still said, until it is clicked.
+#[gpui::test]
+fn att_39_a_failed_download_is_said_though_mail_changes_with_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx, &[("notes.txt", "one")], true);
+    r.pass();
+    focus_strip(&mut r);
+    r.press("fini.attachment.save");
+    r.ui();
+    runtime::runtime().block_on(r.integ.tick(0));
+    for _ in 0..2 {
+        let before = r.integ.hub.bump();
+        r.ui();
+        assert!(r.integ.hub.generation() > before);
+        assert_eq!(r.banner().as_deref(), Some("Could not download notes.txt"));
+    }
+    r.view.update(r.vcx, |v, _| v.model.click_banner());
+    r.integ.hub.bump();
+    r.ui();
+    assert_eq!(r.banner(), None);
 }
 
 #[gpui::test]
