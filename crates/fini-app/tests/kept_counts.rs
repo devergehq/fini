@@ -573,3 +573,53 @@ fn one_pass_brings_the_list_and_the_sidebar_together(cx: &mut TestAppContext) {
     assert_eq!(numbers(&mut app, 0), (2, 1), "something wrote to the window's copy only");
     assert_eq!(numbers(&mut app, 1), (2, 2), "one pass later it is the hub's again");
 }
+
+/// What the user does in an open window takes only the threads it touches,
+/// also while a reply waits as a draft.
+#[gpui::test]
+fn a_command_takes_only_the_threads_it_changes(cx: &mut TestAppContext) {
+    let hub = Hub::new(Triage::with_defaults());
+    {
+        let mut t = hub.triage.lock().unwrap();
+        t.add_account(info("a", false));
+        for i in 0..40 {
+            let mut m = Message::fixture(&format!("m{i}"), &format!("t{i}"), "a");
+            m.date_ms = NOW - i as i64 * 60_000;
+            t.ingest(fini_rules::MailItem::new(m), NOW);
+        }
+    }
+    let mut app = App::new(cx, hub.clone());
+    app.with(0, |v, _, cx| {
+        v.model.go(View::AllMail);
+        cx.notify();
+    });
+    app.settle();
+    for reply in [false, true] {
+        if reply {
+            let draft = fini_app::compose::engine::KnownDraft {
+                account: AccountId::new("a"),
+                draft: "d".into(),
+                message: "dm".into(),
+                thread: Some("t5".into()),
+                raw: vec![],
+            };
+            fini_app::compose::engine(&app.shared).borrow_mut().known_drafts.push(draft);
+            app.settle();
+            let s = app.shared.borrow();
+            assert_eq!(s.mailbox.messages.values().filter(|m| m.labels.contains(&Label::Draft)).count(), 1, "the reply's marker is on");
+        }
+        for command in ["fini.star", "fini.done", "fini.undo"] {
+            app.with(1, |v, _, cx| {
+                v.model.go(View::AllMail);
+                v.model.cursor = 20;
+                v.model.run(command);
+                cx.notify();
+            });
+            let taken = app.shared.borrow().mailbox.threads_taken();
+            assert_eq!(taken, 1, "{command}, a reply waits: {reply}");
+            app.settle();
+            assert!(app.shared.borrow().mailbox.threads_taken() <= 1, "{command}: nor does the app's loop take more");
+        }
+    }
+    integration::runtime::uninstall();
+}
