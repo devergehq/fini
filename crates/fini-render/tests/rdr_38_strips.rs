@@ -124,3 +124,25 @@ fn rdr_38_a_link_in_a_fixed_box_stays_where_it_is_drawn() {
     assert!(tint.len() == 1 && tint[0].1 >= 40.0 && tint[0].3 <= 90.0, "in its box: {tint:?}");
     assert_eq!(found(true), (link, tint));
 }
+
+/// However many strips far down are painted, a fixed box is back exactly
+/// where it was laid out.
+#[test]
+fn rdr_38_a_fixed_box_does_not_creep() {
+    // Far enough down that a place there is not known to a whole pt.
+    let html = format!(
+        "<div style=\"height:400000000px\"></div><div style=\"position:fixed;top:41px;left:200px;width:120px;height:50px\"><a href=\"https://example.org/pinned\">pinned</a></div>{LINES}"
+    );
+    let found = |strips: u32| {
+        let mut b = body(&html, 1.5);
+        for i in 0..strips {
+            b.paint_rows(500_000_001 + i * 257, 2).unwrap();
+        }
+        let link: Vec<_> = (0..60).map(|y| b.link_at(210.0, 35.0 + y as f32 * 0.5).map(|l| l.href)).collect();
+        let r = b.select(SelectBy::Word, (210.0, 50.0), (210.0, 50.0)).map(|s| s.rects).unwrap_or_default();
+        (link, r.iter().map(|r| (r.x0, r.y0, r.x1, r.y1)).collect::<Vec<_>>())
+    };
+    let laid = found(0);
+    assert!(laid.0.iter().any(|l| l.is_some()) && laid.1.len() == 1, "{laid:?}");
+    assert_eq!(found(400), laid);
+}

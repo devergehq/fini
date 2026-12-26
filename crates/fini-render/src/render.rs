@@ -322,14 +322,15 @@ static NO_WINDOW: LazyLock<UserAgentStylesheet> =
     LazyLock::new(|| UserAgentStylesheet::parse("*,*::before,*::after{background-attachment:scroll!important}"));
 
 /// The boxes placed against the window, `position: fixed`. An email has no
-/// window of its own: they stay where they are laid out, once.
-fn fixed_boxes(doc: &BaseDocument) -> Vec<NodeId> {
+/// window of its own: they stay where they are laid out, once. Each with the
+/// place it was laid out at.
+fn fixed_boxes(doc: &BaseDocument) -> Vec<(NodeId, f32)> {
     let mut out = vec![];
     let mut next = vec![doc.root_element().id];
     while let Some(n) = next.pop().and_then(|id| doc.get_node(id)) {
         let fixed = n.primary_styles().is_some_and(|s| s.clone_position() == Position::Fixed);
         if fixed && n.containing_block().and_then(|id| doc.get_node(id)).is_some_and(|c| c.id == doc.root_element().id) {
-            out.push(n.id);
+            out.push((n.id, n.final_layout().location.y));
         }
         next.extend(n.children.iter().copied());
     }
@@ -337,13 +338,13 @@ fn fixed_boxes(doc: &BaseDocument) -> Vec<NodeId> {
 }
 
 /// Scroll the document to `y` for a paint, or back to 0 after it. Fixed boxes
-/// scroll with the rest.
-fn scroll_to(doc: &mut BaseDocument, fixed: &[NodeId], y: f64) {
-    let by = y - doc.viewport_scroll().y;
+/// scroll with the rest, each time from where they were laid out, so that they
+/// are back exactly there at 0.
+fn scroll_to(doc: &mut BaseDocument, fixed: &[(NodeId, f32)], y: f64) {
     doc.set_viewport_scroll(Point { x: 0.0, y });
-    for id in fixed {
+    for (id, laid) in fixed {
         if let Some(n) = doc.get_node_mut(*id) {
-            n.final_layout_mut().location.y -= by as f32;
+            n.final_layout_mut().location.y = (*laid as f64 - y) as f32;
         }
     }
 }
@@ -398,7 +399,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     // Read once per layout, and only when something is selected: opening,
     // scrolling and hovering never pay for it.
     let mut index: Option<TextIndex> = None;
-    let mut fixed: Option<Vec<NodeId>> = None;
+    let mut fixed: Option<Vec<(NodeId, f32)>> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Select(pick, reply) => {

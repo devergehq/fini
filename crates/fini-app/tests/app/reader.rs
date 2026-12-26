@@ -1780,3 +1780,27 @@ fn rdr_38_scrolling_back_paints_nothing_and_a_new_width_paints_anew(cx: &mut Tes
     redraw(&mut o);
     assert!(state().borrow().paints > paints);
 }
+
+#[gpui::test]
+fn rdr_38_the_tallest_body_draws_from_top_to_end(cx: &mut TestAppContext) {
+    let tall = format!("<p>top words</p><div style=\"height:9000000000px\"></div>{}", lines(3));
+    let (mb, src) = mailbox(&[html("Vendor <news@vendor.com>", "Tall", "", &tall)]);
+    let mut o = open_scaled(cx, mb, src, "rdr38-tallest", false, 2.0, 1400.);
+    redraw(&mut o);
+    let (_, h) = state().borrow().cards[0].painted_size().unwrap();
+    assert_eq!(h, u32::MAX, "the test needs the tallest there is");
+    let screen = 900 * 2 / fini_app::views::reader::strips::STRIP_ROWS + 2;
+    assert!(strips_kept()[0] == 0 && strips_kept().len() as u32 <= screen, "{:?}", strips_kept());
+    // To the end, and on past it, one step at a time.
+    for dy in [-3e9, -3e9, -1e6, -700.] {
+        let paints = state().borrow().paints;
+        wheel(&mut o, dy);
+        let painted = state().borrow().paints - paints;
+        // This far down a place on screen is only known to a few strips.
+        assert!(painted <= 2 * screen as u64, "{painted} strips painted in one step");
+        assert!(strips_kept().len() as u32 <= 2 * (screen + fini_app::views::reader::strips::NEAR));
+    }
+    assert_eq!(strips_kept().last(), Some(&((h - 1) / fini_app::views::reader::strips::STRIP_ROWS)));
+    wheel(&mut o, 9e9);
+    assert_eq!(strips_kept()[0], 0, "and back at the top");
+}

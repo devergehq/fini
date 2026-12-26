@@ -38,11 +38,12 @@ pub fn layer(state: &Rc<RefCell<ReaderState>>, i: usize, rows: u32, per_pt: f32)
             let edge = |r: u32| px(((f32::from(b.origin.y) + r as f32 / per_pt) * dpr).round() / dpr);
             for n in on_screen.clone() {
                 let Some(image) = state.borrow_mut().strip(i, n) else { continue };
-                let (y0, y1) = (n * STRIP_ROWS, ((n + 1) * STRIP_ROWS).min(rows));
+                let y0 = n.saturating_mul(STRIP_ROWS);
+                let y1 = y0.saturating_add(STRIP_ROWS).min(rows);
                 let at = Bounds::from_corners(point(b.left(), edge(y0)), point(b.right(), edge(y1)));
                 let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
             }
-            let near = if on_screen.is_empty() { 0..0 } else { on_screen.start.saturating_sub(NEAR)..on_screen.end + NEAR };
+            let near = if on_screen.is_empty() { 0..0 } else { on_screen.start.saturating_sub(NEAR)..on_screen.end.saturating_add(NEAR) };
             for image in state.borrow_mut().keep_strips(i, near) {
                 cx.drop_image(image, Some(window));
             }
