@@ -468,6 +468,8 @@ mod tests {
         assert!(s.result_text().ends_with("is up to date."));
         s.apply(check::Outcome::Incomplete(Version::parse("0.3.0").unwrap()), |_| true);
         assert_eq!(s.result_text(), "Fini 0.3.0 is being published. Try again in a few minutes.");
+        s.apply(check::Outcome::Failed("cdn.example is not an allowed update host".into()), |_| true);
+        assert_eq!(s.result_text(), "Couldn't check for updates: cdn.example is not an allowed update host");
         assert_eq!(UpdateState::off("x".into()).result_text(), "x");
         let failed = UpdateState { status: Status::InstallFailed("disk full".into()), ..Default::default() };
         assert!(failed.banner().unwrap().contains("disk full"));
