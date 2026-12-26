@@ -10,14 +10,15 @@
 
 use crate::net::LocalNet;
 use crate::select::{Rect, SelectBy, TextIndex};
-use blitz_dom::DocumentConfig;
+use blitz_dom::{BaseDocument, CopyStyleGetters, DocumentConfig, NodeId, Point, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use html5ever::local_name;
 use std::ops::Range;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use style::computed_values::position::T as Position;
 
 /// A render slower than this falls back to the simplified view (REQ-RDR-08).
 pub const RENDER_DEADLINE: Duration = Duration::from_secs(2);
@@ -132,7 +133,13 @@ pub enum RenderError {
 pub trait RenderedBody: Send {
     /// Content height in logical px: the card is sized to it, so there is no inner scroll.
     fn height(&self) -> f32;
-    /// Paint the logical rectangle starting at `y` with height `h`.
+    /// The size in device px the whole body paints at.
+    fn painted_size(&self) -> (u32, u32);
+    /// Paint `rows` rows of device px from row `y0`, the full width. What is
+    /// long is painted in pieces of a screen or so ([`PAINT_ROWS`]).
+    fn paint_rows(&mut self, y0: u32, rows: u32) -> Result<Bitmap, RenderError>;
+    /// Paint the logical rectangle starting at `y` with height `h` as one
+    /// bitmap, for a body known to be short.
     fn paint(&mut self, y: f32, h: f32) -> Result<Bitmap, RenderError>;
     /// The link under a logical point, if any: its href and visible text.
     fn link_at(&mut self, x: f32, y: f32) -> Option<LinkHit>;
@@ -192,7 +199,8 @@ pub trait HtmlEngine: Send + Sync {
 pub struct BlitzEngine;
 
 enum Cmd {
-    Paint(f32, f32, mpsc::Sender<Result<Bitmap, RenderError>>),
+    /// First row and number of rows, in device px.
+    Paint(u32, u32, mpsc::Sender<Result<Bitmap, RenderError>>),
     Link(f32, f32, mpsc::Sender<Option<LinkHit>>),
     Hover(f32, f32, mpsc::Sender<Hover>),
     Text(mpsc::Sender<String>),
@@ -213,10 +221,12 @@ pub struct RenderSession {
     tx: mpsc::Sender<Cmd>,
     height: f32,
     layout_width: u32,
+    scale: f32,
 }
 
 impl HtmlEngine for BlitzEngine {
     fn render(&self, req: RenderRequest, deadline: Duration) -> Result<Box<dyn RenderedBody>, RenderError> {
+        let scale = req.scale;
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(f32, u32), RenderError>>();
         let (tx, rx) = mpsc::channel::<Cmd>();
         std::thread::Builder::new()
@@ -224,7 +234,7 @@ impl HtmlEngine for BlitzEngine {
             .spawn(move || run(req, ready_tx, rx))
             .map_err(|e| RenderError::Failed(e.to_string()))?;
         match ready_rx.recv_timeout(deadline) {
-            Ok(Ok((height, layout_width))) => Ok(Box::new(RenderSession { tx, height, layout_width })),
+            Ok(Ok((height, layout_width))) => Ok(Box::new(RenderSession { tx, height, layout_width, scale })),
             Ok(Err(e)) => Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(RenderError::TimedOut),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(RenderError::Failed("render thread ended".into())),
@@ -302,6 +312,42 @@ fn content_height(doc: &blitz_dom::BaseDocument) -> f32 {
     content_extent(doc).1
 }
 
+/// Rows of device px painted at a time: about a screen, so that a long email
+/// is never one picture.
+pub const PAINT_ROWS: u32 = 1024;
+
+/// An email has no window for a background to stay fixed to: it lies on its
+/// own box. The engine's own sheet, so nothing in the message overrides it.
+static NO_WINDOW: LazyLock<UserAgentStylesheet> =
+    LazyLock::new(|| UserAgentStylesheet::parse("*,*::before,*::after{background-attachment:scroll!important}"));
+
+/// The boxes placed against the window, `position: fixed`. An email has no
+/// window of its own: they stay where they are laid out, once.
+fn fixed_boxes(doc: &BaseDocument) -> Vec<NodeId> {
+    let mut out = vec![];
+    let mut next = vec![doc.root_element().id];
+    while let Some(n) = next.pop().and_then(|id| doc.get_node(id)) {
+        let fixed = n.primary_styles().is_some_and(|s| s.clone_position() == Position::Fixed);
+        if fixed && n.containing_block().and_then(|id| doc.get_node(id)).is_some_and(|c| c.id == doc.root_element().id) {
+            out.push(n.id);
+        }
+        next.extend(n.children.iter().copied());
+    }
+    out
+}
+
+/// Scroll the document to `y` for a paint, or back to 0 after it. Fixed boxes
+/// scroll with the rest.
+fn scroll_to(doc: &mut BaseDocument, fixed: &[NodeId], y: f64) {
+    let by = y - doc.viewport_scroll().y;
+    doc.set_viewport_scroll(Point { x: 0.0, y });
+    for id in fixed {
+        if let Some(n) = doc.get_node_mut(*id) {
+            n.final_layout_mut().location.y -= by as f32;
+        }
+    }
+}
+
 /// The widest an overflowing email is laid out before it is shrunk to fit.
 pub const MAX_LAYOUT_WIDTH: u32 = 1200;
 
@@ -329,6 +375,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
         let cfg = DocumentConfig {
             viewport: Some(viewport(width, scale, req.scheme)),
             net_provider: Some(req.net.clone()),
+            ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), NO_WINDOW.clone()],
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(&html, cfg).into_inner();
@@ -351,6 +398,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     // Read once per layout, and only when something is selected: opening,
     // scrolling and hovering never pay for it.
     let mut index: Option<TextIndex> = None;
+    let mut fixed: Option<Vec<NodeId>> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Select(pick, reply) => {
@@ -371,19 +419,22 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 }));
                 let _ = reply.send(r.unwrap_or_default());
             }
-            Cmd::Paint(y, h, reply) => {
+            Cmd::Paint(yoff, ph, reply) => {
                 let pw = (width as f32 * scale).ceil() as u32;
-                let ph = (h * scale).ceil().max(1.0) as u32;
-                let yoff = (y * scale).max(0.0) as u32;
+                // Scrolled to the first row while it paints, and back: hit
+                // tests and text positions are measured from the top.
+                let boxes = fixed.get_or_insert_with(|| fixed_boxes(&doc));
+                scroll_to(&mut doc, boxes, yoff as f64 / scale as f64);
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
-                        |s| blitz_paint::paint_scene(s, &mut doc, scale as f64, pw, ph, 0, yoff),
+                        |s| blitz_paint::paint_scene(s, &mut doc, scale as f64, pw, ph, 0, 0),
                         pw,
                         ph,
                     )
                 }))
                 .map(|rgba| Bitmap { width: pw, height: ph, rgba })
                 .map_err(|_| RenderError::Failed("paint panicked".into()));
+                scroll_to(&mut doc, boxes, 0.0);
                 let _ = reply.send(r);
             }
             Cmd::Link(x, y, reply) => {
@@ -426,6 +477,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
             Cmd::Resize(w, reply) => {
                 width = fit(&mut doc, w, scale, req.scheme);
                 index = None;
+                fixed = None;
                 let _ = reply.send((content_height(&doc), width));
             }
             Cmd::Text(reply) => {
@@ -446,10 +498,30 @@ impl RenderedBody for RenderSession {
         Some(self.layout_width)
     }
 
+    fn painted_size(&self) -> (u32, u32) {
+        ((self.layout_width as f32 * self.scale).ceil() as u32, (self.height * self.scale).ceil().max(1.0) as u32)
+    }
+
+    fn paint_rows(&mut self, y0: u32, rows: u32) -> Result<Bitmap, RenderError> {
+        let mut out: Option<Bitmap> = None;
+        let end = y0.saturating_add(rows.max(1));
+        for y in (y0..end).step_by(PAINT_ROWS as usize) {
+            let (tx, rx) = mpsc::channel();
+            self.tx.send(Cmd::Paint(y, PAINT_ROWS.min(end - y), tx)).map_err(|_| RenderError::Failed("render thread gone".into()))?;
+            let piece = rx.recv().map_err(|_| RenderError::Failed("render thread gone".into()))??;
+            match &mut out {
+                Some(b) => {
+                    b.height += piece.height;
+                    b.rgba.extend_from_slice(&piece.rgba);
+                }
+                None => out = Some(piece),
+            }
+        }
+        out.ok_or_else(|| RenderError::Failed("nothing to paint".into()))
+    }
+
     fn paint(&mut self, y: f32, h: f32) -> Result<Bitmap, RenderError> {
-        let (tx, rx) = mpsc::channel();
-        self.tx.send(Cmd::Paint(y, h, tx)).map_err(|_| RenderError::Failed("render thread gone".into()))?;
-        rx.recv().map_err(|_| RenderError::Failed("render thread gone".into()))?
+        self.paint_rows((y * self.scale).round().max(0.0) as u32, (h * self.scale).ceil().max(1.0) as u32)
     }
 
     fn link_at(&mut self, x: f32, y: f32) -> Option<LinkHit> {
