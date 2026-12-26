@@ -1533,7 +1533,7 @@ fn cmp_31_offline_send_waits_in_outbox_then_delivers() {
     // Networking on.
     let online = Arc::new(GmailSendProvider::with_base_url(env.me.send.url.clone(), Arc::new(StaticTokens("ya29.test"))));
     env.eng.borrow_mut().backends.get_mut(&AccountId::new("me")).unwrap().send = online;
-    env.shared.borrow_mut().mailbox.online = false;
+    env.shared.borrow_mut().mailbox.set_online(false);
     w.run("fini.toggle_offline");
     env.pump();
     assert_eq!(env.sent(&env.me).len(), 1, "delivered");
@@ -1696,8 +1696,9 @@ fn cmp_31_go_offline_holds_every_send_until_go_online() {
         mirror(&hub, &mut env.shared.borrow_mut().mailbox);
         compose::tick_engine(&env.shared, &env.eng);
         assert_eq!(env.shared.borrow().mailbox.online, !offline);
-        assert_eq!(w.footer_status().starts_with("Offline"), offline, "{}", w.footer_status());
-        assert_eq!(w.banners().iter().any(|b| b.text.contains("offline")), offline);
+        assert_eq!(w.footer_status().starts_with("Sending paused"), offline, "{}", w.footer_status());
+        assert_eq!(w.banners().iter().any(|b| b.text.starts_with("Sending is paused")), offline);
+        assert!(!w.banners().iter().any(|b| b.text.contains("offline")), "the network is there");
         assert_eq!(env.eng.borrow().online, !offline);
     };
     agree(&w, true);

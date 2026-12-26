@@ -356,19 +356,37 @@ pub fn open(cx: &mut App) {
     .detach();
 }
 
-/// The open Settings window, if any.
+fn remember_pane(cx: &mut App, pane: Pane) {
+    let shared = crate::app::shared(cx);
+    let mut s = shared.borrow_mut();
+    let ui = s.settings.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let Some(o) = ui.as_object_mut() {
+        o.insert("settings_pane".into(), serde_json::Value::from(pane.id()));
+    }
+}
+
+/// Settings › Accounts, in the open window or a new one.
+pub fn open_accounts(cx: &mut App) {
+    if let Some(h) = window(cx) {
+        let shown = h.update(cx, |v, window, cx| {
+            v.select_pane(Pane::Accounts, window, cx);
+            window.activate_window();
+            window.focus(&v.focus, cx);
+            cx.notify();
+        });
+        if shown.is_ok() {
+            return;
+        }
+    }
+    remember_pane(cx, Pane::Accounts);
+    open(cx);
+}
+
 /// A launch with no accounts (10 "No accounts"): Settings › Accounts with the
 /// add-account picker open, the onboarding frame (D151). The window opens on a
 /// later turn of the loop, so the sheet is opened once it exists.
 pub fn open_add_account(cx: &mut App) {
-    {
-        let shared = crate::app::shared(cx);
-        let mut s = shared.borrow_mut();
-        let ui = s.settings.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if let Some(o) = ui.as_object_mut() {
-            o.insert("settings_pane".into(), serde_json::Value::from("accounts"));
-        }
-    }
+    remember_pane(cx, Pane::Accounts);
     open(cx);
     cx.spawn(async move |cx| {
         for _ in 0..80 {
@@ -392,6 +410,7 @@ pub fn open_add_account(cx: &mut App) {
     .detach();
 }
 
+/// The open Settings window, if any.
 pub fn window(cx: &App) -> Option<WindowHandle<SettingsView>> {
     cx.try_global::<SettingsGlobal>().and_then(|g| g.window)
 }
@@ -1647,7 +1666,7 @@ impl SettingsView {
 
     fn shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let km: Keymap = self.shared.borrow().keymap.clone();
-        let mut cmds: Vec<String> = crate::keymap::known_commands().iter().cloned().collect();
+        let mut cmds: Vec<String> = crate::keymap::known_commands().iter().filter(|c| !crate::commands::UNSHIPPED.contains(&c.as_str())).cloned().collect();
         let typing = self.editing.as_ref().filter(|(e, _)| *e == EditTarget::ShortcutFilter).map(|(_, b)| b.text.clone());
         let f = typing.unwrap_or_else(|| self.shortcut_filter.clone()).to_lowercase();
         cmds.retain(|c| f.is_empty() || c.contains(&f) || crate::commands::title(c).to_lowercase().contains(&f));
