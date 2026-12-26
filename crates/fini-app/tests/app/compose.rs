@@ -936,13 +936,13 @@ fn cmp_12_set_07_from_name_prefilled_from_sent_mail_then_typed() {
 
 #[test]
 fn cmp_12_from_header_encoded_for_any_name() {
-    use fini_app::compose::mime::from_header;
-    assert_eq!(from_header(None, "pat@example.com"), "<pat@example.com>");
-    assert_eq!(from_header(Some("Pat D'Example"), "pat@example.com"), "\"Pat D'Example\" <pat@example.com>");
-    assert_eq!(from_header(Some("Zoë Example"), "z@example.com"), "=?utf-8?B?Wm/DqyBFeGFtcGxl?=\r\n <z@example.com>");
+    use fini_app::compose::mime::mailbox;
+    assert_eq!(mailbox(None, "pat@example.com"), "<pat@example.com>");
+    assert_eq!(mailbox(Some("Pat D'Example"), "pat@example.com"), "\"Pat D'Example\" <pat@example.com>");
+    assert_eq!(mailbox(Some("Zoë Example"), "z@example.com"), "=?utf-8?B?Wm/DqyBFeGFtcGxl?=\r\n <z@example.com>");
     let long = "Zoë-Marie Ångström de la Très Longue Compagnie d'Électricité 日本語の名前がここに続きます";
     for name in ["Pat D'Example", "Example, \"Pat\" \\ Co", "Zoë Example", long, "Pat\r\nBcc: x@evil.example"] {
-        let h = from_header(Some(name), "pat@example.com");
+        let h = mailbox(Some(name), "pat@example.com");
         let raw = format!("From: {h}\r\nSubject: s\r\n\r\nb");
         assert!(raw.lines().all(|l| l.len() <= 76), "{raw}");
         assert!(!name.is_ascii() || !h.contains("=?"), "{h}");
@@ -953,6 +953,144 @@ fn cmp_12_from_header_encoded_for_any_name() {
         assert_eq!((a.name().unwrap(), a.address().unwrap()), (name.replace(['\r', '\n'], "").as_str(), "pat@example.com"));
         assert!(m.bcc().is_none(), "no header slipped in");
     }
+}
+
+/// Names a recipient can have, with the way each must be written: `true` for
+/// encoded words, `false` for a quoted string.
+fn recipient_names() -> Vec<(String, bool)> {
+    vec![
+        ("Kate Example".into(), false),
+        ("Example, Kate".into(), false),
+        ("Kate \"KJ\" O'Example \\ Co".into(), false),
+        ("x@evil.example, Kate <y@evil.example>; z@evil.example".into(), false),
+        ("Zoë Example".into(), true),
+        ("Example, \"Zoë\"".into(), true),
+        ("日本語の名前".into(), true),
+        ("Zoë-Marie Ångström de la Très Longue Compagnie d'Électricité 日本語の名前がここに続きます".into(), true),
+        ("Long ".repeat(300).trim().into(), true),
+        ("=?utf-8?Q?Not_Encoded?=".into(), true),
+    ]
+}
+
+#[test]
+fn cmp_26_recipient_names_are_sent_as_any_mail_app_reads_them() {
+    let env = env();
+    let id = env.eng.borrow_mut().new_message(&AccountId::new("me"));
+    let names = recipient_names();
+    let list: Vec<Address> = names.iter().enumerate().map(|(i, (n, _))| Address { name: Some(n.clone()), email: format!("r{i}@client.example") }).chain([Address { name: None, email: "bare@client.example".into() }]).collect();
+    let field = compose::addr::join(&list);
+    for which in ["To", "Cc", "Bcc"] {
+        let mut e = env.eng.borrow_mut();
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.cc, c.bcc) = (String::new(), String::new(), String::new());
+        *match which {
+            "To" => &mut c.to,
+            "Cc" => &mut c.cc,
+            _ => &mut c.bcc,
+        } = field.clone();
+        let raw = compose::mime::build(c, 0);
+        let text = String::from_utf8_lossy(&raw);
+        let head = text.split("\r\n\r\n").next().unwrap();
+        assert!(!head.contains("\"=?"), "{which}: no encoded word inside quotes\n{head}");
+        assert!(head.split("\r\n").all(|l| l.len() <= 76), "{which}: {head}");
+        let m = mail_parser::MessageParser::new().parse(&raw[..]).unwrap();
+        let got = |a: Option<mail_parser::AddressList>| -> Vec<(Option<String>, String)> {
+            a.map(|a| a.mailboxes().map(|x| (x.name().map(str::to_string), x.address().unwrap().to_string())).collect()).unwrap_or_default()
+        };
+        let want: Vec<(Option<String>, String)> = list.iter().map(|a| (a.name.clone(), a.email.clone())).collect();
+        for (h, a) in [("To", m.to()), ("Cc", m.cc()), ("Bcc", m.bcc())] {
+            assert_eq!(got(a), if h == which { want.clone() } else { vec![] }, "{which} written, {h} read");
+        }
+        // One recipient on each line it starts, and its name in the right form.
+        let at = head.split("\r\n").position(|l| l.starts_with(&format!("{which}: "))).unwrap();
+        let value = head.split("\r\n").skip(at).enumerate().take_while(|(i, l)| *i == 0 || l.starts_with(' ')).map(|(_, l)| l).collect::<Vec<_>>().join("\r\n");
+        let parts: Vec<&str> = value.trim_start_matches(&format!("{which}: ")).split(",\r\n ").collect();
+        assert_eq!(parts.len(), list.len(), "{value}");
+        for ((n, encoded), p) in names.iter().zip(&parts) {
+            assert_eq!(p.starts_with("=?utf-8?B?"), *encoded, "{n}: {p}");
+        }
+    }
+}
+
+#[test]
+fn cmp_26_a_recipient_name_with_line_breaks_adds_no_header() {
+    let env = env();
+    let id = env.eng.borrow_mut().new_message(&AccountId::new("me"));
+    let mut e = env.eng.borrow_mut();
+    let c = e.get_mut(id).unwrap();
+    for name in ["Kate\r\nBcc: x@evil.example", "Zoë\r\nBcc: x@evil.example", "Kate\"\r\nBcc: x@evil.example, \""] {
+        c.to = compose::addr::join(&[Address { name: Some(name.into()), email: "kate@client.example".into() }]);
+        assert_eq!(c.tokens(Field::To).len(), 1, "one recipient in the field: {:?}", c.to);
+        let raw = compose::mime::build(c, 0);
+        let m = mail_parser::MessageParser::new().parse(&raw[..]).unwrap();
+        assert!(m.bcc().is_none(), "{}", String::from_utf8_lossy(&raw));
+        let to: Vec<_> = m.to().unwrap().mailboxes().map(|a| a.address().unwrap().to_string()).collect();
+        assert_eq!(to, ["kate@client.example"], "{name:?}");
+    }
+}
+
+#[test]
+fn cmp_26_a_received_name_stays_one_recipient_in_a_reply() {
+    let env = env();
+    env.original(
+        "t1",
+        "From: =?utf-8?Q?x=40evil.example=2C_Zo=C3=AB?= <zoe@vendor.example>
+To: pat@example.com, \"Example, Kate \\\"KJ\\\"\" <kate@client.example>
+Subject: Contract
+Message-ID: <c1@vendor.example>
+Content-Type: text/plain
+
+Here is the contract.
+",
+    );
+    let mut w = env.window();
+    env.select(&mut w, "t1");
+    w.run("fini.reply_all");
+    {
+        let e = env.eng.borrow();
+        let c = e.get(env.active(&w)).unwrap();
+        assert!(!c.has_invalid_recipient(), "{} / {}", c.to, c.cc);
+        let all: Vec<_> = compose::addr::addresses(&format!("{}, {}", c.to, c.cc)).into_iter().map(|a| (a.name.unwrap(), a.email)).collect();
+        assert_eq!(all, [("x@evil.example, Zoë".to_string(), "zoe@vendor.example".to_string()), ("Example, Kate \"KJ\"".to_string(), "kate@client.example".to_string())]);
+    }
+    env.type_body(&mut w, "Thanks.");
+    send_and_release(&env, &mut w);
+    let raw = sent_one(&env, &env.me);
+    let m = mail_parser::MessageParser::new().parse(&raw[..]).unwrap();
+    let to: Vec<_> = m.to().into_iter().chain(m.cc()).flat_map(|a| a.mailboxes()).map(|a| a.address().unwrap().to_string()).collect();
+    assert_eq!(to, ["zoe@vendor.example", "kate@client.example"]);
+}
+
+#[test]
+fn cmp_47_a_reopened_draft_shows_recipient_names_as_written() {
+    let env = env();
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    let id = env.active(&cw);
+    let long = "Zoë-Marie Ångström de la Très Longue Compagnie d'Électricité";
+    let to = compose::addr::join(&[Address { name: Some(long.into()), email: "zoe@client.example".into() }, Address { name: Some("Example, Kate".into()), email: "kate@client.example".into() }]);
+    let cc = compose::addr::join(&[Address { name: Some("日本語の名前".into()), email: "nihon@client.example".into() }]);
+    env.type_field(&mut cw, &to);
+    env.type_body(&mut cw, "Draft text");
+    env.eng.borrow_mut().get_mut(id).unwrap().cc = cc.clone();
+    env.settle(&mut cw);
+    cw.run("window.close");
+    env.pump();
+    let (draft_id, _) = env.drafts(&env.me).remove(0);
+    env.eng.borrow_mut().composers.remove(&id);
+    env.eng.borrow_mut().closed.remove(&id);
+    env.eng.borrow_mut().sync_drafts();
+    env.pump();
+    let mut w2 = env.window();
+    w2.run_arg("fini.draft.open", Some(&draft_id));
+    let cw2 = env.compose_window(&mut w2);
+    let e = env.eng.borrow();
+    let c = e.get(env.active(&cw2)).unwrap();
+    use compose::addr::addresses;
+    assert_eq!(addresses(&c.to), addresses(&to));
+    assert_eq!(addresses(&c.to)[0].name.as_deref(), Some(long));
+    assert_eq!(addresses(&c.cc), addresses(&cc));
 }
 
 #[test]
