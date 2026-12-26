@@ -757,6 +757,67 @@ fn pixels_no_line_between_the_strips_of_an_email() {
     }
 }
 
+/// An HTML email's body on the reading pane's ground.
+struct OnGround(std::rc::Rc<std::cell::RefCell<fini_app::reader::state::ReaderState>>, u32);
+
+impl gpui::Render for OnGround {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{prelude::*, *};
+        let rows = self.0.borrow().cards[0].painted_size().unwrap().1;
+        div().size_full().bg(rgb(self.1)).child(fini_app::views::reader::strips::layer(&self.0, 0, rows, 2.0))
+    }
+}
+
+/// A letter's or a rounded box's edges look the same whether the reading pane's
+/// ground shows through the email or the email paints that ground itself.
+#[test]
+fn pixels_the_edges_in_an_email_mix_with_the_ground_behind_it() {
+    use fini_app::reader::{self, state::ReaderState};
+    use fini_core::ids::ThreadId;
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let picture = |html: &str, dark: bool, ground: u32| {
+        let raw = format!("From: Vendor <news@vendor.example>\r\nTo: me@example.com\r\nSubject: S\r\nMessage-ID: <s@vendor.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+        let mb = fini_app::state::fixture::Builder::default().account("a1", "PER", "me@example.com").thread("a1", "t1", "Vendor", "S", fini_core::class::MailClass::Important, &[]).build();
+        let messages: Vec<_> = mb.thread_messages(&ThreadId::new("t1")).into_iter().cloned().collect();
+        let mut src = reader::source::MemorySource::default();
+        src.insert(messages[0].id.clone(), raw.into_bytes());
+        reader::configure(|s| {
+            s.source = Box::new(src);
+            s.scale = 2.0;
+            s.deadline = std::time::Duration::from_secs(60);
+        });
+        let mut st = ReaderState::default();
+        st.show(Some(ThreadId::new("t1")), messages, dark, std::time::Instant::now());
+        // At its own width: one pixel of the picture is one of the window.
+        let wide = st.cards[0].painted_size().unwrap().0 as f32 / 2.0;
+        let st = std::rc::Rc::new(std::cell::RefCell::new(st));
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+            Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+        });
+        let handle: gpui::AnyWindowHandle = cx.open_window(size(px(wide), px(60.)), |_, cx| cx.new(|_| OnGround(st, ground))).unwrap().into();
+        cx.run_until_parked();
+        let img = cx.capture_screenshot(handle).expect("headless render");
+        cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+        cx.run_until_parked();
+        img
+    };
+    let own_dark = "<meta name=\"color-scheme\" content=\"light dark\"><style>@media (prefers-color-scheme:dark){body{color:#e6e6e6}}</style>";
+    let words = "<p style=\"font-size:20px\">Your order is on its way</p>";
+    for (name, dark, head, inside, ground) in [
+        ("words, light", false, "", format!("<div style=\"color:#d9480f\">{words}</div>"), 0xffffff),
+        ("rounded box, light", false, "", "<div style=\"background:#ffd43b;border-radius:18px;height:36px\"></div>".to_string(), 0xffffff),
+        ("words, dark colours of its own", true, own_dark, words.to_string(), 0x1c1c1e),
+    ] {
+        let through = picture(&format!("{head}<body>{inside}"), dark, ground);
+        let itself = picture(&format!("{head}<body style=\"background:#{ground:06x}\">{inside}"), dark, ground);
+        let bare = through.get_pixel(0, 0);
+        let drawn = itself.pixels().filter(|p| *p != bare).count();
+        assert!(drawn > 1_000, "{name}: drawn: {drawn} pixels");
+        let off = through.pixels().zip(itself.pixels()).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]))).max().unwrap();
+        assert!(off <= 2, "{name}: an edge is off by {off}");
+    }
+}
+
 /// The sheet that shows an HTML or SVG attachment, light and dark, offscreen
 /// for the PR (made-up files only): a page, a drawing, one that can't be shown.
 #[test]

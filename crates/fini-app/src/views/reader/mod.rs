@@ -25,6 +25,7 @@ use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::Method;
 use fini_mime::raw::RawMode;
 use fini_render::darkmode::DarkToggle;
+use crate::views::question;
 use fini_render::export::BROWSER_WARNING;
 use fini_render::links::LinkAction;
 use fini_render::reader::Body;
@@ -37,11 +38,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Premultiplied RGBA → the BGRA GPUI images hold.
+/// For each alpha, 255/alpha in 65536ths: a premultiplied colour times this is
+/// the colour itself.
+const OWN_COLOUR: [u32; 256] = {
+    let mut k = [0; 256];
+    let mut a = 1;
+    while a < 256 {
+        k[a] = (255u32 * 65536).div_ceil(a as u32);
+        a += 1;
+    }
+    k
+};
+
+/// Premultiplied RGBA → the BGRA GPUI images hold. The window multiplies by
+/// alpha itself, so each pixel gets its own colour back. Without a branch, so
+/// that a strip costs the same whatever is in it.
 pub fn to_render_image(b: &Bitmap) -> Arc<RenderImage> {
     let mut px = b.rgba.clone();
     for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
+        let k = OWN_COLOUR[p[3] as usize];
+        let own = |c: u8| ((c as u32 * k + 32768) >> 16).min(255) as u8;
+        (p[0], p[1], p[2]) = (own(p[2]), own(p[1]), own(p[0]));
     }
     let buf = image::RgbaImage::from_raw(b.width, b.height, px).unwrap_or_else(|| image::RgbaImage::new(1, 1));
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
@@ -292,14 +309,15 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     if let Some(p) = panel {
         root = root.child(p);
     }
-    if let Some(d) = confirm_sheet(area, &t, cx) {
-        root = root.child(d);
-    }
-    if let Some(d) = export_sheet(area, &t, cx) {
-        root = root.child(d);
-    }
     if let Some(d) = crate::views::attachments::sheet::sheet(w, &t, cx) {
         root = root.child(d);
+    }
+    // One question at a time, and only one that is drawn has the keys.
+    if question::over(w).is_none() {
+        area.asking.set(true);
+        if let Some(d) = confirm_sheet(area, &t, w, cx).or_else(|| export_sheet(area, &t, w, cx)) {
+            root = root.child(d);
+        }
     }
     root.into_any_element()
 }
@@ -1506,6 +1524,17 @@ fn raw_view(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> AnyElem
         .into_any_element()
 }
 
+/// Answer the reader's question.
+pub fn answer(this: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(state) = crate::areas::area_ref::<ReaderArea>(&this.model).map(|r| r.state.clone()) else { return };
+    let e = match id {
+        "link-confirm-open" | "link-confirm-cancel" => state.borrow_mut().resolve_confirm(id == "link-confirm-open"),
+        "export-open" | "export-cancel" => state.borrow_mut().accept_export_warning(id == "export-open"),
+        _ => return,
+    };
+    apply(this, e, window, cx);
+}
+
 pub(crate) fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1525,13 +1554,12 @@ pub(crate) fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
         .border_color(t.hsla("border.strong"))
 }
 
-fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn confirm_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let (real, shown) = match &area.state.borrow().confirm {
         Some(LinkAction::Confirm { real_host, shown, .. }) => (real_host.clone(), shown.clone()),
         _ => return None,
     };
     let msg = format!("This link goes to {real}, not {shown}.");
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "link-confirm")
             .aria_label(msg.clone())
@@ -1541,22 +1569,15 @@ fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Op
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().resolve_confirm(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().resolve_confirm(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "link-confirm-open", button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-open", window, cx)))))
+                    .child(question::ringed(t, w, "link-confirm-cancel", button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-cancel", window, cx))))),
             )
             .into_any_element(),
     )
 }
 
-fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn export_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     area.state.borrow().export_warning?;
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "export-warning")
             .aria_label(BROWSER_WARNING)
@@ -1566,15 +1587,32 @@ fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Opt
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().accept_export_warning(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().accept_export_warning(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "export-open", button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-open", window, cx)))))
+                    .child(question::ringed(t, w, "export-cancel", button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-cancel", window, cx))))),
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a window makes of each pixel is what the drawing meant; whole and
+    /// clear pixels are handed on as they are.
+    #[test]
+    fn a_drawings_pixels_reach_the_window_with_their_own_colour() {
+        for a in 0..=255u32 {
+            let rgba: Vec<u8> = (0..=255u32).flat_map(|c| [(c * a + 127) / 255, 0, (255 * a + 127) / 255, a].map(|v| v as u8)).collect();
+            let img = to_render_image(&Bitmap { width: 256, height: 1, rgba: rgba.clone() });
+            for (p, was) in img.as_bytes(0).unwrap().chunks_exact(4).zip(rgba.chunks_exact(4)) {
+                assert_eq!(p[3], was[3]);
+                for (got, meant) in [(p[2], was[0]), (p[1], was[1]), (p[0], was[2])] {
+                    // The window multiplies by the pixel's own alpha.
+                    assert!((got as f32 * a as f32 / 255.0 - meant as f32).abs() <= 0.51, "alpha {a}: {got} for {meant}");
+                    assert!((a > 0 && a < 255) || got == meant, "alpha {a}: {got} for {meant}");
+                }
+            }
+        }
+    }
 }

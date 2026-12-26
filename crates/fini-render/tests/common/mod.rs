@@ -149,3 +149,8 @@ pub fn count_near(b: &Bitmap, rgb: [u8; 3], tol: i32) -> usize {
 pub fn html_message(from: &str, html: &str) -> Vec<u8> {
     format!("From: {from}\r\nTo: user@example.org\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n").into_bytes()
 }
+
+/// How long a drawing may take where a test is not about the limit: on a busy
+/// Mac the app's own two seconds can run out, and the reader then shows its
+/// simplified view.
+pub const PATIENT: Duration = Duration::from_secs(60);

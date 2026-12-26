@@ -178,7 +178,7 @@ pub struct Boot {
     /// Hand it to the composer: `crate::compose::install_human(boot.human.take())`.
     pub human: Option<HumanCaller>,
     /// `writer.lock` (D85): held while the app runs, so `fini-sendd` stands down.
-    pub writer_lock: Option<fini_platform::lock::WriterLock>,
+    pub writer_lock: fini_platform::lock::WriterLock,
     /// Whether this launch came from the login item (launch hidden).
     pub login_launch: bool,
 }
@@ -190,19 +190,17 @@ pub fn claim_human() -> Option<HumanCaller> {
 }
 
 /// Start the integration: claim `HumanCaller`, run fini-platform's startup
-/// hooks (logging, the writer lock, the Dock badge, the launch mode), start
+/// hooks (logging, the Dock badge, the launch mode), start
 /// the sync loop on the runtime and mirror its model into `shared` on the UI
 /// thread. `integration` carries the accounts; pass
 /// `Integration::new(Triage::with_defaults())` when there are none yet.
-pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> Boot {
+/// `writer_lock` is the proof that no other Fini uses the folder.
+pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration, writer_lock: fini_platform::lock::WriterLock) -> Boot {
     let human = claim_human();
     let platform = fini_platform::host();
     if let Some(dir) = fini_platform::log::default_dir() {
         let _ = fini_platform::log::init(&dir);
     }
-    let store_dir = crate::settings::support_dir();
-    let _ = std::fs::create_dir_all(&store_dir);
-    let writer_lock = fini_platform::lock::WriterLock::try_acquire(&store_dir).ok().flatten();
     let login_launch = matches!(fini_platform::login::launch_mode(platform.as_ref()), fini_platform::login::LaunchMode::Hidden);
     let hub = integration.hub.clone();
     *hub.badge.lock().unwrap() = Some(fini_platform::badge::BadgeController::for_platform(

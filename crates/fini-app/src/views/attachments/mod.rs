@@ -9,6 +9,7 @@ use crate::attachments::{AttachmentsArea, Strip};
 use crate::theme::{Theme, RADIUS_CARD, RADIUS_CHIP, SPACING};
 use crate::views::main::model::WindowModel;
 use crate::views::main::MainView;
+use crate::views::question;
 use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Context, SharedString};
@@ -67,7 +68,7 @@ pub fn strip(s: &Strip, t: &Theme, _cx: &mut Context<MainView>) -> AnyElement {
 }
 
 pub fn overlay(a: &AttachmentsArea, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
-    let c = a.confirm.as_ref()?;
+    let c = a.confirm.as_ref().filter(|_| question::draws(w, "attachment-confirm"))?;
     let t = w.shared.borrow().theme();
     Some(
         div()
@@ -92,7 +93,7 @@ pub fn overlay(a: &AttachmentsArea, w: &WindowModel, cx: &mut Context<MainView>)
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
-                    .child(
+                    .child(question::ringed(&t, w, "attachment-confirm-cancel",
                         div()
                             .id("attachment-confirm-cancel")
                             .debug_selector(|| "attachment-confirm-cancel".into())
@@ -102,9 +103,9 @@ pub fn overlay(a: &AttachmentsArea, w: &WindowModel, cx: &mut Context<MainView>)
                             .rounded(px(RADIUS_CHIP))
                             .bg(t.hsla("bg.badge"))
                             .child(label(&t, "Cancel", "text.primary", "font.ui"))
-                            .on_click(cx.listener(|this, _, window, cx| this.run("fini.attachment.cancel", None, window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| question::press(this, "attachment-confirm-cancel", window, cx)))),
                     )
-                    .child(
+                    .child(question::ringed(&t, w, "attachment-confirm-open",
                         div()
                             .id("attachment-confirm-open")
                             .debug_selector(|| "attachment-confirm-open".into())
@@ -114,7 +115,7 @@ pub fn overlay(a: &AttachmentsArea, w: &WindowModel, cx: &mut Context<MainView>)
                             .rounded(px(RADIUS_CHIP))
                             .bg(t.hsla("danger.fill"))
                             .child(label(&t, "Open anyway", "danger.on", "font.ui"))
-                            .on_click(cx.listener(|this, _, window, cx| this.run("fini.attachment.confirm", None, window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| question::press(this, "attachment-confirm-open", window, cx)))),
                     ),
             )
             .into_any_element(),

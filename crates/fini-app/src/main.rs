@@ -17,7 +17,9 @@ fn main() {
     // A Dock click (or a second launch) with no window showing reopens the
     // viewer; macOS itself brings a visible one forward (REQ-WIN-26, D173).
     application.on_reopen(fini_app::app::reopen_main);
-    application.run(|cx: &mut App| {
+    // The lock first: nothing in the support directory is read or written
+    // while another Fini, or `fini-sendd`, still uses it.
+    application.run(|cx: &mut App| launch::handover::when_free(cx, settings::support_dir(), |cx, lock| {
         // Design-conformance capture: a normal launch whose mail comes from the
         // offline provider (the design's messages through the real hub, sync
         // and store), one window; screenshot, then quit.
@@ -27,7 +29,7 @@ fn main() {
             let _ = fini_app::design_capture::settings(&req.scene, req.dark).save(&dir);
             let mail = fini_app::design_capture::mail(&req.scene);
             let letters = mail.letters.len();
-            let launch = Launch { dir, mail: MailSource::Offline(mail), clock: Some(fini_app::design_capture::CLOCK) };
+            let launch = Launch { lock, dir, mail: MailSource::Offline(mail), clock: Some(fini_app::design_capture::CLOCK) };
             let started = launch::start(cx, launch);
             // An interactive copy (FINI_STAY=1) spells as the app does;
             // a capture keeps the fixed word list, so frames are stable.
@@ -37,7 +39,7 @@ fn main() {
             fini_app::design_capture::run(cx, started.shared, req, letters);
             return;
         }
-        let started = launch::start(cx, Launch { dir: settings::support_dir(), mail: MailSource::Google, clock: None });
+        let started = launch::start(cx, Launch { lock, dir: settings::support_dir(), mail: MailSource::Google, clock: None });
         // Dock clicks with only Settings or a compose window showing, and the
         // log lines for hidden and minimised windows (REQ-WIN-26).
         app::watch_app_events(cx);
@@ -61,5 +63,5 @@ fn main() {
             fini_app::views::settings::open_add_account(cx);
         }
         cx.activate(true);
-    });
+    }));
 }

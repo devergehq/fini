@@ -9,6 +9,7 @@
 use crate::areas::Slot;
 use crate::compose::composer::{Composer, Field, SigState};
 use crate::compose::engine::{PickerKind, QuitState};
+use crate::views::question;
 use crate::compose::store::SendState;
 use crate::compose::{addr, engine, mime, spell, ComposeArea, EngineRef};
 use crate::theme::{Theme, RADIUS_CHIP, RADIUS_INPUT, RADIUS_POPOVER, SPACING};
@@ -380,7 +381,7 @@ pub fn render(area: &ComposeArea, slot: Slot, w: &WindowModel, cx: &mut Context<
             let c = e.get(id)?;
             Some(composer(&t, w, &e, c, cx))
         }
-        Slot::Overlay => overlay(&t, &eng, cx),
+        Slot::Overlay => overlay(&t, &eng, w, cx),
         _ => None,
     }
 }
@@ -1234,9 +1235,9 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
         .into_any_element()
 }
 
-fn overlay(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let e = eng.borrow();
-    if e.quit == Some(QuitState::Asking) {
+    if question::draws(w, "quit-sheet") {
         let n = e.held_keys().len();
         let sheet = div()
             .id("quit-sheet")
@@ -1256,14 +1257,14 @@ fn overlay(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> Option<Any
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "quit-cancel", "Cancel", "fini.quit.cancel", None, cx))
-                    .child(button(t, "quit-later", "Quit and Send at Next Launch", "fini.quit.later", None, cx))
-                    .child(button(t, "quit-send-now", "Send Now and Quit", "fini.quit.send_now", None, cx)),
+                    .child(choice(t, w, "quit-cancel", "Cancel", cx))
+                    .child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx))
+                    .child(choice(t, w, "quit-send-now", "Send Now and Quit", cx)),
             );
         return Some(sheet.into_any_element());
     }
-    let overdue: Vec<(String, String)> = e.sends.iter().filter(|s| s.state == SendState::Overdue).map(|s| (s.key.clone(), s.snapshot.subject.clone())).collect();
-    if let Some((key, subject)) = overdue.into_iter().next() {
+    if question::draws(w, "overdue-sheet") {
+        let subject = e.overdue_asked()?.snapshot.subject.clone();
         let sheet = div()
             .id("overdue-sheet")
             .debug_selector(|| "overdue-sheet".into())
@@ -1280,11 +1281,27 @@ fn overlay(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> Option<Any
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "overdue-discard", "Discard", "fini.outbox.discard", Some(key.clone()), cx))
-                    .child(button(t, "overdue-edit", "Edit", "fini.outbox.edit", Some(key.clone()), cx))
-                    .child(button(t, "overdue-send", "Send now", "fini.outbox.send_now", Some(key), cx)),
+                    .child(choice(t, w, "overdue-discard", "Discard", cx))
+                    .child(choice(t, w, "overdue-edit", "Edit", cx))
+                    .child(choice(t, w, "overdue-send", "Send now", cx)),
             );
         return Some(sheet.into_any_element());
     }
     None
+}
+
+/// A button of the quit or the overdue question.
+fn choice(t: &Theme, w: &WindowModel, id: &'static str, text: &'static str, cx: &mut Context<MainView>) -> gpui::Div {
+    let button = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(text)
+        .px(px(SPACING[3]))
+        .py(px(SPACING[1]))
+        .rounded(px(RADIUS_CHIP))
+        .bg(h(t, "bg.badge"))
+        .child(label(t, text, "text.primary", "font.ui"))
+        .on_click(cx.listener(move |v, _, window, cx| question::press(v, id, window, cx)));
+    question::ringed(t, w, id, button)
 }

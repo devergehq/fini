@@ -351,3 +351,37 @@ fn att_36_the_process_ends_when_the_app_is_gone() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// The process draws at once while a Fini has `writer.lock`, as the one that
+/// shows the sheet always does, and leaves the support folder alone.
+#[test]
+fn att_36_a_file_is_drawn_while_a_fini_has_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let _held = fini_platform::lock::WriterLock::try_acquire(dir.path()).unwrap().expect("free");
+    let names = || std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+    let before = names();
+    let file = svg("<rect width='200' height='100' fill='green'/>");
+    let mut c = std::process::Command::new(program())
+        .arg(fini_app::attachments::drawing::ARGUMENT)
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("FINI_SUPPORT_DIR", dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = c.stdin.take().unwrap();
+    let mut output = c.stdout.take().unwrap();
+    let head = [&b"S"[..], &400u32.to_le_bytes(), &1f32.to_bits().to_le_bytes(), &(file.len() as u32).to_le_bytes(), file.as_bytes()].concat();
+    input.write_all(&head).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answer = [0; 5];
+        let _ = tx.send(std::io::Read::read_exact(&mut output, &mut answer).map(|_| answer[4]));
+    });
+    let answer = rx.recv_timeout(Duration::from_secs(30));
+    let _ = c.kill();
+    let _ = c.wait();
+    assert_eq!(answer.expect("an answer while the lock is held").unwrap(), 1, "drawn");
+    assert_eq!(names(), before);
+}

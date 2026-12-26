@@ -2049,6 +2049,85 @@ fn reader_the_menu_bar_follows_to_the_next_conversation(cx: &mut TestAppContext)
     }
 }
 
+// ------------------------------------------------------------- the reader's questions from the keyboard
+
+#[gpui::test]
+fn a_lookalike_link_opens_only_when_open_was_chosen(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <billing@vendor.com>", "Links", "", LINKS)];
+    let mut o = open(cx, &raws, "link-keys");
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    for (keys, opens) in [("enter", false), ("escape", false), ("tab enter", true)] {
+        o.vcx.simulate_click(at(body, 30., 30.), Modifiers::none());
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("ring-link-confirm-cancel").is_some(), "Cancel is the default");
+        assert_eq!(ran_after(&mut o, "e"), Vec::<String>::new(), "no Done behind it");
+        o.vcx.simulate_keystrokes(keys);
+        o.vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("link-confirm").is_none(), "{keys}");
+        assert_eq!(o.vcx.opened_url().is_some(), opens, "{keys}");
+    }
+}
+
+/// The question goes with the reader: behind the list of a narrow window it is
+/// not on screen, and the list has its keys.
+#[gpui::test]
+fn a_question_that_is_not_drawn_takes_no_key(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <billing@vendor.com>", "Links", "", LINKS)];
+    let mut o = open(cx, &raws, "link-hidden");
+    let body = o.vcx.debug_bounds("reader-body-0").unwrap();
+    o.vcx.simulate_click(at(body, 30., 30.), Modifiers::none());
+    redraw(&mut o);
+    assert!(o.vcx.debug_bounds("link-confirm").is_some());
+    o.vcx.simulate_resize(size(px(600.), px(700.)));
+    o.view.update(o.vcx, |v, cx| {
+        v.model.stacked_open = false;
+        cx.notify();
+    });
+    redraw(&mut o);
+    assert!(o.vcx.debug_bounds("link-confirm").is_none(), "the list is showing");
+    assert!(!ran_after(&mut o, "j").is_empty(), "J is the list's");
+}
+
+#[gpui::test]
+fn open_in_browser_is_the_default_of_its_warning(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <news@vendor.com>", "Export", "", REMOTE)];
+    let mut o = open(cx, &raws, "export-keys");
+    for (key, opens) in [("escape", false), ("enter", true)] {
+        let b = o.vcx.debug_bounds("open-in-browser-0").unwrap();
+        o.vcx.simulate_click(b.center(), Modifiers::none());
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("ring-export-open").is_some());
+        o.vcx.simulate_keystrokes(key);
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("export-warning").is_none(), "{key}");
+        assert_eq!(o.vcx.opened_url().is_some(), opens, "{key}");
+    }
+}
+
+#[gpui::test]
+fn a_dangerous_file_opens_only_when_open_anyway_was_chosen(cx: &mut TestAppContext) {
+    use fini_app::attachments::desktop::Call;
+    let mut o = open(cx, &[teams_invite(APP_PART)], "danger-keys");
+    let desk = recording_desktop(&mut o, "danger-keys");
+    for (keys, opens) in [("enter", false), ("escape", false), ("tab enter", true)] {
+        let chip = o.vcx.debug_bounds("attachment-0-1").expect("script chip");
+        o.vcx.simulate_click(chip.center(), Modifiers::none());
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("ring-attachment-confirm-cancel").is_some(), "Cancel is the default");
+        // It can come late, after a download: a key at once is not for it.
+        o.vcx.simulate_keystrokes("escape");
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("attachment-confirm-open").is_some());
+        o.vcx.executor().advance_clock(fini_app::views::question::SETTLE);
+        o.vcx.simulate_keystrokes(keys);
+        o.vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        redraw(&mut o);
+        assert!(o.vcx.debug_bounds("attachment-confirm-open").is_none(), "{keys}");
+        assert_eq!(desk.calls().iter().any(|c| matches!(c, Call::Open(_))), opens, "{keys}");
+    }
+}
+
 // ---- REQ-ATT-36: the sheet -------------------------------------------------
 
 const PAGE_PART: &str = "--m\r\nContent-Type: text/html; name=\"page.html\"\r\nContent-Disposition: attachment; filename=\"page.html\"\r\n\r\n<a href='https://example.com/' style='display:block;height:40px'>a link</a><img src='https://example.com/a.png'><div style='height:3000px'>text</div>\r\n";
@@ -2211,4 +2290,54 @@ fn att_36_the_sheet_scrolls_and_goes_with_its_conversation(cx: &mut TestAppConte
     o.vcx.simulate_keystrokes("j");
     redraw(&mut o);
     assert!(sheet_of(&mut o).is_none(), "the next conversation has no sheet over it");
+}
+
+/// A question of the reader's lies over the sheet, answers first, and leaves
+/// the sheet as it was.
+#[gpui::test]
+fn att_36_a_question_lies_over_the_sheet(cx: &mut TestAppContext) {
+    let (mut o, _) = with_parts(cx, PAGE_PART, "att36-question");
+    click(&mut o, "attachment-0-1");
+    let state = o.view.read_with(o.vcx, |v, _| fini_app::areas::area_ref::<fini_app::reader::ReaderArea>(&v.model).unwrap().state.clone());
+    for key in [true, false] {
+        state.borrow_mut().export_warning = Some(0);
+        o.view.update(o.vcx, |_, cx| cx.notify());
+        redraw(&mut o);
+        assert!(has(&mut o, "export-cancel"));
+        if key {
+            o.vcx.simulate_keystrokes("escape");
+            redraw(&mut o);
+        } else {
+            click(&mut o, "export-cancel");
+        }
+        assert_eq!(state.borrow().export_warning, None, "answered, by key: {key}");
+        assert!(sheet_of(&mut o).is_some() && has(&mut o, "attachment-sheet"), "the sheet is still there, by key: {key}");
+    }
+}
+
+/// In the narrowest window, with a long name, the buttons stay inside.
+#[gpui::test]
+fn att_36_the_sheet_fits_a_narrow_window(cx: &mut TestAppContext) {
+    let long = format!("{}.html", "a-very-long-name-for-a-page-".repeat(6));
+    let (mut o, _) = with_parts(cx, &PAGE_PART.replace("page.html", &long), "att36-narrow");
+    // The chip is as long as the name, and runs out of the window.
+    let chip = o.vcx.debug_bounds("attachment-0-1").unwrap();
+    o.vcx.simulate_click(at(chip, 30., 18.), Modifiers::none());
+    redraw(&mut o);
+    redraw(&mut o);
+    o.vcx.simulate_resize(size(px(520.), px(700.)));
+    o.view.update(o.vcx, |v, cx| {
+        v.model.stacked_open = true;
+        cx.notify();
+    });
+    redraw(&mut o);
+    redraw(&mut o);
+    let sheet = o.vcx.debug_bounds("attachment-sheet").expect("the sheet is drawn");
+    assert!(sheet.left() >= px(0.) && sheet.right() <= px(520.), "{sheet:?}");
+    for id in ["attachment-sheet-save", "attachment-sheet-close", "attachment-sheet-line", "attachment-sheet-page"] {
+        let b = o.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn"));
+        assert!(b.left() >= sheet.left() && b.right() <= sheet.right() && b.size.width > px(20.), "{id}: {b:?} in {sheet:?}");
+    }
+    let (save, close) = (o.vcx.debug_bounds("attachment-sheet-save").unwrap(), o.vcx.debug_bounds("attachment-sheet-close").unwrap());
+    assert!(save.right() <= close.left());
 }
