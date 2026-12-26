@@ -10,11 +10,23 @@ pub const LOCK_FILE: &str = "writer.lock";
 /// How long the app waits at launch for a `fini-sendd` run to finish (Process model).
 pub const APP_HANDOVER_WAIT: Duration = Duration::from_secs(30);
 
-/// An exclusive hold on `writer.lock`. Released when dropped (the fd closes).
+/// An exclusive hold on `writer.lock`. Released when dropped.
 #[derive(Debug)]
 pub struct WriterLock {
-    _file: File,
+    file: File,
     path: PathBuf,
+}
+
+impl Drop for WriterLock {
+    /// Closing the file is not enough: `flock` belongs to the open file, and a
+    /// child process being started at that moment holds a copy of it until it
+    /// runs its own program. If this fails, closing the file still frees the
+    /// lock once no copy is left.
+    fn drop(&mut self) {
+        if let Err(e) = sys::unlock(&self.file) {
+            tracing::warn!(error = %e, "writer.lock: not released at once");
+        }
+    }
 }
 
 impl WriterLock {
@@ -28,7 +40,7 @@ impl WriterLock {
         let path = store_dir.join(LOCK_FILE);
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
         if sys::try_lock_exclusive(&file)? {
-            Ok(Some(WriterLock { _file: file, path }))
+            Ok(Some(WriterLock { file, path }))
         } else {
             Ok(None)
         }
@@ -77,6 +89,14 @@ mod sys {
             Err(err)
         }
     }
+
+    pub fn unlock(file: &File) -> std::io::Result<()> {
+        // SAFETY: valid fd.
+        match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -89,6 +109,10 @@ mod sys {
             Err(std::fs::TryLockError::WouldBlock) => Ok(false),
             Err(std::fs::TryLockError::Error(e)) => Err(e),
         }
+    }
+
+    pub fn unlock(file: &File) -> std::io::Result<()> {
+        file.unlock()
     }
 }
 
@@ -103,6 +127,20 @@ mod tests {
         assert!(WriterLock::try_acquire(dir.path()).unwrap().is_none());
         drop(held);
         assert!(WriterLock::try_acquire(dir.path()).unwrap().is_some());
+    }
+
+    /// A child process being started holds a copy of every open file until it
+    /// runs its own program. The lock belongs to the open file, not to our
+    /// handle on it, so it must be given up, not only closed.
+    #[test]
+    fn plt_25_writer_lock_is_released_while_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = WriterLock::try_acquire(dir.path()).unwrap().expect("first holder");
+        let copy = held.file.try_clone().unwrap();
+        assert!(WriterLock::try_acquire(dir.path()).unwrap().is_none(), "held");
+        drop(held);
+        assert!(WriterLock::try_acquire(dir.path()).unwrap().is_some(), "free, although a copy is open");
+        drop(copy);
     }
 
     #[test]

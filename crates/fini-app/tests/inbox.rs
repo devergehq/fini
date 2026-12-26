@@ -3055,3 +3055,568 @@ fn an_idle_app_still_serves_what_waits_for_its_loop(cx: &mut TestAppContext) {
     assert_eq!(idle.pass(), NOTHING);
     idle.end();
 }
+
+// ── The toast ───────────────────────────────────────────────────────────
+
+/// Open windows on live mail as the app runs them: the clock, the compose
+/// ticker and the UI loop go on together, and nothing here asks for a redraw.
+struct Stage {
+    hub: Arc<Hub>,
+    shared: SharedRef,
+    eng: fini_app::compose::EngineRef,
+    ui: integration::runtime::UiLoop,
+    main: Win,
+    cx: TestAppContext,
+    _world: World,
+}
+
+struct Win {
+    handle: gpui::WindowHandle<MainView>,
+    vcx: VisualTestContext,
+    /// How often the window was asked to draw again.
+    asked: Rc<std::cell::Cell<usize>>,
+}
+
+impl Win {
+    fn open(cx: &mut TestAppContext, model: WindowModel, origin: Option<gpui::AnyWindowHandle>) -> Win {
+        let handle = cx.add_window(move |window, cx| MainView::new(model, origin, window, cx));
+        let vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_resize(size(px(1300.), px(900.)));
+        vcx.run_until_parked();
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let (n, view) = (asked.clone(), handle.root(cx).unwrap());
+        cx.update(|cx| cx.observe(&view, move |_, _| n.set(n.get() + 1)).detach());
+        Win { handle, vcx, asked }
+    }
+    fn with<R>(&mut self, f: impl FnOnce(&mut MainView, &mut gpui::Window, &mut gpui::Context<MainView>) -> R) -> R {
+        let r = self.handle.update(&mut self.vcx, f).unwrap();
+        self.vcx.run_until_parked();
+        r
+    }
+    fn run(&mut self, cmd: &str) {
+        self.with(|v, w, cx| v.run(cmd, None, w, cx));
+    }
+    fn on(&mut self, thread: &str, cmd: &str) {
+        self.with(|v, _, _| {
+            v.model.focus = Pane::List;
+            put_cursor_on(&mut v.model, thread);
+        });
+        self.run(cmd);
+    }
+    fn reply_and_send(&mut self, thread: &str) {
+        self.on(thread, "fini.open");
+        self.run("fini.reply");
+        self.with(|v, _, _| {
+            v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
+            v.model.edit(Some("Thanks"));
+        });
+        self.run("fini.send");
+    }
+    /// The toast on screen, checked against where and how it may be drawn.
+    fn toast(&mut self) -> Option<String> {
+        let text = self.with(|v, _, _| v.model.toast.as_deref().map(str::to_string));
+        let drawn = self.vcx.debug_bounds("toast");
+        assert_eq!(drawn.is_some(), text.is_some(), "the window shows what the model says: {text:?}");
+        if let (Some(t), Some(r)) = (drawn, self.vcx.debug_bounds("reader")) {
+            assert!(!t.intersects(&r), "the toast {t:?} covers the message {r:?}");
+        }
+        text
+    }
+    fn click_undo(&mut self) {
+        let b = self.vcx.debug_bounds("toast-undo").expect("an Undo to click");
+        self.vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        self.vcx.run_until_parked();
+    }
+}
+
+/// Lets a hold end. Nothing here runs the engine's jobs, so it is never
+/// asked to send.
+struct NoSend;
+impl fini_core::send::SendProvider for NoSend {
+    fn send<'a>(&'a self, _: &'a fini_core::HumanCaller, _: fini_core::send::OutgoingMessage) -> fini_core::send::BoxFuture<'a, Result<fini_core::send::SendReceipt, fini_core::send::SendError>> {
+        unreachable!("a test does not send")
+    }
+}
+
+impl Stage {
+    fn new(cx: &mut TestAppContext) -> Stage {
+        let mut s = Stage::relaunched(cx, Default::default());
+        assert_eq!(s.main.toast(), None);
+        s
+    }
+    /// The app a second after launch, with what `outbox` kept from last time.
+    fn relaunched(cx: &mut TestAppContext, outbox: fini_app::compose::store::MemoryStore) -> Stage {
+        fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+        let mut world = World::new(&[("dev", "DEV")]);
+        for id in ["a", "b", "c"] {
+            world.deliver("dev", id, MailClass::Important);
+        }
+        world.tick();
+        let hub = world.hub();
+        integration::install(hub.clone());
+        let shared = shared();
+        mirror(&hub, &mut shared.borrow_mut().mailbox);
+        let eng = fini_app::compose::engine(&shared);
+        {
+            let mut e = eng.borrow_mut();
+            e.set_clock(T0 as i64);
+            e.set_store(Box::new(outbox));
+            e.register(AccountId::new("dev"), fini_app::compose::Backend { drafts: Arc::new(FakeGmail::default()), send: Arc::new(NoSend) });
+        }
+        let s = shared.clone();
+        cx.update(|cx| fini_app::app::init(cx, s));
+        let main = Win::open(cx, WindowModel::new(shared.clone(), WindowKind::Viewer), None);
+        let ui = integration::runtime::UiLoop::new(hub.clone(), shared.clone());
+        let mut s = Stage { hub, shared, eng, ui, main, cx: cx.clone(), _world: world };
+        s.wait(1_000);
+        s
+    }
+    fn wait(&mut self, ms: u64) {
+        for _ in 0..ms / 250 {
+            self.eng.borrow_mut().advance(250);
+            self.cx.executor().advance_clock(Duration::from_millis(250));
+            self.cx.run_until_parked();
+            let ui = &mut self.ui;
+            self.cx.update(|cx| ui.pass(cx, 0));
+            self.cx.run_until_parked();
+        }
+    }
+    fn has(&self, thread: &str, label: &Label) -> bool {
+        let s = self.shared.borrow();
+        s.mailbox.thread_messages(&fini_core::ids::ThreadId::new(thread)).iter().any(|m| m.labels.contains(label))
+    }
+    fn held(&self) -> usize {
+        self.eng.borrow().held_keys().len()
+    }
+    fn end(self) {
+        integration::runtime::uninstall();
+    }
+}
+
+/// Done draws its toast outside the reading pane, in an idle window it goes
+/// by itself after the time set in Settings, and the window then rests.
+#[gpui::test]
+fn tri_26_the_toast_is_drawn_and_goes_by_itself(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    for secs in [5u64, 8] {
+        s.shared.borrow_mut().settings.inbox.undo_toast_secs = secs as u32;
+        s.wait(250);
+        let row = row_ids(&viewer(&s.hub))[0].clone();
+        s.main.on(&row, "fini.done");
+        assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+        s.wait(secs * 1000 - 500);
+        assert!(s.main.toast().is_some(), "still there just before {secs} s");
+        s.wait(500);
+        assert_eq!(s.main.toast(), None);
+        let asked = s.main.asked.get();
+        s.wait(5_000);
+        assert_eq!(s.main.asked.get(), asked, "a window with no toast is not drawn");
+    }
+    s.end();
+}
+
+/// The toast names one action, and its Undo undoes that one.
+#[gpui::test]
+fn tri_26_clicking_undo_undoes_the_action_named(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.on("th-a", "fini.done");
+    s.main.on("th-b", "fini.star");
+    assert!(s.has("th-b", &Label::Starred));
+    s.main.click_undo();
+    assert!(!s.has("th-b", &Label::Starred), "the star, which the toast named");
+    assert!(!s.has("th-a", &Label::Inbox), "not the Done before it");
+    assert!(s.main.toast().unwrap().starts_with("Undid "));
+    assert!(s.main.vcx.debug_bounds("toast-undo").is_none(), "nothing left to undo here");
+    s.end();
+}
+
+/// VoiceOver hears the toast as a status, in the words on screen, and finds
+/// its Undo as a button.
+#[gpui::test]
+fn tri_26_the_toast_is_a_status_with_its_words_as_label(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.vcx.simulate_accessibility_activation();
+    s.main.on("th-a", "fini.done");
+    let json = s.main.vcx.update(|w, _| w.debug_a11y_tree_json()).expect("a11y tree");
+    fn roles(v: &serde_json::Value, label: &str, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("label").and_then(|l| l.as_str()) == Some(label) {
+                    out.extend(m.get("role").and_then(|r| r.as_str()).map(str::to_lowercase));
+                }
+                m.values().for_each(|x| roles(x, label, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| roles(x, label, out)),
+            _ => {}
+        }
+    }
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let role = |label: &str| {
+        let mut out = vec![];
+        roles(&tree, label, &mut out);
+        out
+    };
+    assert_eq!(role("Done · U to undo"), ["status"]);
+    assert!(role("Undo").contains(&"button".to_string()), "{:?}", role("Undo"));
+    s.end();
+}
+
+/// Something newer done in another window takes the first toast's Undo away:
+/// what it names is no longer what U would undo.
+#[gpui::test]
+fn tri_26_undo_is_withdrawn_when_another_window_acts(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let mut thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(s.main.handle.into()));
+    s.main.on("th-a", "fini.done");
+    let undo = s.main.vcx.debug_bounds("toast-undo").expect("Undo");
+    thread.run("fini.star");
+    assert!(thread.toast().is_some(), "a thread window draws its toast");
+    // Even a click that beats the redraw undoes nothing.
+    assert!(!s.main.with(|v, _, _| v.model.undo_toast()));
+    s.main.vcx.simulate_click(undo.center(), gpui::Modifiers::none());
+    assert!(s.has("th-b", &Label::Starred), "the star stays");
+    assert!(!s.has("th-a", &Label::Inbox));
+    s.wait(500);
+    assert!(s.main.toast().is_some());
+    assert!(s.main.vcx.debug_bounds("toast-undo").is_none());
+    s.end();
+}
+
+/// A thread window that closes while its toast still offers an Undo leaves
+/// it to the window it came from.
+#[gpui::test]
+fn tri_26_a_closing_window_leaves_its_toast_behind(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let main = s.main.handle.into();
+    let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
+    assert_eq!(s.main.toast(), None);
+    // The window is gone once this has run: do not look at it again.
+    thread.handle.update(cx, |v, w, cx| {
+        v.run("fini.done", None, w, cx);
+        v.run("window.close", None, w, cx);
+    }).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+    s.main.click_undo();
+    assert!(s.has("th-b", &Label::Inbox));
+    s.end();
+}
+
+/// The hold counts down on screen, second by second; its Undo cancels the
+/// send. A window with no toast is left alone meanwhile.
+#[gpui::test]
+fn cmp_28_the_countdown_is_drawn_and_its_undo_cancels_the_send(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let mut other = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), None);
+    s.main.reply_and_send("th-a");
+    assert_eq!(s.main.toast().as_deref(), Some("Sending in 10 s · Undo"));
+    s.wait(1_000);
+    let quiet = other.asked.get();
+    for left in (1..9).rev() {
+        s.wait(1_000);
+        let text = s.main.toast().unwrap();
+        assert!([left, left + 1].iter().any(|n| text == format!("Sending in {n} s · Undo")), "{left}: {text}");
+    }
+    assert_eq!(other.toast(), None);
+    assert_eq!(other.asked.get(), quiet, "nothing to show there");
+    assert_eq!(s.held(), 1);
+    s.main.click_undo();
+    assert_eq!(s.held(), 0, "cancelled");
+    assert_eq!(s.main.toast().as_deref(), Some("Send cancelled"));
+    assert!(s.main.with(|v, _, _| v.model.compose.is_some()), "the draft is back");
+    s.wait(6_000);
+    assert_eq!(s.main.toast(), None);
+    s.end();
+}
+
+/// Send, then Done: the toast names the Done, and both the click and U undo
+/// the Done, not the send. After the Done's time the countdown returns.
+#[gpui::test]
+fn tri_25_after_send_then_done_undo_undoes_the_done(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.eng.borrow_mut().settings.undo_secs = 30;
+    s.main.reply_and_send("th-a");
+    for click in [true, false] {
+        s.main.on("th-b", "fini.done");
+        assert_eq!(s.main.with(|v, _, _| v.model.dynamic().undo_title), "Undo Done");
+        s.wait(1_000);
+        assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"), "the countdown waits its turn");
+        if click {
+            s.main.click_undo();
+        } else {
+            s.main.run("fini.undo");
+        }
+        assert!(s.has("th-b", &Label::Inbox), "the Done is undone (click: {click})");
+        assert_eq!(s.held(), 1, "the send still counts down (click: {click})");
+    }
+    s.main.on("th-b", "fini.done");
+    s.wait(5_250);
+    assert!(s.main.toast().unwrap().starts_with("Sending in "), "the countdown is back");
+    // It names the send, so its Undo cancels that, with a Done above it.
+    s.main.click_undo();
+    assert_eq!(s.held(), 0);
+    assert!(!s.has("th-b", &Label::Inbox), "the Done stays");
+    s.end();
+}
+
+/// A send cancelled in one window is not "sent" in another that counted it.
+#[gpui::test]
+fn cmp_29_a_send_cancelled_elsewhere_is_not_called_sent(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let mut second = Win::open(cx, WindowModel::new(s.shared.clone(), WindowKind::Viewer), None);
+    s.main.reply_and_send("th-a");
+    s.wait(1_000);
+    assert!(second.toast().unwrap().starts_with("Sending in "), "every main window counts");
+    s.main.click_undo();
+    s.wait(1_000);
+    assert_eq!(second.toast(), None);
+    s.end();
+}
+
+/// Discarding in a compose window closes it: the main window offers the
+/// Undo, and that opens the draft again.
+#[gpui::test]
+fn cmp_39_a_discarded_compose_window_leaves_an_undo(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let draft = fini_app::state::compose::Draft::new(AccountId::new("dev"), None);
+    let main = s.main.handle.into();
+    let mut compose = Win::open(cx, WindowModel::compose_window(s.shared.clone(), draft), Some(main));
+    compose.run("fini.compose.tick");
+    compose.with(|v, _, cx| {
+        v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
+        v.model.edit(Some("Not yet"));
+        v.model.toast = Some("Saved to /a/b.pdf".into());
+        cx.notify();
+    });
+    assert_eq!(compose.toast().as_deref(), Some("Saved to /a/b.pdf"), "a compose window draws a toast");
+    compose.handle.update(cx, |v, w, cx| v.run("fini.compose.discard", None, w, cx)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.main.toast().as_deref(), Some("Draft discarded · Undo"));
+    s.main.click_undo();
+    assert_eq!(s.main.toast().as_deref(), Some("Draft restored"));
+    s.end();
+}
+
+/// Lets the hold of the one send end. The toast then says it is on its way,
+/// and offers no Undo.
+fn on_its_way(s: &mut Stage, thread: &str) -> String {
+    s.main.reply_and_send(thread);
+    let key = s.eng.borrow().held_keys()[0].clone();
+    s.wait(9_000);
+    assert!(s.main.toast().unwrap().starts_with("Sending in "));
+    s.wait(1_500);
+    assert_eq!(s.held(), 0);
+    assert_eq!(s.main.toast().as_deref(), Some("Sending…"));
+    assert!(s.main.vcx.debug_bounds("toast-undo").is_none(), "too late to undo");
+    key
+}
+
+/// The provider's answer to the send `key`.
+fn answer(s: &Stage, key: &str, result: Result<(), fini_core::send::SendError>) {
+    let result = result.map(|()| fini_core::send::SendReceipt { message: "m-sent".into(), thread: "th-sent".into() });
+    s.eng.borrow_mut().apply(fini_app::compose::engine::Done::Sent { key: key.into(), result });
+}
+
+/// The toast says `end`, goes after its time, and then nothing is drawn.
+fn ends_with(s: &mut Stage, end: &str) {
+    assert_eq!(s.main.toast().as_deref(), Some(end));
+    s.wait(5_500);
+    assert_eq!(s.main.toast(), None);
+    let asked = s.main.asked.get();
+    s.wait(3_000);
+    assert_eq!(s.main.asked.get(), asked, "at rest");
+}
+
+/// The hold ends with nobody at the keys and the provider is slow: the
+/// window says "Sending…" and rests until the answer, and only then "sent".
+#[gpui::test]
+fn cmp_28_a_send_confirmed_late_is_called_sent_only_then(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let key = on_its_way(&mut s, "th-a");
+    let asked = s.main.asked.get();
+    s.wait(20_000);
+    assert_eq!(s.main.toast().as_deref(), Some("Sending…"), "still no answer");
+    assert_eq!(s.main.asked.get(), asked, "nothing new to draw");
+    answer(&s, &key, Ok(()));
+    s.wait(500);
+    ends_with(&mut s, "Message sent");
+    s.end();
+}
+
+/// A send the provider refuses, or cannot be reached for, is never "sent".
+#[gpui::test]
+fn cmp_28_a_send_that_fails_is_in_the_outbox(cx: &mut TestAppContext) {
+    use fini_core::send::SendError;
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    for (thread, error) in [("th-a", SendError::Rejected("refused".into())), ("th-b", SendError::Transient("network: gone".into()))] {
+        let key = on_its_way(&mut s, thread);
+        answer(&s, &key, Err(error));
+        s.wait(500);
+        ends_with(&mut s, "Message in Outbox");
+        s.eng.borrow_mut().sends.clear();
+    }
+    s.end();
+}
+
+/// Offline by choice, the hold ends in the Outbox.
+#[gpui::test]
+fn cmp_28_a_hold_that_ends_offline_is_in_the_outbox(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.reply_and_send("th-a");
+    s.shared.borrow_mut().mailbox.offline_by_choice = true;
+    s.wait(10_500);
+    assert_eq!(s.held(), 0);
+    ends_with(&mut s, "Message in Outbox");
+    s.end();
+}
+
+/// The account goes during the hold: the message can never go out, so the
+/// countdown stops at once and the Outbox has it.
+#[gpui::test]
+fn cmp_28_an_account_removed_during_the_hold_sends_nothing(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.reply_and_send("th-a");
+    s.wait(3_000);
+    assert!(s.main.toast().unwrap().starts_with("Sending in "));
+    s.eng.borrow_mut().unregister(&AccountId::new("dev"));
+    s.wait(500);
+    assert_eq!(s.eng.borrow().outbox_status(&s.eng.borrow().sends[0]), "Not sent: its account was removed. Edit or Discard");
+    ends_with(&mut s, "Message in Outbox");
+    s.end();
+}
+
+/// A send that is gone with no answer is not called anything.
+#[gpui::test]
+fn cmp_28_a_send_that_vanishes_is_not_called_sent(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    on_its_way(&mut s, "th-a");
+    s.eng.borrow_mut().sends.clear();
+    s.wait(500);
+    assert_eq!(s.main.toast(), None);
+    s.end();
+}
+
+/// A Done while a message is on its way keeps its toast and its time; what
+/// became of the message comes after it, though the answer came before.
+#[gpui::test]
+fn cmp_28_a_newer_toast_has_its_time_before_the_result(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let key = on_its_way(&mut s, "th-a");
+    s.main.on("th-b", "fini.done");
+    s.wait(1_000);
+    answer(&s, &key, Ok(()));
+    s.wait(3_500);
+    assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+    s.wait(750);
+    ends_with(&mut s, "Message sent");
+    s.end();
+}
+
+/// What a window shows of a send follows it (an invite card's "Emailing in a
+/// moment" does), also when the send changes between two ticks and the
+/// window has no toast. In between, the window rests.
+#[gpui::test]
+fn cmp_28_a_window_is_drawn_when_a_send_it_may_show_changes(cx: &mut TestAppContext) {
+    use fini_app::compose::store::SendState;
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let other = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), None);
+    s.wait(1_000);
+    let drawn = |s: &mut Stage, what: &str| {
+        let before = other.asked.get();
+        s.wait(750);
+        assert!(other.asked.get() > before, "drawn: {what}");
+        let after = other.asked.get();
+        s.wait(2_000);
+        assert_eq!(other.asked.get(), after, "once: {what}");
+    };
+    s.main.reply_and_send("th-a");
+    drawn(&mut s, "held");
+    s.eng.borrow_mut().sends[0].state = SendState::Queued { error: "no network".into() };
+    s.eng.borrow_mut().sends[0].next_try_ms = i64::MAX;
+    drawn(&mut s, "queued");
+    s.eng.borrow_mut().sends[0].state = SendState::Queued { error: "refused".into() };
+    drawn(&mut s, "failed");
+    s.eng.borrow_mut().sends.clear();
+    drawn(&mut s, "gone");
+    s.end();
+}
+
+/// Two messages in their hold: the toast and U take the newer, and then the
+/// toast counts the other one down.
+#[gpui::test]
+fn cmp_29_two_messages_held_at_once(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.eng.borrow_mut().settings.undo_secs = 20;
+    s.main.reply_and_send("th-a");
+    let first = s.eng.borrow().held_keys();
+    s.wait(2_000);
+    s.main.reply_and_send("th-b");
+    assert_eq!(s.main.toast().as_deref(), Some("Sending in 20 s · Undo"), "the newer one");
+    assert_eq!(s.held(), 2);
+    s.main.click_undo();
+    assert_eq!(s.eng.borrow().held_keys(), first, "only the newer is cancelled");
+    assert_eq!(s.main.toast().as_deref(), Some("Send cancelled"));
+    s.wait(5_500);
+    assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the other one's countdown");
+    s.main.click_undo();
+    assert_eq!(s.held(), 0);
+    s.end();
+}
+
+/// A hold left by the last run counts on after a relaunch, and U or the
+/// toast's Undo cancels it.
+fn undo_after_relaunch(cx: &mut TestAppContext, click: bool) {
+    use fini_app::compose::store::{MemoryStore, SendState, StoredSend};
+    let _shared = timing_shared();
+    let left = StoredSend {
+        key: "left".into(),
+        account: "dev".into(),
+        draft: None,
+        thread: None,
+        rfc822: vec![],
+        release_at_ms: T0 as i64 + 20_000,
+        state: SendState::Held,
+        done_thread: None,
+        snapshot: Default::default(),
+        attempts: 0,
+        next_try_ms: T0 as i64 + 20_000,
+    };
+    let mut s = Stage::relaunched(cx, MemoryStore(Rc::new(RefCell::new(vec![left]))));
+    assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the countdown goes on");
+    assert_eq!(s.held(), 1);
+    if click {
+        s.main.click_undo();
+    } else {
+        s.main.run("fini.undo");
+    }
+    assert_eq!(s.held(), 0, "cancelled");
+    assert_eq!(s.main.toast().as_deref(), Some("Send cancelled"));
+    s.end();
+}
+
+#[gpui::test]
+fn cmp_29_u_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
+    undo_after_relaunch(cx, false);
+}
+
+#[gpui::test]
+fn cmp_29_the_toast_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
+    undo_after_relaunch(cx, true);
+}

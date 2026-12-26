@@ -325,7 +325,22 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
             if !Rc::ptr_eq(&v.model.shared, shared) {
                 return false;
             }
-            v.run("fini.compose.tick", None, window, cx);
+            let toast = v.model.toast.clone();
+            v.model.run_arg("fini.compose.tick", None);
+            // A window draws again only for what it shows: any send that was
+            // held, released, queued, failed or gone since its last tick
+            // (here or between ticks), its composer, or its toast.
+            let waiting = {
+                let e = eng.borrow();
+                Some((e.sends.iter().map(|s| (s.key.clone(), s.state.clone())).collect(), e.quit.clone()))
+            };
+            let changed = waiting != v.waiting;
+            v.waiting = waiting;
+            if changed || v.model.compose.is_some() || v.model.view == crate::state::mailbox::View::Outbox || !v.model.requests.is_empty() {
+                v.after_change(window, cx);
+            } else if v.model.toast != toast {
+                cx.notify();
+            }
             true
         });
         ran |= r.unwrap_or(false);

@@ -782,6 +782,11 @@ impl Triage {
         self.undo.stack.peek()
     }
 
+    /// That entry's id: which of two stacks' entries is the newer.
+    pub fn peek_undo_id(&self) -> Option<u64> {
+        self.undo.stack.peek_id()
+    }
+
     pub fn undo_len(&self) -> usize {
         self.undo.stack.len()
     }

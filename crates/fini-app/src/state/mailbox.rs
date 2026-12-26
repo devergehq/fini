@@ -289,7 +289,7 @@ pub struct AgentPresence {
 pub struct Mailbox {
     pub accounts: Vec<AccountEntry>,
     pub threads: Vec<Thread>,
-    pub messages: BTreeMap<MessageId, Message>,
+    pub messages: super::messages::Messages,
     /// Messages with attachments: count per message of real files only
     /// (REQ-ATT-40): no invites, inline images or cloud links.
     pub attachments: BTreeMap<MessageId, u8>,
@@ -358,6 +358,54 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// Everything a mirror fills in, as text, to compare two mailboxes. Every
+    /// field is named: a new one has to be added here or left out on purpose.
+    #[cfg(test)]
+    pub(crate) fn all_mirrored(&self) -> String {
+        let Mailbox {
+            accounts,
+            threads,
+            messages,
+            attachments,
+            invites,
+            online,
+            offline_by_choice,
+            allowed,
+            screener_waiting,
+            senders_rev,
+            generation,
+            shown,
+            marks,
+            tags,
+            possibly_critical,
+            notices,
+            registry,
+            index,
+            redo,
+            // The window's own, or a mirror leaves them alone.
+            saved_searches: _,
+            queue: _,
+            undo: _,
+            mcp_enabled: _,
+            agents_paused: _,
+            agents: _,
+            critical_waiting: _,
+            critical_done_today: _,
+            summaries: _,
+            starred_by: _,
+            provider: _,
+            // They count edits, and what was worked out from the fields above.
+            mirrored_rev: _,
+            rev: _,
+            rows_cache: _,
+            counts_cache: _,
+        } = self;
+        let index: BTreeMap<_, _> = index.iter().collect();
+        let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
+    }
+
     /// What a real launch starts with: no accounts, no mail, and online. Offline
     /// is a sync state, and with no account there is nothing to be offline from
     /// (the mirror agrees: no sync status counts as online).
@@ -625,17 +673,19 @@ impl Mailbox {
                         other => has(&Label::User(other.to_string())),
                     }
             }
-            // Local search: subject, or a message's sender name or address
-            // (REQ-USR-28 searches "for a sender's name").
-            View::Search(q) => {
-                let q = q.to_lowercase();
-                t.subject.to_lowercase().contains(&q)
-                    || t.messages.iter().filter_map(|m| self.messages.get(m)).any(|m| {
-                        m.from.email.to_lowercase().contains(&q) || m.from.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&q))
-                    })
-            }
+            View::Search(q) => self.matches_query(t, &q.to_lowercase()),
             View::Allowed | View::AgentDrafts | View::Outbox | View::Attachments => false,
         }
+    }
+
+    /// Local search: subject, or a message's sender name or address
+    /// (REQ-USR-28 searches "for a sender's name"). `q` is in lower case.
+    fn matches_query(&self, t: &Thread, q: &str) -> bool {
+        t.subject.to_lowercase().contains(q)
+            || t.messages
+                .iter()
+                .filter_map(|m| self.messages.get(m))
+                .any(|m| m.from.email.to_lowercase().contains(q) || m.from.name.as_deref().is_some_and(|n| n.to_lowercase().contains(q)))
     }
 
     /// The rows of a view under an account filter, newest first, with the
@@ -671,13 +721,16 @@ impl Mailbox {
                 .collect();
         }
         let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id)).collect();
-        if matches!(view, View::Search(_)) {
-            // Matching a query needs no class facts: narrow first, then sort
-            // and work out facts only for the hits (REQ-USR-28).
-            let none = Facts { class: None, labels: BTreeSet::new() };
-            threads.retain(|t| self.belongs_with(view, t, &none));
+        if let View::Search(q) = view {
+            let q = q.to_lowercase();
+            threads.retain(|t| self.matches_query(t, &q));
         }
         threads.sort_by(|a, b| b.last_date_ms.cmp(&a.last_date_ms).then(a.id.cmp(&b.id)));
+        if matches!(view, View::Search(_)) {
+            // Every thread left is a row: a search asks nothing of a thread's
+            // class or labels (REQ-USR-28).
+            return threads.iter().map(|t| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false }).collect();
+        }
         let facts: Vec<Facts> = threads.iter().map(|t| self.facts(t)).collect();
         let mut out = Vec::new();
         if view.is_inbox_view() {
@@ -860,12 +913,7 @@ impl Mailbox {
 
     /// The Edit menu's Undo title ("Undo Done"; REQ-MNU-06).
     pub fn undo_title(&self) -> String {
-        match self.undo.peek() {
-            Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-            Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-            Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-            None => "Undo".into(),
-        }
+        undo_title_of(self.undo.peek())
     }
 
     /// Reconnect: flush the offline queue to the provider in order.
@@ -878,6 +926,16 @@ impl Mailbox {
                 self.provider.apply(&a, &d);
             }
         }
+    }
+}
+
+/// The Edit menu's title for undoing `entry`.
+pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    match entry {
+        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
+        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
+        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
+        None => "Undo".into(),
     }
 }
 

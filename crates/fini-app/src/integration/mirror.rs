@@ -285,31 +285,32 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
     mb.messages.clear();
     mb.possibly_critical.clear();
     mb.tags.clear();
-    for k in t.inbox.thread_keys() {
-        let Some(st) = t.inbox.thread(k) else { continue };
-        let msgs = t.inbox.thread_messages(k);
-        let Some(latest) = msgs.iter().max_by_key(|m| m.date_ms) else { continue };
+    let mut newest = Vec::new();
+    t.inbox.each_thread_shared(|k, st, msgs| {
+        let Some((latest, _)) = msgs.iter().max_by_key(|(m, _)| m.date_ms) else { return };
         mb.threads.push(Thread {
             id: k.thread.clone(),
             account_id: k.account.clone(),
             subject: latest.subject.clone(),
             messages: st.messages.clone(),
             class_override: st.class_override,
-            last_date_ms: t.inbox.sort_time(k),
+            // As [`fini_triage::Inbox::sort_time`]: a thread back from snooze sorts at the top.
+            last_date_ms: latest.date_ms.max(st.resurfaced_ms.unwrap_or(i64::MIN)),
         });
-        for m in msgs {
-            mb.messages.insert(m.id.clone(), m.clone());
+        for (m, _) in msgs {
+            mb.messages.share(m);
         }
-        if t.inbox.possibly_critical(k) {
+        if msgs.iter().any(|(m, meta)| m.in_inbox() && meta.is_some_and(|x| !x.possibly_critical.is_empty())) {
             mb.possibly_critical.insert(k.thread.clone());
         }
         // The newest message a detector or pack named gives the row its chip.
-        let mut metas = t.inbox.meta_for_thread(k);
-        metas.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
-        if let Some(tag) = metas.iter().find_map(|(_, meta)| row_tag(&meta.classification)) {
+        newest.clear();
+        newest.extend_from_slice(msgs);
+        newest.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
+        if let Some(tag) = newest.iter().find_map(|(_, meta)| row_tag(&meta.as_ref()?.classification)) {
             mb.tags.insert(k.thread.clone(), tag.to_string());
         }
-    }
+    });
     // The shell keeps no undo of its own while triage owns the loop.
     mb.redo.clear();
     mb.reindex();
@@ -317,7 +318,7 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
 
 #[cfg(test)]
 mod tests {
-    use super::row_tag;
+    use super::*;
     use fini_core::class::MailClass;
     use fini_rules::pipeline::{Classification, Stage};
 
@@ -389,5 +390,211 @@ mod tests {
         mail(&mut t, "d", "dan@d.example");
         mirror_triage(&t, &mut mb);
         assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "new mail");
+    }
+
+    /// The mail half of a mirror as it was before it became one pass over
+    /// shared messages: each thread asked by itself, each message copied.
+    fn one_thread_at_a_time(t: &Triage, mb: &mut Mailbox) {
+        mb.threads.clear();
+        mb.messages.clear();
+        mb.possibly_critical.clear();
+        mb.tags.clear();
+        for k in t.inbox.thread_keys() {
+            let Some(st) = t.inbox.thread(k) else { continue };
+            let msgs = t.inbox.thread_messages(k);
+            let Some(latest) = msgs.iter().max_by_key(|m| m.date_ms) else { continue };
+            mb.threads.push(Thread {
+                id: k.thread.clone(),
+                account_id: k.account.clone(),
+                subject: latest.subject.clone(),
+                messages: st.messages.clone(),
+                class_override: st.class_override,
+                last_date_ms: t.inbox.sort_time(k),
+            });
+            for m in msgs {
+                mb.messages.insert(m.id.clone(), m.clone());
+            }
+            if t.inbox.possibly_critical(k) {
+                mb.possibly_critical.insert(k.thread.clone());
+            }
+            // The newest message a detector or pack named gives the row its chip.
+            let mut metas = t.inbox.meta_for_thread(k);
+            metas.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
+            if let Some(tag) = metas.iter().find_map(|(_, meta)| row_tag(&meta.classification)) {
+                mb.tags.insert(k.thread.clone(), tag.to_string());
+            }
+        }
+        mb.reindex();
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn to(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+    }
+
+    /// Mailboxes made by chance, changed step by step: accounts that come,
+    /// change places and go, ids two accounts share, invites, labels, overrides,
+    /// snoozed threads, Draft markers and the window's own edits.
+    #[test]
+    fn one_pass_over_shared_messages_mirrors_what_asking_each_thread_did() {
+        use crate::state::mailbox::DraftMarks;
+        use fini_core::account::{Account, Ownership, ProviderKind};
+        use fini_core::ids::{MessageId, ThreadId};
+        use fini_core::{Label, LabelDelta, Message};
+        use fini_triage::{MessageKey, ThreadKey};
+        let labels = [Label::Inbox, Label::Unread, Label::Starred, Label::Draft, Label::Sent, Label::Screener, Label::Muted, Label::Trash, Label::User("Work".into())];
+        let subjects = ["Lunch", "Invoice 12", "Weekly report", ""];
+        let mut seen = [0usize; 5];
+        for seed in 1..=12u64 {
+            let mut d = Dice(seed * 0x9E37_79B9);
+            let hub = Hub::new(Triage::with_defaults());
+            let mut ids: Vec<AccountId> = vec![];
+            for i in 0..2 + d.to(3) {
+                let id = AccountId::new(format!("a{i}"));
+                let mut a = Account::new(id.clone(), format!("a{i}@fini.example"), ProviderKind::Gmail, Ownership::Mine);
+                a.screener_on = d.to(2) == 0;
+                hub.triage.lock().unwrap().inbox.add_account(AccountInfo::new(a, &format!("A{i}"), "account.1"));
+                ids.push(id);
+            }
+            let (mut now, mut before) = (Mailbox::default(), Mailbox::default());
+            let mut n = 0;
+            for step in 0..60 {
+                for _ in 0..1 + d.to(4) {
+                    let mut t = hub.triage.lock().unwrap();
+                    let a = ids[d.to(ids.len())].clone();
+                    let key = |d: &mut Dice| MessageKey { account: a.clone(), message: MessageId::new(format!("m{}", d.to(n + 1))) };
+                    let thread = ThreadKey { account: a.clone(), thread: ThreadId::new(format!("t{}", d.to(25))) };
+                    match d.to(9) {
+                        0..=3 => {
+                            // Now and then the id and the thread of another account's message.
+                            let id = if d.to(6) == 0 { d.to(n + 1) } else { n };
+                            n += 1;
+                            let mut m = Message::fixture(&format!("m{id}"), thread.thread.as_str(), a.as_str());
+                            m.from = fini_core::Address::new(Some("Sender"), &format!("s{}@mail.example", d.to(12)));
+                            m.subject = subjects[d.to(subjects.len())].into();
+                            // Few dates, so that messages of one thread share one.
+                            m.date_ms = 1_700_000_000_000 + d.to(8) as i64 * 60_000;
+                            let k = MessageKey { account: a.clone(), message: m.id.clone() };
+                            t.ingest(fini_rules::MailItem::new(m), 1_700_000_000_000);
+                            // Named by a detector or a pack, which gives the row its chip.
+                            let named = match d.to(5) {
+                                0 => c(Stage::CriticalDetector, Some("DocuSign envelope to sign"), ""),
+                                1 => c(Stage::NotificationPack, None, "Vercel pack: Vercel deployment failed"),
+                                2 => c(Stage::NotificationPack, None, "Slack pack: Slack digest or notice"),
+                                _ => continue,
+                            };
+                            let (m, mut meta) = (t.inbox.message(&k).unwrap().clone(), t.inbox.meta(&k).unwrap().clone());
+                            meta.classification = named;
+                            t.inbox.insert_classified(m, meta);
+                        }
+                        4 | 5 => {
+                            let (add, remove) = (labels[d.to(labels.len())].clone(), labels[d.to(labels.len())].clone());
+                            let delta = LabelDelta { message: key(&mut d).message, add: [add].into(), remove: [remove].into() };
+                            t.inbox.apply_delta(&a, &delta);
+                        }
+                        6 => {
+                            if let Some(st) = t.inbox.thread_mut(&thread) {
+                                if d.to(2) == 0 {
+                                    st.class_override = [None, Some(MailClass::Critical), Some(MailClass::Marketing)][d.to(3)];
+                                } else {
+                                    st.resurfaced_ms = Some(1_700_000_000_000 + d.to(16) as i64 * 60_000);
+                                }
+                            }
+                        }
+                        7 => {
+                            if let Some(hits) = t.inbox.markers_mut(&key(&mut d)) {
+                                if hits.is_empty() {
+                                    hits.push(fini_rules::KeywordHit { keyword: "contract".into(), matched_in: fini_rules::keywords::MatchedIn::Subject });
+                                } else {
+                                    hits.clear();
+                                }
+                            }
+                        }
+                        _ => {
+                            let s = crate::attachments::meta::Summary { files: d.to(3) as u8, invite: d.to(2) == 0 };
+                            hub.parts.lock().unwrap().insert(key(&mut d).message, s);
+                        }
+                    }
+                }
+                if d.to(12) == 0 {
+                    let mut order: Vec<_> = ids.iter().map(|a| (a.clone(), 1 + d.to(6) as u8)).collect();
+                    let by = d.to(order.len());
+                    order.rotate_left(by);
+                    *hub.account_order.lock().unwrap() = order;
+                }
+                if step > 30 && ids.len() > 1 && d.to(20) == 0 {
+                    let gone = ids.remove(d.to(ids.len()));
+                    hub.removed.lock().unwrap().insert(gone.clone());
+                    hub.triage.lock().unwrap().remove_account(&gone);
+                    seen[0] += 1;
+                }
+                mirror(&hub, &mut now);
+                mirror(&hub, &mut before);
+                one_thread_at_a_time(&hub.triage.lock().unwrap(), &mut before);
+                assert_eq!(now.all_mirrored(), before.all_mirrored(), "seed {seed}, step {step}");
+                let marks = DraftMarks {
+                    ended: [MessageId::new(format!("m{}", d.to(n + 1)))].into(),
+                    replies: [(ids[d.to(ids.len())].clone(), ThreadId::new(format!("t{}", d.to(25))))].into(),
+                };
+                now.mark_drafts(marks.clone());
+                before.mark_drafts(marks);
+                assert_eq!(now.messages, before.messages, "seed {seed}, step {step}: Draft markers");
+                seen[1] += now.tags.len();
+                seen[2] += now.possibly_critical.len();
+                seen[3] += now.invites.len();
+                seen[4] += now.threads.iter().filter(|t| t.messages.len() > 1).count();
+                // The window's own edit goes with the next mirror.
+                if let Some(m) = now.messages.values_mut().nth(d.to(n + 1)) {
+                    m.subject = "edited in the window".into();
+                    m.labels.clear();
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "accounts removed, chips, possibly critical, invites, longer threads: {seen:?}");
+    }
+
+    /// The window and the model share a message until one of them changes it.
+    #[test]
+    fn a_window_and_the_model_never_edit_each_others_mail() {
+        use fini_core::account::{Account, Ownership, ProviderKind};
+        use fini_core::ids::MessageId;
+        use fini_core::{Label, LabelDelta, Message};
+        use fini_triage::MessageKey;
+        let a = AccountId::new("me");
+        let hub = Hub::new(Triage::with_defaults());
+        {
+            let mut t = hub.triage.lock().unwrap();
+            t.inbox.add_account(AccountInfo::new(Account::new(a.clone(), "me@fini.example", ProviderKind::Gmail, Ownership::Mine), "ME", "account.1"));
+            for id in ["m1", "m2"] {
+                t.ingest(fini_rules::MailItem::new(Message::fixture(id, "t1", "me")), 1_700_000_000_000);
+            }
+        }
+        let key = |id: &str| MessageKey { account: a.clone(), message: MessageId::new(id) };
+        let model = |id: &str| hub.triage.lock().unwrap().inbox.message(&key(id)).unwrap().clone();
+        let at = |id: &str| hub.triage.lock().unwrap().inbox.message(&key(id)).unwrap() as *const Message;
+        let mut mb = Mailbox::default();
+        mirror(&hub, &mut mb);
+        let (m1, m2) = (MessageId::new("m1"), MessageId::new("m2"));
+        assert!(std::ptr::eq(&mb.messages[&m1], at("m1")) && std::ptr::eq(&mb.messages[&m2], at("m2")), "mirrored without a copy");
+
+        // An edit in the window.
+        let was = model("m1");
+        mb.messages.get_mut(&m1).unwrap().labels.insert(Label::Starred);
+        mb.messages.get_mut(&m1).unwrap().subject = "edited".into();
+        assert_eq!(model("m1"), was, "the model's message is as it was");
+        assert!(std::ptr::eq(&mb.messages[&m2], at("m2")), "only the edited message was copied");
+
+        // An edit in the model.
+        let was = mb.messages[&m2].clone();
+        hub.triage.lock().unwrap().inbox.apply_delta(&a, &LabelDelta { message: m2.clone(), add: [Label::Starred].into(), remove: [Label::Unread].into() });
+        assert_ne!(model("m2"), was);
+        assert_eq!(mb.messages[&m2], was, "the window's message is as it was until the next mirror");
+        hub.triage.lock().unwrap().inbox.message_mut(&key("m1")).unwrap().subject = "model".into();
+        assert_eq!(mb.messages[&m1].subject, "edited");
+        mirror(&hub, &mut mb);
+        assert_eq!((&mb.messages[&m1], &mb.messages[&m2]), (&model("m1"), &model("m2")));
     }
 }

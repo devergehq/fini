@@ -818,6 +818,47 @@ mod budgets {
         v[(v.len() * 95).div_ceil(100) - 1]
     }
 
+    /// A search lists exactly the threads that match it, newest first, whatever
+    /// their class and labels. Some letters change length in lower case.
+    #[test]
+    fn a_search_lists_every_thread_that_matches_and_no_other() {
+        let mut b = Builder::default().account("me", "ME", "me@personal.example").account("dev", "DEV", "pat@deverge.example");
+        let senders = ["Stripe", "ÉCOLE Zoé", "İpek Işık", "Bob STRIPE", "Jörg Groß"];
+        let subjects = ["Invoice", "Your stripe payout", "İSTANBUL trip", "GROẞE Straße", "ΟΔΟΣ 7", ""];
+        let classes = [MailClass::Important, MailClass::Notification, MailClass::Marketing, MailClass::Critical];
+        let labels = [vec![], vec![Label::Screener], vec![Label::Muted, Label::Starred], vec![Label::Trash], vec![Label::Sent]];
+        let p = picks(1 << 30, 5 * 400);
+        for (i, k) in p.chunks(5).enumerate() {
+            let class = classes[k[3] % 4].clone();
+            b = b.thread(["me", "dev"][k[0] % 2], &format!("t{i:03}"), senders[k[1] % 5], subjects[k[2] % 6], class, &labels[k[4] % 5]);
+        }
+        let mb = b.build();
+        // Each thread asked by itself, the query put in lower case for each.
+        let matches = |t: &fini_core::mail::Thread, q: &str| {
+            let from = &mb.messages[&t.messages[0]].from;
+            [&t.subject, &from.email, from.name.as_ref().unwrap()].iter().any(|s| s.to_lowercase().contains(&q.to_lowercase()))
+        };
+        let queries = [
+            "", "a", "E", "stripe", "STRIPE", "b s", "bob stripe", "école", "İ", "i", "İpek", "istanbul", "İSTANBUL", "ß", "ẞ", "GROSS", "groß", "straße",
+            "ΟΔΟΣ", "οδος", "example.com", "zzz",
+        ];
+        for q in queries {
+            for filter in [vec![], vec![fini_core::ids::AccountId::new("dev")]] {
+                let view = View::Search(q.into());
+                let mut want: Vec<_> = mb.threads.iter().filter(|t| (filter.is_empty() || filter.contains(&t.account_id)) && matches(t, q)).collect();
+                want.sort_by(|a, b| b.last_date_ms.cmp(&a.last_date_ms).then(a.id.cmp(&b.id)));
+                let rows = mb.rows(&view, &filter);
+                assert_eq!(rows.iter().map(|r| (&r.thread, &r.account)).collect::<Vec<_>>(), want.iter().map(|t| (&t.id, &t.account_id)).collect::<Vec<_>>(), "{q:?}");
+                assert!(rows.iter().all(|r| !r.critical_band));
+                // İ in lower case is an i and a separate dot; ß is not ss.
+                assert_eq!(rows.is_empty(), ["zzz", "GROSS", "istanbul"].contains(&q), "{q:?}");
+                for t in &mb.threads {
+                    assert_eq!(mb.belongs(&view, &t.id), matches(t, q), "{q:?}");
+                }
+            }
+        }
+    }
+
     /// The first, uncached run is the cold one: hold it to the budget too.
     fn worst(v: &[Duration]) -> Duration {
         v.iter().copied().max().unwrap()
@@ -901,19 +942,25 @@ mod budgets {
             press(&mut m, "escape");
         }
         let mut search = vec![];
-        for _ in 0..20 {
+        // Another query each time: the mailbox keeps a search's rows until the
+        // mail changes, and a person searches for something new.
+        let queries = [
+            "stripe", "notion", "github", "vercel", "linear", "acme", "legal", "stone", "ann", "lee", "bob", "strip", "tripe", "notio", "otion",
+            "githu", "ithub", "verce", "ercel", "linea",
+        ];
+        for q in queries {
             press(&mut m, "/");
             while !m.search.text.is_empty() {
                 press(&mut m, "backspace"); // the field keeps the last query
             }
-            for c in ["s", "t", "r", "i", "p", "e"] {
-                press(&mut m, c);
+            for c in q.chars() {
+                press(&mut m, &c.to_string());
             }
             let t0 = Instant::now();
             press(&mut m, "enter");
             let n = m.rows().len();
             search.push(t0.elapsed());
-            assert!(n > 0, "Stripe's threads found: q {:?} view {:?} focus {:?} overlay {} ran {:?}", m.search.text, m.view, m.focus, m.overlay.is_some(), &m.ran[m.ran.len().saturating_sub(6)..]);
+            assert!(n > 0, "{q}'s threads found: q {:?} view {:?} focus {:?} overlay {} ran {:?}", m.search.text, m.view, m.focus, m.overlay.is_some(), &m.ran[m.ran.len().saturating_sub(6)..]);
             press(&mut m, "escape");
             press(&mut m, "escape");
         }
