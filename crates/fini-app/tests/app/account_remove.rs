@@ -449,3 +449,37 @@ fn cmp_04_an_idle_window_follows_the_known_drafts(cx: &mut TestAppContext) {
     }
     assert!(idle.marked(&mut r, &t));
 }
+
+/// "Sending in N s" and a queued send's retry run on compose's own ticker: it
+/// draws the window at each tick though the UI loop has nothing to do, and
+/// stops once nothing waits.
+#[gpui::test]
+fn cmp_40_the_send_countdown_draws_an_idle_window_by_itself(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    reply(&mut r);
+    r.run("fini.compose.save", None);
+    pump(&r);
+    r.run("fini.send", None);
+    let mut idle = Idle::new(&mut r);
+    let hub = r.integ.hub.clone();
+    let frames = || hub.triage.lock().unwrap().inbox.times_counted();
+    let mut tick = |r: &mut Rig| {
+        let before = frames();
+        r.vcx.executor().advance_clock(Duration::from_millis(500));
+        r.vcx.run_until_parked();
+        frames() - before
+    };
+    tick(&mut r);
+    for _ in 0..3 {
+        assert!(tick(&mut r) > 0, "a send is held: each tick draws");
+        assert!(!idle.pass(&mut r), "and the loop does not");
+    }
+    r.run("fini.undo_send", None);
+    r.run("fini.compose.close", None); // and with it the caret, which blinks
+    pump(&r);
+    idle.settle(&mut r);
+    for _ in 0..3 {
+        tick(&mut r);
+    }
+    assert_eq!(tick(&mut r), 0, "nothing waits: nothing draws");
+}
