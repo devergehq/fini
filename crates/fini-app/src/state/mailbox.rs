@@ -950,10 +950,41 @@ impl Mailbox {
         let kept = self.kept().unread_rows.get_mut(&key).filter(|(k, _)| k.as_ref() == keep).map(|(_, rows)| rows.ask());
         kept.unwrap_or_else(|| {
             self.count_work();
-            let rows = Rc::new(self.only_unread(&self.rows_shared(view, filter), keep));
+            let all = self.rows_shared(view, filter);
+            let other = self.kept().unread_rows.remove(&key);
+            let rows = match other {
+                Some((was, r)) => self.keep_instead(r.rows, &all, was.as_ref(), keep),
+                None => Rc::new(self.only_unread(&all, keep)),
+            };
             self.kept().unread_rows.insert(key, (keep.cloned(), KeptRows::new(&rows)));
             rows
         })
+    }
+
+    /// [`Self::only_unread`] of `all` with another thread kept: the cursor moved.
+    fn keep_instead(&self, mut rows: Rc<Vec<Row>>, all: &[Row], was: Option<&ThreadId>, keep: Option<&ThreadId>) -> Rc<Vec<Row>> {
+        let list = Rc::make_mut(&mut rows);
+        if let Some(was) = was.filter(|t| !self.is_unread(t)) {
+            list.retain(|r| r.critical_band || r.thread != *was);
+        }
+        if let Some(keep) = keep {
+            // `list` is `all` with rows left out: the kept one goes in after
+            // as many as come before it.
+            let mut at = 0;
+            for r in all {
+                if list.get(at) == Some(r) {
+                    at += 1;
+                } else if r.thread == *keep {
+                    list.insert(at, r.clone());
+                    at += 1;
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        if self.messages.len() <= 400 {
+            assert_eq!(*list, self.only_unread(all, keep), "the unread rows with another thread kept");
+        }
+        rows
     }
 
     fn only_unread(&self, rows: &[Row], keep: Option<&ThreadId>) -> Vec<Row> {

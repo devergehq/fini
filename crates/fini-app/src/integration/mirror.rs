@@ -566,8 +566,13 @@ mod tests {
             for f in [&[][..], &ids[..1], &ids[ids.len() - 1..]] {
                 assert_eq!(kept.rows(&v, f), afresh.rows(&v, f), "{at}: rows of {v:?} for {f:?}");
                 assert_eq!((kept.count(&v, f), kept.unread_in(&v, f)), (afresh.count(&v, f), afresh.unread_in(&v, f)), "{at}: counts of {v:?} for {f:?}");
-                let keep = kept.threads.get(d.to(3)).map(|t| t.id.clone());
-                assert_eq!(kept.unread_rows(&v, f, keep.as_ref()), afresh.unread_rows(&v, f, keep.as_ref()), "{at}: unread rows of {v:?} for {f:?}");
+                // The cursor stays or moves, now and then onto nothing.
+                for _ in 0..2 {
+                    let keep = afresh.threads.get(d.to(30)).map(|t| t.id.clone());
+                    let mut want = afresh.rows(&v, f);
+                    want.retain(|r| r.critical_band || afresh.is_unread(&r.thread) || Some(&r.thread) == keep.as_ref());
+                    assert_eq!(*kept.unread_rows(&v, f, keep.as_ref()), want, "{at}: unread rows of {v:?} for {f:?}, keeping {keep:?}");
+                }
             }
         }
         assert_eq!(kept.inbox_total(), afresh.inbox_total(), "{at}");
