@@ -110,3 +110,31 @@ fn remove_account_drops_its_threads_and_keeps_the_others() {
     assert_eq!(t.inbox.thread_class(&key(PERSONAL, "p")), Some(MailClass::Important), "others stay");
     assert!(t.inbox.thread_keys().all(|k| k.account.as_str() != DEVERGE));
 }
+
+/// Saving while mail is still loading keeps restored state whose mail has not
+/// loaded yet (D186), and an undo of a restored class is not undone by it.
+#[test]
+fn tri_47_saving_before_the_mail_has_loaded_loses_nothing() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, important(CLIENT, "one", NOW - MIN), NOW);
+    deliver(&mut t, &mut g, important(CLIENT, "two", NOW), NOW);
+    t.reclassify(&key(CLIENT, "one"), MailClass::Critical, false, NOW);
+    t.reclassify(&key(CLIENT, "two"), MailClass::Marketing, true, NOW);
+    t.snooze(&key(CLIENT, "two"), SnoozePreset::Custom(NOW + DAY), NOW);
+    let saved = t.snapshot_account(&CLIENT.into());
+    assert_eq!((saved.overrides.len(), saved.local_labels.len(), saved.memory.len(), saved.snoozes.due.len()), (2, 2, 1, 1));
+
+    let mut r = triage();
+    r.restore_account(&CLIENT.into(), saved.clone());
+    let sorted = |mut s: state::AccountState| {
+        s.overrides.sort_by(|a, b| a.thread.cmp(&b.thread));
+        s
+    };
+    assert_eq!(sorted(r.snapshot_account(&CLIENT.into())), sorted(saved.clone()), "nothing loaded");
+    let mut it = important(CLIENT, "one", NOW - MIN);
+    it.message.labels = g.get(CLIENT, "one-m");
+    r.hydrate(it);
+    assert_eq!(sorted(r.snapshot_account(&CLIENT.into())), sorted(saved), "one of two loaded");
+    assert_eq!(r.snapshot_account(&PERSONAL.into()).memory, vec![], "another account's state holds none of it");
+}

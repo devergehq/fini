@@ -145,9 +145,11 @@ pub struct NewAccount {
     pub clock: Arc<dyn Clock>,
 }
 
-/// State both halves read. Lock order: `triage` before `badge`.
+/// State both halves read. Lock order: `saved`, then `triage`, then `badge`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
+    /// Where each account's triage state is kept (D186).
+    pub saved: Mutex<super::saved::SavedStates>,
     pub badge: Mutex<Option<BadgeController>>,
     /// Each account's sync status, for the sidebar and banners (REQ-USR-14).
     pub status: Mutex<BTreeMap<AccountId, AccountStatus>>,
@@ -192,6 +194,7 @@ impl Hub {
     pub fn new(triage: Triage) -> Arc<Hub> {
         Arc::new(Hub {
             triage: Mutex::new(triage),
+            saved: Mutex::default(),
             badge: Mutex::new(None),
             status: Mutex::default(),
             local_auth: Mutex::default(),
@@ -230,8 +233,10 @@ impl Hub {
         self.adds.lock().unwrap().push(a);
     }
 
-    /// Ask the sync side to drop an account.
+    /// Ask the sync side to drop an account. Its triage state is not written
+    /// from here on: the store is about to be wiped.
     pub fn disconnect(&self, id: AccountId) {
+        self.saved.lock().unwrap().remove(&id);
         self.removes.lock().unwrap().push(id);
     }
 
@@ -457,7 +462,10 @@ impl Integration {
         }
         self.hub.status.lock().unwrap().insert(id.clone(), sync.status().clone());
         self.hub.removed.lock().unwrap().remove(&id);
+        // Connecting an account again: what is not written yet goes first.
+        self.hub.save_triage();
         self.hub.triage.lock().unwrap().add_account(info);
+        self.hub.restore_triage(&id, store.clone());
         self.hub.providers.lock().unwrap().insert(id.clone(), provider.clone());
         self.hub.aliases.lock().unwrap().remove(&id);
         self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own });
@@ -467,6 +475,7 @@ impl Integration {
     /// Remove an account: its sync engine, status and mail leave the model.
     pub fn remove_account(&mut self, id: &AccountId) {
         self.accounts.remove(id);
+        self.hub.saved.lock().unwrap().remove(id);
         self.hub.providers.lock().unwrap().remove(id);
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
@@ -523,6 +532,7 @@ impl Integration {
             let l = self.accounts.get_mut(&id).unwrap();
             l.sync.tick().await;
             self.after_sync(&id, now_ms).await;
+            self.hub.save_triage();
         }
         self.hub.update_badge();
         self.hub.bump();
@@ -679,6 +689,12 @@ impl Integration {
                 })
                 .collect();
             let raws: Vec<(Option<Vec<u8>>, bool)> = futures::stream::iter(fetches).buffered(RAW_FETCH_CONCURRENCY).collect().await;
+            // A Local-only account's classes are in its saved triage state, not on
+            // the provider: that mail is hydrated too, with the labels it had.
+            let saved_labels: HashSet<String> = {
+                let t = self.hub.triage.lock().unwrap();
+                chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_labels(id, &MessageId::new(m.as_str()))).cloned().collect()
+            };
             let mut items = Vec::with_capacity(chunk.len());
             for (m, (raw, fetched)) in chunk.iter().zip(raws) {
                 if let (Some(r), true) = (&raw, fetched) {
@@ -701,6 +717,7 @@ impl Integration {
                 if let Some(r) = raw.as_deref() {
                     self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), crate::attachments::meta::summary(r));
                 }
+                let stored = stored || (!is_new && saved_labels.contains(&m.provider_message_id));
                 items.push((is_new, stored, mail_item_verified(id, m, &names, raw.as_deref(), local)));
                 l.seen.insert(m.provider_message_id.clone(), labels);
             }

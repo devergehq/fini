@@ -9,7 +9,7 @@
 //!   `messages` row (via `upsert_synced_message`), which the views read and which carries the
 //!   sync-time authentication verdict (`set_auth_verdict`, REQ-SEC-14).
 //!
-//! `SyncStore` is infallible, so a store error here is logged and the operation reads as
+//! Apart from `saved_state` and `save_state`, `SyncStore` is infallible, so a store error here is logged and the operation reads as
 //! empty: sync then re-fetches, and label operations are idempotent, so nothing is lost
 //! that a later cycle does not restore.
 
@@ -160,5 +160,16 @@ impl SyncStore for Store {
         if let Err(e) = self.set_auth_verdict(a, &id.into(), &json) {
             log("verdict write", e);
         }
+    }
+
+    fn saved_state(&self, a: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.get_state(a, key).map_err(|e| e.to_string())
+    }
+    fn save_state(&self, a: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String> {
+        match value {
+            Some(v) => self.put_state(a, key, v),
+            None => self.delete_state(a, key),
+        }
+        .map_err(|e| e.to_string())
     }
 }

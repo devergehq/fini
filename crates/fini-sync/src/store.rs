@@ -11,6 +11,7 @@ use fini_provider::model::{LabelOp, MessageMeta, SendAsAlias, SyncCursor};
 use serde::{Deserialize, Serialize};
 use fini_provider::AccountId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Why a full sync is running.
@@ -109,6 +110,13 @@ pub trait SyncStore: Send + Sync {
     }
     /// Stores the sync-time result with the message (REQ-SEC-14).
     fn set_local_auth(&self, _account: &AccountId, _id: &str, _result: &LocalAuthResult) {}
+
+    /// Bytes the app keeps for the account under `key` (its triage state,
+    /// D186). A failed read is an error, never "nothing saved": the caller must
+    /// not write over what it could not read.
+    fn saved_state(&self, account: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String>;
+    /// Keeps `value` under `key`; `None` deletes it. On disk when this returns.
+    fn save_state(&self, account: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -122,12 +130,14 @@ struct AccountData {
     send_as_at: Option<u64>,
     labels: HashMap<String, String>,
     local_auth: HashMap<String, LocalAuthResult>,
+    saved: BTreeMap<String, Vec<u8>>,
 }
 
 /// In-memory `SyncStore`. Shared through an `Arc`, it outlives any one engine.
 #[derive(Default)]
 pub struct MemorySyncStore {
     data: Mutex<HashMap<AccountId, AccountData>>,
+    state_reads_fail: AtomicBool,
 }
 
 impl MemorySyncStore {
@@ -138,6 +148,17 @@ impl MemorySyncStore {
     fn with<R>(&self, a: &AccountId, f: impl FnOnce(&mut AccountData) -> R) -> R {
         let mut g = self.data.lock().unwrap();
         f(g.entry(a.clone()).or_default())
+    }
+
+    /// Makes `saved_state` fail while writes still work, so a caller that
+    /// writes over what it could not read is caught.
+    pub fn fail_state_reads(&self, fails: bool) {
+        self.state_reads_fail.store(fails, Ordering::SeqCst);
+    }
+
+    /// The keys saved for one account.
+    pub fn saved_keys(&self, a: &AccountId) -> Vec<String> {
+        self.with(a, |d| d.saved.keys().cloned().collect())
     }
 
     /// Wipes one account's local data (a reinstall).
@@ -212,5 +233,18 @@ impl SyncStore for MemorySyncStore {
         self.with(a, |d| {
             d.local_auth.insert(id.to_string(), r.clone());
         })
+    }
+    fn saved_state(&self, a: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.state_reads_fail.load(Ordering::SeqCst) {
+            return Err("saved state unavailable".into());
+        }
+        Ok(self.with(a, |d| d.saved.get(key).cloned()))
+    }
+    fn save_state(&self, a: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String> {
+        self.with(a, |d| match value {
+            Some(v) => d.saved.insert(key.into(), v.to_vec()),
+            None => d.saved.remove(key),
+        });
+        Ok(())
     }
 }
