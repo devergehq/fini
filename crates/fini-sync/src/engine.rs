@@ -557,6 +557,7 @@ impl AccountSync {
             .buffered(SOURCE_CONCURRENCY)
             .collect()
             .await;
+        let mut checks = vec![];
         for (id, verify, raw) in fetched {
             let Some(raw) = raw else { continue };
             if let Some(c) = &self.raw {
@@ -565,10 +566,18 @@ impl AccountSync {
                 }
             }
             if let (true, Some(dns)) = (verify, dns.clone()) {
-                let verified = tokio::task::spawn_blocking(move || fini_mime::localauth::verify_at_sync(&raw, &*dns)).await;
-                if let Ok(result) = verified {
-                    self.store.set_local_auth(&self.account, &id, &result);
-                }
+                checks.push(async move {
+                    let verified = tokio::task::spawn_blocking(move || fini_mime::localauth::verify_at_sync(&raw, &*dns)).await;
+                    (id, verified)
+                });
+            }
+        }
+        // Several at a time, each stored when done: one with slow domains does
+        // not hold up the others.
+        let mut checks = futures::stream::iter(checks).buffer_unordered(SOURCE_CONCURRENCY);
+        while let Some((id, verified)) = checks.next().await {
+            if let Ok(result) = verified {
+                self.store.set_local_auth(&self.account, &id, &result);
             }
         }
     }
