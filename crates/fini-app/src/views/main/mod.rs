@@ -46,6 +46,8 @@ pub struct MainView {
     pub close_reason: Option<&'static str>,
     /// Minimised to the Dock, as last logged.
     minimised: bool,
+    /// Frames drawn, for tests.
+    pub frames: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -127,6 +129,7 @@ impl MainView {
             platform_closing: false,
             close_reason: None,
             minimised: false,
+            frames: 0,
             _subs: vec![appearance, bounds, activation],
         }
     }
@@ -240,7 +243,7 @@ impl MainView {
         window.set_window_title(&self.model.title());
         // The list draws no band rows (they are the band card's lines), so its
         // items start after them.
-        let band = self.model.rows().iter().take_while(|r| r.critical_band).count();
+        let band = self.model.list().iter().take_while(|r| r.critical_band).count();
         if self.model.cursor >= band {
             self.list_scroll.scroll_to_item(self.model.cursor - band, gpui::ScrollStrategy::Top);
         }
@@ -327,6 +330,7 @@ fn label(t: &Theme, text: impl Into<SharedString>, token: &str, size: &str) -> g
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frames += 1;
         let t = self.theme();
         window.set_window_title(&self.model.title());
         self.model.refresh_derived();
@@ -738,7 +742,7 @@ impl MainView {
             if account && !accounts_started && !rail {
                 accounts_started = true;
                 // ACCOUNTS: "All accounts" clears the account filter.
-                let total = self.model.shared.borrow().mailbox.threads.iter().filter(|t| self.model.shared.borrow().mailbox.in_inbox(&t.id)).count();
+                let total = self.model.shared.borrow().mailbox.inbox_total();
                 col = col.child(div().h(px(24.))).child(heading("Accounts")).child(
                     div()
                         .id("sidebar-all-accounts")
@@ -963,7 +967,7 @@ impl MainView {
                 None => card,
             };
         }
-        let rows = m.rows();
+        let rows = m.list();
         let n = rows.len();
         // Critical mail is in the band only (P5): band rows are the band
         // card's lines, never list items, and always lead the rows.
@@ -975,7 +979,7 @@ impl MainView {
             n - nb,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let t = this.theme();
-                let rows = this.model.rows();
+                let rows = this.model.list();
                 let nb = rows.iter().take_while(|r| r.critical_band).count();
                 let range = range.start + nb..range.end + nb;
                 // Search results the mailbox never synced draw from the provider's row.
@@ -989,7 +993,7 @@ impl MainView {
         .track_scroll(&self.list_scroll)
         .flex_1()
         .min_h_0();
-        let band: Vec<_> = rows.iter().filter(|r| r.critical_band).cloned().collect();
+        let band = &rows[..nb];
         // An empty band collapses to one "No critical mail" line over every
         // inbox view, so the user knows it was checked (REQ-TRI-31). Like the
         // band card it sits outside the uniform list, which sizes every item
@@ -1011,7 +1015,7 @@ impl MainView {
                 n,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let t = this.theme();
-                    let rows = this.model.rows();
+                    let rows = this.model.list();
                     range.filter_map(|i| rows.get(i).cloned().map(|r| (i, r))).map(|(i, r)| this.allowed_row(&t, i, &r, focused_list, cx)).collect::<Vec<_>>()
                 }),
             )
@@ -1041,7 +1045,7 @@ impl MainView {
                     .pt(px(6.))
                     .flex()
                     .flex_col()
-                    .when(!band.is_empty(), |d| d.child(self.critical_band(t, &band, cx)))
+                    .when(!band.is_empty(), |d| d.child(self.critical_band(t, band, cx)))
                     .when(no_critical, |d| d.child(self.no_critical(t)))
                     .child(list),
             )
@@ -1319,12 +1323,18 @@ impl MainView {
             .into_any_element()
     }
 
+    /// The footer's words over a mail list.
+    pub fn footer_counts(&self) -> String {
+        let m = &self.model;
+        let s = m.shared.borrow();
+        let of = |v| s.mailbox.count(&v, &m.filter);
+        format!("{} important · {} other", of(View::Important), of(View::Other))
+    }
+
     /// The line under the list: the inbox split and the count in view.
     fn list_footer(&self, t: &Theme) -> AnyElement {
         let m = &self.model;
         let s = m.shared.borrow();
-        let imp = s.mailbox.count(&View::Important, &m.filter);
-        let other = s.mailbox.count(&View::Other, &m.filter);
         let search = crate::areas::area_ref::<crate::search::SearchArea>(m).and_then(|a| {
             let q = a.query_of(&m.view)?;
             let kinds: Vec<_> = a.merges.get(&q).map(|mg| mg.accounts.keys().filter_map(|id| s.mailbox.account(id).map(|x| x.account.provider)).collect()).unwrap_or_default();
@@ -1345,7 +1355,7 @@ impl MainView {
             .pb(px(12.))
             .border_t_1()
             .border_color(h(t, "border.subtle"))
-            .child(txt(t, search.unwrap_or_else(|| format!("{imp} important · {other} other")), 12.0, 400.0, h(t, "text.tertiary")).probe("list-footer-text"))
+            .child(txt(t, search.unwrap_or_else(|| self.footer_counts()), 12.0, 400.0, h(t, "text.tertiary")).probe("list-footer-text"))
             .into_any_element()
     }
 

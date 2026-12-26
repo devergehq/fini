@@ -270,7 +270,7 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
     // Both go through all the mail, and most changes (a Done, say) leave them as they are.
     let senders = Some(t.senders_rev());
     if mb.senders_rev != senders {
-        mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
+        mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All).into();
         mb.screener_waiting =
             t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
         mb.senders_rev = senders;

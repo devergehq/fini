@@ -2756,14 +2756,12 @@ impl<'a> Idle<'a> {
         let mark = fini_core::ids::ThreadId::new("not-a-thread");
         self.shared.borrow_mut().mailbox.tags.insert(mark.clone(), "mark".into());
         self.vcx.run_until_parked();
-        // Each frame counts the mail once.
-        let drawn = |h: &Hub| h.triage.lock().unwrap().inbox.times_counted();
-        let before = drawn(&self.hub);
+        let before = self.view.update(self.vcx, |v, _| v.frames);
         let (ui, tz) = (&mut self.ui, self.tz);
         let asked = gpui::TestAppContext::update(self.vcx, |cx| ui.pass(cx, tz));
         self.vcx.run_until_parked();
         let mirrored = self.shared.borrow_mut().mailbox.tags.remove(&mark).is_none();
-        Pass { asked, mirrored, frames: drawn(&self.hub) - before }
+        Pass { asked, mirrored, frames: self.view.update(self.vcx, |v, _| v.frames) - before }
     }
 
     fn end(self) {

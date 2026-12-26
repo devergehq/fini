@@ -13,7 +13,9 @@ use fini_core::mail::{Message, Thread};
 use fini_core::triage::{LabelDelta, TriageAction};
 use fini_core::undo::{UndoEntry, UndoStack};
 use fini_provider::accounts::AccountRegistry;
+use super::tracked::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// An account's sync health as the window shows it (10 "States").
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -221,9 +223,61 @@ impl View {
     }
 }
 
+/// A thread's class and which of the labels in [`bit`] its messages carry:
+/// small, since one is kept for every thread.
+#[derive(Clone, Copy)]
 struct Facts {
     class: Option<MailClass>,
-    labels: BTreeSet<Label>,
+    labels: u16,
+}
+
+impl Facts {
+    fn has(self, bit: u16) -> bool {
+        self.labels & bit != 0
+    }
+}
+
+const INBOX: u16 = 1;
+const UNREAD: u16 = 1 << 1;
+
+/// The bit of a label that a view or a number asks about; none for the others.
+fn bit(l: &Label) -> Option<u16> {
+    Some(match l {
+        Label::Inbox => INBOX,
+        Label::Unread => UNREAD,
+        Label::Starred => 1 << 2,
+        Label::Sent => 1 << 3,
+        Label::Draft => 1 << 4,
+        Label::Spam => 1 << 5,
+        Label::Trash => 1 << 6,
+        Label::Snoozed => 1 << 7,
+        Label::Muted => 1 << 8,
+        Label::Screener => 1 << 9,
+        Label::ScreenedOut => 1 << 10,
+        _ => return None,
+    })
+}
+
+fn newest_first(a: &Thread, b: &Thread) -> std::cmp::Ordering {
+    b.last_date_ms.cmp(&a.last_date_ms).then_with(|| a.id.cmp(&b.id))
+}
+
+/// A list's view and account filter.
+type Shows = (View, Vec<AccountId>);
+
+/// Lists and numbers worked out from the mail, kept until it changes: they go
+/// through every thread, and the window asks for them on every frame
+/// (REQ-USR-26 to REQ-USR-28).
+#[derive(Default)]
+struct Kept {
+    stamp: Option<Stamp>,
+    sorted: Option<Rc<Vec<(usize, Facts)>>>,
+    rows: HashMap<Shows, Rc<Vec<Row>>>,
+    /// The Unread filter's rows, with the thread that stays though it is read.
+    unread_rows: HashMap<Shows, (Option<ThreadId>, Rc<Vec<Row>>)>,
+    counts: HashMap<Shows, (usize, usize)>,
+    inbox: Option<usize>,
+    unread_counts: Option<(Vec<View>, Vec<AccountId>, Rc<UnreadCounts>)>,
 }
 
 /// One row of the list.
@@ -288,8 +342,8 @@ pub struct AgentPresence {
 #[derive(Default)]
 pub struct Mailbox {
     pub accounts: Vec<AccountEntry>,
-    pub threads: Vec<Thread>,
-    pub messages: super::messages::Messages,
+    pub threads: Tracked<Vec<Thread>>,
+    pub messages: Tracked<super::messages::Messages>,
     /// Messages with attachments: count per message of real files only
     /// (REQ-ATT-40): no invites, inline images or cloud links.
     pub attachments: BTreeMap<MessageId, u8>,
@@ -311,7 +365,7 @@ pub struct Mailbox {
     /// footer's "MCP: 1 agent connected" (D135).
     pub agents: Vec<AgentPresence>,
     /// Allowed senders, by name, for the Screener's Allowed tab (D171).
-    pub allowed: Vec<fini_triage::AllowedSender>,
+    pub allowed: Tracked<Vec<fini_triage::AllowedSender>>,
     /// Senders waiting in the Screener per account, read or unread (D171).
     pub screener_waiting: BTreeMap<AccountId, usize>,
     /// The [`fini_triage::Triage::senders_rev`] those two were read at.
@@ -338,7 +392,7 @@ pub struct Mailbox {
     /// Who starred a thread, when an agent did ("Starred by Bob").
     pub starred_by: BTreeMap<ThreadId, String>,
     /// Possibly-critical items in Screener and Other (REQ-TRI-39).
-    pub possibly_critical: BTreeSet<ThreadId>,
+    pub possibly_critical: Tracked<BTreeSet<ThreadId>>,
     pub provider: RecordingProvider,
     /// Changes the provider refused and Fini reverted ("Couldn't apply Mark
     /// as Read to 1 thread: the server refused it (403)"), newest last,
@@ -348,13 +402,10 @@ pub struct Mailbox {
     pub registry: AccountRegistry,
     index: HashMap<ThreadId, usize>,
     /// Bumped by every change through `&mut self` and by [`Mailbox::touch`];
-    /// with the thread and message counts it keys the rows cache.
+    /// part of the [`Stamp`] of what is kept.
     rev: std::cell::Cell<u64>,
-    /// `rows()` per (view, filter): one sort and one pass over 50,000
-    /// threads is 100 ms in a debug build, and the sidebar, menus, palette
-    /// and list each ask for rows every frame (REQ-USR-26 to REQ-USR-28).
-    rows_cache: std::cell::RefCell<HashMap<(View, Vec<AccountId>), (Stamp, std::rc::Rc<Vec<Row>>)>>,
-    counts_cache: std::cell::RefCell<Option<(Stamp, Vec<View>, Vec<AccountId>, std::rc::Rc<UnreadCounts>)>>,
+    kept: std::cell::RefCell<Kept>,
+    worked: std::cell::Cell<usize>,
 }
 
 impl Mailbox {
@@ -397,8 +448,8 @@ impl Mailbox {
             // They count edits, and what was worked out from the fields above.
             mirrored_rev: _,
             rev: _,
-            rows_cache: _,
-            counts_cache: _,
+            kept: _,
+            worked: _,
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
         let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
@@ -414,7 +465,10 @@ impl Mailbox {
     }
 }
 
-type Stamp = (u64, usize, usize);
+/// When what is kept is out of date: `rev`, then the threads, the messages, the
+/// allowed senders and the possibly-critical set, each of which notices by
+/// itself when it is written to.
+type Stamp = [u64; 5];
 
 /// Which messages compose says are drafts, and which are no more.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -477,7 +531,7 @@ impl Mailbox {
     }
 
     fn stamp(&self) -> Stamp {
-        (self.rev.get(), self.threads.len(), self.messages.len())
+        [self.rev.get(), self.threads.rev(), self.messages.rev(), self.allowed.rev(), self.possibly_critical.rev()]
     }
 
     /// Rebuild the thread index and re-sort accounts into registry order,
@@ -621,10 +675,7 @@ impl Mailbox {
     fn facts(&self, t: &Thread) -> Facts {
         let msgs: Vec<&Message> = t.messages.iter().filter_map(|m| self.messages.get(m)).collect();
         let class = thread_view_class(t.class_override, msgs.iter().copied());
-        let mut labels = BTreeSet::new();
-        for m in &msgs {
-            labels.extend(m.labels.iter().cloned());
-        }
+        let labels = msgs.iter().flat_map(|m| &m.labels).filter_map(bit).fold(0, |all, b| all | b);
         Facts { class, labels }
     }
 
@@ -632,7 +683,7 @@ impl Mailbox {
     /// count on the list's Unread filter (D169). Band rows are the band's,
     /// not the list's, and are not counted.
     pub fn unread_in(&self, view: &View, filter: &[AccountId]) -> usize {
-        self.rows_shared(view, filter).iter().filter(|r| !r.critical_band && self.is_unread(&r.thread)).count()
+        self.counts(view, filter).1
     }
 
     /// Does a thread belong in `view` (ignoring the Critical band)?
@@ -645,7 +696,10 @@ impl Mailbox {
     fn belongs_with(&self, view: &View, t: &Thread, f: &Facts) -> bool {
         let id = &t.id;
         let class = f.class;
-        let has = |l: &Label| f.labels.contains(l);
+        let has = |l: &Label| match bit(l) {
+            Some(b) => f.has(b),
+            None => t.messages.iter().filter_map(|m| self.messages.get(m)).any(|m| m.labels.contains(l)),
+        };
         let screener = has(&Label::Screener);
         match view {
             View::Inbox | View::Important => class == Some(MailClass::Important) && !screener,
@@ -695,19 +749,31 @@ impl Mailbox {
     }
 
     /// [`Mailbox::rows`] without the copy, cached until the mailbox changes.
-    pub fn rows_shared(&self, view: &View, filter: &[AccountId]) -> std::rc::Rc<Vec<Row>> {
+    pub fn rows_shared(&self, view: &View, filter: &[AccountId]) -> Rc<Vec<Row>> {
         let key = (view.clone(), filter.to_vec());
-        let stamp = self.stamp();
-        if let Some((st, rows)) = self.rows_cache.borrow().get(&key) {
-            if *st == stamp {
-                return rows.clone();
-            }
-        }
-        let rows = std::rc::Rc::new(self.compute_rows(view, filter));
-        let mut c = self.rows_cache.borrow_mut();
-        c.retain(|_, (st, _)| *st == stamp);
-        c.insert(key, (stamp, rows.clone()));
-        rows
+        let kept = self.kept().rows.get(&key).cloned();
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let rows = Rc::new(self.compute_rows(view, filter));
+            self.kept().rows.insert(key, rows.clone());
+            rows
+        })
+    }
+
+    /// The rows the Unread filter leaves: the band, the unread threads and
+    /// `keep`, read or not (D169).
+    pub fn unread_rows(&self, view: &View, filter: &[AccountId], keep: Option<&ThreadId>) -> Rc<Vec<Row>> {
+        let key = (view.clone(), filter.to_vec());
+        // An unread thread stays anyway, so moving over one changes nothing.
+        let keep = keep.filter(|t| !self.is_unread(t));
+        let kept = self.kept().unread_rows.get(&key).filter(|(k, _)| k.as_ref() == keep).map(|(_, rows)| rows.clone());
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let rows = self.rows_shared(view, filter);
+            let rows = Rc::new(rows.iter().filter(|r| r.critical_band || self.is_unread(&r.thread) || Some(&r.thread) == keep).cloned().collect::<Vec<_>>());
+            self.kept().unread_rows.insert(key, (keep.cloned(), rows.clone()));
+            rows
+        })
     }
 
     fn compute_rows(&self, view: &View, filter: &[AccountId]) -> Vec<Row> {
@@ -720,44 +786,114 @@ impl Mailbox {
                 .map(|a| Row { thread: allowed_row_id(&a.key), account: a.account.clone(), critical_band: false })
                 .collect();
         }
-        let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id)).collect();
         if let View::Search(q) = view {
+            // Every match is a row: a search asks nothing of a thread's class
+            // or labels (REQ-USR-28), so it doesn't work them out either.
             let q = q.to_lowercase();
-            threads.retain(|t| self.matches_query(t, &q));
-        }
-        threads.sort_by(|a, b| b.last_date_ms.cmp(&a.last_date_ms).then(a.id.cmp(&b.id)));
-        if matches!(view, View::Search(_)) {
-            // Every thread left is a row: a search asks nothing of a thread's
-            // class or labels (REQ-USR-28).
+            let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id) && self.matches_query(t, &q)).collect();
+            threads.sort_by(|a, b| newest_first(a, b));
             return threads.iter().map(|t| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false }).collect();
         }
-        let facts: Vec<Facts> = threads.iter().map(|t| self.facts(t)).collect();
-        let mut out = Vec::new();
-        if view.is_inbox_view() {
-            for (t, f) in threads.iter().zip(&facts) {
-                if f.class == Some(MailClass::Critical) {
-                    out.push(Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: true });
+        let row = |t: &Thread, critical_band| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band };
+        let (mut out, mut own) = (Vec::new(), Vec::new());
+        for (i, f) in self.sorted().iter() {
+            let t = &self.threads[*i];
+            if !Self::passes_filter(filter, &t.account_id) {
+                continue;
+            }
+            if view.is_inbox_view() && f.class == Some(MailClass::Critical) {
+                out.push(row(t, true));
+            }
+            if self.belongs_with(view, t, f) {
+                own.push(row(t, false));
+            }
+        }
+        out.append(&mut own);
+        out
+    }
+
+    /// Every thread's place in `threads`, newest first, with its facts.
+    fn sorted(&self) -> Rc<Vec<(usize, Facts)>> {
+        let kept = self.kept().sorted.clone();
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let mut order: Vec<usize> = (0..self.threads.len()).collect();
+            order.sort_by(|a, b| newest_first(&self.threads[*a], &self.threads[*b]));
+            let sorted = Rc::new(order.into_iter().map(|i| (i, self.facts(&self.threads[i]))).collect::<Vec<_>>());
+            self.kept().sorted = Some(sorted.clone());
+            sorted
+        })
+    }
+
+    /// What is kept from the mail as it is now. The one place that throws
+    /// kept lists and numbers away: all of them, whenever the stamp differs.
+    fn kept(&self) -> std::cell::RefMut<'_, Kept> {
+        let mut kept = self.kept.borrow_mut();
+        let stamp = self.stamp();
+        if kept.stamp != Some(stamp) {
+            *kept = Kept { stamp: Some(stamp), ..Kept::default() };
+        }
+        kept
+    }
+
+    fn count_work(&self) {
+        self.worked.set(self.worked.get() + 1);
+    }
+
+    /// How many times a list or a number was worked out from the mail rather
+    /// than taken from what is kept: not at all by a frame without a change.
+    pub fn times_worked(&self) -> usize {
+        self.worked.get()
+    }
+
+    /// How many threads a view's own list holds, and how many are unread. The
+    /// Critical band's rows are the band's, not the list's.
+    fn counts(&self, view: &View, filter: &[AccountId]) -> (usize, usize) {
+        let key = (view.clone(), filter.to_vec());
+        let kept = self.kept().counts.get(&key).copied();
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let mut n = (0, 0);
+            let mut add = |unread: bool| {
+                n.0 += 1;
+                n.1 += usize::from(unread);
+            };
+            match view {
+                View::Allowed | View::Search(_) => self.rows_shared(view, filter).iter().for_each(|r| add(self.is_unread(&r.thread))),
+                _ => {
+                    for (i, f) in self.sorted().iter() {
+                        let t = &self.threads[*i];
+                        if Self::passes_filter(filter, &t.account_id) && self.belongs_with(view, t, f) {
+                            add(f.has(UNREAD));
+                        }
+                    }
                 }
             }
-        }
-        for (t, f) in threads.iter().zip(&facts) {
-            if self.belongs_with(view, t, f) {
-                out.push(Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false });
-            }
-        }
-        out
+            self.kept().counts.insert(key, n);
+            n
+        })
+    }
+
+    /// Threads with a message in the inbox, on every account.
+    pub fn inbox_total(&self) -> usize {
+        let kept = self.kept().inbox;
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let n = self.sorted().iter().filter(|(_, f)| f.has(INBOX)).count();
+            self.kept().inbox = Some(n);
+            n
+        })
     }
 
     /// Every sidebar count in one pass over the threads, each thread's facts
     /// worked out once; the same numbers as counting each view's rows, but
     /// one pass instead of one sort per view. Cached until the mailbox changes.
-    pub fn unread_counts(&self, views: &[View], filter: &[AccountId]) -> std::rc::Rc<UnreadCounts> {
-        let stamp = self.stamp();
-        if let Some((st, v, f, c)) = &*self.counts_cache.borrow() {
-            if *st == stamp && v == views && f == filter {
-                return c.clone();
-            }
+    pub fn unread_counts(&self, views: &[View], filter: &[AccountId]) -> Rc<UnreadCounts> {
+        let kept = self.kept().unread_counts.as_ref().filter(|(v, f, _)| v == views && f == filter).map(|(_, _, c)| c.clone());
+        if let Some(c) = kept {
+            return c;
         }
+        self.count_work();
         let mut out = UnreadCounts::default();
         for v in views {
             out.views.insert(v.clone(), 0);
@@ -780,8 +916,8 @@ impl Mailbox {
                 *out.accounts.entry(t.account_id.clone()).or_default() += 1;
             }
         }
-        let c = std::rc::Rc::new(out);
-        *self.counts_cache.borrow_mut() = Some((stamp, views.to_vec(), filter.to_vec(), c.clone()));
+        let c = Rc::new(out);
+        self.kept().unread_counts = Some((views.to_vec(), filter.to_vec(), c.clone()));
         c
     }
 
@@ -804,7 +940,7 @@ impl Mailbox {
     /// Threads in a view, the Critical band left out.
 
     pub fn count(&self, view: &View, filter: &[AccountId]) -> usize {
-        self.rows_shared(view, filter).iter().filter(|r| !r.critical_band).count()
+        self.counts(view, filter).0
     }
 
     /// Apply a triage action to threads: locally at once, then to the

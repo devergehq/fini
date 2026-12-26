@@ -458,16 +458,14 @@ impl WindowModel {
             return Rc::new(rows);
         }
         let s = self.shared.borrow();
-        let rows = s.mailbox.rows_shared(&self.view, &self.filter);
         if self.unread_only && self.view.has_read_filter() {
             // Unread cuts the list to its unread threads; the band above
             // stays (D169). The thread under the cursor stays too, though
             // opening it marked it read, so the reader never loses it; it
             // leaves once the cursor does.
-            let keep = self.anchor.as_ref().map(|(_, id)| id);
-            return Rc::new(rows.iter().filter(|r| r.critical_band || s.mailbox.is_unread(&r.thread) || Some(&r.thread) == keep).cloned().collect());
+            return s.mailbox.unread_rows(&self.view, &self.filter, self.anchor.as_ref().map(|(_, id)| id));
         }
-        rows
+        s.mailbox.rows_shared(&self.view, &self.filter)
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -756,7 +754,7 @@ impl WindowModel {
 
     /// 03's empty state lines (REQ-WIN-19), or none when the view has rows.
     pub fn empty_state(&self) -> Option<Vec<String>> {
-        if !self.rows().is_empty() || self.kind != WindowKind::Viewer {
+        if !self.list().is_empty() || self.kind != WindowKind::Viewer {
             return None;
         }
         let s = self.shared.borrow();
@@ -843,7 +841,7 @@ impl WindowModel {
         let ctx = self.context();
         let compose = self.compose.is_some() && self.focus == Pane::Compose;
         let text_ctx = Contexts::get().in_text(&ctx);
-        let rows = self.rows();
+        let rows = self.list();
         let selected_account = focused.as_ref().and_then(|t| mb.thread(t)).map(|t| t.account_id.clone()).or_else(|| self.filter.first().cloned());
         let acc = selected_account.as_ref().and_then(|a| mb.account(a));
         let mut st = MenuState {

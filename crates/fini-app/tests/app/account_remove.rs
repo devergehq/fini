@@ -465,14 +465,13 @@ fn cmp_40_the_send_countdown_draws_an_idle_window_by_itself(cx: &mut TestAppCont
     eng.borrow_mut().set_clock(now);
     r.run("fini.send", None);
     let mut idle = Idle::new(&mut r);
-    let hub = r.integ.hub.clone();
-    let frames = || hub.triage.lock().unwrap().inbox.times_counted();
+    let frames = |r: &mut Rig| r.view.update(r.vcx, |v, _| v.frames);
     let mut tick = |r: &mut Rig| {
-        let before = frames();
+        let before = frames(r);
         eng.borrow_mut().advance(500);
         r.vcx.executor().advance_clock(Duration::from_millis(500));
         r.vcx.run_until_parked();
-        frames() - before
+        frames(r) - before
     };
     tick(&mut r);
     for _ in 0..3 {
