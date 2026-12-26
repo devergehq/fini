@@ -133,6 +133,8 @@ pub enum Request {
     Close,
     FocusOrigin,
     OAuth(AccountId),
+    /// "Revoke Access and Remove…", confirmed with the typed address.
+    RemoveAccount { account: AccountId, address: String },
     Settings,
     ToggleFullScreen,
     Minimize,
@@ -1918,7 +1920,8 @@ impl WindowModel {
         crate::compose::engine(&self.shared).borrow_mut().signature_failures.clear();
         // Clicking dismisses the refused-change notices; they have been read.
         if !self.shared.borrow().mailbox.notices.is_empty() {
-            if let Some(hub) = crate::inbox::live_hub() {
+            // With or without an account left: a removal is said here too.
+            if let Some(hub) = crate::integration::hub() {
                 hub.triage.lock().unwrap().banners.clear();
             }
             self.shared.borrow_mut().mailbox.notices.clear();
@@ -2073,12 +2076,7 @@ impl WindowModel {
                     a.spam = 0;
                 }
             }
-            Dialog::Revoke { account, .. } => {
-                let mut s = self.shared.borrow_mut();
-                s.mailbox.accounts.retain(|a| a.id() != &account);
-                let _ = s.mailbox.registry.remove(&account);
-                s.mailbox.reindex();
-            }
+            Dialog::Revoke { account, address, .. } => self.requests.push(Request::RemoveAccount { account, address }),
         }
         true
     }

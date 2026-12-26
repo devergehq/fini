@@ -2881,7 +2881,7 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
 
     // The window's own copy, changed without the hub, is put right.
     type Own = fn(&mut WindowModel);
-    let own: [(&str, Own); 3] = [
+    let own: [(&str, Own); 2] = [
         ("a Draft marker", |w| {
             let mut s = w.shared.borrow_mut();
             s.mailbox.messages.values_mut().next().unwrap().labels.insert(Label::Draft);
@@ -2889,11 +2889,6 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
         }),
         ("Toggle Offline", |w| {
             w.run("fini.toggle_offline");
-        }),
-        ("Revoke", |w| {
-            let a = w.shared.borrow().mailbox.accounts[0].account.clone();
-            w.dialog = Some(fini_app::views::main::model::Dialog::Revoke { account: a.id, address: a.email.clone(), typed: a.email });
-            assert!(w.dialog_confirm());
         }),
     ];
     for (name, f) in own {

@@ -1,0 +1,451 @@
+//! "Revoke Access and Remove…" in the main window does what Settings' − does
+//! (REQ-MNU-12, REQ-PRV-29, REQ-SEC-28), and a saved reply keeps its Draft
+//! marker while mail syncs (REQ-CMP-04). The real store and sync side against
+//! the local Gmail mock; no network.
+
+use fini_app::accounts::{self, AddAccount, Connector};
+use fini_app::app;
+use fini_app::integration::engine::Integration;
+use fini_app::integration::runtime;
+use fini_app::keymap::{Keymap, Platform, Preset};
+use fini_app::state::fixture::Builder;
+use fini_app::state::compose::ComposeFocus;
+use fini_app::state::layout::WindowKind;
+use fini_app::state::mailbox::View;
+use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
+use fini_app::views::main::MainView;
+use fini_app::views::settings as sv;
+use fini_core::ids::ThreadId;
+use fini_core::secret::MemorySecretStore;
+use fini_core::{Label, SecretStore};
+use fini_provider::{AccountId, ProviderKind};
+use fini_store::{Store, StorePaths};
+use fini_sync::test_support::{MockGmail, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET};
+use fini_sync::{BrowserOpener, GoogleOrigin, ManualClock, SyncStore};
+use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+const NOW: u64 = 1_765_400_000_000;
+const ADDRESS: &str = "pat@example.com";
+
+/// The user's browser: signs in and clicks Allow on the mock's consent page.
+struct Allow;
+
+#[async_trait::async_trait]
+impl BrowserOpener for Allow {
+    async fn open(&self, url: &url::Url) {
+        let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(3)).build().unwrap();
+        let _ = c.get(url.clone()).send().await;
+    }
+}
+
+struct Rig<'a> {
+    mock: Arc<MockGmail>,
+    secrets: Arc<dyn SecretStore>,
+    store: Arc<Store>,
+    integ: Integration,
+    shared: SharedRef,
+    account: AccountId,
+    view: gpui::Entity<MainView>,
+    vcx: &'a mut VisualTestContext,
+    seen: u64,
+    clock: Arc<ManualClock>,
+    dir: tempfile::TempDir,
+}
+
+/// A main window with one Google account, signed in and synced.
+fn rig(cx: &mut TestAppContext) -> Rig<'_> {
+    let rt = runtime::runtime();
+    let mock = rt.block_on(MockGmail::start());
+    mock.register_client(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    fini_sync::set_google_shared_client(secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") }, secrets.as_ref()).unwrap());
+    let clock = ManualClock::new(NOW);
+    accounts::install(Connector {
+        origin: GoogleOrigin::Local(mock.origin()),
+        secrets: secrets.clone(),
+        opener: Arc::new(Allow),
+        clock: clock.clone(),
+        store: store.clone() as Arc<dyn SyncStore>,
+        wipe: Some(store.clone()),
+    });
+    let c = accounts::connector().unwrap();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    runtime::install(integ.hub.clone());
+
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(Builder::default().build(), Keymap::defaults(Platform::Mac, Preset::Fini))));
+    let (s2, d2) = (shared.clone(), dir.path().join("settings"));
+    cx.update(|cx| {
+        app::init(cx, s2);
+        sv::init_in(cx, d2.clone(), d2.join("keymap.json"));
+    });
+
+    let compose = fini_app::compose::engine(&shared);
+    let account = {
+        let mut s = shared.borrow_mut();
+        let mut flow = AddAccount::new();
+        let account = flow.choose(ProviderKind::Gmail, secrets.as_ref(), &s.settings).unwrap();
+        flow.signed_in(rt.block_on(accounts::sign_in(&c, account.clone())), &s.settings);
+        let form = flow.form_mut().unwrap().clone();
+        accounts::commit(&form, &c, &mut s.settings, &integ.hub, &compose).unwrap();
+        account
+    };
+    let s3 = shared.clone();
+    let (view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(s3, WindowKind::Viewer), None, window, cx));
+    vcx.simulate_resize(size(px(1300.), px(900.)));
+    let mut r = Rig { mock, secrets, store, integ, shared, account, view, vcx, seen: 0, clock, dir };
+    for _ in 0..20 {
+        r.tick();
+        if accounts::has_row(&r.shared.borrow().mailbox, &r.account) {
+            break;
+        }
+    }
+    assert!(r.listed(), "the account has synced");
+    r
+}
+
+impl Rig<'_> {
+    /// One pass of the sync side, mirrored into the window.
+    fn tick(&mut self) {
+        runtime::runtime().block_on(self.integ.tick(NOW as i64));
+        self.seen = runtime::mirror_if_changed(&self.integ.hub, &self.shared, self.seen);
+        self.vcx.update(|w, _| w.refresh());
+        self.vcx.run_until_parked();
+    }
+    fn run(&mut self, cmd: &'static str, arg: Option<String>) {
+        self.view.update_in(self.vcx, |v, w, cx| v.run(cmd, arg.as_deref(), w, cx));
+        self.vcx.run_until_parked();
+    }
+    /// The menu command, the address typed, and the dialog's button.
+    fn remove(&mut self, typed: &str) {
+        self.run("fini.account.remove", Some(self.account.to_string()));
+        self.view.update(self.vcx, |v, cx| {
+            v.model.edit(Some(typed));
+            cx.notify();
+        });
+        self.vcx.run_until_parked();
+        let b = self.vcx.debug_bounds("dialog-confirm").expect("the dialog is drawn");
+        self.vcx.simulate_click(b.center(), Modifiers::none());
+        self.vcx.run_until_parked();
+    }
+    /// Wait for what the window says once the removal has finished.
+    fn said(&mut self) -> String {
+        for _ in 0..500 {
+            if let Some(b) = self.view.read_with(self.vcx, |v, _| v.model.banners().last().cloned()) {
+                return b.text;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            self.vcx.executor().advance_clock(Duration::from_millis(60));
+            self.vcx.run_until_parked();
+        }
+        String::new()
+    }
+    fn listed(&self) -> bool {
+        self.shared.borrow().mailbox.accounts.iter().any(|a| a.id() == &self.account)
+    }
+    fn in_settings(&self) -> bool {
+        self.shared.borrow().settings.account(self.account.as_str()).is_some()
+    }
+    fn token(&self) -> bool {
+        self.secrets.get(&fini_sync::google_refresh_token_key(&self.account)).unwrap().is_some()
+    }
+    fn settings_file(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("settings/settings.json")).unwrap_or_default()
+    }
+    fn untouched(&self) {
+        assert!(self.listed() && self.in_settings() && self.token());
+        assert!(self.mock.has_grant(MOCK_CLIENT_ID));
+        assert!(!self.store.messages(&self.account).is_empty());
+    }
+}
+
+impl Drop for Rig<'_> {
+    fn drop(&mut self) {
+        runtime::uninstall();
+    }
+}
+
+#[gpui::test]
+fn mnu_12_revoke_and_remove_revokes_wipes_and_the_account_stays_gone(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.untouched();
+    r.view.update(r.vcx, |v, _| v.model.filter = vec![v.model.shared.borrow().mailbox.accounts[0].id().clone()]);
+    r.remove(ADDRESS);
+    let said = r.said();
+    assert!(!r.mock.has_grant(MOCK_CLIENT_ID), "revoked at Google");
+    assert!(!r.token(), "its Keychain items are deleted");
+    assert!(r.store.messages(&r.account).is_empty(), "its mail is wiped");
+    assert!(!r.in_settings());
+    assert_eq!(said, format!("Removed {ADDRESS}."));
+    assert!(!r.settings_file().contains(ADDRESS), "and saved so");
+    for _ in 0..3 {
+        r.tick();
+        assert!(!r.listed(), "gone, and it stays gone");
+    }
+    assert!(!r.integ.accounts.contains_key(&r.account));
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.filter.is_empty()), "the window no longer shows only that account");
+    // Clicking the line dismisses it for good, with no account left.
+    r.view.update(r.vcx, |v, _| v.model.click_banner());
+    r.integ.hub.bump();
+    r.tick();
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.banners().is_empty()));
+}
+
+#[gpui::test]
+fn mnu_12_a_wrong_address_removes_nothing(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.remove("pat@example.co");
+    r.tick();
+    r.untouched();
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.dialog.is_some()), "the dialog still waits");
+}
+
+#[gpui::test]
+fn mnu_12_a_failed_revoke_is_said(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.mock.go_offline();
+    r.remove(ADDRESS);
+    let said = r.said();
+    assert!(said.starts_with(&format!("Removed {ADDRESS} from this Mac, but its access could not be revoked: ")), "{said}");
+    r.tick();
+    assert!(!r.listed() && !r.in_settings() && !r.token());
+}
+
+#[gpui::test]
+fn mnu_12_without_sync_the_account_stays(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    runtime::uninstall();
+    r.remove(ADDRESS);
+    let said = r.said();
+    r.untouched();
+    assert_eq!(said, "Sync is not running");
+}
+
+/// Live mail has no Trash or Spam count and nothing empties them yet: the
+/// palette and the menus don't offer it.
+#[gpui::test]
+fn mnu_08_empty_trash_and_spam_are_not_offered(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let offered = r.view.read_with(r.vcx, |v, _| v.model.palette_entries().into_iter().map(|e| e.title).filter(|t| t.starts_with("Empty ")).collect::<Vec<_>>());
+    assert!(offered.is_empty(), "{offered:?}");
+    r.run("fini.empty_trash", None);
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.dialog.is_none()));
+}
+
+// ---- the Draft marker ---------------------------------------------------
+
+/// Reply to the first received conversation, type, and return its id.
+fn reply(r: &mut Rig) -> ThreadId {
+    let t = r.view.update(r.vcx, |v, _| {
+        v.model.go(View::AllMail);
+        let mb = v.model.shared.clone();
+        let received = |t: &ThreadId| mb.borrow().mailbox.thread_messages(t).iter().all(|m| !m.labels.contains(&Label::Draft) && !m.labels.contains(&Label::Sent));
+        let (i, t) = v.model.rows().into_iter().map(|r| r.thread).enumerate().find(|(_, t)| received(t)).expect("a received conversation");
+        v.model.place_cursor(i, Some(t.clone()));
+        t
+    });
+    r.run("fini.reply", None);
+    r.view.update(r.vcx, |v, _| {
+        v.model.compose.as_mut().expect("a composer").draft.focus = ComposeFocus::Body;
+        v.model.edit(Some("Half-written reply"));
+    });
+    r.run("fini.compose.tick", None);
+    t
+}
+
+/// Whether the conversation carries the Draft marker after mail synced.
+fn marked(r: &mut Rig, t: &ThreadId) -> bool {
+    r.integ.hub.bump();
+    r.tick();
+    r.shared.borrow().mailbox.thread_messages(t).iter().any(|m| m.labels.contains(&Label::Draft))
+}
+
+fn pump(r: &Rig) {
+    runtime::runtime().block_on(fini_app::compose::pump(&fini_app::compose::engine(&r.shared)));
+}
+
+#[gpui::test]
+fn cmp_04_the_draft_marker_outlives_a_sync_until_the_draft_is_discarded(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.close", None);
+    assert!(marked(&mut r, &t), "kept while the save is on its way");
+    pump(&r);
+    assert!(marked(&mut r, &t), "and once it is saved");
+    // Every other conversation is unmarked.
+    let others = r.shared.borrow().mailbox.messages.values().filter(|m| m.thread_id != t && m.labels.contains(&Label::Draft)).count();
+    let synced = r.mock.with(|s| s.messages.values().filter(|m| m.thread_id != t.as_str() && m.labels.contains("DRAFT")).count());
+    assert_eq!(others, synced);
+    r.run("fini.reply", None); // reopens it
+    r.run("fini.compose.discard", None);
+    assert!(!marked(&mut r, &t), "gone at once");
+    pump(&r);
+    assert!(!marked(&mut r, &t), "and it stays gone");
+}
+
+#[gpui::test]
+fn cmp_04_the_draft_marker_goes_when_the_reply_is_sent_and_comes_back_on_undo(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.save", None);
+    pump(&r);
+    assert!(marked(&mut r, &t));
+    r.run("fini.send", None);
+    assert!(!fini_app::compose::engine(&r.shared).borrow().held_keys().is_empty(), "the send is held");
+    assert!(!marked(&mut r, &t), "a held send is no draft");
+    r.run("fini.undo_send", None);
+    assert!(marked(&mut r, &t), "cancelled: it is a draft again");
+}
+
+/// Gmail's own copy of the draft carries the Draft label. Once the draft is
+/// discarded here that copy is no longer marked, before Gmail's next sync.
+#[gpui::test]
+fn cmp_04_a_synced_copy_of_a_discarded_draft_is_not_marked(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.close", None);
+    pump(&r);
+    let copy = |r: &Rig| r.shared.borrow().mailbox.thread_messages(&t).iter().filter(|m| m.labels.contains(&Label::Draft)).count();
+    r.clock.advance(120_000);
+    assert!(marked(&mut r, &t));
+    assert_eq!(copy(&r), 1, "the copy is the thread's last message");
+    let synced = r.store.messages(&r.account).iter().filter(|m| m.provider_thread_id == t.as_str() && m.mailboxes.iter().any(|l| l == "DRAFT")).count();
+    assert_eq!(synced, 1, "Gmail's copy has synced");
+    r.run("fini.reply", None);
+    r.run("fini.compose.discard", None);
+    assert!(!marked(&mut r, &t), "discarded, the provider not yet told");
+    pump(&r);
+    assert!(!marked(&mut r, &t), "deleted there, not yet synced");
+}
+
+/// Opening the conversation marks it read, which takes its messages afresh
+/// from the sync side: the marker is put back with them.
+#[gpui::test]
+fn cmp_04_the_draft_marker_outlives_marking_the_conversation_read(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.close", None);
+    r.run("fini.toggle_read", None);
+    assert!(r.shared.borrow().mailbox.is_unread(&t), "unread again");
+    let hub = r.integ.hub.clone();
+    r.view.update(r.vcx, |v, _| assert!(fini_app::inbox::mark_read_quietly(&hub, &v.model, &t)));
+    let mb = &r.shared.borrow().mailbox;
+    assert!(!mb.is_unread(&t));
+    assert!(mb.thread_messages(&t).iter().any(|m| m.labels.contains(&Label::Draft)));
+}
+
+/// The app's UI loop over the window, with nothing coming from sync.
+struct Idle(runtime::UiLoop);
+
+impl Idle {
+    fn new(r: &mut Rig) -> Idle {
+        let mut i = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+        i.settle(r);
+        i
+    }
+    fn pass(&mut self, r: &mut Rig) -> bool {
+        let asked = TestAppContext::update(r.vcx, |cx| self.0.pass(cx, 0));
+        r.vcx.run_until_parked();
+        asked
+    }
+    /// Pass until there is nothing to do: at once, and for good.
+    fn settle(&mut self, r: &mut Rig) {
+        self.pass(r);
+        self.pass(r); // a body the first frame asked for
+        for _ in 0..5 {
+            assert!(!self.pass(r), "an idle window is left alone");
+        }
+    }
+    /// Whether the conversation carries the marker once the loop has seen what happened.
+    fn marked(&mut self, r: &mut Rig, t: &ThreadId) -> bool {
+        self.settle(r);
+        r.shared.borrow().mailbox.thread_messages(t).iter().any(|m| m.labels.contains(&Label::Draft))
+    }
+}
+
+/// What compose does moves the marker though no mail synced and nothing said
+/// that it changed; between those the window is not mirrored again.
+#[gpui::test]
+fn cmp_04_an_idle_window_follows_compose_with_the_draft_marker(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let mut idle = Idle::new(&mut r);
+    r.run("fini.compose.save", None);
+    assert!(idle.marked(&mut r, &t), "saving");
+    pump(&r);
+    assert!(idle.marked(&mut r, &t), "saved");
+    r.run("fini.send", None);
+    assert!(!idle.marked(&mut r, &t), "a held send is no draft");
+    r.run("fini.undo_send", None);
+    assert!(idle.marked(&mut r, &t), "the send was undone");
+    r.run("fini.compose.discard", None);
+    assert!(!idle.marked(&mut r, &t), "discarded");
+    pump(&r);
+    assert!(!idle.marked(&mut r, &t), "deleted");
+}
+
+/// The same for what compose learns by itself, such as the list of drafts
+/// saved elsewhere, also when the conversation is marked read in between.
+#[gpui::test]
+fn cmp_04_an_idle_window_follows_the_known_drafts(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = r.view.update(r.vcx, |v, _| {
+        v.model.go(View::AllMail);
+        let s = v.model.shared.borrow();
+        let plain = s.mailbox.threads.iter().find(|t| s.mailbox.thread_messages(&t.id).iter().all(|m| !m.labels.contains(&Label::Draft)));
+        plain.expect("a conversation without a draft").id.clone()
+    });
+    let mut idle = Idle::new(&mut r);
+    assert!(!idle.marked(&mut r, &t));
+    let eng = fini_app::compose::engine(&r.shared);
+    let known = |r: &Rig| fini_app::compose::engine::KnownDraft {
+        account: r.account.clone(),
+        draft: "elsewhere".into(),
+        message: "elsewhere-m".into(),
+        thread: Some(t.to_string()),
+        raw: vec![],
+    };
+    eng.borrow_mut().known_drafts.push(known(&r));
+    assert!(idle.pass(&mut r), "drawn by the next pass");
+    assert!(idle.marked(&mut r, &t));
+    eng.borrow_mut().known_drafts.clear();
+    assert!(idle.pass(&mut r));
+    assert!(!idle.marked(&mut r, &t));
+
+    // The draft goes just before the conversation is marked read, which marks
+    // its messages again: the marker still goes with the next pass.
+    eng.borrow_mut().known_drafts.push(known(&r));
+    assert!(idle.marked(&mut r, &t));
+    let hub = r.integ.hub.clone();
+    let other = r.view.update(r.vcx, |v, _| {
+        // Not one from the Screener: reading that changes who waits there, and mirrors.
+        let s = v.model.shared.borrow();
+        let waits = |x: &ThreadId| s.mailbox.thread_messages(x).iter().any(|m| m.labels.contains(&Label::Screener));
+        let other = s.mailbox.threads.iter().map(|x| x.id.clone()).find(|x| *x != t && !waits(x)).expect("another conversation");
+        other
+    });
+    {
+        let mut t = hub.triage.lock().unwrap();
+        let (k, _) = t.inbox.messages().find(|(_, m)| m.thread_id == other).expect("its message");
+        let k = k.clone();
+        t.inbox.apply_delta(&k.account, &fini_core::LabelDelta { message: k.message.clone(), add: [Label::Unread].into(), remove: Default::default() });
+    }
+    assert!(idle.marked(&mut r, &t) && r.shared.borrow().mailbox.is_unread(&other));
+    eng.borrow_mut().known_drafts.clear();
+    r.view.update(r.vcx, |v, _| assert!(fini_app::inbox::mark_read_quietly(&hub, &v.model, &other)));
+    assert!(!idle.marked(&mut r, &t), "no marker is left behind");
+
+    // While compose is at work the loop waits, and catches up after.
+    eng.borrow_mut().known_drafts.push(known(&r));
+    {
+        let _busy = eng.borrow_mut();
+        let current = fini_app::integration::mirror::is_current(&hub, &r.shared);
+        assert!(current, "not asked while compose runs");
+    }
+    assert!(idle.marked(&mut r, &t));
+}

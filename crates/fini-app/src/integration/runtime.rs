@@ -6,7 +6,7 @@
 //! [`spawn`]. GPUI's own executors stay for UI timers.
 
 use super::engine::{Hub, Integration};
-use super::mirror::mirror;
+use super::mirror::mirror_shared;
 use crate::views::main::model::SharedRef;
 use fini_core::caller::HumanCaller;
 use fini_triage::Triage;
@@ -64,15 +64,14 @@ pub fn mirror_if_changed(hub: &Hub, shared: &SharedRef, seen: u64) -> u64 {
     // keep mirroring, so removing the last account empties the list.
     let any = !hub.triage.lock().unwrap().inbox.accounts.is_empty();
     let mirroring = any || hub.mirrored.load(std::sync::atomic::Ordering::SeqCst);
-    if mirroring && !shared.borrow().mailbox.is_mirror_of(&super::mirror::Shown::of(hub)) {
+    if mirroring && !super::mirror::is_current(hub, shared) {
         hub.bump();
     }
     let g = hub.generation();
     if g != seen && mirroring {
-        let mb = &mut shared.borrow_mut().mailbox;
         // The window mirrors its own changes as it makes them.
-        if seen == 0 || mb.generation != Some(g) {
-            mirror(hub, mb);
+        if seen == 0 || shared.borrow().mailbox.generation != Some(g) {
+            mirror_shared(hub, shared);
         }
         hub.mirrored.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -137,6 +136,26 @@ impl UiLoop {
         }
         redraw
     }
+}
+
+/// Run `fut` on the app's runtime and hand its result to `done` on the UI
+/// thread.
+pub fn then<T: Send + 'static>(cx: &gpui::App, fut: impl Future<Output = T> + Send + 'static, done: impl FnOnce(T, &mut gpui::App) + 'static) {
+    let slot: Arc<std::sync::Mutex<Option<T>>> = Default::default();
+    let s2 = slot.clone();
+    spawn(async move {
+        let r = fut.await;
+        *s2.lock().unwrap() = Some(r);
+    });
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        let r = slot.lock().unwrap().take();
+        if let Some(r) = r {
+            let _ = cx.update(|cx| done(r, cx));
+            return;
+        }
+    })
+    .detach();
 }
 
 /// What startup produced. Keep it alive for the life of the app.

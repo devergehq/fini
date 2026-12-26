@@ -227,6 +227,16 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Change the settings model with a function, then save it.
+pub fn change(cx: &App, shared: &SharedRef, f: impl FnOnce(&mut Settings) -> Result<(), String>) -> Result<(), String> {
+    let store = cx.try_global::<SettingsGlobal>().map(|g| g.store.clone()).ok_or("Settings are not loaded")?;
+    let mut sh = shared.borrow_mut();
+    let r = f(&mut sh.settings);
+    let n = sh.settings.clone().normalised();
+    sh.settings = n;
+    r.and_then(|_| store.borrow_mut().save(&sh.settings).map_err(|e| e.to_string()))
+}
+
 /// Start the settings store for the settings the shell loaded, and poll the
 /// file every [`POLL_MS`]: outside edits apply live, and shell-side changes
 /// (View › Density) are written (REQ-SET-02, REQ-SET-04).
@@ -576,15 +586,7 @@ impl SettingsView {
 
     /// Change the model with a function (accounts, tables), then save.
     pub fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings) -> Result<(), String>) {
-        let store = Self::store(cx);
-        let r = {
-            let mut sh = self.shared.borrow_mut();
-            let r = f(&mut sh.settings);
-            let n = sh.settings.clone().normalised();
-            sh.settings = n;
-            r.and_then(|_| store.borrow_mut().save(&sh.settings).map_err(|e| e.to_string()))
-        };
-        self.error = r.err();
+        self.error = change(cx, &self.shared, f).err();
         cx.refresh_windows();
         cx.notify();
     }
@@ -2142,24 +2144,13 @@ impl SettingsView {
         fut: impl std::future::Future<Output = T> + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let slot: std::sync::Arc<std::sync::Mutex<Option<T>>> = Default::default();
-        let s2 = slot.clone();
-        crate::integration::runtime::spawn(async move {
-            let r = fut.await;
-            *s2.lock().unwrap() = Some(r);
+        let this = cx.weak_entity();
+        crate::integration::runtime::then(cx, fut, move |r, cx| {
+            let _ = this.update(cx, |v, cx| {
+                done(v, r, cx);
+                cx.notify();
+            });
         });
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(50)).await;
-            let r = slot.lock().unwrap().take();
-            if let Some(r) = r {
-                let _ = this.update(cx, |v, cx| {
-                    done(v, r, cx);
-                    cx.notify();
-                });
-                return;
-            }
-        })
-        .detach();
     }
 
     /// The provider's own screens, in the browser; the sheet waits, then shows Confirm.
@@ -2198,27 +2189,21 @@ impl SettingsView {
     /// −, or Revoke Access and Remove…, confirmed.
     pub fn confirm_remove(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.removing.take() else { return };
-        let account = fini_core::AccountId::new(id.as_str());
-        let (Some(c), Some(hub)) = (crate::accounts::connector(), crate::integration::runtime::hub()) else {
-            self.error = Some("Sync is not running".into());
-            return cx.notify();
-        };
-        let compose = crate::compose::engine(&self.shared);
-        let mut wipe = None;
-        self.edit(cx, |s| {
-            wipe = Some(crate::accounts::remove(&account, &c, s, &hub, &compose));
-            Ok(())
-        });
-        self.selected_account = self.shared.borrow().settings.accounts.first().map(|a| a.id.clone());
-        if let Some(w) = wipe {
-            Self::on_io(cx, w, |v, r, _| {
+        let this = cx.weak_entity();
+        let r = crate::accounts::remove_everywhere(cx, &self.shared, &fini_core::AccountId::new(id.as_str()), move |r, cx| {
+            let _ = this.update(cx, |v, cx| {
                 v.account_note = Some(match r {
                     Ok(Some(rep)) => format!("Removed. {}", rep.to_text()),
                     Ok(None) => "Removed.".into(),
                     Err(e) => format!("Removed from Fini; cleanup failed: {e}"),
                 });
+                cx.notify();
             });
+        });
+        if r.is_ok() {
+            self.selected_account = self.shared.borrow().settings.accounts.first().map(|a| a.id.clone());
         }
+        self.error = r.err();
         cx.notify();
     }
 
