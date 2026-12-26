@@ -5,7 +5,7 @@
 
 use super::{h, label, MainView};
 use crate::state::layout::{Mode, WindowKind};
-use crate::theme::{Theme, RADIUS_INPUT, SPACING};
+use crate::theme::{AccentRole, Theme, RADIUS_INPUT, SPACING};
 use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{div, px, Context, Div};
@@ -46,7 +46,7 @@ impl MainView {
                 .rounded(px(RADIUS_INPUT))
                 .cursor_pointer()
                 .hover(|d| d.bg(h(t, "bg.row.hover")))
-                .child(label(t, words.to_string(), "accent.text", "font.ui"))
+                .child(label(t, words.to_string(), "text.primary", "font.ui").text_color(t.accent_hsla(AccentRole::Link)))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.model.undo_toast();
                     this.after_change(window, cx);
