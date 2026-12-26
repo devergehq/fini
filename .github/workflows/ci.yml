@@ -45,15 +45,39 @@ jobs:
       # The gate builds the workspace and runs `cargo test --workspace --no-fail-fast`
       # itself, so the job compiles and tests once. It always exits 0, so the step
       # fails unless the summary line says RESULT=PASS.
+      # It also deletes its logs when it ends, so the `cargo` it calls here is a function
+      # that keeps a copy of what the workspace build and tests print. bash hands the
+      # function to the script; every other cargo call goes straight through.
       - name: M1 evidence gate (build, cargo test --workspace, evidence)
         run: |
+          cargo() {
+            case "${1-} ${2-}" in
+              "build --workspace"|"test --workspace")
+                command cargo "$@" 2>&1 | tee -a "$RUNNER_TEMP/gate-cargo.log"
+                return "${PIPESTATUS[0]}" ;;
+              *) command cargo "$@" ;;
+            esac
+          }
+          export -f cargo
           bash scripts/m1-check.sh | tee "$RUNNER_TEMP/m1.txt"
           grep -q 'RESULT=PASS' "$RUNNER_TEMP/m1.txt"
-      # The gate keeps its logs in a temp dir it deletes. On failure, rerun the
-      # tests (already built) so their output is in the job log.
-      - name: Test output (only when the gate fails)
+      # From the gate's own run, not a second one: a test that fails now and then would
+      # pass the second time, and its name would be lost.
+      - name: Name what failed (only when the gate fails)
         if: failure()
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          log="$RUNNER_TEMP/gate-cargo.log"
+          [ -f "$log" ] || { echo "The gate did not get as far as cargo."; exit 0; }
+          grep -E '^test .+ \.\.\. FAILED$' "$log" | sed -E 's/^test (.+) \.\.\. FAILED$/\1/' | sort -u > "$RUNNER_TEMP/failed.txt" || true
+          while read -r t; do echo "::error title=Test failed::$t"; done < "$RUNNER_TEMP/failed.txt"
+          [ -s "$RUNNER_TEMP/failed.txt" ] || echo "::error title=No test failed::The build, a test program or the evidence did. See this step's output."
+          { cat "$RUNNER_TEMP/m1.txt"; sed 's/^/- /' "$RUNNER_TEMP/failed.txt"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "== What the failed tests printed"
+          awk '/^failures:$/ { on = 1 } on; /^test result: / { on = 0 }' "$log"
+          echo "== Errors"
+          grep -E -A12 '^error' "$log" || true
+          echo "== Last lines"
+          tail -n 60 "$log"
       # Design parity (docs/design/PARITY.md). The manifests must match the
       # design dumps and maps; then the structural test, which m1-check's
       # cargo test already ran, prints its per-node table here.

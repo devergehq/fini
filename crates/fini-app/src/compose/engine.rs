@@ -669,7 +669,7 @@ impl ComposeEngine {
             self.apply_alias(&mut c, &al);
         }
         Self::apply_remote(&mut c, &k.raw);
-        c.cc = first("Cc").unwrap_or_default();
+        c.cc = first("Cc").map(|v| super::original::field_text(&v)).unwrap_or_default();
         c.show_cc = !c.cc.is_empty();
         c.in_reply_to = first("In-Reply-To").map(|v| v.trim().to_string());
         c.references = first("References").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
@@ -1277,7 +1277,7 @@ pub fn strip_added(text: &str) -> String {
 pub fn remote_fields(raw: &[u8]) -> (String, String, String) {
     let p = fini_mime::ParsedMessage::parse(raw);
     let body = p.text_bodies.first().map(|t| strip_added(&t.text)).unwrap_or_default();
-    let to = p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("To")).map(|h| h.value.clone()).unwrap_or_default();
+    let to = p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("To")).map(|h| super::original::field_text(&h.value)).unwrap_or_default();
     (body, p.subject.unwrap_or_default(), to)
 }
 
