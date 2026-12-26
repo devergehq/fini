@@ -12,7 +12,7 @@ use crate::view::{AccountFilter, View};
 use fini_core::undo::UNDO_CAPACITY;
 use fini_core::{AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
 use fini_rules::{ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Settings the engine reads (12 Settings › Inbox & Triage, Notifications).
 #[derive(Clone, Debug)]
@@ -199,7 +199,10 @@ pub struct Triage {
     /// action clears it.
     redo: Vec<UndoEntry>,
     pub(crate) pending_overrides: Vec<crate::state::ThreadOverride>,
-    pub(crate) pending_local: Vec<crate::state::LocalLabels>,
+    /// Restored Local-only labels by (account, message), until the message loads.
+    pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
+    /// What is out of date in each account's saved state (D187).
+    pub(crate) unsaved: BTreeMap<AccountId, crate::state::Unsaved>,
 }
 
 /// The provider half of a local delta: Local-only accounts keep every
@@ -231,7 +234,8 @@ impl Triage {
             undo,
             redo: vec![],
             pending_overrides: vec![],
-            pending_local: vec![],
+            pending_local: HashMap::new(),
+            unsaved: BTreeMap::new(),
         }
     }
 
@@ -244,8 +248,10 @@ impl Triage {
         self.inbox.add_account(info);
     }
 
-    /// Remove an account and its mail from the model (Settings › Accounts › −).
+    /// Remove an account, its mail and what was decided for it from the model
+    /// (Settings › Accounts › −).
     pub fn remove_account(&mut self, id: &AccountId) -> Option<AccountInfo> {
+        self.forget_account(id);
         self.inbox.remove_account(id)
     }
 
@@ -260,6 +266,9 @@ impl Triage {
     /// without ever screening it.
     pub fn connect_account(&mut self, account: &AccountId, history: &[Message], existing_inbox: Vec<MailItem>, own: &[String], now_ms: i64) -> usize {
         let seeded = self.screener.seed(account, history, own, now_ms);
+        if seeded > 0 {
+            self.mark_unsaved(account);
+        }
         for it in existing_inbox {
             self.ingest_inner(it, now_ms, true);
         }
@@ -277,7 +286,7 @@ impl Triage {
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
         let info = self.inbox.account(&acct);
         let screener_on = !existing && info.is_some_and(|i| i.account.screener_on);
-        let thread_override = self.inbox.thread(&key).and_then(|t| t.class_override);
+        let thread_override = self.thread_override(&key);
         let screened_in = self.screener.is_screened_in(&acct, &it);
         let ctx = ClassifyContext { thread_override, screened_in, screener_on };
         let c = self.pipeline.classify(&it, &ctx);
@@ -341,8 +350,10 @@ impl Triage {
         let local_only = self.local_only(&acct);
         let pd = provider_delta(&delta, local_only);
         let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
+        self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
         self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
         self.inbox.insert_classified(it.message, meta);
+        self.settle_override(&key);
         IngestOutcome { key, class: c.class, delta, screened, quiet, notification }
     }
 
@@ -368,8 +379,25 @@ impl Triage {
         }
     }
 
+    /// Mark what an action changed in the saved state (D187): the decisions
+    /// `x` records, and on a Local-only account each message whose `Fini/*`
+    /// labels changed, which only Fini holds.
+    fn note_state(&mut self, x: &Extras, deltas: &[(AccountId, LabelDelta)]) {
+        for (a, d) in deltas {
+            if self.local_only(a) && d.add.iter().chain(&d.remove).any(|l| fini_core::label::is_fini_name(&l.name())) {
+                self.unsaved.entry(a.clone()).or_default().labels.insert(d.message.clone());
+            }
+        }
+        let threads = x.overrides.iter().map(|(k, _)| &k.account).chain(x.snoozes.iter().map(|(k, _)| &k.account));
+        let senders = x.memory.iter().map(|(a, _, _)| a).chain(x.decisions.iter().map(|(a, _, _)| a));
+        for a in threads.chain(senders) {
+            self.unsaved.entry(a.clone()).or_default().decisions = true;
+        }
+    }
+
     /// Apply planned deltas locally, push one undo entry, queue them.
     fn commit(&mut self, action: TriageAction, deltas: Vec<(AccountId, LabelDelta)>, thread_of: HashMap<MessageId, ThreadKey>, x: Extras, label: &str) {
+        self.note_state(&x, &deltas);
         for (a, d) in &deltas {
             self.inbox.apply_delta(a, d);
         }
@@ -440,6 +468,7 @@ impl Triage {
                 if let Some(x) = self.undo.extras.back_mut() {
                     x.memory.push((k.account.clone(), sender, prev));
                 }
+                self.mark_unsaved(&k.account);
             }
         }
         toast
@@ -487,7 +516,9 @@ impl Triage {
         let due = self.snoozes.due_at(now_ms);
         for k in &due {
             self.snoozes.set(k, None);
+            self.mark_unsaved(&k.account);
             let (deltas, thread_of) = self.plan_threads(&TriageAction::Unsnooze, std::slice::from_ref(k));
+            self.note_state(&Extras::default(), &deltas);
             for (a, d) in &deltas {
                 self.inbox.apply_delta(a, d);
             }
@@ -674,6 +705,7 @@ impl Triage {
         }
         if let UndoEntry::Triage { .. } = &entry {
             let inverse = entry.inverse_deltas();
+            self.note_state(&x, &inverse);
             let mut thread_of = HashMap::new();
             for (a, d) in &inverse {
                 self.inbox.apply_delta(a, d);
@@ -716,6 +748,7 @@ impl Triage {
     pub fn redo(&mut self, now_ms: i64) -> Option<Toast> {
         let entry = self.redo.pop()?;
         let UndoEntry::Triage { action, deltas } = &entry else { return None };
+        self.note_state(&Extras::default(), deltas);
         let mut thread_of = HashMap::new();
         for (a, d) in deltas {
             self.inbox.apply_delta(a, d);
@@ -773,6 +806,7 @@ impl Triage {
             for (a, d) in &rej.revert {
                 self.inbox.apply_delta(a, d);
             }
+            self.note_state(&Extras::default(), &rej.revert);
             self.banners.push(rej.banner());
         }
         r

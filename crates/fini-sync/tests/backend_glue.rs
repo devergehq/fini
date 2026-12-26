@@ -373,3 +373,28 @@ async fn set_21_configured_poll_interval_used_while_unfocused() {
     sync.set_focused(false);
     assert_eq!(sync.poll_interval_ms(), 300_000);
 }
+
+/// The app's saved state (D187) is on disk when `save_state` returns, comes back
+/// from a reopened store per account and key, and `None` deletes it.
+#[test]
+fn tri_47_saved_state_survives_reopening_the_store() {
+    let e = env();
+    let open = || Store::open(e.paths.clone(), &*e.secrets).unwrap();
+    let (a, b) = (AccountId::new("pat"), AccountId::new("other"));
+    {
+        let s = open();
+        assert_eq!(s.saved_state(&a, "k"), Ok(None), "nothing saved is not an error");
+        s.save_state(&a, "k", Some(b"one")).unwrap();
+        s.save_state(&a, "k", Some(b"two")).unwrap();
+        s.save_state(&a, "gone", Some(b"x")).unwrap();
+        s.save_state(&a, "gone", None).unwrap();
+    }
+    let s = open();
+    assert_eq!(s.saved_state(&a, "k"), Ok(Some(b"two".to_vec())));
+    assert_eq!(s.saved_state(&a, "gone"), Ok(None));
+    assert_eq!(s.saved_state(&b, "k"), Ok(None));
+    // Several keys at once, and every key under a prefix.
+    s.save_states(&a, vec![("p:1".into(), Some(b"1".to_vec())), ("p:2".into(), Some(b"2".to_vec())), ("k".into(), None)]).unwrap();
+    assert_eq!(s.saved_states(&a, "p:"), Ok(vec![("p:1".into(), b"1".to_vec()), ("p:2".into(), b"2".to_vec())]));
+    assert_eq!(s.saved_state(&a, "k"), Ok(None));
+}
