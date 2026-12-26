@@ -1415,3 +1415,236 @@ fn att_40_list_row_paperclip_for_files_calendar_for_an_invite(cx: &mut TestAppCo
     assert!(has(&mut o, format!("row-paperclip-{pdf}")), "a real file does");
     assert!(!has(&mut o, format!("row-paperclip-{plain}")) && !has(&mut o, format!("row-invite-{plain}")));
 }
+
+// ---- REQ-RDR-37 (D184): select and copy text in an HTML body -----------------------------------
+
+/// A preheader, two paragraphs with a link, and a table; 20 px lines at the left edge.
+const PROSE: &str = "<div style=\"display:none;max-height:0\">secret preheader</div><p style=\"margin:0;height:60px;font-size:20px\">Alpha bravo charlie</p><p style=\"margin:0;height:60px;font-size:20px\">Delta <a href=\"https://example.org/echo\">echolink</a> foxtrot</p><table><tr><td style=\"font-size:20px\">Pen</td><td style=\"font-size:20px\">12.50</td></tr></table>";
+
+fn press(o: &mut Opened, p: gpui::Point<Pixels>, clicks: usize) {
+    o.vcx.simulate_event(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position: p, modifiers: Modifiers::none(), click_count: clicks, first_mouse: false });
+    o.vcx.run_until_parked();
+}
+
+fn release(o: &mut Opened, p: gpui::Point<Pixels>, clicks: usize) {
+    o.vcx.simulate_event(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: p, modifiers: Modifiers::none(), click_count: clicks });
+    o.vcx.run_until_parked();
+}
+
+/// Press at `a`, move there in steps, let go at `b`.
+fn drag(o: &mut Opened, a: gpui::Point<Pixels>, b: gpui::Point<Pixels>) {
+    press(o, a, 1);
+    for i in 1..=4 {
+        let f = i as f32 / 4.;
+        o.vcx.simulate_mouse_move(point(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f), Some(gpui::MouseButton::Left), Modifiers::none());
+    }
+    release(o, b, 1);
+}
+
+fn selected() -> Option<String> {
+    state().borrow().selection.clone()
+}
+
+/// What `key` leaves on the pasteboard, which starts out as "before".
+fn copied(o: &mut Opened, key: &str) -> String {
+    o.vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+    o.vcx.simulate_keystrokes(key);
+    o.vcx.run_until_parked();
+    o.vcx.update(|_, cx| cx.read_from_clipboard()).and_then(|i| i.text()).unwrap_or_default()
+}
+
+fn rows_selected(o: &mut Opened) -> usize {
+    o.view.read_with(o.vcx, |v, _| v.model.selection.len())
+}
+
+fn prose<'a>(cx: &'a mut TestAppContext, name: &str) -> (Opened<'a>, Bounds<Pixels>) {
+    let raws = vec![html("Org <org@example.com>", "Prose", "", PROSE)];
+    let mut o = open(cx, &raws, name);
+    let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+    (o, b)
+}
+
+#[gpui::test]
+fn rdr_37_drag_selects_and_cmd_c_copies_plain_text(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "rdr37-drag");
+    let before = { let s = state(); let s = s.borrow(); (s.paints, s.cards[0].generation) };
+    let focus = o.view.read_with(o.vcx, |v, _| v.model.focus);
+    drag(&mut o, at(b, 0., 28.), at(b, 700., 88.));
+    assert_eq!(selected().as_deref(), Some("Alpha bravo charlie\n\nDelta echolink foxtrot"));
+    assert_eq!(copied(&mut o, "cmd-c"), "Alpha bravo charlie\n\nDelta echolink foxtrot");
+    // Backwards, and let go far outside the body: it follows the mouse there.
+    drag(&mut o, at(b, 700., 88.), at(b, -300., -200.));
+    assert_eq!(selected().as_deref(), Some("Alpha bravo charlie\n\nDelta echolink foxtrot"));
+    let s = state();
+    let s = s.borrow();
+    let h = s.html_selection.as_ref().expect("drawn");
+    assert_eq!(h.rects.len(), 2, "one tinted rectangle a line: {:?}", h.rects);
+    assert_eq!((s.paints, s.cards[0].generation), before, "the email is not painted or laid out again");
+    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.focus), focus, "selecting never takes key focus");
+}
+
+#[gpui::test]
+fn rdr_37_double_click_a_word_triple_click_a_paragraph_and_a_click_clears(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "rdr37-clicks");
+    let word = at(b, 95., 28.);
+    for (n, want) in [(1, None), (2, Some("bravo")), (3, Some("Alpha bravo charlie"))] {
+        press(&mut o, word, n);
+        release(&mut o, word, n);
+        assert_eq!(selected().as_deref(), want, "{n} clicks");
+    }
+    press(&mut o, at(b, 300., 60.), 1);
+    release(&mut o, at(b, 300., 60.), 1);
+    assert_eq!(selected(), None, "a click clears it");
+    assert!(state().borrow().html_selection.is_none());
+    assert_eq!(copied(&mut o, "cmd-c"), "before", "nothing selected, nothing copied");
+    // A shaky click is still a click.
+    press(&mut o, word, 1);
+    release(&mut o, at(b, 97., 29.), 1);
+    assert_eq!(selected(), None);
+}
+
+#[gpui::test]
+fn rdr_37_links_open_on_a_click_and_not_on_a_drag(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "rdr37-link");
+    let link = at(b, 100., 88.);
+    assert_eq!(hover_at(&mut o, link), fini_render::render::Hover::Link);
+    drag(&mut o, link, at(b, 700., 88.));
+    assert_eq!(o.vcx.opened_url(), None, "a drag from a link selects");
+    assert!(selected().is_some_and(|s| s.ends_with("foxtrot")));
+    press(&mut o, link, 1);
+    assert_eq!(o.vcx.opened_url(), None, "not before the button is up");
+    release(&mut o, link, 1);
+    assert_eq!(o.vcx.opened_url().as_deref(), Some("https://example.org/echo"));
+}
+
+#[gpui::test]
+fn rdr_37_cmd_a_selects_the_message_after_a_click_in_it_and_the_list_otherwise(cx: &mut TestAppContext) {
+    let raws = vec![html("Org <org@example.com>", "Other", "", "<p>Other</p>"), html("Org <org@example.com>", "Prose", "", PROSE)];
+    let mut o = open(cx, &raws, "rdr37-all");
+    let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+    // The list has the keys: its own Select All.
+    o.vcx.simulate_keystrokes("cmd-a");
+    assert_eq!((rows_selected(&mut o), selected()), (2, None));
+    o.view.update(o.vcx, |v, _| v.model.selection.clear());
+    // After a click in the message, the message.
+    o.vcx.simulate_click(at(b, 300., 60.), Modifiers::none());
+    let all = copied(&mut o, "cmd-a cmd-c");
+    assert_eq!(all, "Alpha bravo charlie\n\nDelta echolink foxtrot\n\nPen\t12.50", "tabs between cells and no preheader");
+    assert_eq!(rows_selected(&mut o), 0, "no mail is selected in the list");
+    // A click elsewhere gives the keys back.
+    let elsewhere = o.vcx.debug_bounds("reader-subject").unwrap().center();
+    o.vcx.simulate_click(elsewhere, Modifiers::none());
+    o.vcx.simulate_keystrokes("cmd-a");
+    assert_eq!(rows_selected(&mut o), 2);
+    // With key focus in the reading pane it is the message without a click.
+    o.view.update(o.vcx, |v, _| v.model.selection.clear());
+    focus_reader(&mut o);
+    assert_eq!(copied(&mut o, "cmd-a cmd-c"), all);
+    assert_eq!(rows_selected(&mut o), 0);
+    // Edit › Select All does what its key does.
+    state().borrow_mut().clear_selection();
+    o.view.update_in(o.vcx, |v, w, cx| v.run("fini.select_all", None, w, cx));
+    assert_eq!((selected(), rows_selected(&mut o)), (Some(all), 0));
+}
+
+/// R quotes only the text selected in an HTML email too (REQ-CMP-21).
+#[gpui::test]
+fn cmp_21_html_selection_limits_the_reply_quote(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "cmp21-html");
+    let eng = fini_app::compose::engine(&o.shared);
+    eng.borrow_mut().originals.insert(MessageId::new("t1-m1"), html("Org <org@example.com>", "Prose", "", PROSE));
+    drag(&mut o, at(b, 0., 28.), at(b, 700., 28.));
+    o.view.update(o.vcx, |v, _| {
+        v.model.run("fini.reply");
+    });
+    o.vcx.run_until_parked();
+    let e = eng.borrow();
+    let q = e.composers.values().last().and_then(|c| c.quote.as_ref()).expect("a reply with a quote");
+    assert!(q.text.contains("Alpha bravo charlie") && !q.text.contains("foxtrot"), "only the selection: {}", q.text);
+    let s = state();
+    assert!(s.borrow().selection.is_none() && s.borrow().html_selection.is_none(), "taken by the reply");
+}
+
+#[gpui::test]
+fn rdr_37_typing_elsewhere_takes_the_keys_back(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "rdr37-typing");
+    drag(&mut o, at(b, 0., 28.), at(b, 700., 28.));
+    assert_eq!(copied(&mut o, "cmd-c"), "Alpha bravo charlie");
+    // `/` opens the search field; ⌘C there is the field's.
+    o.vcx.simulate_keystrokes("/");
+    assert_eq!(copied(&mut o, "cmd-c"), "before");
+}
+
+#[gpui::test]
+fn rdr_37_shrunk_email_selects_what_is_drawn_under_the_mouse(cx: &mut TestAppContext) {
+    let wide = "<table width=\"900\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:900px;font-size:20px\"><tr><td style=\"width:600px;height:60px\">Left side</td><td style=\"width:300px\">Rightmost words</td></tr></table>";
+    let raws = vec![html("Vendor <news@vendor.com>", "Wide", "", wide)];
+    let mut o = open_retina(cx, &raws, "rdr37-zoom", 1440.);
+    let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let laid = state().borrow().cards[0].bitmap.as_ref().unwrap().width as f32 / 2.;
+    let zoom = f32::from(b.size.width) / laid;
+    assert!(zoom < 0.7, "the test needs a shrunk email: {zoom}");
+    let word = at(b, (8. + 620.) * zoom, (8. + 30.) * zoom);
+    press(&mut o, word, 2);
+    release(&mut o, word, 2);
+    assert_eq!(selected().as_deref(), Some("Rightmost"));
+    drag(&mut o, at(b, (8. + 595.) * zoom, 38. * zoom), at(b, (8. + 899.) * zoom, 38. * zoom));
+    assert_eq!(selected().as_deref(), Some("\tRightmost words"), "from the end of one cell across the next");
+}
+
+#[gpui::test]
+fn rdr_37_selects_after_a_sideways_scroll(cx: &mut TestAppContext) {
+    let raws = vec![html("Vendor <news@vendor.com>", "Fixed", "", FIXED_600)];
+    let mut o = open_retina(cx, &raws, "rdr37-sideways", NARROW_WINDOW);
+    let p = over_body(&mut o);
+    scroll(&mut o, p, ScrollDelta::Pixels(point(px(-5000.), px(0.))), Modifiers::none());
+    let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let on = at(b, 8. + 420., 8. + 212.);
+    press(&mut o, on, 2);
+    release(&mut o, on, 2);
+    assert_eq!(selected().as_deref(), Some("Button"));
+    assert_eq!(o.vcx.opened_url(), None, "a double click's second press does not open the link");
+}
+
+#[gpui::test]
+fn rdr_37_selection_follows_the_text_when_the_pane_changes_width(cx: &mut TestAppContext) {
+    let long = format!("<p style=\"font-size:20px\">{}needle in the hay</p>", "Words that wrap over many lines. ".repeat(20));
+    let raws = vec![html("Org <org@example.com>", "Wrap", "", &long)];
+    let mut o = open_scaled_raws(cx, &raws, "rdr37-resize", 1800.);
+    let b = o.vcx.debug_bounds("reader-body-0").unwrap();
+    let foot = at(b, 5., f32::from(b.size.height) - 5.);
+    press(&mut o, foot, 3);
+    release(&mut o, foot, 3);
+    let (text, lines) = (selected().expect("a paragraph"), state().borrow().html_selection.as_ref().unwrap().rects.len());
+    o.vcx.simulate_resize(size(px(1300.), px(900.)));
+    redraw(&mut o);
+    redraw(&mut o);
+    assert_eq!(selected().as_ref(), Some(&text));
+    let now = state().borrow().html_selection.as_ref().expect("still drawn").rects.len();
+    assert!(now > lines, "the same text on more lines: {lines} then {now}");
+    // Another message: nothing carries over.
+    state().borrow_mut().show(None, vec![], false, std::time::Instant::now());
+    assert_eq!(selected(), None);
+}
+
+fn open_scaled_raws<'a>(cx: &'a mut TestAppContext, raws: &[Vec<u8>], name: &str, width: f32) -> Opened<'a> {
+    let (mb, src) = mailbox(raws);
+    open_scaled(cx, mb, src, name, false, 1.0, width)
+}
+
+/// Text stays readable under the tint, for every accent, light and dark.
+#[test]
+fn rdr_37_selected_text_stays_readable() {
+    use fini_app::theme::{color::{contrast, Rgba}, tokens::ACCENT_SETS, AccentRole, Theme};
+    let (black, white) = (Rgba::hex(0x1D1D1F), Rgba::hex(0xFFFFFF));
+    for set in ACCENT_SETS.iter() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let tint = Theme { appearance, accent: set, ..Theme::default() }.accent(AccentRole::SelectedText);
+            for (ink, paper) in [(black, white), (Rgba::hex(0xF2F2F4), Rgba::hex(0x1C1C1E))] {
+                let (i, p) = (tint.over(ink), tint.over(paper));
+                assert!(contrast(i, p) >= 4.5, "{} {appearance:?}: text {:.2}", set.name, contrast(i, p));
+                assert!(contrast(p, paper) >= 1.15, "{} {appearance:?}: the tint shows {:.2}", set.name, contrast(p, paper));
+            }
+        }
+    }
+}

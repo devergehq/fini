@@ -141,6 +141,9 @@ pub fn accent_set(name: &str) -> Option<&'static AccentSet> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AccentRole {
     Selection,
+    /// Selected text in a message body: the fill, see-through, laid over the
+    /// drawn email (D184).
+    SelectedText,
     UnreadDot,
     /// An unread row's background: a faint wash of the accent over the
     /// window, lighter than the selected row (D170).
@@ -269,6 +272,8 @@ impl Theme {
             (AccentRole::UnreadRow, true) => s.dark_fill.with_alpha(26).over(self.c("bg.window")),
             (AccentRole::Selection, false) => s.light_selected,
             (AccentRole::Selection, true) => s.dark_selected,
+            (AccentRole::SelectedText, false) => s.light_fill.with_alpha(77),
+            (AccentRole::SelectedText, true) => s.dark_fill.with_alpha(102),
             (AccentRole::DefaultButton, false) => s.light_fill,
             (AccentRole::DefaultButton, true) => s.dark_fill,
             (_, false) => s.light_fill,

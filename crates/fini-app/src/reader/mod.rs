@@ -8,6 +8,7 @@
 //! focus off the window's root, so `J`, `K`, `E`, `H` and `⌘K` reach the
 //! keymap on the first press (REQ-RDR-06).
 
+pub mod select;
 pub mod source;
 pub mod state;
 

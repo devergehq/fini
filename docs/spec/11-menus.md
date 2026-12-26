@@ -96,7 +96,7 @@ The Edit menu lists only what Fini implements. GPUI has no native text view (14)
 | Paste | `system` | ⌘V | | an editable field has focus |
 | Paste and Match Style | `text.paste_plain` | ⌥⇧⌘V | | *compose* text |
 | Delete | text delete in a field; `fini.trash` in the list | | `⌫` | text selection, or *selection*. No key equivalent: a bare `⌫` key equivalent would fire while typing, so in the list it is 09's `List` binding only |
-| Select All | `fini.select_all` (list) / text select-all (fields) | ⌘A | | always |
+| Select All | `fini.select_all` (list, or the message being read, REQ-RDR-37) / text select-all (fields) | ⌘A | | always |
 | — | | | | |
 | Find ▸ Search Mail… | `fini.search` | ⌥⌘F | `/` | always (local cache or *online*) |
 | Find ▸ Find in Message… | `fini.find` / `text.find` in compose | ⌘F | | *reader* or *compose* |

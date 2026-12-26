@@ -9,10 +9,12 @@
 //! the simplified renderer (REQ-RDR-08).
 
 use crate::net::LocalNet;
+use crate::select::{Rect, SelectBy, TextIndex};
 use blitz_dom::DocumentConfig;
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use html5ever::local_name;
+use std::ops::Range;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,6 +114,14 @@ pub enum Hover {
     Empty,
 }
 
+/// A selection in a body (REQ-RDR-37): a range of its visible text and the
+/// rectangles that text is drawn in, in logical px.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Selected {
+    pub range: Range<usize>,
+    pub rects: Vec<Rect>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {
     Failed(String),
@@ -151,6 +161,25 @@ pub trait RenderedBody: Send {
     }
     /// Body text in document order (accessibility, REQ-RDR-28).
     fn text(&mut self) -> String;
+    /// The text a press at `from` dragged to `to` selects, in logical px
+    /// (REQ-RDR-37); None when that is nothing. No layout or paint. Engines
+    /// that cannot tell where text is select nothing.
+    fn select(&mut self, _by: SelectBy, _from: (f32, f32), _to: (f32, f32)) -> Option<Selected> {
+        None
+    }
+    /// All the visible text.
+    fn select_all(&mut self) -> Option<Selected> {
+        None
+    }
+    /// A range selected before, where it is drawn now: a new width moves the
+    /// lines but not the text.
+    fn select_range(&mut self, _range: Range<usize>) -> Option<Selected> {
+        None
+    }
+    /// The plain text of a selected range, hidden text left out.
+    fn copy(&mut self, _range: Range<usize>) -> String {
+        String::new()
+    }
 }
 
 /// A rendering engine.
@@ -168,6 +197,15 @@ enum Cmd {
     Hover(f32, f32, mpsc::Sender<Hover>),
     Text(mpsc::Sender<String>),
     Resize(u32, mpsc::Sender<(f32, u32)>),
+    Select(Pick, mpsc::Sender<Option<Selected>>),
+    Copy(Range<usize>, mpsc::Sender<String>),
+}
+
+/// What to select.
+enum Pick {
+    Points(SelectBy, (f32, f32), (f32, f32)),
+    All,
+    Range(Range<usize>),
 }
 
 /// A message open in Blitz, owned by its render thread.
@@ -310,8 +348,29 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     if ready.send(Ok((content_height(&doc), width))).is_err() {
         return;
     }
+    // Read once per layout, and only when something is selected: opening,
+    // scrolling and hovering never pay for it.
+    let mut index: Option<TextIndex> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            Cmd::Select(pick, reply) => {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let ix = index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc)));
+                    let range = match pick {
+                        Pick::Points(by, from, to) => ix.select(&doc, by, from, to),
+                        Pick::All => ix.all(),
+                        Pick::Range(r) => ix.has(&r).then_some(r),
+                    }?;
+                    Some(Selected { rects: ix.rects(&doc, range.clone()), range })
+                }));
+                let _ = reply.send(r.unwrap_or_default());
+            }
+            Cmd::Copy(range, reply) => {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).copy(range)
+                }));
+                let _ = reply.send(r.unwrap_or_default());
+            }
             Cmd::Paint(y, h, reply) => {
                 let pw = (width as f32 * scale).ceil() as u32;
                 let ph = (h * scale).ceil().max(1.0) as u32;
@@ -366,6 +425,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
             }
             Cmd::Resize(w, reply) => {
                 width = fit(&mut doc, w, scale, req.scheme);
+                index = None;
                 let _ = reply.send((content_height(&doc), width));
             }
             Cmd::Text(reply) => {
@@ -427,6 +487,34 @@ impl RenderedBody for RenderSession {
             return String::new();
         }
         rx.recv().unwrap_or_default()
+    }
+
+    fn select(&mut self, by: SelectBy, from: (f32, f32), to: (f32, f32)) -> Option<Selected> {
+        self.pick(Pick::Points(by, from, to))
+    }
+
+    fn select_all(&mut self) -> Option<Selected> {
+        self.pick(Pick::All)
+    }
+
+    fn select_range(&mut self, range: Range<usize>) -> Option<Selected> {
+        self.pick(Pick::Range(range))
+    }
+
+    fn copy(&mut self, range: Range<usize>) -> String {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::Copy(range, tx)).is_err() {
+            return String::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+}
+
+impl RenderSession {
+    fn pick(&self, p: Pick) -> Option<Selected> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Cmd::Select(p, tx)).ok()?;
+        rx.recv().ok()?
     }
 }
 

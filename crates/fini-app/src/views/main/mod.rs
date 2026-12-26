@@ -227,6 +227,10 @@ impl MainView {
     }
 
     pub fn run(&mut self, cmd: &str, arg: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        // Edit › Select All is ⌘A: the message's text while it has the keys (REQ-RDR-37).
+        if cmd == "fini.select_all" && crate::app::reader_text(self, true, cx) {
+            return;
+        }
         self.model.run_arg(cmd, arg);
         self.after_change(window, cx);
     }

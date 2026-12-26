@@ -76,7 +76,8 @@ pub fn init(cx: &mut App, shared: SharedRef) {
         let handled = view.update(cx, |v, cx| {
             // An open context menu takes the keys first (D150).
             let menu_key = v.model.row_menu.is_some() && !stroke.cmd && !stroke.alt && !stroke.ctrl;
-            let h = (menu_key && v.model.row_menu_key(&stroke.key)) || paste(v, &stroke, cx) || raw_copy(v, &stroke, cx) || v.model.key(stroke, Instant::now());
+            let h = (menu_key && v.model.row_menu_key(&stroke.key)) || paste(v, &stroke, cx) || raw_copy(v, &stroke, cx) || reader_keys(v, &stroke, cx) || v.model.key(stroke, Instant::now());
+            reader_keys_end(v, &ev.keystroke);
             v.after_change(window, cx);
             h
         });
@@ -104,6 +105,59 @@ fn raw_copy(v: &mut MainView, s: &Stroke, cx: &mut gpui::Context<MainView>) -> b
         }
     }
     false
+}
+
+/// ⌘C copies the text selected in the reader and ⌘A selects the message being
+/// read (REQ-RDR-37): when the last press was on a message body, whatever has
+/// key focus, or the reading pane has it. Otherwise they stay with the list
+/// and the text fields.
+fn reader_keys(v: &mut MainView, s: &Stroke, cx: &mut gpui::Context<MainView>) -> bool {
+    s.cmd && !s.shift && !s.alt && !s.ctrl && matches!(s.key.as_str(), "c" | "a") && reader_text(v, s.key == "a", cx)
+}
+
+/// Select the message being read (`all`), or copy what is selected in it, if
+/// that is the reader's to do now. False leaves it to the list or the field.
+pub fn reader_text(v: &mut MainView, all: bool, cx: &mut gpui::Context<MainView>) -> bool {
+    if v.model.overlay.is_some() || v.model.dialog.is_some() {
+        return false;
+    }
+    // One pane at a time, and the list is showing.
+    if v.model.mode() == crate::state::layout::Mode::Stacked && !v.model.stacked_open {
+        return false;
+    }
+    let ctx = v.model.context();
+    let typing = crate::keymap::Contexts::get().in_text(&ctx);
+    for a in &v.model.areas {
+        let Some(r) = a.as_any().and_then(|x| x.downcast_ref::<crate::reader::ReaderArea>()) else { continue };
+        let mut st = r.state.borrow_mut();
+        if st.raw.is_some() || st.cards.is_empty() {
+            continue;
+        }
+        if all {
+            if st.keys || ctx == "Reader" {
+                st.select_message();
+                cx.notify();
+                return true;
+            }
+        } else if let Some(text) = st.selection.clone().filter(|_| st.keys || (!typing && ctx != "AttachmentStrip")) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            return true;
+        }
+    }
+    false
+}
+
+/// Typing in a text field takes ⌘C and ⌘A back from the reader.
+fn reader_keys_end(v: &MainView, k: &gpui::Keystroke) {
+    let ours = k.modifiers.platform && matches!(k.key.as_str(), "c" | "a");
+    if ours || !crate::keymap::Contexts::get().in_text(&v.model.context()) {
+        return;
+    }
+    for a in &v.model.areas {
+        if let Some(r) = a.as_any().and_then(|x| x.downcast_ref::<crate::reader::ReaderArea>()) {
+            r.state.borrow_mut().keys = false;
+        }
+    }
 }
 
 /// ⌘V in a text field: an image on the pasteboard becomes an inline part of
