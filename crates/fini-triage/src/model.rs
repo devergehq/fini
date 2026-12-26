@@ -279,14 +279,20 @@ impl Inbox {
         self.message_changed(k);
         self.messages.remove(k);
         self.meta.remove(k);
-        // One that changed threads may still be named by the older ones.
-        let all = self.moved.remove(k);
-        self.threads.retain(|t, st| {
-            if *t == thread || all && t.account == k.account {
-                st.messages.retain(|m| *m != k.message);
+        if self.moved.remove(k) {
+            // It changed threads: the older ones may still name it.
+            self.threads.retain(|t, st| {
+                if t.account == k.account {
+                    st.messages.retain(|m| *m != k.message);
+                }
+                !st.messages.is_empty()
+            });
+        } else if let Some(st) = self.threads.get_mut(&thread) {
+            st.messages.retain(|m| *m != k.message);
+            if st.messages.is_empty() {
+                self.threads.remove(&thread);
             }
-            !st.messages.is_empty()
-        });
+        }
         Some(thread)
     }
 

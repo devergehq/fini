@@ -4574,3 +4574,34 @@ fn mail_that_was_deleted_and_restored_is_listed_again() {
     world.tick();
     assert!(held());
 }
+
+/// A full Trash is emptied: macOS is asked once per conversation, and not
+/// while the window waits for the mail.
+#[test]
+fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
+    use fini_app::integration::engine::Notifier;
+    use fini_triage::{NotificationRequest, ThreadKey};
+    #[derive(Clone, Default)]
+    struct Watching(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<(String, bool)>>>);
+    impl Notifier for Watching {
+        fn post(&mut self, _: &NotificationRequest) {}
+        fn withdraw(&mut self, k: &ThreadKey) {
+            let free = self.0.lock().unwrap().as_ref().unwrap().triage.try_lock().is_ok();
+            self.1.lock().unwrap().push((k.thread.to_string(), free));
+        }
+    }
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    let seen = Watching::default();
+    let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(seen.clone()));
+    let a = &world.accts[0];
+    integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+    world.integ = integ;
+    *seen.0.lock().unwrap() = Some(world.hub());
+    conversation(&mut world);
+    for id in ["t1", "t2", "t3", "z"] {
+        world.gmail("dev").erase(id);
+    }
+    world.tick();
+    assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
+}

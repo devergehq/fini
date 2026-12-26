@@ -647,15 +647,17 @@ impl Integration {
         // a message that is gone is not said to be refused.
         let removed: BTreeSet<String> = l.sync.take_removed().into_iter().collect();
         if !removed.is_empty() {
-            let mut t = self.hub.triage.lock().unwrap();
-            for m in removed {
-                l.seen.remove(&m);
-                let Some(k) = t.inbox.remove_message(&fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m) }) else { continue };
-                // With unread mail left, its notification still leads there.
-                if !t.inbox.is_unread(&k) {
-                    self.notifier.withdraw(&k);
+            let read: Vec<ThreadKey> = {
+                let mut t = self.hub.triage.lock().unwrap();
+                let mut threads = BTreeSet::new();
+                for m in removed {
+                    l.seen.remove(&m);
+                    threads.extend(t.inbox.remove_message(&fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m) }));
                 }
-            }
+                // With unread mail left, its notification still leads there.
+                threads.into_iter().filter(|k| !t.inbox.is_unread(k)).collect()
+            };
+            read.iter().for_each(|k| self.notifier.withdraw(k));
         }
         // 1. Refused changes: revert locally and in the cache, raise a banner.
         let refused: Vec<RejectedOp> = l.sync.take_rejections();
