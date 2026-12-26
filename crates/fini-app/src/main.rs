@@ -34,6 +34,9 @@ fn main() {
             return;
         }
         let started = launch::start(cx, Launch { dir: settings::support_dir(), mail: MailSource::Google, clock: None });
+        // Dock clicks with only Settings or a compose window showing, and the
+        // log lines for hidden and minimised windows (REQ-WIN-26).
+        app::watch_app_events(cx);
         // Signatures: the editor is a WKWebView (D175), and a signature's own
         // remote logo is downloaded once, cookie-less, and kept (D183).
         fini_app::views::settings::sig_editor::use_webkit();
@@ -49,11 +52,11 @@ fn main() {
         app::watch_keymap(cx, file);
         let saved = Session::load(&dir);
         if saved.windows.is_empty() {
-            app::open_main(cx, WindowModel::new(shared, fini_app::state::layout::WindowKind::Viewer)).detach();
+            app::open_main(cx, WindowModel::new(shared, fini_app::state::layout::WindowKind::Viewer), "launch").detach();
         } else {
             for w in saved.windows {
                 let m = WindowModel::restore(shared.clone(), &w);
-                app::open_main(cx, m).detach();
+                app::open_main(cx, m, "launch, as at the last quit").detach();
             }
         }
         let _ = session::view_key;

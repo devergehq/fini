@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod appevents;
 pub mod badge;
 pub mod capture;
 pub mod clock;

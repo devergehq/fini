@@ -33,6 +33,10 @@ pub struct MainView {
     /// The platform is closing this window (its close button): a close it
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
+    /// What is closing this viewer, for the log.
+    pub close_reason: Option<&'static str>,
+    /// Minimised to the Dock, as last logged.
+    minimised: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -80,9 +84,14 @@ impl MainView {
         if model.kind == crate::state::layout::WindowKind::Viewer {
             let me = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let _ = me.update(cx, |v, cx| app::remember_viewer(cx, &v.model, window));
+                let _ = me.update(cx, |v, cx| {
+                    v.close_reason = Some("close button");
+                    app::remember_viewer(cx, &v.model, window)
+                });
                 true
             });
+            let id = app::log_id(window);
+            cx.on_release(move |v, _| tracing::info!(window = id, reason = v.close_reason.unwrap_or("quit, or closed by macOS"), "main window: closed")).detach();
         }
         let s = window.viewport_size();
         let mut model = model;
@@ -105,7 +114,22 @@ impl MainView {
             cmd_gen: 0,
             blinking: false,
             platform_closing: false,
+            close_reason: None,
+            minimised: false,
             _subs: vec![appearance, bounds, activation],
+        }
+    }
+
+    /// Log this viewer going to the Dock or coming back, once each way.
+    pub fn note_minimised(&mut self, now: bool, id: u64) {
+        if now == self.minimised {
+            return;
+        }
+        self.minimised = now;
+        if now {
+            tracing::info!(window = id, reason = "minimised", "main window: hidden");
+        } else {
+            tracing::info!(window = id, reason = "no longer minimised", "main window: restored");
         }
     }
 
