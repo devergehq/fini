@@ -364,9 +364,9 @@ impl Triage {
         let ids: Vec<MessageId> = self.inbox.thread(k).map(|t| t.messages.clone()).unwrap_or_default();
         for id in ids {
             let mk = MessageKey { account: k.account.clone(), message: id };
-            if let Some(meta) = self.inbox.meta_mut(&mk) {
-                if !meta.possibly_critical.is_empty() {
-                    x.markers.push((mk, std::mem::take(&mut meta.possibly_critical)));
+            if let Some(hits) = self.inbox.markers_mut(&mk) {
+                if !hits.is_empty() {
+                    x.markers.push((mk, std::mem::take(hits)));
                 }
             }
         }
@@ -558,6 +558,13 @@ impl Triage {
         keys
     }
 
+    /// Changes whenever [`Triage::allowed_senders`] or
+    /// [`Inbox::screener_senders`] may answer differently. Both go through
+    /// the mail, so whoever shows them asks again only then.
+    pub fn senders_rev(&self) -> [u64; 3] {
+        [self.inbox.senders_rev(), self.screener.rev(), self.pipeline.memory.rev()]
+    }
+
     /// Every allowed sender on the accounts `filter` allows, by name (the
     /// Screener's Allowed tab, D171). Name comes from their latest mail Fini
     /// holds; the lane is the decision's, else sender memory's, else `None`:
@@ -726,8 +733,8 @@ impl Triage {
                 self.screener.account_mut(&a).set_decision(key, prev);
             }
             for (mk, hits) in x.markers {
-                if let Some(meta) = self.inbox.meta_mut(&mk) {
-                    meta.possibly_critical = hits;
+                if let Some(now) = self.inbox.markers_mut(&mk) {
+                    *now = hits;
                 }
             }
             return Some((self.toast_for(text, now_ms), None));

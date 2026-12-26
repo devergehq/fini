@@ -309,6 +309,11 @@ pub struct Mailbox {
     pub allowed: Vec<fini_triage::AllowedSender>,
     /// Senders waiting in the Screener per account, read or unread (D171).
     pub screener_waiting: BTreeMap<AccountId, usize>,
+    /// The [`fini_triage::Triage::senders_rev`] those two were read at.
+    pub senders_rev: Option<[u64; 3]>,
+    /// The hub's generation this mailbox holds, so that a change already
+    /// mirrored is not mirrored again.
+    pub generation: Option<u64>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
     pub tags: BTreeMap<ThreadId, String>,
@@ -743,6 +748,14 @@ impl Mailbox {
         }
         self.apply_deltas(&deltas);
         true
+    }
+
+    /// Take one thread's messages as the triage model now has them.
+    pub fn refresh_messages<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>) {
+        self.touch();
+        for m in messages {
+            self.messages.insert(m.id.clone(), m.clone());
+        }
     }
 
     fn apply_deltas(&mut self, deltas: &[(AccountId, LabelDelta)]) {
