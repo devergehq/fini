@@ -34,7 +34,7 @@ jobs:
       - if: matrix.test == 'as-ci'
         run: bash .github/as-ci.sh
       - if: matrix.test == 'idle'
-        run: bash .github/idle.sh 8f6872a 6c08770
+        run: bash .github/idle.sh ff82abc c416b14
       - if: matrix.test == 'mirror'
         run: bash .github/mirror.sh ${{ matrix.which }}
       - if: matrix.test == 'allowed'
