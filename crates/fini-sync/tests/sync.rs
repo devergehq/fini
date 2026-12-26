@@ -46,6 +46,8 @@ struct H {
 
 async fn harness_with(mock: Arc<MockGmail>, id: &str, clock: Arc<ManualClock>) -> H {
     mock.register_client(CLIENT_ID, SECRET);
+    // The person signs in to this account unless a test says otherwise.
+    mock.with(|s| s.consent_email = Some(format!("{id}@example.com")));
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
     let account = AccountId::new(id);
     let rt = mock.issue_refresh_token(CLIENT_ID);
@@ -375,6 +377,48 @@ async fn prv_10_reauth_replays_three_queued_actions_without_redownloading() {
     assert_eq!(refetched, 0);
     assert_eq!(h.store.messages(&h.account()).len(), cached_before);
     assert_eq!(h.sync.status().state, SyncState::Ok);
+}
+
+/// Sign-in again keeps the account it is for, and says so when it can't.
+#[tokio::test]
+async fn prv_10_reauth_installs_only_this_accounts_tokens() {
+    for (signed_in_as, says) in [(Some("sam@example.com"), "You signed in as sam@example.com"), (None, "didn't say which account")] {
+        let mut h = harness().await;
+        h.sync.tick().await;
+        let http = fini_gmail::http_client();
+        let before = (h.creds.access_token(&http, &h.mock.endpoints()).await.unwrap(), h.creds.grant_info(), h.sync.status().state.clone());
+        h.mock.with(|s| s.consent_email = signed_in_as.map(String::from));
+        let ReauthOutcome::OtherAccount(why) = h.sync.reauthenticate().await else { panic!("{signed_in_as:?}") };
+        assert!(why.contains(says) && why.contains("nothing was changed") && why.contains("choose pat@example.com"), "{why}");
+        let after = (h.creds.access_token(&http, &h.mock.endpoints()).await.unwrap(), h.creds.grant_info(), h.sync.status().state.clone());
+        assert_eq!(after, before, "the access token, the grant and the state are as they were");
+        // The stored refresh token is the old one too: Google still takes it.
+        h.creds.invalidate().await;
+        h.mock.clear_requests();
+        h.clock.advance(FOCUSED_POLL_MS);
+        h.sync.tick().await;
+        assert_eq!(h.sync.status().state, SyncState::Ok);
+        assert_eq!(h.creds.grant_info(), before.1);
+    }
+}
+
+/// The same account in other letters, over a grant stored before Fini asked who
+/// signed in: the request itself asks (`openid email`), so Google always answers.
+#[tokio::test]
+async fn prv_10_reauth_takes_the_address_in_any_case_and_asks_who_it_is() {
+    let mut h = harness().await;
+    h.sync.tick().await;
+    h.mock.revoke_grant();
+    h.until(60, |h| matches!(h.sync.status().state, SyncState::NeedsReauth { .. })).await;
+    h.mock.with(|s| s.consent_email = Some("Pat@Example.COM".into()));
+    h.mock.clear_requests();
+    assert_eq!(h.sync.reauthenticate().await, ReauthOutcome::Completed);
+    assert_eq!(h.sync.status().state, SyncState::Ok);
+    let asked = h.mock.requests().into_iter().find(|r| r.path.ends_with("/auth")).unwrap().query;
+    let url = url::Url::parse(&format!("http://x/?{asked}")).unwrap();
+    let get = |k: &str| url.query_pairs().find(|(q, _)| q == k).map(|(_, v)| v.into_owned()).unwrap_or_default();
+    assert!(get("scope").split(' ').any(|s| s == "openid") && get("scope").split(' ').any(|s| s == "email"), "{asked}");
+    assert_eq!((get("prompt"), get("login_hint")), ("consent".into(), "pat@example.com".into()));
 }
 
 // ---------------- REQ-PRV-11 ----------------
