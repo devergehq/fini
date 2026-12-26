@@ -91,6 +91,9 @@ pub struct Center {
     snoozed: Vec<Snooze>,
     /// Invites whose banner may still be clicked, by notification id.
     invites: BTreeMap<String, (AccountId, ThreadId, Rc<Invite>)>,
+    /// Accounts whose permission Google took away: nothing more is read, and
+    /// the events already read still remind.
+    pub lost: BTreeSet<AccountId>,
 }
 
 /// Whether the account's calendar is on (12 §7a): permission given, and not turned off.
@@ -144,9 +147,13 @@ impl Center {
     /// The accounts whose events should be read now, marked as asked.
     pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, i64, i64)> {
         let on: BTreeSet<AccountId> = s.accounts.iter().filter(|a| s.calendar.reminders.enabled && calendar_on(s, &a.id)).map(|a| a.account_id()).collect();
-        self.events.retain(|a, _| on.contains(a));
+        let kept = |a: &AccountId| {
+            let lost = self.lost.contains(a) && s.account(a.as_str()).is_some() && s.calendar.accounts.get(a.as_str()) != Some(&false);
+            on.contains(a) || s.calendar.reminders.enabled && lost
+        };
+        self.events.retain(|a, _| kept(a));
+        self.snoozed.retain(|z| kept(&z.account));
         self.asked.retain(|a, _| on.contains(a));
-        self.snoozed.retain(|z| on.contains(&z.account));
         let mut out = vec![];
         for a in on {
             // A clock set back must not stop the reads.

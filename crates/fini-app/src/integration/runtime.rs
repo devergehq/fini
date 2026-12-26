@@ -256,7 +256,9 @@ struct ShowSheet {
 pub struct CalendarLoop {
     center: crate::calendar::Center,
     platform: Arc<dyn fini_platform::PlatformServices>,
-    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Vec<fini_provider::calendar::Upcoming>)>>>,
+    /// Reads that finished; `None` when Google says the permission is gone.
+    #[allow(clippy::type_complexity)]
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Option<Vec<fini_provider::calendar::Upcoming>>)>>>,
     answering: Vec<Waiting>,
     show: Option<ShowSheet>,
     /// The accounts whose badged invites were read back since the launch.
@@ -271,17 +273,28 @@ impl CalendarLoop {
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
         use crate::calendar::{not_sent, Click, Post};
-        let settings = shared.borrow().settings.clone();
         let zone = crate::reader::invite::desk().borrow().zone();
-        for (account, events) in std::mem::take(&mut *self.loaded.lock().unwrap()) {
-            self.center.loaded(&account, events);
+        let loaded = std::mem::take(&mut *self.loaded.lock().unwrap());
+        for (account, events) in loaded {
+            match events {
+                Some(events) => self.center.loaded(&account, events),
+                None => self.permission_gone(hub, shared, account, cx),
+            }
+        }
+        let settings = shared.borrow().settings.clone();
+        {
+            let desk = crate::reader::invite::desk();
+            let mut desk = desk.borrow_mut();
+            desk.lost.retain(|a| settings.account(a.as_str()).is_some_and(|x| !x.calendar_access));
+            self.center.lost = desk.lost.clone();
         }
         for (account, from, to) in self.center.refresh(now, &settings) {
             let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
             let slot = self.loaded.clone();
             spawn(async move {
                 match api.upcoming(from, to).await {
-                    Ok(e) => slot.lock().unwrap().push((account, e)),
+                    Ok(e) => slot.lock().unwrap().push((account, Some(e))),
+                    Err(fini_provider::calendar::CalendarError::NotGranted) => slot.lock().unwrap().push((account, None)),
                     Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
                 }
             });
@@ -316,6 +329,20 @@ impl CalendarLoop {
         }
         self.show_sheet(now, cx);
         self.settle(&settings, now, cx);
+    }
+
+    /// Google took the permission away: Settings stops saying Connected, as
+    /// when a card finds out (REQ-SET-27).
+    fn permission_gone(&mut self, hub: &Hub, shared: &SharedRef, account: fini_core::AccountId, cx: &mut gpui::App) {
+        // Given again while the read was out.
+        if hub.calendars.lock().unwrap().get(&account).is_none_or(|c| c.granted()) {
+            return;
+        }
+        let desk = crate::reader::invite::desk();
+        let mut desk = desk.borrow_mut();
+        desk.permission_gone(account);
+        crate::views::reader::invite::keep_grants(shared, &mut desk);
+        cx.refresh_windows();
     }
 
     fn post(&self, n: &fini_platform::UserNotification) {

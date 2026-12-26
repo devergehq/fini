@@ -12,7 +12,7 @@ use fini_core::ids::{AccountId, ThreadId};
 use fini_core::HumanCaller;
 use fini_platform::fake::FakePlatform;
 use fini_platform::{Sound, UserNotification};
-use fini_provider::calendar::{CalendarError, CalendarEvent, Consent, Response, Upcoming};
+use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, Response, Upcoming};
 use gpui::{TestAppContext, VisualTestContext};
 use std::sync::Arc;
 use std::time::Duration;
@@ -551,6 +551,72 @@ fn set_28_an_idle_window_still_reminds_and_is_left_alone(cx: &mut TestAppContext
     i.shared.borrow_mut().now_ms = clock("10:30");
     assert!(!i.pass());
     assert_eq!(says(&r), ["Starting now · Client"]);
+}
+
+/// Client's calendar on, a meeting at 10:30 read and nothing said yet.
+fn waiting_for_a_meeting<'a>(cx: &mut TestAppContext) -> (Rig, Idle<'a>) {
+    let r = Rig::new(cx, true);
+    for a in &mut r.shared.borrow_mut().settings.accounts {
+        a.calendar_access = a.id == "client";
+    }
+    r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+    let mut i = Idle::new(cx, &r, clock("10:00"));
+    i.pass();
+    (r, i)
+}
+
+fn connected(r: &Rig) -> bool {
+    fini_app::calendar::calendar_on(&r.shared.borrow().settings, "client")
+}
+
+fn reads(r: &Rig) -> usize {
+    r.cal.calls.lock().unwrap().iter().filter(|c| *c == "upcoming").count()
+}
+
+/// Google dropped the permission: Settings stops saying Connected by itself,
+/// nothing more is asked, and the meeting already read still reminds.
+#[gpui::test]
+fn set_28_a_permission_google_dropped_shows_and_kept_reminders_still_come(cx: &mut TestAppContext) {
+    let (r, mut i) = waiting_for_a_meeting(cx);
+    assert!(connected(&r));
+    r.cal.forget();
+    i.shared.borrow_mut().now_ms = clock("10:06");
+    i.pass();
+    assert!(!connected(&r), "Settings and the card ask Google again");
+    let asked = reads(&r);
+    i.shared.borrow_mut().now_ms = clock("10:15");
+    assert!(!i.pass());
+    assert_eq!(r.posted().len(), 1, "the reminder already kept");
+    assert_eq!(reads(&r), asked, "nothing more is read");
+    // Given again, then removed by the user: that stops them at once.
+    let access = |on: bool| r.shared.borrow_mut().settings.account_mut("client").unwrap().calendar_access = on;
+    fini_app::integration::runtime::spawn({
+        let cal = r.cal.clone();
+        async move { cal.request_access().await }
+    });
+    access(true);
+    i.pass();
+    assert!(connected(&r) && reads(&r) > asked, "read again at once");
+    r.cal.forget();
+    access(false);
+    i.shared.borrow_mut().now_ms = clock("10:30");
+    i.pass();
+    assert_eq!(r.posted()[0].subtitle.as_deref(), Some("In 15 min · Client"), "no start reminder after Remove");
+}
+
+/// No network, or Google in trouble, is not a lost permission.
+#[gpui::test]
+fn set_28_a_read_that_failed_otherwise_keeps_the_calendar_connected(cx: &mut TestAppContext) {
+    let (r, mut i) = waiting_for_a_meeting(cx);
+    for (at, e) in [("10:06", CalendarError::Offline("no network".into())), ("10:12", CalendarError::Other("Google Calendar answered 503".into())), ("10:18", CalendarError::ApiDisabled)] {
+        *r.cal.failing.lock().unwrap() = Some(e);
+        let before = reads(&r);
+        i.shared.borrow_mut().now_ms = clock(at);
+        assert!(!i.pass());
+        assert_eq!(reads(&r), before + 1, "{at}: asked and failed");
+        assert!(connected(&r), "{at}");
+    }
+    assert_eq!(r.posted().len(), 1, "and the reminder came");
 }
 
 /// Yes on a banner reaches the open card without a click in the window.

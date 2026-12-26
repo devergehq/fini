@@ -176,7 +176,8 @@ fn set_27_an_idle_pane_follows_the_permission_and_the_time_zone(cx: &mut TestApp
     use fini_app::reader::invite::{desk, Act};
     let mut r = open(cx, "idle", OfflineCalendar::new(false, vec![]));
     let hub = fini_app::integration::hub().unwrap();
-    let mut ui = fini_app::integration::runtime::UiLoop::new(hub, r.shared.clone());
+    let mut ui = fini_app::integration::runtime::UiLoop::new(hub.clone(), r.shared.clone())
+        .with_calendar(fini_app::integration::runtime::CalendarLoop::new(&hub, Arc::new(fini_platform::fake::FakePlatform::default())));
     let mut idle = |r: &mut Rig| {
         for _ in 0..12 {
             TestAppContext::update(&mut r.vcx, |cx| ui.pass(cx, 0));
@@ -201,6 +202,12 @@ fn set_27_an_idle_pane_follows_the_permission_and_the_time_zone(cx: &mut TestApp
     idle(&mut r);
     assert!(r.on("client"));
     assert!(width(&mut r, "calendar-state-client") < asks, "Connected, not Asks Google when turned on");
+
+    // Google drops it: the next read of the events finds out.
+    fini_provider::calendar::CalendarApi::forget(&*r.cal);
+    r.shared.borrow_mut().now_ms += 6 * 60_000;
+    idle(&mut r);
+    assert_eq!(width(&mut r, "calendar-state-client"), asks, "no longer Connected");
 
     let melbourne = width(&mut r, "calendar-zone");
     desk().borrow_mut().set_zone(jiff::tz::TimeZone::get("Asia/Tokyo").unwrap());

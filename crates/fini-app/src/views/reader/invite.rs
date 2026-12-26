@@ -395,9 +395,17 @@ pub fn finish(shared: &SharedRef, d: invite::Done) {
     let desk = invite::desk();
     let mut desk = desk.borrow_mut();
     desk.done(d, address, now);
+    keep_grants(shared, &mut desk);
+}
+
+/// Keep in Settings what jobs learned of the permission.
+pub fn keep_grants(shared: &SharedRef, desk: &mut Desk) {
     let mut s = shared.borrow_mut();
     for (id, on) in desk.take_grants() {
         if let Some(a) = s.settings.accounts.iter_mut().find(|a| a.id == id.as_str()) {
+            if !on && a.calendar_access {
+                desk.lost.insert(id);
+            }
             a.calendar_access = on;
         }
     }

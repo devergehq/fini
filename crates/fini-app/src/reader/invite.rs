@@ -17,7 +17,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, Zoned};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -788,6 +788,9 @@ pub struct Desk {
     /// Accounts the permission was given to or taken from since the last
     /// [`Desk::take_grants`], for Settings to keep.
     grants: Vec<(AccountId, bool)>,
+    /// Accounts whose permission Google took away, until it is given again. Not
+    /// those the user removed it from: their reminders stop at once.
+    pub lost: BTreeSet<AccountId>,
     /// The user's time zone; the system's unless a test or capture set it.
     zone: Option<TimeZone>,
 }
@@ -989,6 +992,11 @@ impl Desk {
                 }
             }
         }
+    }
+
+    /// The reminders' read of `account`'s events found the permission gone.
+    pub fn permission_gone(&mut self, account: AccountId) {
+        self.grants.push((account, false));
     }
 
     /// A lookup that found the permission gone: Settings must forget it too.
