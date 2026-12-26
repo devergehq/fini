@@ -183,9 +183,8 @@ fn provider_name(kind: &str) -> &'static str {
 /// words that do not change from one second to the next.
 pub fn account_status(a: &crate::settings::model::AccountSettings) -> String {
     let name = provider_name(&a.kind);
-    if !a.sync_enabled {
-        return format!("{name}: sync is off for this account");
-    }
+    // *Sync this account* is greyed: nothing stops an account's sync in this version.
+    let name = if a.sync_enabled { name.to_string() } else { format!("Stored as off, but still syncs in this version. {name}") };
     let Some(hub) = crate::integration::runtime::hub() else {
         return format!("{name}: not connected");
     };
@@ -357,20 +356,37 @@ pub fn open(cx: &mut App) {
     .detach();
 }
 
-/// The open Settings window, if any.
-/// A launch with no accounts (10 "No accounts"): Settings › Accounts with the
+fn remember_pane(cx: &mut App, pane: Pane) {
+    let shared = crate::app::shared(cx);
+    let mut s = shared.borrow_mut();
+    let ui = s.settings.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let Some(o) = ui.as_object_mut() {
+        o.insert("settings_pane".into(), serde_json::Value::from(pane.id()));
+    }
+}
+
+/// Settings › Accounts, in the open window or a new one.
+pub fn open_accounts(cx: &mut App) {
+    if let Some(h) = window(cx) {
+        let shown = h.update(cx, |v, window, cx| {
+            v.select_pane(Pane::Accounts, window, cx);
+            window.activate_window();
+            window.focus(&v.focus, cx);
+            cx.notify();
+        });
+        if shown.is_ok() {
+            return;
+        }
+    }
+    remember_pane(cx, Pane::Accounts);
+    open(cx);
+}
+
+/// File › Add Account…, and a launch with no accounts (10 "No accounts"): Settings › Accounts with the
 /// add-account picker open, the onboarding frame (D151). The window opens on a
 /// later turn of the loop, so the sheet is opened once it exists.
 pub fn open_add_account(cx: &mut App) {
-    {
-        let shared = crate::app::shared(cx);
-        let mut s = shared.borrow_mut();
-        let ui = s.settings.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if let Some(o) = ui.as_object_mut() {
-            o.insert("settings_pane".into(), serde_json::Value::from("accounts"));
-        }
-    }
-    open(cx);
+    open_accounts(cx);
     cx.spawn(async move |cx| {
         for _ in 0..80 {
             cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
@@ -393,6 +409,7 @@ pub fn open_add_account(cx: &mut App) {
     .detach();
 }
 
+/// The open Settings window, if any.
 pub fn window(cx: &App) -> Option<WindowHandle<SettingsView>> {
     cx.try_global::<SettingsGlobal>().and_then(|g| g.window)
 }
@@ -480,7 +497,7 @@ fn kb_editable(c: &Control) -> bool {
 
 /// Controls drawn but not settable now (their dependency is off).
 fn control_disabled(key: &str, s: &Settings) -> bool {
-    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || key == "privacy.block_trackers"
+    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || matches!(key, "privacy.block_trackers" | "privacy.lock_after" | "privacy.touch_id")
 }
 
 impl SettingsView {
@@ -550,7 +567,7 @@ impl SettingsView {
         if control_disabled(key, &s) {
             return;
         }
-        let v = s.get(key).unwrap_or(Value::Null);
+        let v = c.value(&s).unwrap_or(Value::Null);
         let next = match c.kind {
             Kind::Toggle => Value::from(!v.as_bool().unwrap_or(false)),
             Kind::Popup(_) | Kind::Segmented(_) | Kind::Radio(_) => {
@@ -1195,7 +1212,7 @@ impl SettingsView {
     /// The control for a keyed setting, drawn from its kind.
     fn control(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = c.key else { return self.special(t, c, s, cx) };
-        let v = s.get(key).unwrap_or(Value::Null);
+        let v = c.value(s).unwrap_or(Value::Null);
         let disabled = control_disabled(key, s);
         match c.kind {
             Kind::Toggle => {
@@ -1237,10 +1254,15 @@ impl SettingsView {
                 let title = c.value_title(s).map(str::to_string).unwrap_or_else(|| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                 let open = self.open_popup.as_deref() == Some(key);
                 let mut col = div().flex().flex_col().items_end();
-                col = col.child(popup_button(t, format!("ctl-{key}"), title).on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
-                    cx.notify();
-                })));
+                let button = popup_button(t, format!("ctl-{key}"), title);
+                col = col.child(if disabled {
+                    button.opacity(0.4).cursor_default()
+                } else {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
+                        cx.notify();
+                    }))
+                });
                 if open {
                     let mut list = div().id(SharedString::from(format!("popup-{key}"))).role(Role::ListBox).aria_label(c.label).flex().flex_col().bg(t.hsla("bg.raised")).border_1().border_color(t.hsla("border.subtle")).rounded(px(RADIUS_INPUT));
                     for (i, (ov, title)) in c.options().into_iter().enumerate() {
@@ -1643,7 +1665,7 @@ impl SettingsView {
 
     fn shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let km: Keymap = self.shared.borrow().keymap.clone();
-        let mut cmds: Vec<String> = crate::keymap::known_commands().iter().cloned().collect();
+        let mut cmds: Vec<String> = crate::keymap::known_commands().iter().filter(|c| !crate::commands::UNSHIPPED.contains(&c.as_str())).cloned().collect();
         let typing = self.editing.as_ref().filter(|(e, _)| *e == EditTarget::ShortcutFilter).map(|(_, b)| b.text.clone());
         let f = typing.unwrap_or_else(|| self.shortcut_filter.clone()).to_lowercase();
         cmds.retain(|c| f.is_empty() || c.contains(&f) || crate::commands::title(c).to_lowercase().contains(&f));
@@ -1849,7 +1871,6 @@ impl SettingsView {
                         this.edit(cx, move |s| {
                             match which {
                                 0 => s.account_mut(&id).ok_or("no account")?.unified = !on,
-                                1 => s.account_mut(&id).ok_or("no account")?.sync_enabled = !on,
                                 _ => s.set_screener(&id, !on),
                             }
                             Ok(())
@@ -1859,7 +1880,7 @@ impl SettingsView {
             )
         };
         col = col.child(toggle("Include in unified views", 0, a.unified, cx));
-        col = col.child(toggle("Sync this account", 1, a.sync_enabled, cx));
+        col = col.child(line("Sync this account", switch(t, "acct-toggle-1".into(), "Sync this account", a.sync_enabled, true).into_any_element()));
         // Send-as: read from the provider (two quiet lines, as the frame's
         // Info Value), or aliases added by hand on Graph and IMAP accounts.
         let mut send_as = div().id("send-as").debug_selector(|| "send-as".into()).role(Role::Table).aria_label("Send-as addresses").flex().flex_col().items_end();

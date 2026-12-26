@@ -302,6 +302,12 @@ fn mime_of(path: &str) -> String {
     .into()
 }
 
+/// Whether the draft open in this window is sent as plain text only.
+pub fn plain_only(w: &WindowModel) -> bool {
+    let id = w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<ComposeArea>()).and_then(|a| a.active());
+    id.is_some_and(|id| engine(&w.shared).borrow().get(id).is_some_and(|c| c.plain_only))
+}
+
 impl ComposeArea {
     pub fn active(&self) -> Option<ComposerId> {
         self.active.get()
@@ -581,7 +587,9 @@ impl ComposeArea {
         let Some((key, release)) = held else { return true };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
         if eng.borrow().settings.undo_secs == 0 {
-            eng.borrow_mut().release_due(true);
+            // This one is due now; one held from before the delay was
+            // turned off keeps its time and its Undo.
+            eng.borrow_mut().release_due(false);
         } else {
             let mut s = w.shared.borrow_mut();
             s.mailbox.undo.push(UndoEntry::SendHold { account, draft: DraftId::new(key), release_at_ms: release });
@@ -783,6 +791,10 @@ impl ComposeArea {
 impl Area for ComposeArea {
     fn name(&self) -> &'static str {
         "compose"
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -1178,7 +1190,7 @@ impl ComposeArea {
             }
             "fini.toggle_offline" => {
                 Self::shell(w, cmd, arg);
-                let online = w.shared.borrow().mailbox.online;
+                let online = !w.shared.borrow().mailbox.offline_by_choice;
                 eng.borrow_mut().set_online(online);
                 tick_engine(&w.shared, &eng);
                 true

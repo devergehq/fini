@@ -150,10 +150,58 @@ impl Category {
     }
 }
 
-/// Features not in M1: their items are hidden everywhere (REQ-MNU-08).
+/// Commands with nothing behind them yet: hidden from the menus, the palette,
+/// the shortcut list and the hints, and their keys do nothing (REQ-MNU-08).
+/// Take one out when it works; tests/app/offered.rs runs all that is offered.
 /// Empty Trash and Empty Spam wait for a provider call that deletes: synced
 /// accounts have no Trash or Spam count, and nothing would be emptied.
-pub const UNSHIPPED: [&str; 6] = ["fini.snooze", "fini.go_to.snoozed", "fini.send_later", "fini.redirect", "fini.empty_trash", "fini.empty_spam"];
+/// Pause Agents waits for a pause that stops an agent (REQ-KEY-31).
+pub const UNSHIPPED: &[&str] = &[
+    "fini.snooze",
+    "fini.go_to.snoozed",
+    "fini.send_later",
+    "fini.redirect",
+    "fini.empty_trash",
+    "fini.empty_spam",
+    "agents.toggle_pause",
+    "app.quit_keep_windows",
+    "fini.account.resync",
+    "fini.account.toggle_sync",
+    "fini.agent_draft.approve",
+    "fini.agent_draft.approve_first",
+    "fini.agent_draft.discard",
+    "fini.agent_draft.edit",
+    "fini.agent_draft.finish_edit",
+    "fini.agent_draft.reject",
+    "fini.attachment.show_duplicates",
+    "fini.attachment.show_source",
+    "fini.attachment.toggle_layout",
+    "fini.compose.quote_decrease",
+    "fini.compose.quote_increase",
+    "fini.export_diagnostics",
+    "fini.forward_as_attachment",
+    "fini.go_to.label",
+    "fini.help",
+    "fini.help.mcp",
+    "fini.help.whats_new",
+    "fini.label",
+    "fini.make_default_mail_app",
+    "fini.mark_all_read",
+    "fini.move",
+    "fini.print",
+    "fini.report_issue",
+    "fini.rule_from_message",
+    "fini.rules",
+    "fini.save_as",
+    "fini.search.edit_saved",
+    "fini.unsubscribe",
+    "fini.view.all_headers",
+    "fini.window.agent_activity",
+    "fini.window.viewer",
+    "spelling.next",
+    "spelling.panel",
+    "text.find",
+];
 
 /// Commands that operate a transient surface and are not listed in the palette.
 fn palette_internal(id: &str) -> bool {

@@ -3,7 +3,7 @@
 //! snooze waking, bulk actions and the undo toast.
 
 use crate::model::{AccountInfo, Inbox, MessageKey, MessageMeta, ThreadKey};
-use crate::notify::{NotificationRequest, NotifyPolicy};
+use crate::notify::{NotificationRequest, NotifyPolicy, HIDDEN_TITLE};
 use crate::counts::BadgeSource;
 use crate::queue::{DrainReport, LabelSink, OpQueue};
 use crate::screener::{Decision, ScreenerBook};
@@ -25,7 +25,7 @@ pub struct TriageSettings {
     pub undo_depth: usize,
     pub badge: BadgeSource,
     pub notify: NotifyPolicy,
-    /// Local time offset from UTC in minutes, for snooze presets.
+    /// Local time offset from UTC in minutes, for snooze presets and quiet hours.
     pub tz_offset_min: i32,
 }
 
@@ -97,6 +97,14 @@ impl UndoLedger {
     fn pop(&mut self) -> Option<(UndoEntry, Extras)> {
         let e = self.stack.pop()?;
         Some((e, self.extras.pop_back().unwrap_or_default()))
+    }
+}
+
+/// The senders of one decision, for its toast: the one by name, else how many.
+fn describe(senders: &[(AccountId, SenderKey)]) -> String {
+    match senders {
+        [(_, s)] => s.describe(),
+        _ => format!("{} senders", senders.len()),
     }
 }
 
@@ -278,7 +286,7 @@ impl Triage {
         self.ingest_inner(it, now_ms, false)
     }
 
-    fn ingest_inner(&mut self, mut it: MailItem, _now_ms: i64, existing: bool) -> IngestOutcome {
+    fn ingest_inner(&mut self, mut it: MailItem, now_ms: i64, existing: bool) -> IngestOutcome {
         let acct = it.message.account_id.clone();
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
         let info = self.inbox.account(&acct);
@@ -332,11 +340,16 @@ impl Triage {
         let notification = if existing || !it.message.in_inbox() {
             None
         } else {
-            self.settings.notify.decide(&acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
+            let policy = &self.settings.notify;
+            let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
+            policy.decide_at(minute, &acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
                 thread: key.clone(),
                 account: self.inbox.account(&acct).map(|a| a.short_name.clone()).unwrap_or_else(|| acct.0.clone()),
-                sender: it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
-                subject: it.message.subject.clone(),
+                sender: match policy.preview {
+                    true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
+                    false => HIDDEN_TITLE.into(),
+                },
+                subject: if policy.preview { it.message.subject.clone() } else { String::new() },
                 sound,
             })
         };
@@ -609,29 +622,66 @@ impl Triage {
         out
     }
 
-    /// Screen in (REQ-TRI-19): the sender's default class becomes `class`
+    /// Which of the senders of a selection a Screener decision changes: each
+    /// once and, where some wait for a decision and others do not, only those
+    /// that wait. Mail in the Screener is what waits: decisions made before
+    /// they were saved (D187) are known only by where the mail is now.
+    fn to_decide(&self, senders: &[(AccountId, SenderKey)]) -> Vec<(AccountId, SenderKey)> {
+        let mut out: Vec<(AccountId, SenderKey)> = vec![];
+        for s in senders {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        let stored = |a: &AccountId, k: &SenderKey| self.screener.account(a).is_some_and(|s| s.screened_in.contains(k) || s.decision(k).is_some());
+        let waits: Vec<bool> = out.iter().map(|(a, k)| !stored(a, k) && !self.waiting_from(a, k).is_empty()).collect();
+        if waits.contains(&true) {
+            let mut waits = waits.into_iter();
+            out.retain(|_| waits.next() == Some(true));
+        }
+        out
+    }
+
+    /// [`Triage::screen_in_all`] for one sender.
+    pub fn screen_in(&mut self, account: &AccountId, sender: &SenderKey, class: MailClass, now_ms: i64) -> Toast {
+        self.screen_in_all(&[(account.clone(), sender.clone())], class, now_ms)
+    }
+
+    /// Screen in (REQ-TRI-19): each sender's default class becomes `class`
     /// (stage-3 memory, so later mail skips the Screener into that class),
     /// and their waiting mail leaves the Screener for that class. A blocked
     /// sender is unblocked the same way (D171): the block is replaced by the
-    /// lane, and their blocked mail comes back to the inbox in it.
-    pub fn screen_in(&mut self, account: &AccountId, sender: &SenderKey, class: MailClass, now_ms: i64) -> Toast {
-        let waiting = self.waiting_from(account, sender);
-        let blocked = self.blocked_from(account, sender);
-        let was_blocked = !blocked.is_empty() || self.screener.account(account).and_then(|s| s.decision(sender)) == Some(Decision::Out);
+    /// lane, and their blocked mail comes back to the inbox in it. One undo
+    /// step for all; which senders: [`Triage::to_decide`].
+    pub fn screen_in_all(&mut self, senders: &[(AccountId, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
+        let senders = self.to_decide(senders);
         let mut x = Extras::default();
-        x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
-        x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
-        for k in waiting.iter().chain(&blocked) {
-            self.clear_markers(k, &mut x);
+        let mut threads: Vec<(ThreadKey, bool)> = vec![];
+        let mut unblocked = 0;
+        for (account, sender) in &senders {
+            let waiting = self.waiting_from(account, sender);
+            let blocked = self.blocked_from(account, sender);
+            if !blocked.is_empty() || self.screener.account(account).and_then(|s| s.decision(sender)) == Some(Decision::Out) {
+                unblocked += 1;
+            }
+            x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
+            x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
+            for t in waiting.into_iter().map(|k| (k, false)).chain(blocked.into_iter().map(|k| (k, true))) {
+                // Two of the senders can write in one thread.
+                if !threads.contains(&t) {
+                    self.clear_markers(&t.0, &mut x);
+                    threads.push(t);
+                }
+            }
         }
         // Screen in (or unblock), then set the class, planned on the result
         // of the first.
         let mut deltas = vec![];
         let mut thread_of = HashMap::new();
-        for (k, unblock) in waiting.iter().map(|k| (k, false)).chain(blocked.iter().map(|k| (k, true))) {
+        for (k, unblock) in &threads {
             let mut msgs = self.inbox.thread_messages_cloned(k);
             let mut planned: Vec<LabelDelta> = vec![];
-            if unblock {
+            if *unblock {
                 for m in msgs.iter().filter(|m| m.labels.contains(&Label::ScreenedOut)) {
                     let d = LabelDelta::effective(m, &[Label::Inbox], &[Label::ScreenedOut, Label::Screener]);
                     if !d.is_empty() {
@@ -654,24 +704,37 @@ impl Triage {
                 }
             }
         }
-        let label = if was_blocked { "Unblock" } else { "Screen in" };
-        self.commit(TriageAction::ScreenIn, deltas, thread_of, x, label);
-        let text = if was_blocked {
-            format!("Unblocked {} → {}", sender.describe(), lane_name(class))
+        let unblock = !senders.is_empty() && unblocked == senders.len();
+        self.commit(TriageAction::ScreenIn, deltas, thread_of, x, if unblock { "Unblock" } else { "Screen in" });
+        let who = describe(&senders);
+        let text = if unblock {
+            format!("Unblocked {who} → {}", lane_name(class))
         } else {
-            format!("Screened in {} as {}", sender.describe(), class.short_name())
+            format!("Screened in {who} as {}", class.short_name())
         };
         self.toast_for(format!("{text} · {} to undo", self.settings.undo_key), now_ms)
     }
 
-    /// Move an allowed sender to another lane (the Allowed tab, D171): their
-    /// decision and sender memory become `class`, and their mail in the
-    /// inbox moves there now. Undoable.
+    /// [`Triage::move_senders`] for one sender.
     pub fn move_sender(&mut self, account: &AccountId, sender: &SenderKey, class: MailClass, now_ms: i64) -> Toast {
-        let keys = self.inbox_from(account, sender);
+        self.move_senders(&[(account.clone(), sender.clone())], class, now_ms)
+    }
+
+    /// Move allowed senders to another lane (the Allowed tab, D171): their
+    /// decisions and sender memory become `class`, and their mail in the
+    /// inbox moves there now. One undo step for all.
+    pub fn move_senders(&mut self, senders: &[(AccountId, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
         let mut x = Extras::default();
-        x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
-        x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
+        let mut keys: Vec<ThreadKey> = vec![];
+        for (account, sender) in senders {
+            for k in self.inbox_from(account, sender) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
+            x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
+        }
         for k in &keys {
             if let Some(t) = self.inbox.thread_mut(k) {
                 // A thread override would outrank the sender's new lane.
@@ -680,23 +743,37 @@ impl Triage {
         }
         let (deltas, thread_of) = self.plan_threads(&TriageAction::Reclassify(class), &keys);
         self.commit(TriageAction::Reclassify(class), deltas, thread_of, x, "Move sender");
-        self.toast_for(format!("Moved {} → {} · {} to undo", sender.describe(), lane_name(class), self.settings.undo_key), now_ms)
+        self.toast_for(format!("Moved {} → {} · {} to undo", describe(senders), lane_name(class), self.settings.undo_key), now_ms)
+    }
+
+    /// [`Triage::screen_out_all`] for one sender.
+    pub fn screen_out(&mut self, account: &AccountId, sender: &SenderKey, now_ms: i64) -> Toast {
+        self.screen_out_all(&[(account.clone(), sender.clone())], now_ms)
     }
 
     /// Screen out (REQ-TRI-19): `INBOX` off and `fini/screened-out` on for
-    /// the sender's mail in the inbox now (waiting in the Screener, or let
+    /// each sender's mail in the inbox now (waiting in the Screener, or let
     /// in before, when blocked from the Allowed tab, D171), and for their
-    /// future mail at sync. Critical mail stays.
-    pub fn screen_out(&mut self, account: &AccountId, sender: &SenderKey, now_ms: i64) -> Toast {
-        let keys = self.inbox_from(account, sender);
+    /// future mail at sync. Critical mail stays. One undo step for all;
+    /// which senders: [`Triage::to_decide`].
+    pub fn screen_out_all(&mut self, senders: &[(AccountId, SenderKey)], now_ms: i64) -> Toast {
+        let senders = self.to_decide(senders);
         let mut x = Extras::default();
-        x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::Out))));
+        let mut keys: Vec<ThreadKey> = vec![];
+        for (account, sender) in &senders {
+            for k in self.inbox_from(account, sender) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::Out))));
+        }
         for k in &keys {
             self.clear_markers(k, &mut x);
         }
         let (deltas, thread_of) = self.plan_threads(&TriageAction::ScreenOut, &keys);
         self.commit(TriageAction::ScreenOut, deltas, thread_of, x, "Screen out");
-        self.toast_for(format!("Screened out {} · {} to undo", sender.describe(), self.settings.undo_key), now_ms)
+        self.toast_for(format!("Screened out {} · {} to undo", describe(&senders), self.settings.undo_key), now_ms)
     }
 
     /// Undo the most recent action (REQ-TRI-25). Returns the toast and, for
@@ -783,6 +860,11 @@ impl Triage {
     /// The entry Undo would reverse next.
     pub fn peek_undo(&self) -> Option<&UndoEntry> {
         self.undo.stack.peek()
+    }
+
+    /// The entry Redo would do again next.
+    pub fn peek_redo(&self) -> Option<&UndoEntry> {
+        self.redo.last()
     }
 
     /// That entry's id: which of two stacks' entries is the newer.

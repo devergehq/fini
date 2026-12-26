@@ -286,6 +286,29 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     root.into_any_element()
 }
 
+/// Laid over a card the reader was sent to: once the card's place is known, the
+/// column scrolls to put its top at the top.
+fn bring_to_top(st: std::rc::Rc<std::cell::RefCell<crate::reader::state::ReaderState>>) -> impl IntoElement {
+    canvas(
+        move |b, window, cx| {
+            let mut s = st.borrow_mut();
+            s.bring = None;
+            let mut o = s.scroll.offset();
+            let y = (o.y + s.scroll.bounds().top() + px(SPACING[2]) - b.top()).clamp(-s.scroll.max_offset().y, px(0.));
+            if (o.y - y).abs() > px(0.5) {
+                o.y = y;
+                s.scroll.set_offset(o);
+                window.defer(cx, |window, _| window.refresh());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// What the reader says when a message's source could not be fetched.
 const LOAD_FAILED: &str = "This message could not be loaded";
 
@@ -478,6 +501,7 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let st = area.state.clone();
     let mut s = area.state.borrow_mut();
     let focus = s.focus;
+    let bring = s.bring == Some(i);
     let multi = s.cards.len() > 1;
     let s_thread = s.thread.clone();
     let c = &mut s.cards[i];
@@ -629,9 +653,11 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let mut card = div()
         .id(("reader-card", i))
         .debug_selector(move || format!("reader-card-{i}"))
+        .relative()
         .flex()
         .flex_col()
         .gap(px(20.))
+        .when(bring, |d| d.child(bring_to_top(st.clone())))
         .when(i == 0 && part == Part::Whole, |d| d.mt(px(-8.)))
         .when(multi && i == focus && part == Part::Whole, |d| d.pl(px(FOCUS_RING_INDENT - 2.)).border_l_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
         .when(part == Part::Whole, |d| d.child(header));

@@ -88,6 +88,8 @@ pub struct UiLoop {
     applied: crate::settings::Settings,
     /// The local date and UTC offset last drawn.
     day: (i64, i32),
+    /// The UTC offset the triage engine has, for quiet hours.
+    tz: Option<i32>,
 }
 
 pub const UI_TICK: Duration = Duration::from_millis(250);
@@ -98,7 +100,8 @@ impl UiLoop {
             let s = shared.borrow();
             (s.settings.clone(), s.local_day())
         };
-        UiLoop { hub, shared, seen: 0, applied, day }
+        set_undo_delay(&shared, &applied);
+        UiLoop { hub, shared, seen: 0, applied, day, tz: None }
     }
 
     /// One pass, with the Mac's UTC offset as it is now. Returns whether it
@@ -106,8 +109,12 @@ impl UiLoop {
     pub fn pass(&mut self, cx: &mut gpui::App, tz_offset_min: i32) -> bool {
         // Settings changed (the window or the file): re-apply them.
         if self.shared.borrow().settings != self.applied {
-            self.applied = self.shared.borrow().settings.clone();
+            let now = self.shared.borrow().settings.clone();
+            let before = std::mem::replace(&mut self.applied, now);
             apply_settings(&self.hub, &self.applied);
+            if before.compose.undo_send_secs != self.applied.compose.undo_send_secs {
+                set_undo_delay(&self.shared, &self.applied);
+            }
         }
         // Bodies the reader opened without a stored source: fetch them, and
         // show what came or failed (REQ-PRV-40).
@@ -122,6 +129,10 @@ impl UiLoop {
             }
             s.local_day()
         };
+        if self.tz != Some(day.1) {
+            self.hub.triage.lock().unwrap().settings.tz_offset_min = day.1;
+            self.tz = Some(day.1);
+        }
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
         let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day;
@@ -132,6 +143,12 @@ impl UiLoop {
         }
         redraw
     }
+}
+
+/// Hand *Undo send delay* to the composer: the next send is held for it. One
+/// already held keeps the time it was given.
+fn set_undo_delay(shared: &SharedRef, s: &crate::settings::Settings) {
+    crate::compose::engine(shared).borrow_mut().settings.undo_secs = s.compose.undo_send_secs;
 }
 
 /// Run `fut` on the app's runtime and hand its result to `done` on the UI
@@ -194,6 +211,7 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     ));
     hub.update_badge();
     super::engine::route_notification_clicks(fini_platform::host().as_ref(), &hub);
+    hub.triage.lock().unwrap().settings.tz_offset_min = shared.borrow().tz_offset_min;
     apply_settings(&hub, &shared.borrow().settings);
     install(hub.clone());
     crate::search::live::install(cx, std::rc::Rc::new(super::search::HubBackend::new(hub.clone())));
@@ -252,16 +270,14 @@ pub fn default_integration() -> Integration {
 
 /// Push Settings into the running integration, at boot and on every change:
 /// the triage engine's settings (undo depth and toast, notification policy;
-/// REQ-SET-24, REQ-SET-15), the possibly-critical keywords (REQ-TRI-38), each
+/// REQ-SET-24, REQ-SET-15), the Dock badge, the possibly-critical keywords (REQ-TRI-38), each
 /// account's Screener switch and identity (D35), and the poll interval
 /// (REQ-SET-21).
 pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
     {
         let mut t = hub.triage.lock().unwrap();
-        let badge = t.settings.badge;
         let tz = t.settings.tz_offset_min;
         t.settings = s.triage_settings();
-        t.settings.badge = badge;
         t.settings.tz_offset_min = tz;
         t.keywords = s.keyword_list();
         let ids: Vec<_> = t.inbox.accounts.keys().cloned().collect();
@@ -274,9 +290,11 @@ pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
             }
         }
     }
+    hub.update_badge();
     *hub.account_order.lock().unwrap() = s.accounts.iter().map(|a| (a.account_id(), a.color)).collect();
     // The reader's remote-content mode (REQ-SET-26, D167).
     crate::reader::apply_remote_settings(s);
+    crate::reader::apply_mark_read(s.mark_read());
     hub.request(super::engine::Cmd::PollInterval(s.general.poll_interval_ms()));
     hub.bump();
 }

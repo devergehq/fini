@@ -330,6 +330,23 @@ fn prv_26_colour_change_updates_row_marker_and_persists(cx: &mut TestAppContext)
     assert_eq!(back.account("i").unwrap().color, 6, "survives relaunch");
 }
 
+/// A command with nothing behind it has no row to give a key to.
+#[gpui::test]
+fn mnu_08_the_shortcut_table_leaves_out_hidden_commands(cx: &mut TestAppContext) {
+    let _h = setup(cx, "mnu08", |_| {});
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Keyboard);
+    for (cmd, listed) in [("fini.star", true), ("fini.print", false), ("fini.compose", true)] {
+        click(&mut vcx, "field-ShortcutFilter");
+        for _ in 0..20 {
+            vcx.simulate_keystrokes("backspace");
+        }
+        vcx.simulate_input(cmd);
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(has(&mut vcx, &format!("bind-{cmd}")), listed, "{cmd}");
+    }
+}
+
 #[gpui::test]
 fn set_12_recording_shows_spotlight_conflict(cx: &mut TestAppContext) {
     let h = setup(cx, "set12", |_| {});
@@ -836,7 +853,10 @@ fn p6_accounts_pane_is_full_width_rows_with_status_and_a_chooser_below(cx: &mut 
     assert_eq!(sv::account_status(&a), "Gmail: not connected");
     let mut off = a.clone();
     off.sync_enabled = false;
-    assert_eq!(sv::account_status(&off), "Gmail: sync is off for this account");
+    assert_eq!(sv::account_status(&off), "Stored as off, but still syncs in this version. Gmail: not connected");
+    // The switch is greyed: nothing in this version stops an account's sync.
+    click(&mut vcx, "acct-toggle-1");
+    assert!(h.shared.borrow().settings.account("a").unwrap().sync_enabled, "a click changes nothing");
     // The chooser switches the rows to another account: IMAP has aliases.
     assert!(has(&mut vcx, "send-as-refresh"), "Gmail's send-as is read from the provider");
     click(&mut vcx, "account-row-i");
@@ -855,4 +875,55 @@ fn settings_fields_take_the_macos_text_keys(cx: &mut TestAppContext) {
     pane(&mut vcx, Pane::Keyboard);
     click(&mut vcx, "field-ShortcutFilter");
     crate::text_keys::single_line(&mut vcx, "shortcut filter", &mut |c| sh.read_with(c, |v, _| v.editing.as_ref().map(|(_, b)| b.to_string()).unwrap_or_default()).unwrap());
+}
+
+/// Lock and Touch ID do nothing in this version: greyed, they say so, and
+/// neither a click nor the keyboard changes them.
+#[gpui::test]
+fn set_16_lock_and_touch_id_are_greyed(cx: &mut TestAppContext) {
+    let h = setup(cx, "lockgrey", |_| {});
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::PrivacySecurity);
+    let before = h.shared.borrow().settings.privacy.clone();
+    let keys = ["privacy.lock_after", "privacy.touch_id"];
+    for key in keys {
+        assert_eq!(fini_app::settings::schema::control(key).unwrap().help, Some("Not in this version yet"));
+        click(&mut vcx, &format!("ctl-{key}"));
+    }
+    assert!(!has(&mut vcx, "opt-privacy.lock_after-1"), "its menu does not open");
+    let mut reached = 0;
+    for _ in 0..40 {
+        vcx.simulate_keystrokes("tab");
+        let at = sh.read_with(&vcx, |v, _| v.kb_control().and_then(|c| c.key)).unwrap();
+        if at.is_some_and(|k| keys.contains(&k)) {
+            reached += 1;
+            vcx.simulate_keystrokes("space right left");
+        }
+    }
+    assert!(reached >= 2, "the keyboard reaches them");
+    assert!(h.shared.borrow().settings.privacy == before);
+}
+
+/// "When unlocked" is no longer offered. A file that holds it shows Always,
+/// and is not rewritten; another change keeps the stored word.
+#[gpui::test]
+fn set_15_a_stored_when_unlocked_shows_always_and_stays_in_the_file(cx: &mut TestAppContext) {
+    let h = setup(cx, "unlocked", |_| {});
+    let path = h.dir.join("settings.json");
+    let text = r#"{ "notify": { "preview": "unlocked" } }"#;
+    std::fs::write(&path, text).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let c = fini_app::settings::schema::control("notify.preview").unwrap();
+    assert_eq!(h.shared.borrow().settings.notify.preview, "unlocked", "read");
+    assert_eq!(c.value_title(&h.shared.borrow().settings), Some("Always"));
+    assert_eq!(c.options().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), ["Always", "Never"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the file is left alone");
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Notifications);
+    click(&mut vcx, "ctl-notify.quiet_hours.enabled");
+    assert_eq!(file(&h)["notify"]["preview"], json!("unlocked"));
+    click(&mut vcx, "ctl-notify.preview");
+    click(&mut vcx, "opt-notify.preview-1");
+    assert_eq!(file(&h)["notify"]["preview"], json!("never"));
 }

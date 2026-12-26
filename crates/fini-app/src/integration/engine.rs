@@ -44,7 +44,8 @@ pub fn thread_of_notification(id: &str) -> Option<ThreadKey> {
 
 /// Posts through `fini_platform::PlatformServices::post_notification`:
 /// sender as title, account as subtitle, subject as body; the id names the
-/// thread so a click opens it (REQ-TRI-42).
+/// thread so a click opens it (REQ-TRI-42). With *Show message preview* off
+/// the request holds neither sender nor subject (D189).
 pub struct PlatformNotifier(pub Arc<dyn fini_platform::PlatformServices>);
 
 impl Notifier for PlatformNotifier {
@@ -91,6 +92,8 @@ pub enum Cmd {
     Reauth(AccountId),
     /// Refresh: poll every account now.
     PollNow,
+    /// Poll one account now (`fini.sync_account`).
+    PollAccount(AccountId),
     /// Settings › General › Check for new mail: the poll interval, the same
     /// focused or not (REQ-SET-21); `None` is Manually.
     PollInterval(Option<u64>),
@@ -543,8 +546,13 @@ impl Integration {
         let cmds = std::mem::take(&mut *self.hub.cmds.lock().unwrap());
         for c in cmds {
             match c {
-                Cmd::Reauth(a) => self.reauthenticate(&a).await,
+                Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
                 Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
+                Cmd::PollAccount(a) => {
+                    if let Some(l) = self.accounts.get_mut(&a) {
+                        l.sync.poll_now();
+                    }
+                }
                 Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
                 Cmd::FullResync(a) => self.full_resync(&a),
                 Cmd::RefreshSendAs(a) => {
@@ -614,14 +622,14 @@ impl Integration {
 
     /// `fini.reauth_account`: the sync engine's interactive sign-in, after
     /// which queued writes replay at once (REQ-PRV-10).
-    pub async fn reauthenticate(&mut self, account: &AccountId) {
+    pub async fn reauthenticate(&mut self, account: &AccountId, now_ms: i64) {
         let Some(l) = self.accounts.get_mut(account) else { return };
         let outcome = l.sync.reauthenticate().await;
         if let ReauthOutcome::OtherAccount(why) = &outcome {
             self.hub.triage.lock().unwrap().banners.push(why.clone());
         }
         self.hub.reauth_log.lock().unwrap().push((account.clone(), outcome));
-        self.after_sync(account, 0).await;
+        self.after_sync(account, now_ms).await;
     }
 
     async fn after_sync(&mut self, id: &AccountId, now_ms: i64) {

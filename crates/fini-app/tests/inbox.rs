@@ -3323,10 +3323,10 @@ const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam
 
 /// Runs `test` on live mail, and on the same mail with no hub, where the
 /// shell's own code runs the commands: both must behave the same.
-fn on_both_paths(test: impl Fn(&SharedRef, &str)) {
+fn on_both_paths(cmds: &[&str], test: impl Fn(&SharedRef, &str)) {
     let _shared = timing_shared();
     for live in [true, false] {
-        for cmd in TAKE_AWAY {
+        for cmd in cmds {
             let mut world = World::new(&[("dev", "DEV")]);
             world.deliver("dev", "a", MailClass::Important);
             world.deliver("dev", "b", MailClass::Important);
@@ -3352,7 +3352,7 @@ fn undo_steps(shared: &SharedRef) -> usize {
 /// and gives the focus back, whichever code runs it (REQ-WIN-10).
 #[test]
 fn win_10_what_takes_the_thread_away_closes_its_window_on_both_paths() {
-    on_both_paths(|shared, case| {
+    on_both_paths(&TAKE_AWAY, |shared, case| {
         let cmd = case.split(' ').next().unwrap();
         let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
         assert!(w.run(cmd));
@@ -3372,7 +3372,7 @@ fn win_10_what_takes_the_thread_away_closes_its_window_on_both_paths() {
 /// the selection as it was and the window open.
 #[test]
 fn tri_25_a_command_that_changes_nothing_leaves_no_trace_on_both_paths() {
-    on_both_paths(|shared, case| {
+    on_both_paths(&TAKE_AWAY, |shared, case| {
         let cmd = case.split(' ').next().unwrap();
         WindowModel::thread_window(shared.clone(), "th-a".into()).run(cmd);
         let steps = undo_steps(shared);
@@ -3387,6 +3387,250 @@ fn tri_25_a_command_that_changes_nothing_leaves_no_trace_on_both_paths() {
         assert_eq!(main.toast, None, "{case}");
         assert_eq!(main.selection.len(), 1, "{case}: still selected");
         assert_eq!(undo_steps(shared), steps, "{case}");
+    });
+}
+
+/// Allow and Block with several threads selected decide them all, as one
+/// undo step that brings them all back.
+#[test]
+fn tri_19_a_decision_on_a_selection_is_one_undo_step_on_both_paths() {
+    on_both_paths(&["fini.screener.allow", "fini.screener.block"], |shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let both = ["th-a", "th-b"];
+        for t in both {
+            let msgs: Vec<_> = shared.borrow().mailbox.thread_messages(&t.into()).iter().map(|m| m.id.clone()).collect();
+            for m in msgs {
+                shared.borrow_mut().mailbox.messages.get_mut(&m).unwrap().labels.insert(Label::Screener);
+            }
+        }
+        let labels = |t: &str| shared.borrow().mailbox.thread_messages(&t.into())[0].labels.clone();
+        let before = both.map(labels);
+        let mut w = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        w.selection.extend(both.map(Into::into));
+        w.run(cmd);
+        assert_eq!(undo_steps(shared), 1, "{case}");
+        assert!(w.selection.is_empty(), "{case}");
+        for t in both {
+            assert_eq!(labels(t).contains(&Label::ScreenedOut), cmd.ends_with("block"), "{case}: {t}");
+            assert_eq!(labels(t).contains(&Label::Inbox), cmd.ends_with("allow"), "{case}: {t}");
+        }
+        w.run("fini.undo");
+        assert_eq!(undo_steps(shared), 0, "{case}");
+        if fini_app::inbox::live_hub().is_none() {
+            assert_eq!(both.map(labels), before, "{case}: as they were");
+        }
+        assert!(both.iter().all(|t| labels(t).contains(&Label::Inbox)), "{case}");
+    });
+}
+
+/// Select `threads` in `view` and run `cmd` on them.
+fn on_selected(hub: &Arc<Hub>, view: View, threads: &[&str], cmd: &str) -> WindowModel {
+    let mut w = viewer(hub);
+    w.go(view);
+    w.selection.extend(threads.iter().map(|t| (*t).into()));
+    w.run(cmd);
+    w
+}
+
+/// In the Screener each selected sender is decided, once, with all their
+/// waiting mail; one U puts every one of them back.
+#[test]
+fn tri_19_several_selected_senders_are_decided_and_undone_together() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    // Two messages from the first sender, both selected.
+    let mail = [("a1", "ann@x.example"), ("a2", "ann@x.example"), ("b1", "bob@x.example"), ("c1", "cat@x.example")];
+    for (id, who) in mail {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    let picked = ["th-a1", "th-a2", "th-b1"];
+    let waiting = vec![View::Screener];
+    for (cmd, there, said) in [
+        ("fini.screener.allow", vec![View::Inbox, View::Important], "Screened in 2 senders as Important · U to undo"),
+        ("fini.screener.allow_notifications", vec![View::Other, View::Notifications], "Screened in 2 senders as Notifications · U to undo"),
+        ("fini.screener.allow_marketing", vec![View::Other, View::Marketing], "Screened in 2 senders as Marketing · U to undo"),
+        ("fini.screener.block", vec![View::ScreenedOut], "Screened out 2 senders · U to undo"),
+    ] {
+        let mut w = on_selected(&hub, View::Screener, &picked, cmd);
+        assert_eq!(w.toast.as_deref(), Some(said));
+        for t in picked {
+            assert_eq!(listed_in(&hub, t), there, "{cmd}: {t}");
+        }
+        assert_eq!(listed_in(&hub, "th-c1"), waiting, "{cmd}: not selected");
+        w.run("fini.undo");
+        for t in picked {
+            assert_eq!(listed_in(&hub, t), waiting, "{cmd} undone: {t}");
+        }
+        assert_eq!(hub.triage.lock().unwrap().undo_len(), 0, "{cmd}: one step");
+    }
+    // Decided once for good: later mail follows without asking.
+    on_selected(&hub, View::Screener, &picked, "fini.screener.block");
+    arrive(&mut world, "b2", "bob@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-b2"), vec![View::ScreenedOut]);
+    integration::runtime::uninstall();
+}
+
+/// Among several, a sender who has a decision keeps it. Where all of them
+/// have one, as on the Blocked tab, Allow unblocks every one.
+#[test]
+fn tri_19_a_mixed_selection_changes_only_the_undecided() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("a1", "ann@x.example"), ("b1", "bob@x.example"), ("c1", "cat@x.example"), ("d1", "dan@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    decide(&hub, "th-a1", &["fini.screener.allow_marketing"]);
+    decide(&hub, "th-b1", &["fini.screener.block"]);
+    let marketing = listed_in(&hub, "th-a1");
+    on_selected(&hub, View::Screener, &["th-a1", "th-b1", "th-c1"], "fini.screener.block");
+    assert_eq!(listed_in(&hub, "th-c1"), vec![View::ScreenedOut], "waited, now blocked");
+    assert_eq!(listed_in(&hub, "th-a1"), marketing, "still allowed");
+    on_selected(&hub, View::Screener, &["th-b1", "th-d1"], "fini.screener.allow_notifications");
+    assert_eq!(listed_in(&hub, "th-d1"), vec![View::Other, View::Notifications], "waited, now allowed");
+    assert_eq!(listed_in(&hub, "th-b1"), vec![View::ScreenedOut], "still blocked");
+    let w = on_selected(&hub, View::ScreenedOut, &["th-b1", "th-c1"], "fini.screener.allow");
+    assert_eq!(w.toast.as_deref(), Some("Unblocked 2 senders → Inbox · U to undo"));
+    for t in ["th-b1", "th-c1"] {
+        assert_eq!(listed_in(&hub, t), vec![View::Inbox, View::Important], "{t}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Forget what was decided about `who`, as every launch did before D187:
+/// only the labels on their mail still tell.
+fn forget_decision(hub: &Hub, who: &str) {
+    hub.triage.lock().unwrap().screener.account_mut(&AccountId::new("me")).set_decision(fini_rules::SenderKey::Address(who.into()), None);
+}
+
+/// A sender blocked before decisions were saved is on the Blocked tab by
+/// their mail alone. Selected with one blocked since, both are unblocked.
+#[test]
+fn tri_48_old_and_new_blocks_are_unblocked_together() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("o1", "old@x.example"), ("n1", "new@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    for (cmd, there) in [
+        ("fini.screener.allow", vec![View::Inbox, View::Important]),
+        ("fini.screener.allow_notifications", vec![View::Other, View::Notifications]),
+        ("fini.screener.allow_marketing", vec![View::Other, View::Marketing]),
+    ] {
+        on_selected(&hub, View::Screener, &["th-o1", "th-n1"], "fini.screener.block");
+        forget_decision(&hub, "old@x.example");
+        let mut w = on_selected(&hub, View::ScreenedOut, &["th-o1", "th-n1"], cmd);
+        for t in ["th-o1", "th-n1"] {
+            assert_eq!(listed_in(&hub, t), there, "{cmd}: {t}");
+        }
+        w.run("fini.undo");
+        for t in ["th-o1", "th-n1"] {
+            assert_eq!(listed_in(&hub, t), vec![View::ScreenedOut], "{cmd} undone: {t}");
+        }
+        w.run("fini.undo");
+        assert_eq!(listed_in(&hub, "th-o1"), vec![View::Screener], "{cmd}: as at the start");
+    }
+    integration::runtime::uninstall();
+}
+
+/// The opposite: senders let in, one of them before decisions were saved.
+/// Block takes both out of the inbox, and one U brings both back.
+#[test]
+fn tri_49_old_and_new_allowed_senders_are_blocked_together() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("o1", "old@x.example"), ("n1", "new@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    let hub = world.hub();
+    on_selected(&hub, View::Screener, &["th-o1", "th-n1"], "fini.screener.allow");
+    forget_decision(&hub, "old@x.example");
+    let mut w = on_selected(&hub, View::Important, &["th-o1", "th-n1"], "fini.screener.block");
+    for t in ["th-o1", "th-n1"] {
+        assert_eq!(listed_in(&hub, t), vec![View::ScreenedOut], "{t}");
+    }
+    w.run("fini.undo");
+    for t in ["th-o1", "th-n1"] {
+        assert_eq!(listed_in(&hub, t), vec![View::Inbox, View::Important], "{t}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// On the Allowed tab too, every selected sender moves or is blocked, one
+/// seeded from history beside one decided, as one undo step.
+#[test]
+fn tri_49_the_allowed_tab_acts_on_every_selected_sender() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    let hub = world.hub();
+    hub.triage.lock().unwrap().screener.account_mut(&AccountId::new("me")).screened_in.insert(fini_rules::SenderKey::Address("seeded@x.example".into()));
+    for (id, who) in [("s1", "seeded@x.example"), ("d1", "decided@x.example"), ("k1", "kept@x.example")] {
+        arrive(&mut world, id, who);
+    }
+    on_selected(&hub, View::Screener, &["th-d1", "th-k1"], "fini.screener.allow");
+    let inbox = vec![View::Inbox, View::Important];
+    let picked = ["sender:seeded@x.example", "sender:decided@x.example"];
+    for (cmd, there, said) in [
+        ("fini.screener.allow_marketing", vec![View::Other, View::Marketing], "Moved 2 senders → Marketing · U to undo"),
+        ("fini.screener.block", vec![View::ScreenedOut], "Screened out 2 senders · U to undo"),
+    ] {
+        let mut w = on_selected(&hub, View::Allowed, &picked, cmd);
+        assert_eq!(w.toast.as_deref(), Some(said));
+        assert!(w.selection.is_empty());
+        for t in ["th-s1", "th-d1"] {
+            assert_eq!(listed_in(&hub, t), there, "{cmd}: {t}");
+        }
+        assert_eq!(listed_in(&hub, "th-k1"), inbox, "{cmd}: not selected");
+        w.run("fini.undo");
+        for t in ["th-s1", "th-d1"] {
+            assert_eq!(listed_in(&hub, t), inbox, "{cmd} undone: {t}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// Edit > Redo can be chosen when there is something to redo, and names it.
+#[test]
+fn mnu_06_redo_is_enabled_and_named_on_both_paths() {
+    on_both_paths(&["fini.done", "fini.star", "fini.trash"], |shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let mut w = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        put_cursor_on(&mut w, "th-a");
+        // As the menu bar shows it.
+        let keymap = Keymap::defaults(Platform::Mac, Preset::Fini);
+        let redo = |w: &WindowModel| {
+            let built = fini_app::menus::build(&w.menu_state(), &w.dynamic(), &keymap);
+            let item = built.iter().flat_map(|m| m.flat()).find(|i| i.command.as_deref() == Some("fini.redo")).unwrap().clone();
+            (item.enabled, item.title)
+        };
+        let none = (false, "Redo".to_string());
+        assert_eq!(redo(&w), none, "{case}");
+        w.run(cmd);
+        assert_eq!(redo(&w), none, "{case}: nothing undone yet");
+        let named = w.dynamic().undo_title.replace("Undo ", "Redo ");
+        w.run("fini.undo");
+        assert_eq!(redo(&w), (true, named), "{case}");
+        w.run("fini.redo");
+        assert_eq!(redo(&w), none, "{case}: done again");
+        assert_eq!(undo_steps(shared), 1, "{case}");
+    });
+}
+
+/// A footer hint is for the moment: the next command takes it away, whoever
+/// runs that command. Compose's own tick is no command of the user's.
+#[test]
+fn win_13_the_next_command_clears_the_hint_on_both_paths() {
+    on_both_paths(&["fini.done", "fini.star", "fini.undo", "fini.next", "fini.reply", "fini.go_to.other"], |shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let mut w = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        put_cursor_on(&mut w, "th-a");
+        w.hint = Some("Add a recipient".into());
+        w.run("fini.compose.tick");
+        assert!(w.hint.is_some(), "{case}: the tick leaves it");
+        w.run(cmd);
+        assert_eq!(w.hint, None, "{case}");
     });
 }
 
@@ -3743,4 +3987,330 @@ fn cmp_29_u_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
 #[gpui::test]
 fn cmp_29_the_toast_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
     undo_after_relaunch(cx, true);
+}
+
+/// Mailbox › Sync Account polls that account and no other; from the palette it is
+/// the one the window shows, and with several shown it asks.
+#[test]
+fn sync_account_polls_the_one_account() {
+    let mut w = World::new(&[("me", "ME"), ("dev", "DEV")]);
+    w.tick();
+    let hub = w.hub();
+    let last = |h: &Hub| ["me", "dev"].map(|a| h.status.lock().unwrap()[&AccountId::new(a)].last_ok_ms.unwrap());
+    let pass = |w: &mut World| {
+        w.clock.advance(1_000);
+        let now = w.clock_ms();
+        w.rt.block_on(w.integ.tick(now));
+    };
+    let mut v = viewer(&hub);
+    let before = last(&hub);
+    pass(&mut w);
+    assert_eq!(last(&hub), before, "neither is due yet");
+    v.run_arg("fini.sync_account", Some("dev"));
+    pass(&mut w);
+    assert_eq!((last(&hub)[0], last(&hub)[1] > before[1]), (before[0], true));
+    v.run("fini.sync_account");
+    assert!(hub.cmds.lock().unwrap().is_empty());
+    assert!(v.toast.is_some(), "several shown: it says so");
+    v.filter = vec![AccountId::new("me")];
+    v.run("fini.sync_account");
+    pass(&mut w);
+    assert!(last(&hub)[0] > before[0]);
+    integration::runtime::uninstall();
+}
+
+// ── Settings that take effect at once ───────────────────────────────────
+
+const HOUR_MS: i64 = 3_600_000;
+
+impl Idle<'_> {
+    /// Change a setting as the Settings window does; the next pass applies it.
+    fn set(&mut self, key: &str, value: serde_json::Value) {
+        self.shared.borrow_mut().settings.set(key, value).unwrap();
+        self.pass();
+    }
+    /// What the Dock tile shows.
+    fn dock(&self) -> Arc<Mutex<Option<String>>> {
+        let shown: Arc<Mutex<Option<String>>> = Arc::default();
+        let s = shown.clone();
+        *self.hub.badge.lock().unwrap() = Some(BadgeController::new(
+            &BadgeController::DEFAULT_CLASSES,
+            Box::new(move |l| {
+                *s.lock().unwrap() = l.map(String::from);
+                Ok(())
+            }),
+        ));
+        self.hub.update_badge();
+        shown
+    }
+}
+
+impl World {
+    /// One account that has synced once, so that mail from now on may notify.
+    fn connected() -> World {
+        let mut w = World::new(&[("dev", "DEV")]);
+        w.deliver("dev", "seed", MailClass::Marketing);
+        w.tick();
+        w
+    }
+    /// What was posted when `class` mail arrived: the subject and the sound.
+    fn arrives(&mut self, id: &str, class: MailClass) -> Option<(String, bool)> {
+        self.deliver("dev", id, class);
+        self.tick();
+        let mut n = std::mem::take(&mut *self.notes.0.lock().unwrap());
+        assert!(n.len() < 2, "{n:?}");
+        n.pop().map(|n| (n.subject, n.sound))
+    }
+    /// Sleep until the next tick is at `hour`:`min` UTC.
+    fn sleep_until(&mut self, hour: i64, min: i64) {
+        let at = hour * HOUR_MS + min * 60_000;
+        let ms = (at - (self.clock_ms() + 31_000)).rem_euclid(24 * HOUR_MS);
+        self.clock.advance(ms as u64);
+    }
+}
+
+/// `notify.enabled` off: nothing is posted, not even for Critical mail; on
+/// again, the next mail notifies.
+#[gpui::test]
+fn set_15_notifications_off_posts_nothing(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    assert!(w.arrives("i0", MailClass::Important).is_some());
+    idle.set("notify.enabled", false.into());
+    assert_eq!(w.arrives("i1", MailClass::Important), None);
+    assert_eq!(w.arrives("c1", MailClass::Critical), None);
+    idle.set("notify.enabled", true.into());
+    assert_eq!(w.arrives("i2", MailClass::Important), Some(("Important i2".into(), false)));
+    idle.end();
+}
+
+/// Quiet hours, 22:00 to 07:00 on the Mac's clock: Important mail is silent
+/// across midnight, Critical mail still notifies with its sound.
+#[gpui::test]
+fn set_15_quiet_hours_hold_across_midnight_but_not_for_critical(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    w.sleep_until(23, 0);
+    assert!(w.arrives("before", MailClass::Important).is_some(), "quiet hours are off");
+    idle.set("notify.quiet_hours.enabled", true.into());
+    for (i, (h, m, posts)) in [(21, 59, true), (22, 0, false), (23, 59, false), (0, 0, false), (6, 59, false), (7, 0, true), (12, 0, true)].into_iter().enumerate() {
+        w.sleep_until(h, m);
+        assert_eq!(w.arrives(&format!("i{i}"), MailClass::Important).is_some(), posts, "Important at {h}:{m:02}");
+        w.sleep_until(h, m);
+        assert_eq!(w.arrives(&format!("c{i}"), MailClass::Critical), Some((format!("Security alert c{i}"), true)), "Critical at {h}:{m:02}");
+    }
+    // The hours themselves are read from the file.
+    idle.set("notify.quiet_hours.from", "11:30".into());
+    idle.set("notify.quiet_hours.to", "12:30".into());
+    w.sleep_until(12, 0);
+    assert_eq!(w.arrives("noon", MailClass::Important), None);
+    w.sleep_until(23, 0);
+    assert!(w.arrives("late", MailClass::Important).is_some());
+    idle.end();
+}
+
+/// Mail that a new sign-in brings is judged by the time it came, not midnight.
+#[gpui::test]
+fn set_15_quiet_hours_know_the_time_after_signing_in_again(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    idle.set("notify.quiet_hours.enabled", true.into());
+    w.sleep_until(12, 0);
+    w.deliver("dev", "i1", MailClass::Important);
+    let now = w.clock_ms();
+    w.rt.block_on(w.integ.reauthenticate(&AccountId::new("dev"), now));
+    assert_eq!(w.notes.0.lock().unwrap().len(), 1, "12:00 is not quiet");
+    idle.end();
+}
+
+/// The Mac moves to another time zone: quiet hours follow its clock at once.
+#[gpui::test]
+fn set_15_quiet_hours_follow_a_changed_time_zone(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    idle.shared.borrow_mut().live_clock = true;
+    idle.set("notify.quiet_hours.enabled", true.into());
+    let mut n = 0;
+    for (tz, posts) in [(0, true), (11 * 60, false), (0, true), (-13 * 60, false), (9 * 60 + 30, true), (10 * 60, false)] {
+        idle.tz = tz;
+        idle.pass();
+        w.sleep_until(12, 0);
+        n += 1;
+        assert_eq!(w.arrives(&format!("i{n}"), MailClass::Important).is_some(), posts, "12:00 UTC with an offset of {tz} minutes");
+    }
+    // A later change of settings keeps the zone.
+    idle.set("notify.sound", "Ping".into());
+    w.sleep_until(12, 0);
+    assert_eq!(w.arrives("after", MailClass::Important), None);
+    idle.end();
+}
+
+/// *Show message preview* › Never: nothing of the mail is in any field of the
+/// notification, Critical or not, and a click still opens its thread. The old
+/// "When unlocked", still in people's files, shows the preview.
+#[gpui::test]
+fn set_15_no_preview_hides_the_mail_and_the_click_still_opens_it(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    use fini_app::integration::engine::{route_notification_clicks, thread_of_notification, PlatformNotifier};
+    let fake = Arc::new(fini_platform::fake::FakePlatform::default());
+    let mut w = World::connected();
+    let integ = std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults()));
+    w.integ = integ.with_notifier(Box::new(PlatformNotifier(fake.clone())));
+    route_notification_clicks(fake.as_ref(), &w.hub());
+    let mut idle = Idle::new(cx, &w.hub());
+    let mut seen = 0;
+    let mut posted = |w: &mut World, id: &str, class| {
+        w.deliver("dev", id, class);
+        w.tick();
+        let p = &mut fake.state.lock().unwrap().posted;
+        // Only the newest is left there, for the click.
+        let new = p.split_off(std::mem::replace(&mut seen, 1).min(p.len()));
+        assert_eq!(new.len(), 1, "{new:?}");
+        *p = new.clone();
+        new[0].clone()
+    };
+    for stored in ["always", "unlocked"] {
+        idle.set("notify.preview", stored.into());
+        let n = posted(&mut w, &format!("i-{stored}"), MailClass::Important);
+        assert_eq!((n.title.as_str(), n.subtitle.as_deref(), n.body), ("Important", Some("DEV"), format!("Important i-{stored}")));
+    }
+    idle.set("notify.preview", "never".into());
+    for (id, class, sound) in [("c1", MailClass::Critical, true), ("i1", MailClass::Important, false)] {
+        let n = posted(&mut w, id, class);
+        // The id is not shown; it says which thread the click opens.
+        let want = thread_of_notification(&n.id).unwrap();
+        assert_eq!(want.thread.as_str(), format!("th-{id}"));
+        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound });
+        idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
+        assert!(fake.click_notification(&n.id));
+        idle.pass();
+        let open = idle.view.update(idle.vcx, |v, _| v.model.focused_thread());
+        assert_eq!(open, Some(want.thread), "the click opens that thread");
+    }
+    idle.end();
+}
+
+/// *Dock badge shows*: each choice changes the number on the Dock at once.
+#[gpui::test]
+fn set_21_the_dock_badge_follows_its_setting(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("dev", "DEV")]);
+    for (class, n) in [(MailClass::Critical, 1), (MailClass::Important, 2), (MailClass::Notification, 3), (MailClass::Marketing, 4)] {
+        for i in 0..n {
+            w.deliver("dev", &format!("{}{i}", class.short_name().to_lowercase()), class);
+        }
+    }
+    w.tick();
+    let mut idle = Idle::new(cx, &w.hub());
+    // The open thread's source comes in and is drawn; opening read it.
+    idle.set("inbox.mark_read", "manual".into());
+    let shown = idle.dock();
+    let label = || shown.lock().unwrap().clone().map(|l| l.parse::<usize>().unwrap()).unwrap_or(0);
+    let all = label();
+    idle.set("general.badge", "critical".into());
+    let critical = label();
+    idle.set("general.badge", "all_inbox".into());
+    let inbox = label();
+    assert_eq!(inbox - all, 7, "Notifications and Marketing as well");
+    assert_eq!(all - critical, 2, "without Important");
+    idle.set("general.badge", "nothing".into());
+    assert_eq!(*shown.lock().unwrap(), None, "no badge");
+    idle.set("general.badge", "critical_important".into());
+    assert_eq!(label(), all);
+    idle.end();
+}
+
+/// *Mark as read* reaches the window that is already open, and goes back.
+#[gpui::test]
+fn set_09_mark_as_read_changes_an_open_window(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let set = |s: &mut Stage, v: &str| {
+        s.shared.borrow_mut().settings.inbox.mark_read = v.into();
+        s.wait(250);
+    };
+    // The first row is open since launch; the others are unread.
+    let first = s.main.with(|v, _, _| v.model.focused_thread()).unwrap();
+    let rest: Vec<String> = ["th-a", "th-b", "th-c"].into_iter().filter(|t| *t != first.as_str()).map(str::to_string).collect();
+    let [one, two] = rest.as_slice() else { panic!("{rest:?}") };
+    assert!(s.has(one, &Label::Unread) && s.has(two, &Label::Unread));
+    set(&mut s, "manual");
+    s.main.on(one, "fini.open");
+    s.wait(3_000);
+    assert!(s.has(one, &Label::Unread), "Manually: opening it leaves it unread");
+    set(&mut s, "opened");
+    s.main.on(two, "fini.open");
+    s.wait(250);
+    assert!(!s.has(two, &Label::Unread), "When opened: read at once");
+    s.end();
+}
+
+/// *Undo send delay*: the next send is held for the time chosen, and Off
+/// holds nothing. A send already held keeps its own time.
+#[gpui::test]
+fn set_14_undo_send_delay_holds_the_next_send(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let set = |s: &mut Stage, secs: u32| {
+        s.shared.borrow_mut().settings.compose.undo_send_secs = secs;
+        s.wait(250);
+    };
+    set(&mut s, 30);
+    s.main.reply_and_send("th-a");
+    s.wait(15_000);
+    assert_eq!(s.held(), 1, "held longer than the 10 s of before");
+    set(&mut s, 5);
+    s.main.reply_and_send("th-b");
+    assert_eq!(s.held(), 2);
+    s.wait(5_500);
+    assert_eq!(s.held(), 1, "the 5 s one has gone, the 30 s one still waits");
+    set(&mut s, 0);
+    s.main.reply_and_send("th-c");
+    assert_eq!(s.held(), 1, "Off holds nothing: only the 30 s one still waits");
+    s.end();
+}
+
+/// The delay stored from last time holds from the first send after a launch.
+#[gpui::test]
+fn set_14_undo_send_delay_is_there_at_launch(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let s = Stage::new(cx);
+    s.shared.borrow_mut().settings.compose.undo_send_secs = 20;
+    let _next = integration::runtime::UiLoop::new(s.hub.clone(), s.shared.clone());
+    assert_eq!(s.eng.borrow().settings.undo_secs, 20);
+    s.end();
+}
+
+/// The same settings changed by hand in `settings.json` while the app runs.
+#[gpui::test]
+fn set_04_an_edited_settings_file_takes_effect_without_a_relaunch(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Stage::new(cx);
+    let d = dir.path().to_path_buf();
+    s.cx.update(|cx| fini_app::views::settings::init_in(cx, d.clone(), d.join("keymap.json")));
+    let text = serde_json::json!({
+        "general": { "badge": "nothing" },
+        "inbox": { "mark_read": "manual" },
+        "notify": { "enabled": false, "preview": "never", "quiet_hours": { "enabled": true } },
+        "compose": { "undo_send_secs": 30 },
+    });
+    std::fs::write(d.join("settings.json"), text.to_string()).unwrap();
+    s.wait(1_000);
+    {
+        let t = s.hub.triage.lock().unwrap();
+        assert_eq!(t.settings.badge, BadgeSource::None);
+        assert!(!t.settings.notify.enabled && !t.settings.notify.preview && t.settings.notify.quiet.is_some());
+    }
+    s._world.deliver("dev", "c1", MailClass::Critical);
+    s._world.tick();
+    assert!(s._world.notes.0.lock().unwrap().is_empty(), "notifications are off");
+    s.main.reply_and_send("th-a");
+    s.wait(15_000);
+    assert_eq!(s.held(), 1, "held for 30 s");
+    s.end();
 }

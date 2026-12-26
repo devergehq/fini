@@ -1809,3 +1809,215 @@ fn rdr_38_the_tallest_body_draws_from_top_to_end(cx: &mut TestAppContext) {
     wheel(&mut o, 9e9);
     assert_eq!(strips_kept()[0], 0, "and back at the top");
 }
+
+// ---- moving through a conversation (09 "Reader") ------------------------
+
+/// Read in the front window: the menu bar is built for that one.
+fn read(o: &mut Opened) {
+    o.vcx.update(|w, _| w.activate_window());
+    focus_reader(o);
+}
+
+/// Run `cmd` from the menu bar as it was last built, where it must be enabled.
+fn choose(o: &mut Opened, cmd: &str) {
+    let i = o.vcx.update(|_, cx| crate::small_commands::item(cx, cmd, None));
+    assert!(i.enabled, "{cmd} is grey");
+    o.vcx.dispatch_action(app::RunCommand { id: cmd.into(), arg: None });
+    o.vcx.run_until_parked();
+    redraw(o);
+}
+
+fn enabled(o: &mut Opened, cmd: &str) -> bool {
+    o.vcx.update(|_, cx| crate::small_commands::item(cx, cmd, None)).enabled
+}
+
+fn top(o: &mut Opened, name: &'static str) -> f32 {
+    f32::from(o.vcx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not drawn")).origin.y)
+}
+
+/// `n` read messages in one conversation, each `lines` lines long.
+fn tall_thread(n: usize, count: usize) -> (Mailbox, MemorySource) {
+    let (mb, mut src) = long_thread(n, |_| false);
+    for k in 1..=n {
+        src.insert(MessageId::new(format!("t1-m{k}")), format!("From: billing@vendor.com\r\nSubject: M{k}\r\nContent-Type: text/plain\r\n\r\n{}", format!("Message {k}\r\n\r\n").repeat(count)).into_bytes());
+    }
+    (mb, src)
+}
+
+#[gpui::test]
+fn reader_n_and_p_go_to_the_next_and_previous_message(cx: &mut TestAppContext) {
+    let (mb, src) = tall_thread(4, 30);
+    let mut o = open_with(cx, mb, src, "next-message", false);
+    read(&mut o);
+    assert_eq!(state().borrow().focus, 3, "opens on the newest");
+    assert!(!enabled(&mut o, "fini.next_message"), "the newest has no next");
+    choose(&mut o, "fini.previous_message");
+    let head = f32::from(state().borrow().scroll.bounds().origin.y);
+    assert_eq!(state().borrow().focus, 2);
+    assert!((top(&mut o, "reader-card-2") - head).abs() < 12., "opened, and at the top of the pane");
+    o.vcx.simulate_keystrokes("p");
+    o.vcx.simulate_keystrokes("p");
+    redraw(&mut o);
+    assert_eq!(state().borrow().focus, 0);
+    assert!((top(&mut o, "reader-card-0") - head).abs() < 12.);
+    assert!(!enabled(&mut o, "fini.previous_message") && enabled(&mut o, "fini.next_message"));
+    // Past the first stays there.
+    o.vcx.simulate_keystrokes("p");
+    redraw(&mut o);
+    assert_eq!(state().borrow().focus, 0);
+    o.vcx.simulate_keystrokes("n");
+    redraw(&mut o);
+    assert_eq!(state().borrow().focus, 1);
+    assert!((top(&mut o, "reader-card-1") - head).abs() < 12.);
+}
+
+#[gpui::test]
+fn reader_the_raw_source_goes_along_to_the_next_message(cx: &mut TestAppContext) {
+    let (mb, src) = long_thread(3, |_| false);
+    let mut o = open_with(cx, mb, src, "next-raw", false);
+    read(&mut o);
+    o.view.update_in(o.vcx, |v, w, cx| v.run("fini.view.raw_source", None, w, cx));
+    state().borrow_mut().set_raw_tab(fini_app::reader::state::RawTab::Source);
+    o.vcx.simulate_keystrokes("p");
+    redraw(&mut o);
+    let s = state();
+    let s = s.borrow();
+    let raw = s.raw.as_ref().expect("still the raw view");
+    assert_eq!((raw.card, raw.tab), (1, fini_app::reader::state::RawTab::Source));
+    assert!(raw.copy_text().contains("Message 2"));
+}
+
+#[gpui::test]
+fn reader_expand_all_and_collapse_all(cx: &mut TestAppContext) {
+    let (mb, src) = tall_thread(4, 30);
+    let mut o = open_with(cx, mb, src, "expand-all", false);
+    read(&mut o);
+    choose(&mut o, "fini.previous_message");
+    let at = top(&mut o, "reader-card-2");
+    choose(&mut o, "fini.expand_all");
+    assert_eq!((drawn(&mut o, &LINES), drawn(&mut o, &CARDS)), (0, 4));
+    assert!((top(&mut o, "reader-card-2") - at).abs() < 12., "what opened above does not push the message away");
+    choose(&mut o, "fini.collapse_all");
+    assert_eq!((drawn(&mut o, &LINES), drawn(&mut o, &CARDS)), (4, 0));
+    o.vcx.simulate_keystrokes(";");
+    redraw(&mut o);
+    assert_eq!(drawn(&mut o, &CARDS), 4);
+    o.vcx.simulate_keystrokes(":");
+    redraw(&mut o);
+    assert_eq!(drawn(&mut o, &LINES), 4);
+}
+
+#[gpui::test]
+fn reader_one_message_has_nothing_to_move_through(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html("Vendor <billing@vendor.com>", "One", "", "<p>one</p>")], "one-message");
+    read(&mut o);
+    for c in ["fini.next_message", "fini.previous_message", "fini.expand_all", "fini.collapse_all"] {
+        assert!(!enabled(&mut o, c), "{c}");
+    }
+}
+
+#[gpui::test]
+fn reader_space_scrolls_a_page_and_stops_at_the_ends(cx: &mut TestAppContext) {
+    let (mb, src) = tall_thread(1, 120);
+    let mut o = open_with(cx, mb, src, "page", false);
+    read(&mut o);
+    let y = || -f32::from(state().borrow().scroll.offset().y);
+    let (page, max) = {
+        let s = state();
+        let s = s.borrow();
+        (f32::from(s.scroll.bounds().size.height), f32::from(s.scroll.max_offset().y))
+    };
+    assert!(max > 2. * page, "long enough: {max} over {page}");
+    o.vcx.simulate_keystrokes("space");
+    redraw(&mut o);
+    assert!(y() > 0.8 * page && y() < page, "a page, less what stays to read on from: {} of {page}", y());
+    let one = y();
+    o.vcx.simulate_keystrokes("space");
+    redraw(&mut o);
+    assert!((y() - 2. * one).abs() < 1.);
+    o.vcx.simulate_keystrokes("shift-space");
+    redraw(&mut o);
+    assert!((y() - one).abs() < 1.);
+    (0..20).for_each(|_| o.vcx.simulate_keystrokes("space"));
+    redraw(&mut o);
+    assert!((y() - max).abs() < 1., "stops at the end");
+    (0..20).for_each(|_| o.vcx.simulate_keystrokes("shift-space"));
+    redraw(&mut o);
+    assert_eq!(y(), 0.);
+}
+
+/// The menu bar is built again when a click in the reader changes what it says.
+#[gpui::test]
+fn reader_a_click_on_a_message_reaches_the_menu_bar(cx: &mut TestAppContext) {
+    let (mb, src) = long_thread(3, |_| false);
+    let mut o = open_with(cx, mb, src, "click-menu", false);
+    read(&mut o);
+    assert!(enabled(&mut o, "fini.previous_message"));
+    let l = o.vcx.debug_bounds("reader-card-line-0").unwrap();
+    o.vcx.simulate_click(l.center(), Modifiers::none());
+    redraw(&mut o);
+    assert!(!enabled(&mut o, "fini.previous_message") && enabled(&mut o, "fini.next_message"));
+}
+
+#[gpui::test]
+fn reader_load_remote_content_is_offered_only_while_it_is_held_back(cx: &mut TestAppContext) {
+    let picture = html("Vendor <news@vendor.com>", "Pictures", "", "<img src=\"https://img.vendor.com/a.png\" width=\"300\" height=\"200\"><p>text</p>");
+    let mut o = open(cx, &[picture], "load-remote-menu");
+    read(&mut o);
+    choose(&mut o, "fini.view.load_images");
+    assert!(o.fetches.load(Ordering::SeqCst) > 0, "loaded");
+    assert!(!enabled(&mut o, "fini.view.load_images"), "nothing left to load");
+}
+
+/// The button on an older message, and the command, change that message.
+#[gpui::test]
+fn rdr_14_original_colours_changes_the_message_in_focus(cx: &mut TestAppContext) {
+    let designed = "<table bgcolor=\"white\" style=\"background-color:white\"><tr><td style=\"color:black\">Designed</td></tr></table>";
+    let (mb, mut src) = long_thread(2, |_| true);
+    for k in 1..=2 {
+        src.insert(MessageId::new(format!("t1-m{k}")), html("Vendor <news@vendor.com>", "Designed", "", designed));
+    }
+    let mut o = open_with(cx, mb, src, "rdr14c", true);
+    let toggles = || state().borrow().cards.iter().map(|c| c.toggle).collect::<Vec<_>>();
+    let title = |o: &mut Opened| o.vcx.update(|_, cx| crate::small_commands::item(cx, "fini.view.original_colours", None)).title;
+    assert_eq!(toggles(), [DarkToggle::Original, DarkToggle::Original]);
+    read(&mut o);
+    assert_eq!(title(&mut o), "Adapt Colours", "the menu says what it does next");
+    let b = o.vcx.debug_bounds("original-colours-0").expect("the older message's button");
+    o.vcx.simulate_click(b.center(), Modifiers::none());
+    redraw(&mut o);
+    assert_eq!(toggles(), [DarkToggle::Adapted, DarkToggle::Original]);
+    assert_eq!(title(&mut o), "Show Original Colours");
+}
+
+/// With remote content set to Never the banner says what was held back, and
+/// there is nothing the command could load.
+#[gpui::test]
+fn reader_load_remote_content_is_grey_when_settings_never_load_it(cx: &mut TestAppContext) {
+    reader::set_remote_mode(fini_render::remote::RemoteMode::Never);
+    let picture = html("Vendor <news@vendor.com>", "Pictures", "", "<img src=\"https://img.vendor.com/a.png\" width=\"300\" height=\"200\"><p>text</p>");
+    let mut o = open(cx, &[picture], "load-remote-never");
+    read(&mut o);
+    assert!(state().borrow().cards[0].body.as_ref().unwrap().banner.is_some());
+    assert!(!enabled(&mut o, "fini.view.load_images"));
+    reader::set_remote_mode(fini_render::remote::RemoteMode::Ask);
+}
+
+/// The reader opens a conversation when it is drawn, after the key was handled:
+/// the menu bar is about the new one, not the one before it.
+#[gpui::test]
+fn reader_the_menu_bar_follows_to_the_next_conversation(cx: &mut TestAppContext) {
+    let picture = html("Vendor <news@vendor.com>", "Pictures", "", "<img src=\"https://img.vendor.com/a.png\" width=\"300\" height=\"200\"><p>text</p>");
+    let plain = html("Vendor <news@vendor.com>", "Plain", "", "<p>text</p>");
+    let mut o = open(cx, &[plain, picture], "menu-next");
+    o.vcx.update(|w, _| w.activate_window());
+    o.vcx.run_until_parked();
+    let shown = |o: &mut Opened| o.view.read_with(o.vcx, |v, _| v.model.focused_thread().unwrap().to_string());
+    let held = |o: &mut Opened| shown(o) == "t2";
+    for key in ["j", "k", "j"] {
+        o.vcx.simulate_keystrokes(key);
+        o.vcx.run_until_parked();
+        let want = held(&mut o);
+        assert_eq!(enabled(&mut o, "fini.view.load_images"), want, "after {key}, on {}", shown(&mut o));
+    }
+}

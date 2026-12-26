@@ -356,6 +356,9 @@ pub struct Mailbox {
     /// The user chose Go Offline (REQ-MNU-09). Only the command changes it;
     /// what sync finds never does.
     pub offline_by_choice: bool,
+    /// No account can be reached, as sync last found. Go Offline does not
+    /// change it, so the window can tell the two apart (REQ-WIN-16).
+    pub network_lost: bool,
     pub queue: Vec<(AccountId, LabelDelta)>,
     pub undo: UndoStack,
     pub redo: Vec<UndoEntry>,
@@ -421,6 +424,7 @@ impl Mailbox {
             invites,
             online,
             offline_by_choice,
+            network_lost,
             allowed,
             screener_waiting,
             senders_rev,
@@ -453,7 +457,7 @@ impl Mailbox {
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
         let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
-        let rest = format!("{accounts:?}\n{online} {offline_by_choice}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
         format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
     }
 
@@ -1052,12 +1056,17 @@ impl Mailbox {
         undo_title_of(self.undo.peek())
     }
 
+    /// Mail cannot be reached, whatever the user chose.
+    pub fn unreachable(&self) -> bool {
+        self.network_lost || (!self.online && !self.offline_by_choice)
+    }
+
     /// Reconnect: flush the offline queue to the provider in order.
     pub fn set_online(&mut self, online: bool) {
         self.touch();
-        self.online = online;
         self.offline_by_choice = !online;
-        if online {
+        self.online = online && !self.network_lost;
+        if self.online {
             for (a, d) in std::mem::take(&mut self.queue) {
                 self.provider.apply(&a, &d);
             }
@@ -1067,11 +1076,18 @@ impl Mailbox {
 
 /// The Edit menu's title for undoing `entry`.
 pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    entry.map_or("Undo".into(), |e| format!("Undo {}", entry_name(e)))
+}
+
+pub fn redo_title_of(entry: &UndoEntry) -> String {
+    format!("Redo {}", entry_name(entry))
+}
+
+fn entry_name(entry: &UndoEntry) -> String {
     match entry {
-        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-        None => "Undo".into(),
+        UndoEntry::Triage { action, .. } => action_name(action),
+        UndoEntry::SendHold { .. } => "Send".into(),
+        UndoEntry::DiscardedDraft { .. } => "Discard".into(),
     }
 }
 
