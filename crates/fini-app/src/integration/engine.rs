@@ -92,6 +92,8 @@ pub enum Cmd {
     Reauth(AccountId),
     /// Refresh: poll every account now.
     PollNow,
+    /// Poll one account now (`fini.sync_account`).
+    PollAccount(AccountId),
     /// Settings › General › Check for new mail: the poll interval, the same
     /// focused or not (REQ-SET-21); `None` is Manually.
     PollInterval(Option<u64>),
@@ -546,6 +548,11 @@ impl Integration {
             match c {
                 Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
                 Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
+                Cmd::PollAccount(a) => {
+                    if let Some(l) = self.accounts.get_mut(&a) {
+                        l.sync.poll_now();
+                    }
+                }
                 Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
                 Cmd::FullResync(a) => self.full_resync(&a),
                 Cmd::RefreshSendAs(a) => {

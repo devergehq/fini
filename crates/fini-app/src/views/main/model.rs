@@ -45,6 +45,8 @@ pub struct Shared {
     /// Read the system clock for list times; off by default so tests and
     /// design captures are deterministic.
     pub live_clock: bool,
+    /// Windows of any kind that are open, counted when the menus are built.
+    pub windows_open: usize,
     /// Minutes east of UTC, for list times.
     pub tz_offset_min: i32,
     /// The self-updater (REQ-PLT-14).
@@ -66,6 +68,7 @@ impl Shared {
             default_mailto: false,
             now_ms: 1_800_000_000_000,
             live_clock: false,
+            windows_open: 1,
             tz_offset_min: 0,
             update: crate::update::UpdateState::default(),
         }
@@ -139,6 +142,15 @@ pub enum Request {
     Settings,
     /// Settings › Accounts, where the user picks which account is meant.
     Accounts,
+    /// Settings › Accounts with the add-account sheet open.
+    AddAccount,
+    /// Hand a web address to the default browser.
+    OpenUrl(String),
+    /// Close every window, each as its own close does.
+    CloseAll,
+    MinimizeAll,
+    /// The clipboard's text, without a picture beside it, at the caret.
+    PastePlain,
     ToggleFullScreen,
     Minimize,
     Hide,
@@ -872,9 +884,9 @@ impl WindowModel {
             main_window: self.kind == WindowKind::Viewer,
             window_key: self.key_window,
             thread_window_key: self.kind == WindowKind::Thread,
-            windows_open: 1,
+            windows_open: s.windows_open,
             mcp_enabled: mb.mcp_enabled,
-            gmail_account: acc.is_some(),
+            gmail_account: acc.is_some_and(|a| a.account.provider == fini_core::account::ProviderKind::Gmail),
             thread_messages: focused.as_ref().map(|t| mb.thread_messages(t).len()).unwrap_or(0),
             attachments: focused.as_ref().map(|t| mb.attachment_count(t) as usize).unwrap_or(0),
             dark_mode: s.theme().dark(),
@@ -938,12 +950,12 @@ impl WindowModel {
             muted: f.as_ref().is_some_and(|t| mb.is_muted(t)),
             agents_paused: mb.agents_paused,
             offline: mb.offline_by_choice,
-            original_colours: false,
+            original_colours: self.focused_message().is_some_and(|m| crate::reader::shows_original(self.original.is_original(m.as_str()))),
             full_screen: self.full_screen,
             undo_title: crate::inbox::undo_title(self),
             redo_title: crate::inbox::redo_title(self).unwrap_or("Redo".into()),
             spellcheck: self.spellcheck,
-            plain_text: false,
+            plain_text: crate::compose::plain_only(self),
             account_sync_paused: false,
             accounts: mb
                 .accounts
@@ -1432,18 +1444,38 @@ impl WindowModel {
                 self.layout.reader = match arg {
                     Some("Below") => ReaderPosition::Below,
                     Some("Off") => ReaderPosition::Off,
-                    _ => ReaderPosition::Right,
+                    Some(_) => ReaderPosition::Right,
+                    // The palette gives no choice: the next one.
+                    None => match self.layout.reader {
+                        ReaderPosition::Right => ReaderPosition::Below,
+                        ReaderPosition::Below => ReaderPosition::Off,
+                        ReaderPosition::Off => ReaderPosition::Right,
+                    },
+                };
+                if arg.is_none() {
+                    self.toast = Some(format!("Reader: {}", self.layout.reader.title()).into());
                 }
             }
             "fini.view.density" => {
-                let d = Density::ALL.into_iter().find(|d| Some(d.title()) == arg).unwrap_or(Density::Comfortable);
+                let now = self.shared.borrow().settings.density;
+                let i = Density::ALL.iter().position(|d| *d == now).unwrap_or(0);
+                let next = Density::ALL[(i + 1) % Density::ALL.len()];
+                let d = Density::ALL.into_iter().find(|d| Some(d.title()) == arg).unwrap_or(next);
                 self.shared.borrow_mut().settings.density = d;
+                if arg.is_none() {
+                    self.toast = Some(format!("Density: {}", d.title()).into());
+                }
             }
             "fini.view.theme" => {
-                self.shared.borrow_mut().settings.theme = match arg {
-                    Some("Light") => ThemeMode::Light,
-                    Some("Dark") => ThemeMode::Dark,
-                    _ => ThemeMode::System,
+                let now = self.shared.borrow().settings.theme;
+                let (theme, name) = match (arg, now) {
+                    (Some("Light"), _) | (None, ThemeMode::System) => (ThemeMode::Light, "Light"),
+                    (Some("Dark"), _) | (None, ThemeMode::Light) => (ThemeMode::Dark, "Dark"),
+                    _ => (ThemeMode::System, "System"),
+                };
+                self.shared.borrow_mut().settings.theme = theme;
+                if arg.is_none() {
+                    self.toast = Some(format!("Appearance: {name}").into());
                 }
             }
             "fini.view.zoom_in" => self.zoom = self.zoom.bigger(),
@@ -1549,6 +1581,51 @@ impl WindowModel {
                 let mut s = self.shared.borrow_mut();
                 s.mailbox.agents_paused = !s.mailbox.agents_paused;
             }
+            "fini.settings.accounts" => self.requests.push(Request::Accounts),
+            "fini.account.add" => self.requests.push(Request::AddAccount),
+            "fini.sync_status" => self.requests.push(Request::SyncActivity),
+            // The account the menu names, else the one this window shows.
+            "fini.sync_account" => {
+                let named = arg.and_then(|a| self.shared.borrow().mailbox.account(&AccountId::new(a)).map(|a| a.id().clone()));
+                match named.or_else(|| self.shown_account().filter(|_| arg.is_none())) {
+                    Some(a) => {
+                        if let Some(h) = crate::integration::runtime::hub() {
+                            h.request(crate::integration::engine::Cmd::PollAccount(a));
+                        }
+                    }
+                    None => self.toast = Some("Show one account first, then sync it".into()),
+                }
+            }
+            "fini.copy_gmail_link" | "fini.open_in_gmail" => {
+                let open = cmd == "fini.open_in_gmail";
+                let links = super::copy::gmail_links(self, &targets);
+                match links.as_slice() {
+                    [] if targets.is_empty() => {}
+                    [] => self.toast = Some("Only conversations in a Gmail account have a link".into()),
+                    [one] if open => self.requests.push(Request::OpenUrl(one.clone())),
+                    _ if open => self.toast = Some("Select one conversation to open it in Gmail".into()),
+                    _ => self.requests.push(Request::Copy(links.join("\n"))),
+                }
+            }
+            "fini.copy_sender" => {
+                let senders = super::copy::senders(self, &targets);
+                if !senders.is_empty() {
+                    self.requests.push(Request::Copy(senders.join("\n")));
+                }
+            }
+            "fini.copy_message_id" => match targets.as_slice() {
+                [] => {}
+                [t] => match super::copy::message_id(self, t) {
+                    Some(id) => self.requests.push(Request::Copy(id)),
+                    None => self.toast = Some("This message has no Message-ID".into()),
+                },
+                _ => self.toast = Some("Select one conversation to copy its Message-ID".into()),
+            },
+            "text.paste_plain" => {
+                if self.focus == Pane::Compose && self.compose.is_some() {
+                    self.requests.push(Request::PastePlain);
+                }
+            }
             // Sync all accounts now (Retry on the offline card, D149).
             "fini.sync_now" => {
                 if let Some(h) = crate::integration::runtime::hub() {
@@ -1610,6 +1687,8 @@ impl WindowModel {
                 self.requests.push(Request::ToggleFullScreen);
             }
             "window.minimize" => self.requests.push(Request::Minimize),
+            "window.minimize_all" => self.requests.push(Request::MinimizeAll),
+            "window.close_all" => self.requests.push(Request::CloseAll),
             "app.hide" => self.requests.push(Request::Hide),
             "app.hide_others" => self.requests.push(Request::HideOthers),
             "app.quit" => self.requests.push(Request::Quit),
@@ -1630,8 +1709,13 @@ impl WindowModel {
         self.filter.first().cloned().or_else(|| s.mailbox.registry.default_compose_account().map(|a| a.id.clone()))
     }
 
+    /// The message the reader has in focus, or the newest while the reader
+    /// does not show the thread.
     fn focused_message(&self) -> Option<MessageId> {
         let t = self.focused_thread()?;
+        if let Some(m) = crate::reader::focused_in(self, &t) {
+            return Some(m);
+        }
         self.shared.borrow().mailbox.latest(&t).map(|m| m.id.clone())
     }
 

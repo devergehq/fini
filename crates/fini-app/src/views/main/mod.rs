@@ -42,6 +42,8 @@ pub struct MainView {
     /// The platform is closing this window (its close button): a close it
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
+    /// What the menus were last built from in the reader.
+    menu_facts: Option<(fini_core::ids::ThreadId, usize, usize, bool)>,
     /// What is closing this viewer, for the log.
     pub close_reason: Option<&'static str>,
     /// Minimised to the Dock, as last logged.
@@ -110,7 +112,12 @@ impl MainView {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.hide_hints(cx);
+                return;
             }
+            // The menu bar is this window's now: which windows are open may have
+            // changed while another had it.
+            let v = cx.entity();
+            cx.defer(move |cx| v.update(cx, |v, cx| app::refresh_menus(cx, &v.model)));
         });
         MainView {
             model,
@@ -125,6 +132,7 @@ impl MainView {
             toast_timed: 0,
             waiting: None,
             platform_closing: false,
+            menu_facts: None,
             close_reason: None,
             minimised: false,
             _subs: vec![appearance, bounds, activation],
@@ -434,6 +442,14 @@ impl Render for MainView {
                         .child(div().id("compose-card").debug_selector(|| "compose-card".into()).w(px(720.)).h(px(560.)).rounded(px(RADIUS_CARD)).bg(h(&t, "bg.raised")).child(self.compose_area(&t, cx))),
                 );
             }
+        }
+        // Drawing opens a conversation in the reader, and a click there changes
+        // it without a command: the menus follow once it has.
+        let facts = crate::reader::menu_facts(&self.model);
+        if facts != self.menu_facts && window.is_window_active() {
+            self.menu_facts = facts;
+            let v = cx.entity();
+            cx.defer(move |cx| v.update(cx, |v, cx| app::refresh_menus(cx, &v.model)));
         }
         root
     }

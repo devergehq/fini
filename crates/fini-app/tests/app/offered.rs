@@ -16,30 +16,19 @@ use std::time::Instant;
 /// Offered, and nothing happens yet. Each waits for the pull request that
 /// builds it; the test fails when one starts to work and is still listed.
 const NOT_YET: &[(&str, &str)] = &[
-    ("fini.account.add", "PR 2 opens the add-account sheet"),
-    ("fini.settings.accounts", "PR 2 opens Settings › Accounts"),
-    ("fini.sync_account", "PR 2 syncs the one account"),
-    ("fini.sync_status", "PR 2 opens Sync Activity"),
-    ("fini.copy_gmail_link", "PR 2 copies the link"),
-    ("fini.copy_message_id", "PR 2 copies the Message-ID"),
-    ("fini.copy_sender", "PR 2 copies the address"),
-    ("fini.open_in_gmail", "PR 2 opens the browser"),
-    ("fini.next_message", "PR 2 moves between messages"),
-    ("fini.previous_message", "PR 2 moves between messages"),
-    ("fini.expand_all", "PR 2 expands the thread"),
-    ("fini.collapse_all", "PR 2 collapses the thread"),
-    ("fini.page_down", "PR 2 scrolls the message"),
-    ("fini.page_up", "PR 2 scrolls the message"),
-    ("window.close_all", "PR 2 closes the windows"),
-    ("window.minimize_all", "PR 2 minimises the windows"),
-    ("text.paste_plain", "PR 2 pastes without style"),
-    ("fini.find", "PR 2 draws the find field, or hides the three"),
-    ("fini.find_next", "with fini.find"),
-    ("fini.find_previous", "with fini.find"),
+    ("fini.find", "own PR, find in the open conversation"),
+    ("fini.find_next", "own PR, find in the open conversation"),
+    ("fini.find_previous", "own PR, find in the open conversation"),
 ];
 
 /// Works, but not where this test can see it. The reason names what it needs.
 const NEEDS_MORE: &[(&str, &str)] = &[
+    ("fini.next_message", "needs a conversation drawn in the reader: tests/app/reader.rs"),
+    ("fini.previous_message", "as next_message"),
+    ("fini.expand_all", "as next_message"),
+    ("fini.collapse_all", "as next_message"),
+    ("fini.page_down", "as next_message"),
+    ("fini.page_up", "as next_message"),
     ("fini.attachment.next", "moves between files, and these messages have one: tests/app/attachments.rs"),
     ("fini.attachment.previous", "as next"),
     ("fini.attachment.open", "is handed to the desktop, which this test cannot watch: tests/app/attachments.rs"),

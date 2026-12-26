@@ -3991,6 +3991,36 @@ fn cmp_29_the_toast_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppCo
     undo_after_relaunch(cx, true);
 }
 
+/// Mailbox › Sync Account polls that account and no other; from the palette it is
+/// the one the window shows, and with several shown it asks.
+#[test]
+fn sync_account_polls_the_one_account() {
+    let mut w = World::new(&[("me", "ME"), ("dev", "DEV")]);
+    w.tick();
+    let hub = w.hub();
+    let last = |h: &Hub| ["me", "dev"].map(|a| h.status.lock().unwrap()[&AccountId::new(a)].last_ok_ms.unwrap());
+    let pass = |w: &mut World| {
+        w.clock.advance(1_000);
+        let now = w.clock_ms();
+        w.rt.block_on(w.integ.tick(now));
+    };
+    let mut v = viewer(&hub);
+    let before = last(&hub);
+    pass(&mut w);
+    assert_eq!(last(&hub), before, "neither is due yet");
+    v.run_arg("fini.sync_account", Some("dev"));
+    pass(&mut w);
+    assert_eq!((last(&hub)[0], last(&hub)[1] > before[1]), (before[0], true));
+    v.run("fini.sync_account");
+    assert!(hub.cmds.lock().unwrap().is_empty());
+    assert!(v.toast.is_some(), "several shown: it says so");
+    v.filter = vec![AccountId::new("me")];
+    v.run("fini.sync_account");
+    pass(&mut w);
+    assert!(last(&hub)[0] > before[0]);
+    integration::runtime::uninstall();
+}
+
 // ── Settings that take effect at once ───────────────────────────────────
 
 const HOUR_MS: i64 = 3_600_000;

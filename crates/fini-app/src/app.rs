@@ -315,6 +315,15 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
             Request::Settings => cx.defer(|cx| crate::views::settings::open(cx)),
+            Request::AddAccount => cx.defer(|cx| crate::views::settings::open_add_account(cx)),
+            Request::OpenUrl(u) => cx.open_url(&u),
+            Request::CloseAll => cx.defer(close_all),
+            Request::MinimizeAll => cx.defer(|cx| minimise_all(cx, |w| w.minimize_window())),
+            Request::PastePlain => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| plain_text(&c)) {
+                    view.model.edit(Some(&t));
+                }
+            }
             Request::Accounts => cx.defer(|cx| crate::views::settings::open_accounts(cx)),
             Request::RemoveAccount { account, address } => {
                 let shared = view.model.shared.clone();
@@ -338,6 +347,43 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
         }
     }
 }
+
+/// The clipboard's text alone.
+fn plain_text(c: &gpui::ClipboardItem) -> Option<String> {
+    c.entries().iter().find_map(|e| match e {
+        gpui::ClipboardEntry::String(t) => Some(t.text().clone()),
+        _ => None,
+    })
+}
+
+/// Window › Minimize All: `minimise` for every open window, Settings and Sync
+/// Activity too (GPUI's test window cannot be minimised).
+pub fn minimise_all(cx: &mut App, minimise: impl Fn(&mut Window)) {
+    for w in cx.windows() {
+        let _ = w.update(cx, |_, window, _| minimise(window));
+    }
+}
+
+/// Window › Close All: each mail window closes as ⌘W closes it, so a draft is
+/// saved first, the front one last, so that it is the one a Dock click opens again.
+fn close_all(cx: &mut App) {
+    let front = cx.window_stack();
+    for w in front_first(front, cx.windows()).into_iter().rev() {
+        let Some(h) = w.downcast::<MainView>() else {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+            continue;
+        };
+        // An open palette, picker or card takes a close of its own.
+        for _ in 0..CLOSES {
+            if h.update(cx, |v, window, cx| v.run("window.close", None, window, cx)).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// The most that ⌘W closes in one window before the window itself.
+const CLOSES: usize = 5;
 
 /// A thread or compose window closing with its action (Done, Send, Discard)
 /// leaves its toast to the window it came from, or else to a main window. A
@@ -444,6 +490,7 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
 
 /// Rebuild the menu bar and Dock menu from a window's state, if changed.
 pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
+    model.shared.borrow_mut().windows_open = cx.windows().len();
     let state = model.menu_state();
     let dynamic = model.dynamic();
     let shared = shared(cx);

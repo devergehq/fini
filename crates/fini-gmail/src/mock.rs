@@ -16,6 +16,7 @@ use hyper::{Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -203,7 +204,8 @@ impl MockState {
 pub struct MockGmail {
     addr: SocketAddr,
     pub state: Arc<Mutex<MockState>>,
-    server: Mutex<Option<JoinHandle<()>>>,
+    /// The server's task, and whether it still answers.
+    server: Mutex<Option<(JoinHandle<()>, Arc<AtomicBool>)>>,
 }
 
 impl MockGmail {
@@ -254,16 +256,21 @@ impl MockGmail {
 
     fn serve(&self, listener: TcpListener) {
         let state = self.state.clone();
+        let up = Arc::new(AtomicBool::new(true));
+        let answering = up.clone();
         let handle = tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
                 let Ok((sock, _)) = listener.accept().await else { break };
-                let state = state.clone();
+                let (state, up) = (state.clone(), answering.clone());
                 conns.spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(sock);
                     let svc = hyper::service::service_fn(move |req| {
-                        let state = state.clone();
+                        let (state, up) = (state.clone(), up.clone());
                         async move {
+                            if !up.load(Ordering::SeqCst) {
+                                return Err(std::io::Error::other("the mock is offline"));
+                            }
                             let r = handle(state, req).await;
                             match r.extensions().get::<HangUp>() {
                                 Some(_) => Err(std::io::Error::other("the mock hangs up")),
@@ -275,13 +282,22 @@ impl MockGmail {
                 });
             }
         });
-        *self.server.lock().unwrap() = Some(handle);
+        *self.server.lock().unwrap() = Some((handle, up));
     }
 
     /// Simulates the network going away: the port stops accepting and open connections drop.
+    /// No request made after this is answered: the task may go on for a moment after it
+    /// was told to stop, and a slow machine then got an answer from a mock that was offline.
     pub fn go_offline(&self) {
-        if let Some(h) = self.server.lock().unwrap().take() {
+        self.stop_answering();
+        if let Some((h, _)) = self.server.lock().unwrap().take() {
             h.abort();
+        }
+    }
+
+    fn stop_answering(&self) {
+        if let Some((_, up)) = self.server.lock().unwrap().as_ref() {
+            up.store(false, Ordering::SeqCst);
         }
     }
 
@@ -840,4 +856,27 @@ pub fn raw_of(mock: &MockGmail, id: &str) -> Option<Vec<u8>> {
 /// Status code helper for tests.
 pub fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).expect("status")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offline holds from the moment it is asked for, whenever the server's task ends:
+    /// here it never does.
+    #[tokio::test]
+    async fn an_offline_mock_answers_nothing_even_while_its_task_still_runs() {
+        let mock = MockGmail::start_empty().await;
+        let client = reqwest::Client::new();
+        let url = mock.origin();
+        assert!(client.get(url.clone()).send().await.is_ok());
+        let seen = mock.requests().len();
+        mock.stop_answering();
+        assert!(client.get(url.clone()).send().await.is_err(), "on the open connection");
+        assert!(reqwest::Client::new().get(url.clone()).send().await.is_err(), "on a new one");
+        assert_eq!(mock.requests().len(), seen);
+        mock.go_offline();
+        mock.go_online().await;
+        assert!(client.get(url).send().await.is_ok());
+    }
 }

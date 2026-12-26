@@ -302,6 +302,12 @@ fn mime_of(path: &str) -> String {
     .into()
 }
 
+/// Whether the draft open in this window is sent as plain text only.
+pub fn plain_only(w: &WindowModel) -> bool {
+    let id = w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<ComposeArea>()).and_then(|a| a.active());
+    id.is_some_and(|id| engine(&w.shared).borrow().get(id).is_some_and(|c| c.plain_only))
+}
+
 impl ComposeArea {
     pub fn active(&self) -> Option<ComposerId> {
         self.active.get()
@@ -785,6 +791,10 @@ impl ComposeArea {
 impl Area for ComposeArea {
     fn name(&self) -> &'static str {
         "compose"
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

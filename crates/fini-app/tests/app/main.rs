@@ -27,6 +27,7 @@ mod selection;
 mod settings_ui;
 mod settings;
 mod shell;
+mod small_commands;
 mod text_rendering;
 mod text_keys;
 mod theme;
