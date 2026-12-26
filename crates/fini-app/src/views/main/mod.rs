@@ -241,6 +241,7 @@ impl MainView {
     /// Called after every state change: run requests, retitle, refresh menus.
     pub fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::search::follow(&mut self.model);
+        crate::views::attachments::sheet::follow(&mut self.model, window, cx);
         self.model.caret_on = true;
         self.model.caret_epoch += 1;
         self.ensure_blink(cx);

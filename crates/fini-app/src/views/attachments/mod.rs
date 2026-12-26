@@ -3,6 +3,8 @@
 //! [`strip`] draws a message's chips for the reader to place in its message
 //! card; [`overlay`] draws the dangerous-file confirmation.
 
+pub mod sheet;
+
 use crate::attachments::{AttachmentsArea, Strip};
 use crate::theme::{Theme, RADIUS_CARD, RADIUS_CHIP, SPACING};
 use crate::views::main::model::WindowModel;

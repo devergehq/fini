@@ -14,6 +14,7 @@ pub mod meta;
 pub mod names;
 pub mod preview;
 pub mod risk;
+pub mod sheet;
 pub mod tnef;
 
 use crate::areas::{with_area, Area, Slot};
@@ -128,6 +129,12 @@ pub struct AttachmentsArea {
     /// Bytes of chips built from the message's raw source in memory, by
     /// record id (REQ-ATT-39): no cache lookup or download for these.
     pub raw: std::collections::HashMap<String, Vec<u8>>,
+    /// The HTML or SVG file shown over the reading pane (REQ-ATT-36).
+    pub sheet: Option<sheet::SharedSheet>,
+    /// Pictures of a sheet that has closed, for the window to let go.
+    pub let_go: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// The program that draws it: this one, unless a test names another.
+    pub program: Option<PathBuf>,
 }
 
 impl AttachmentsArea {
@@ -330,10 +337,25 @@ impl AttachmentsArea {
         };
         match res {
             Ok(Opened::NeedsConfirm(text)) => self.confirm = Some(Confirm { text, record: r.id.clone(), app: app.map(str::to_string) }),
-            Ok(Opened::Preview) => w.toast = Some(format!("Previewing {} in Fini", r.filename).into()),
+            Ok(Opened::Preview) => self.show_sheet(w, r, b),
             Ok(Opened::Opened(_)) => {}
             Err(e) => notice(&w.shared, format!("Could not open {}: {e}", r.filename)),
         }
+    }
+
+    pub fn close_sheet(&mut self) {
+        if let Some(s) = self.sheet.take() {
+            self.let_go.extend(std::mem::take(&mut s.borrow_mut().strips).into_values().flatten());
+        }
+    }
+
+    /// Show an HTML or SVG file over the reading pane; its chip has the keys.
+    fn show_sheet(&mut self, w: &mut WindowModel, r: AttachmentRecord, bytes: Vec<u8>) {
+        let Some(thread) = w.focused_thread() else { return };
+        self.strip.focused = self.strip.chips().iter().position(|c| c.id == r.id);
+        w.focus = Pane::Reader;
+        let program = self.program.clone().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+        self.sheet = Some(std::rc::Rc::new(std::cell::RefCell::new(sheet::Sheet::new(r, thread, bytes, program))));
     }
 
     fn quick_look(&mut self, w: &mut WindowModel, start: usize, cmd: &'static str) {
@@ -346,6 +368,16 @@ impl AttachmentsArea {
                 }
                 return;
             }
+        }
+        // HTML and SVG are shown here, not by Quick Look: the file asked for, or
+        // the first when all are asked for and there is no other kind.
+        let chips = self.strip.chips();
+        let all = cmd.ends_with("_all") && chips.iter().any(|r| !preview::is_markup(r));
+        if let Some(id) = chips.get(start).filter(|r| !all && preview::is_markup(r)).map(|r| r.id.clone()) {
+            if let Some((r, b)) = self.bytes_or_wait(w, &[id], cmd, None).and_then(|v| v.into_iter().next()) {
+                self.show_sheet(w, r, b);
+            }
+            return;
         }
         let ids: Vec<String> = self.strip.chips().iter().map(|r| r.id.clone()).collect();
         let Some(items) = self.bytes_or_wait(w, &ids, cmd, None) else { return };
@@ -455,6 +487,21 @@ impl Area for AttachmentsArea {
                 }
                 "fini.attachment.confirm" => {}
                 c if c.starts_with("fini.attachment.") => return true,
+                _ => {}
+            }
+        }
+        if let Some(s) = self.sheet.clone() {
+            match cmd {
+                // Space again, Esc and Close: the chip keeps the focus.
+                "fini.attachment.quick_look" | "fini.attachment.quick_look_all" | "fini.attachment.leave" => {
+                    self.close_sheet();
+                    return true;
+                }
+                "fini.attachment.open" | "fini.attachment.open_with" | "fini.attachment.next" | "fini.attachment.previous" | "fini.attachment.focus_strip" => return true,
+                "fini.page_down" | "fini.page_up" if w.focus == Pane::Reader => {
+                    s.borrow().page(cmd == "fini.page_down");
+                    return true;
+                }
                 _ => {}
             }
         }

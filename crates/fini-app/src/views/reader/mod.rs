@@ -47,12 +47,12 @@ pub fn to_render_image(b: &Bitmap) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
 }
 
-fn text(t: &Theme, s: impl Into<SharedString>, colour: &str, font: &str) -> gpui::Div {
+pub(crate) fn text(t: &Theme, s: impl Into<SharedString>, colour: &str, font: &str) -> gpui::Div {
     let f = t.font(font);
     div().font_family(f.family).font_weight(gpui::FontWeight(f.weight as f32)).text_size(px(f.size)).line_height(px(f.line)).text_color(t.hsla(colour)).child(s.into())
 }
 
-fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: String) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: String) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || selector.clone())
@@ -298,6 +298,9 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     if let Some(d) = export_sheet(area, &t, cx) {
         root = root.child(d);
     }
+    if let Some(d) = crate::views::attachments::sheet::sheet(w, &t, cx) {
+        root = root.child(d);
+    }
     root.into_any_element()
 }
 
@@ -483,7 +486,7 @@ fn reply_prompt(w: &WindowModel, t: &Theme, to: String, cx: &mut Context<MainVie
 }
 
 /// "412 KB", as the attachment card shows a size.
-fn size_label(b: usize) -> String {
+pub(crate) fn size_label(b: usize) -> String {
     if b >= 1024 * 1024 {
         format!("{:.1} MB", b as f64 / 1_048_576.0)
     } else if b >= 1024 {
@@ -1503,7 +1506,7 @@ fn raw_view(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> AnyElem
         .into_any_element()
 }
 
-fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_string())

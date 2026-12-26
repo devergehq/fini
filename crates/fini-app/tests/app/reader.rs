@@ -2048,3 +2048,135 @@ fn reader_the_menu_bar_follows_to_the_next_conversation(cx: &mut TestAppContext)
         assert_eq!(enabled(&mut o, "fini.view.load_images"), want, "after {key}, on {}", shown(&mut o));
     }
 }
+
+// ---- REQ-ATT-36: the sheet -------------------------------------------------
+
+const PAGE_PART: &str = "--m\r\nContent-Type: text/html; name=\"page.html\"\r\nContent-Disposition: attachment; filename=\"page.html\"\r\n\r\n<a href='https://example.com/' style='display:block;height:40px'>a link</a><img src='https://example.com/a.png'><div style='height:3000px'>text</div>\r\n";
+const BAD_PART: &str = "--m\r\nContent-Type: image/svg+xml; name=\"bad.svg\"\r\nContent-Disposition: attachment; filename=\"bad.svg\"\r\n\r\nnot a drawing\r\n";
+
+fn sheet_of(o: &mut Opened) -> Option<fini_app::attachments::sheet::SharedSheet> {
+    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.sheet.clone()).flatten())
+}
+
+fn has(o: &mut Opened, id: &'static str) -> bool {
+    o.vcx.debug_bounds(id).is_some()
+}
+
+/// A window whose message has these parts after its invite, with the process
+/// that draws being the app's own program.
+fn with_parts<'a>(cx: &'a mut TestAppContext, parts: &str, name: &str) -> (Opened<'a>, Arc<fini_app::attachments::desktop::RecordingDesktop>) {
+    let mut o = open(cx, &[teams_invite(parts)], name);
+    let desk = recording_desktop(&mut o, name);
+    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.program = Some(env!("CARGO_BIN_EXE_fini-app").into())));
+    (o, desk)
+}
+
+fn click(o: &mut Opened, id: &'static str) {
+    let b = o.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn"));
+    o.vcx.simulate_click(b.center(), Modifiers::none());
+    redraw(o);
+    redraw(o);
+}
+
+#[gpui::test]
+fn att_36_open_and_space_show_the_sheet_and_three_ways_close_it(cx: &mut TestAppContext) {
+    use fini_app::attachments::sheet::Stage;
+    let (mut o, desk) = with_parts(cx, PAGE_PART, "att36-sheet");
+    click(&mut o, "attachment-0-1");
+    let s = sheet_of(&mut o).expect("a click shows the sheet");
+    assert_eq!(s.borrow().stage, Stage::Shown);
+    assert!(s.borrow().strips.values().any(|i| i.is_some()), "the page is painted");
+    assert!(o.view.read_with(o.vcx, |v, _| v.model.toast.is_none()), "no toast in its place");
+    let pid = s.borrow().drawing.as_ref().unwrap().lock().unwrap().pid();
+    drop(s);
+    for close in ["space", "escape", "button"] {
+        if sheet_of(&mut o).is_none() {
+            o.vcx.simulate_keystrokes("space");
+            redraw(&mut o);
+        }
+        assert!(has(&mut o, "attachment-sheet"), "{close}: Space shows it");
+        if close == "button" {
+            click(&mut o, "attachment-sheet-close");
+        } else {
+            o.vcx.simulate_keystrokes(close);
+            redraw(&mut o);
+        }
+        assert!(sheet_of(&mut o).is_none() && !has(&mut o, "attachment-sheet"), "{close} closes it");
+        assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.context()), "AttachmentStrip", "{close}: the chip has the focus");
+    }
+    let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    assert!(!alive, "the first sheet's process has ended");
+    assert!(desk.calls().is_empty(), "nothing was handed to another program: {:?}", desk.calls());
+}
+
+#[gpui::test]
+fn att_36_the_sheets_one_line(cx: &mut TestAppContext) {
+    use fini_app::attachments::sheet::{BLOCKED, NO_LINKS};
+    let (mut o, desk) = with_parts(cx, PAGE_PART, "att36-line");
+    click(&mut o, "attachment-0-1");
+    let line = |o: &mut Opened| sheet_of(o).unwrap().borrow().line();
+    assert_eq!(line(&mut o), Some(BLOCKED));
+    assert!(has(&mut o, "attachment-sheet-line"));
+    let page = o.vcx.debug_bounds("attachment-sheet-picture").unwrap();
+    o.vcx.simulate_click(at(page, 30., 300.), Modifiers::none());
+    redraw(&mut o);
+    assert_eq!(line(&mut o), Some(BLOCKED), "a click on text says nothing");
+    o.vcx.simulate_click(at(page, 30., 25.), Modifiers::none());
+    redraw(&mut o);
+    assert_eq!(line(&mut o), Some(NO_LINKS));
+    assert_eq!(o.vcx.opened_url(), None);
+    assert!(desk.calls().is_empty(), "{:?}", desk.calls());
+}
+
+#[gpui::test]
+fn att_36_a_file_that_cannot_be_drawn_says_so_and_can_be_saved(cx: &mut TestAppContext) {
+    use fini_app::attachments::sheet::Stage;
+    let (mut o, _) = with_parts(cx, BAD_PART, "att36-bad");
+    click(&mut o, "attachment-0-1");
+    assert_eq!(sheet_of(&mut o).unwrap().borrow().stage, Stage::Failed);
+    click(&mut o, "attachment-sheet-save");
+    let toast = o.view.read_with(o.vcx, |v, _| v.model.toast.clone().map(|t| format!("{t:?}")));
+    assert!(toast.is_some_and(|t| t.contains("bad.svg")), "saved");
+    assert!(sheet_of(&mut o).is_some(), "Save leaves the sheet open");
+}
+
+#[gpui::test]
+fn att_36_quick_look_steps_through_the_other_files_only(cx: &mut TestAppContext) {
+    use fini_app::attachments::desktop::Call;
+    let (mut o, desk) = with_parts(cx, &format!("{PAGE_PART}{PDF_PART}"), "att36-mixed");
+    click(&mut o, "attachment-0-1");
+    o.vcx.simulate_keystrokes("space");
+    redraw(&mut o);
+    o.vcx.simulate_keystrokes("space");
+    redraw(&mut o);
+    assert!(sheet_of(&mut o).is_some() && desk.calls().is_empty(), "Space on the page is the sheet, not Quick Look on another file");
+    o.vcx.simulate_keystrokes("space right space");
+    redraw(&mut o);
+    let calls = desk.calls();
+    let Some(Call::QuickLook(paths, at)) = calls.iter().find(|c| matches!(c, Call::QuickLook(..))) else { panic!("{calls:?}") };
+    let names: Vec<_> = paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!((names, *at), (vec!["invite.ics".to_string(), "agenda.pdf".to_string()], 1));
+}
+
+#[gpui::test]
+fn att_36_the_sheet_scrolls_and_goes_with_its_conversation(cx: &mut TestAppContext) {
+    let raws = [html("Vendor <billing@vendor.com>", "Next", "", &body_html("next")), teams_invite(PAGE_PART)];
+    let mut o = open(cx, &raws, "att36-leave");
+    let _desk = recording_desktop(&mut o, "att36-leave");
+    o.view.update(o.vcx, |v, _| fini_app::attachments::area(&mut v.model, |a, _| a.program = Some(env!("CARGO_BIN_EXE_fini-app").into())));
+    click(&mut o, "attachment-0-1");
+    let s = sheet_of(&mut o).unwrap();
+    let first: Vec<u32> = s.borrow().strips.keys().copied().collect();
+    s.borrow().page(true);
+    redraw(&mut o);
+    redraw(&mut o);
+    assert!(s.borrow().scroll.offset().y < px(0.));
+    assert!(s.borrow().strips.keys().max() > first.iter().max(), "further strips are painted");
+    o.vcx.simulate_keystrokes("shift-space");
+    redraw(&mut o);
+    assert_eq!(s.borrow().scroll.offset().y, px(0.), "Shift-Space scrolls the sheet back");
+    drop(s);
+    o.vcx.simulate_keystrokes("j");
+    redraw(&mut o);
+    assert!(sheet_of(&mut o).is_none(), "the next conversation has no sheet over it");
+}

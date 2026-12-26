@@ -37,6 +37,15 @@ pub enum Kind {
     Svg,
 }
 
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Html => "HTML",
+            Kind::Svg => "SVG",
+        }
+    }
+}
+
 // ---- the process ----------------------------------------------------------
 
 enum Ask {

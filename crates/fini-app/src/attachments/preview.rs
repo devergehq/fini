@@ -1,10 +1,9 @@
-//! HTML and SVG attachments are previewed by Fini's own pipeline, never
-//! Quick Look (REQ-ATT-36): the RDR sanitiser, the renderer with only the
-//! local resource provider, remote content blocked with no "load" option, and
-//! a type icon for a thumbnail.
+//! HTML and SVG attachments are previewed by Fini itself, never by Quick Look
+//! (REQ-ATT-36): which files those are. [`super::sheet`] shows them and
+//! [`super::drawing`] draws them.
 
+use super::drawing::Kind;
 use super::risk;
-use base64::Engine as _;
 use fini_store::attachments::AttachmentRecord;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,14 +11,6 @@ pub enum Route {
     QuickLook,
     /// Fini's sanitised sheet.
     FiniSheet,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Thumbnail {
-    /// A Quick Look thumbnail.
-    QuickLook,
-    /// A type icon.
-    TypeIcon,
 }
 
 pub fn is_markup(r: &AttachmentRecord) -> bool {
@@ -37,71 +28,17 @@ pub fn route(r: &AttachmentRecord) -> Route {
     }
 }
 
-pub fn thumbnail(r: &AttachmentRecord) -> Thumbnail {
-    if is_markup(r) || r.risk == fini_store::attachments::Risk::Dangerous {
-        Thumbnail::TypeIcon
-    } else {
-        Thumbnail::QuickLook
-    }
-}
-
-/// The sanitised document the sheet renders. An SVG is shown as an image
-/// from a `data:` URL after the sanitiser has seen it, so nothing inside it
-/// can reach the network.
-pub fn sheet_html(r: &AttachmentRecord, bytes: &[u8]) -> fini_render::sanitize::Sanitized {
+/// How the sheet draws a file: by its name, else by its type.
+pub fn kind(r: &AttachmentRecord) -> Kind {
     let ext = risk::extension(&r.filename).unwrap_or_default();
-    let text = String::from_utf8_lossy(bytes);
-    if ext.starts_with("svg") || r.declared_type == "image/svg+xml" {
-        // External references inside the SVG are stripped before it becomes an image.
-        let cleaned = strip_external_refs(&text);
-        let data = base64::engine::general_purpose::STANDARD.encode(cleaned.as_bytes());
-        return fini_render::sanitize::sanitize(&format!("<img alt=\"{}\" src=\"data:image/svg+xml;base64,{data}\">", r.filename));
+    let svg = match ext.as_str() {
+        "svg" | "svgz" => true,
+        "html" | "htm" | "xhtml" => false,
+        _ => r.declared_type == "image/svg+xml" || r.sniffed_type.as_deref() == Some("image/svg+xml"),
+    };
+    if svg {
+        Kind::Svg
+    } else {
+        Kind::Html
     }
-    fini_render::sanitize::sanitize(&text)
-}
-
-/// Remove `href`/`xlink:href`/`url(...)` references that are not fragments.
-fn strip_external_refs(svg: &str) -> String {
-    let mut out = String::with_capacity(svg.len());
-    let lower = svg.to_ascii_lowercase();
-    let mut i = 0;
-    while i < svg.len() {
-        let rest = &lower[i..];
-        let hit = ["href=\"", "href='", "url("].iter().find(|p| rest.starts_with(**p));
-        if let Some(p) = hit {
-            let start = i + p.len();
-            let close = if p.ends_with('(') { ')' } else { p.chars().last().unwrap() };
-            let end = svg[start..].find(close).map(|e| start + e).unwrap_or(svg.len());
-            let target = svg[start..end].trim_matches(|c| c == '"' || c == '\'');
-            out.push_str(&svg[i..start]);
-            if target.starts_with('#') {
-                out.push_str(&svg[start..end]);
-            }
-            i = end;
-        } else {
-            let c = svg[i..].chars().next().unwrap();
-            out.push(c);
-            i += c.len_utf8();
-        }
-    }
-    out
-}
-
-/// Render the sheet: sanitised HTML through the renderer with only the local
-/// resource provider (no fetched resources are ever provided, so remote
-/// content stays blocked and there is no "load" option). Returns the laid-out
-/// body and the provider, whose request log shows what was asked for.
-pub fn render_sheet(
-    r: &AttachmentRecord,
-    bytes: &[u8],
-    width: u32,
-) -> Result<(Box<dyn fini_render::render::RenderedBody>, std::sync::Arc<fini_render::net::LocalNet>), fini_render::render::RenderError> {
-    use fini_render::render::{BlitzEngine, HtmlEngine, RenderRequest, Scheme};
-    let net = std::sync::Arc::new(fini_render::net::LocalNet::new(Default::default()));
-    let doc = sheet_html(r, bytes);
-    let body = BlitzEngine.render(
-        RenderRequest { html: doc.html, width, scale: 1.0, scheme: Scheme::Light, theme_css: None, reader_css: None, net: net.clone() },
-        std::time::Duration::from_secs(10),
-    )?;
-    Ok((body, net))
 }

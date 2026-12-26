@@ -9,7 +9,7 @@ use fini_app::attachments::cache::{self, Cache};
 use fini_app::attachments::desktop::{Call, RecordingDesktop};
 use fini_app::attachments::download::{self, AttachmentSource, Event, FetchError};
 use fini_app::attachments::handoff::{Handoff, Opened};
-use fini_app::attachments::{self as att, cloud, meta, names, preview, risk, tnef, AttachmentsArea, DropTarget, Services};
+use fini_app::attachments::{self as att, cloud, drawing, meta, names, preview, risk, tnef, AttachmentsArea, DropTarget, Services};
 use fini_app::keymap::{Keymap, Platform, Preset, Stroke};
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
@@ -988,10 +988,10 @@ fn att_36_html_and_svg_preview_without_network_or_quick_look() {
     s_rec.declared_type = "image/svg+xml".into();
     for (r, b) in [(&h_rec, html.as_bytes()), (&s_rec, svg.as_bytes())] {
         assert_eq!(preview::route(r), preview::Route::FiniSheet, "{}", r.filename);
-        assert_eq!(preview::thumbnail(r), preview::Thumbnail::TypeIcon, "{}: a type icon", r.filename);
-        let (mut body, net) = preview::render_sheet(r, b, 600).unwrap();
-        let _ = body.paint(0.0, body.height().max(1.0));
-        assert!(net.requests().iter().all(|u| !u.contains("127.0.0.1")), "{}: {:?}", r.filename, net.requests());
+        let mut d = drawing::Drawing::open(Path::new(env!("CARGO_BIN_EXE_fini-app")), preview::kind(r), b, 600, 1.0, |_| {}).expect("drawn");
+        let p = d.paint(0, d.rows).expect("painted");
+        assert!(p.rgba.chunks(4).any(|c| c != &p.rgba[p.rgba.len() - 4..]), "{}: not an empty page", r.filename);
+        assert!(d.blocked, "{}: says that content was blocked", r.filename);
     }
     match listener.accept() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -1007,6 +1007,18 @@ fn att_36_html_and_svg_preview_without_network_or_quick_look() {
     assert!(h.decrypt.handed_out().is_empty());
     let a = risk::assess("page.html", "text/html", None);
     assert_eq!(h.open(&h_rec, b"<p>x</p>", &a, false).unwrap(), Opened::Preview, "Open previews in Fini");
+}
+
+/// The sheet's Save asks nothing: macOS does, when the saved file is opened.
+#[cfg(target_os = "macos")]
+#[test]
+fn att_36_a_saved_html_or_svg_file_keeps_its_quarantine_mark() {
+    let e = env();
+    let mut h = e.handoff(Arc::new(RecordingDesktop::default()));
+    for name in ["page.html", "drawing.svg"] {
+        let (p, _) = h.save(&record("x", "m1", name, 3), b"<p>").unwrap();
+        assert!(read_quarantine(&p).is_some_and(|q| q.contains("Fini")), "{name}");
+    }
 }
 
 // ---- REQ-ATT-38 ---------------------------------------------------------
