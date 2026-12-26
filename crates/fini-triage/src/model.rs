@@ -11,6 +11,7 @@ use fini_core::{Account, AccountId, Label, MailClass, Message, MessageId, Thread
 use fini_rules::{Classification, KeywordHit, SenderKey};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// A thread across accounts: thread ids are unique only within an account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -110,7 +111,9 @@ pub struct ThreadState {
 #[derive(Debug, Default)]
 pub struct Inbox {
     pub accounts: BTreeMap<AccountId, AccountInfo>,
-    messages: HashMap<MessageKey, Message>,
+    /// Shared with the window's copy of the mail: writing to one goes through
+    /// `Arc::make_mut`, so what the window holds never changes under it.
+    messages: HashMap<MessageKey, Arc<Message>>,
     meta: HashMap<MessageKey, MessageMeta>,
     threads: BTreeMap<ThreadKey, ThreadState>,
     render_violations: Cell<usize>,
@@ -154,7 +157,7 @@ impl Inbox {
         let tk = ThreadKey { account: message.account_id.clone(), thread: message.thread_id.clone() };
         let mk = MessageKey { account: tk.account.clone(), message: id.clone() };
         self.meta.insert(mk.clone(), meta);
-        self.messages.insert(mk, message);
+        self.messages.insert(mk, Arc::new(message));
         let msgs = &self.messages;
         let t = self.threads.entry(tk.clone()).or_default();
         if !t.messages.contains(&id) {
@@ -184,7 +187,7 @@ impl Inbox {
     pub fn thread_messages(&self, k: &ThreadKey) -> Vec<&Message> {
         self.threads
             .get(k)
-            .map(|t| t.messages.iter().filter_map(|id| self.messages.get(&MessageKey { account: k.account.clone(), message: id.clone() })).collect())
+            .map(|t| t.messages.iter().filter_map(|id| self.message(&MessageKey { account: k.account.clone(), message: id.clone() })).collect())
             .unwrap_or_default()
     }
 
@@ -199,7 +202,24 @@ impl Inbox {
             messages.clear();
             for id in &t.messages {
                 key.message.0.clone_from(&id.0);
-                messages.extend(self.messages.get(&key));
+                messages.extend(self.message(&key));
+            }
+            f(k, t, &messages);
+        }
+    }
+
+    /// Every thread with its state and its messages, oldest first, each with
+    /// its metadata, in one pass: what the window's copy of the mail is made
+    /// from. The slice is reused from thread to thread.
+    pub fn each_thread_shared<'a>(&'a self, mut f: impl FnMut(&'a ThreadKey, &'a ThreadState, &[(&'a Arc<Message>, Option<&'a MessageMeta>)])) {
+        let mut key = MessageKey { account: AccountId::new(""), message: MessageId::new("") };
+        let mut messages = Vec::new();
+        for (k, t) in &self.threads {
+            key.account.0.clone_from(&k.account.0);
+            messages.clear();
+            for id in &t.messages {
+                key.message.0.clone_from(&id.0);
+                messages.extend(self.messages.get(&key).map(|m| (m, self.meta.get(&key))));
             }
             f(k, t, &messages);
         }
@@ -210,13 +230,13 @@ impl Inbox {
     }
 
     pub fn message(&self, k: &MessageKey) -> Option<&Message> {
-        self.messages.get(k)
+        self.messages.get(k).map(|m| &**m)
     }
 
     pub fn message_mut(&mut self, k: &MessageKey) -> Option<&mut Message> {
         self.senders.bump();
         self.mail.bump();
-        self.messages.get_mut(k)
+        self.messages.get_mut(k).map(Arc::make_mut)
     }
 
     pub fn meta(&self, k: &MessageKey) -> Option<&MessageMeta> {
@@ -231,13 +251,13 @@ impl Inbox {
     }
 
     pub fn messages(&self) -> impl Iterator<Item = (&MessageKey, &Message)> {
-        self.messages.iter()
+        self.messages.iter().map(|(k, m)| (k, &**m))
     }
 
     /// Apply a label delta to a message locally.
     pub fn apply_delta(&mut self, account: &AccountId, d: &fini_core::LabelDelta) {
         let k = MessageKey { account: account.clone(), message: d.message.clone() };
-        let Some(m) = self.messages.get_mut(&k) else { return };
+        let Some(m) = self.messages.get_mut(&k).map(Arc::make_mut) else { return };
         let sent = m.labels.contains(&Label::Sent);
         let thread = ThreadKey { account: k.account, thread: m.thread_id.clone() };
         d.apply(&mut m.labels);
