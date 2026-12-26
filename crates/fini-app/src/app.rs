@@ -13,6 +13,7 @@ use crate::state::compose::Draft;
 use crate::state::layout::{Frame, WindowKind};
 use crate::state::session::{SavedWindow, Session};
 use crate::keymap::user::KeymapFile;
+use crate::views::question;
 use crate::views::main::model::{Request, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use fini_platform::appevents::{AppEvent, NativeWindow};
@@ -98,6 +99,17 @@ pub fn init(cx: &mut App, shared: SharedRef) {
         let handled = view.update(cx, |v, cx| {
             // An open context menu takes the keys first (D150).
             let menu_key = v.model.row_menu.is_some() && !stroke.cmd && !stroke.alt && !stroke.ctrl;
+            // Then a question on screen: nothing goes past it.
+            if !menu_key {
+                if is_paste(&stroke) && question::asked(&v.model).is_some_and(|q| q.typing) {
+                    paste(v, &stroke, cx);
+                    v.after_change(window, cx);
+                    return true;
+                }
+                if v.question_key(&stroke, window, cx).is_some() {
+                    return true;
+                }
+            }
             let h = (menu_key && v.model.row_menu_key(&stroke.key)) || paste(v, &stroke, cx) || raw_copy(v, &stroke, cx) || reader_keys(v, &stroke, cx) || v.model.key(stroke, Instant::now());
             reader_keys_end(v, &ev.keystroke);
             v.after_change(window, cx);
@@ -171,10 +183,14 @@ fn reader_keys_end(v: &MainView, k: &gpui::Keystroke) {
     }
 }
 
+fn is_paste(s: &Stroke) -> bool {
+    s.key == "v" && (s.cmd || s.ctrl) && !s.shift && !s.alt
+}
+
 /// ⌘V in a text field: an image on the pasteboard becomes an inline part of
 /// the composer (REQ-CMP-22); text is typed into the field.
 fn paste(v: &mut MainView, s: &Stroke, cx: &mut gpui::Context<MainView>) -> bool {
-    if s.key != "v" || !(s.cmd || s.ctrl) || s.shift || s.alt {
+    if !is_paste(s) {
         return false;
     }
     let ctx = v.model.context();

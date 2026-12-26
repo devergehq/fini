@@ -572,6 +572,71 @@ fn cmp_56_a_quit_that_would_lose_text_is_refused() {
     r.quit();
 }
 
+/// Send Now and Quit, chosen with Enter, and then the quit is refused: the
+/// sheet is gone and the keys work again, Enter too.
+#[test]
+fn cmp_56_after_a_refused_quit_the_keys_work_again() {
+    use fini_app::compose::engine::QuitState;
+    use fini_app::compose::store::{SendState, Snapshot, StoredSend};
+    use fini_app::views::question;
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    let main = r.windows(WindowKind::Viewer)[0].clone();
+    let held = |r: &Run, key: &str| {
+        let mut e = r.eng.borrow_mut();
+        let at = e.now() + 9_000;
+        let account = e.backends.keys().next().unwrap().to_string();
+        e.sends.push(StoredSend {
+            key: key.into(),
+            account,
+            draft: None,
+            thread: None,
+            rfc822: b"Subject: Hi\r\n\r\nHello".to_vec(),
+            release_at_ms: at,
+            state: SendState::Held,
+            done_thread: None,
+            snapshot: Snapshot::default(),
+            attempts: 0,
+            next_try_ms: at,
+        });
+    };
+    held(&r, "k1");
+    std::fs::create_dir_all(w.dir.path().join("drafts.json/x")).unwrap();
+    w.gmail.go_offline();
+
+    r.keys(main.1, "cmd-q");
+    assert_eq!(r.eng.borrow().quit, Some(QuitState::Asking));
+    r.keys(main.1, "enter");
+    for _ in 0..3 {
+        r.settle(&w);
+        // The app's own ticker takes the quit on.
+        r.cx.executor().advance_clock(Duration::from_secs(1));
+        r.cx.run_until_parked();
+    }
+    assert_eq!(w.send.sent().len(), 1, "the message is sent");
+    assert_eq!(r.cx.pending_prompt().expect("Fini says so").0, fini_app::compose::quit::REFUSED);
+    // macOS draws the alert: it takes the keys, and Enter's way up with them.
+    let mut c = VisualTestContext::from_window(main.1, &mut r.cx);
+    c.deactivate_window();
+    r.cx.simulate_prompt_answer("OK");
+    r.cx.run_until_parked();
+
+    assert_eq!(r.eng.borrow().quit, None, "the sheet is gone");
+    assert!(main.0.read_with(&r.cx, |v, _| question::asked(&v.model).is_none()));
+    let at = |r: &Run| main.0.read_with(&r.cx, |v, _| v.model.focused_thread());
+    let before = at(&r);
+    r.keys(main.1, "j");
+    assert_ne!(at(&r), before, "J goes to the list");
+    // The next quit asks again, and Enter answers it.
+    held(&r, "k2");
+    r.keys(main.1, "cmd-q");
+    assert_eq!(r.eng.borrow().quit, Some(QuitState::Asking));
+    r.keys(main.1, "enter");
+    assert_ne!(r.eng.borrow().quit, Some(QuitState::Asking));
+    r.quit();
+}
+
 #[test]
 fn cmp_56_a_removed_accounts_draft_still_opens() {
     let w = world();

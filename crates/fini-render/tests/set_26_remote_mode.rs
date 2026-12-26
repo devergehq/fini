@@ -12,7 +12,7 @@ use fini_render::remote::{RemoteChoice, RemoteMode, RemotePolicy};
 use fini_render::render::BlitzEngine;
 
 fn settings() -> ReaderSettings {
-    ReaderSettings { width: 400, scale: 1.0, ..Default::default() }
+    ReaderSettings { width: 400, scale: 1.0, deadline: common::PATIENT, ..Default::default() }
 }
 
 /// One normal image and one 1 × 1 tracking pixel, both on the local server.
