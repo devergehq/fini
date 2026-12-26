@@ -9,12 +9,13 @@ use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
 use super::{addr, contacts::ContactBook, mime, quote};
+use crate::state::mailbox::DraftMarks;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::{HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
 use fini_provider::{Provider, ProviderError};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -26,6 +27,12 @@ pub const GMAIL_LIMIT: u64 = 25 * 1024 * 1024;
 pub const AUTOSAVE_MS: i64 = 2_000;
 /// Held sends overdue by more than this are not sent automatically (05 D5, L2).
 pub const OVERDUE_MS: i64 = 15 * 60 * 1000;
+/// The Outbox's words while the account cannot be reached or the user is
+/// offline by choice (REQ-CMP-31).
+const OFFLINE: &str = "Offline — will send";
+const WILL_RETRY: &str = " — will retry";
+/// A try that did not get through, while nothing says the Mac is offline.
+pub const UNREACHED: &str = "Could not reach Gmail — will retry";
 /// "Send Now and Quit" waits this long for the provider.
 pub const QUIT_WAIT_MS: i64 = 10_000;
 
@@ -57,7 +64,9 @@ impl Default for ComposeSettings {
 pub enum Job {
     SaveDraft { composer: ComposerId, account: AccountId, draft: Option<String>, content: DraftContent, rev: u64 },
     DeleteDraft { account: AccountId, draft: String },
-    Send { key: String, account: AccountId, msg: OutgoingMessage },
+    /// `again`: an earlier try may have reached the provider, so Sent is
+    /// looked at first.
+    Send { key: String, account: AccountId, msg: OutgoingMessage, again: bool },
     ListSendAs { account: AccountId },
     ListDrafts { account: AccountId },
 }
@@ -125,8 +134,18 @@ pub struct ComposeEngine {
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
+    /// Draft messages that are no more (replaced, sent or deleted here): the
+    /// synced copy loses its Draft marker before the provider says so.
+    gone_drafts: std::collections::HashSet<String>,
     pub settings: ComposeSettings,
+    /// False only while the user chose Go Offline: then nothing is sent. A
+    /// failed send never changes it (REQ-CMP-31).
     pub online: bool,
+    /// Accounts sync cannot reach now. They hold nothing back: their sends
+    /// keep their own backoff, and are due at once when the account returns.
+    unreachable: HashSet<AccountId>,
+    /// Accounts of sends here that are no longer in Settings.
+    removed: HashSet<AccountId>,
     pub picker: Option<Picker>,
     pub quit: Option<QuitState>,
     pub jobs: Vec<Job>,
@@ -206,8 +225,11 @@ impl ComposeEngine {
             held: HashMap::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
+            gone_drafts: Default::default(),
             settings: ComposeSettings::default(),
             online: true,
+            unreachable: HashSet::new(),
+            removed: HashSet::new(),
             picker: None,
             quit: None,
             jobs: vec![],
@@ -241,7 +263,7 @@ impl ComposeEngine {
     /// true, whether or not any composer is drawn (D168). An overdue send
     /// waits on the person, not on time, and does not keep it ticking.
     pub fn busy(&self) -> bool {
-        self.sends.iter().any(|s| s.state != SendState::Overdue) || self.composers.values().any(|c| c.dirty()) || self.quit.is_some() || !self.recovered
+        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty()) || self.quit.is_some() || !self.recovered
     }
 
     /// Ask the app to tick while the engine is busy (D168).
@@ -316,6 +338,9 @@ impl ComposeEngine {
 
     pub fn register(&mut self, account: AccountId, backend: Backend) {
         self.backends.insert(account.clone(), backend);
+        // Its waiting sends can go again.
+        self.removed.remove(&account);
+        self.wake();
         self.jobs.push(Job::ListSendAs { account });
     }
 
@@ -586,6 +611,28 @@ impl ComposeEngine {
         }
     }
 
+    fn forget_known(&mut self, draft: &str) {
+        self.gone_drafts.extend(self.known_drafts.iter().filter(|k| k.draft == draft).map(|k| k.message.clone()));
+        self.known_drafts.retain(|k| k.draft != draft);
+    }
+
+    /// The Draft markers (REQ-CMP-04) a freshly mirrored mailbox needs: the
+    /// mirror holds the provider's labels only, and a reply saved here is
+    /// compose's to know. A draft being sent or discarded has none.
+    pub fn draft_marks(&self) -> DraftMarks {
+        let ended: std::collections::HashSet<&str> =
+            self.sends.iter().filter_map(|s| s.draft.as_deref()).chain(self.discarded.values().filter_map(|c| c.draft_id.as_deref())).collect();
+        let (over, live): (Vec<&KnownDraft>, Vec<&KnownDraft>) = self.known_drafts.iter().partition(|k| ended.contains(k.draft.as_str()));
+        let open = self.composers.values().filter(|c| c.has_content() && (c.draft_id.is_some() || c.saving || self.closed.contains(&c.id)));
+        DraftMarks {
+            ended: self.gone_drafts.iter().chain(over.iter().map(|k| &k.message)).map(|id| MessageId::new(id.as_str())).collect(),
+            replies: open
+                .filter_map(|c| Some((c.account.clone(), c.reply_thread.clone()?)))
+                .chain(live.iter().filter_map(|k| Some((k.account.clone(), ThreadId::new(k.thread.as_deref()?)))))
+                .collect(),
+        }
+    }
+
     fn apply_remote(c: &mut Composer, raw: &[u8]) {
         let (mut body, subject, to) = remote_fields(raw);
         if let Some(sig) = c.live_signature().map(super::signature::html_to_text) {
@@ -757,6 +804,9 @@ impl ComposeEngine {
         c.saving = false;
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-{}-{}", now, self.seq));
+        // Each press of Send is its own message, whatever its draft was
+        // called: a retry is recognised in Sent by this id (REQ-CMP-31).
+        c.message_id = Composer::new_message_id(&c.from, now, &format!("s{}", self.seq));
         let release = now + self.settings.undo_secs as i64 * 1000;
         let entry = StoredSend {
             key: key.clone(),
@@ -838,7 +888,16 @@ impl ComposeEngine {
                 SendState::Queued { .. } => self.online && s.next_try_ms <= now,
                 _ => false,
             };
-            if due {
+            // At launch the engine can look before the account is connected.
+            let due = due && self.backends.contains_key(&AccountId::new(s.account.clone()));
+            if due && !self.online {
+                // The hold is over, but the user is offline by choice.
+                let s = &mut self.sends[i];
+                out.push(s.key.clone());
+                s.state = SendState::Queued { error: OFFLINE.into() };
+                s.next_try_ms = now;
+                changed = true;
+            } else if due {
                 let s = &mut self.sends[i];
                 if s.state == SendState::Held {
                     out.push(s.key.clone());
@@ -854,7 +913,7 @@ impl ComposeEngine {
                     thread: s.thread.as_deref().map(ThreadId::new),
                     rfc822: s.rfc822.clone(),
                 };
-                self.jobs.push(Job::Send { key: s.key.clone(), account: msg.account.clone(), msg });
+                self.jobs.push(Job::Send { key: s.key.clone(), account: msg.account.clone(), msg, again: s.attempts > 1 });
             }
         }
         for k in &out {
@@ -876,7 +935,13 @@ impl ComposeEngine {
         let mut resume = vec![];
         for s in &mut self.sends {
             match s.state {
-                SendState::Held | SendState::Sending => {
+                // On its way when the app ended: its hold was over, so it goes
+                // on like any other waiting send, after a look in Sent.
+                SendState::Sending => {
+                    s.state = SendState::Queued { error: UNREACHED.into() };
+                    s.next_try_ms = now;
+                }
+                SendState::Held => {
                     if s.release_at_ms > now {
                         s.state = SendState::Held;
                         resume.push((s.key.clone(), AccountId::new(s.account.clone()), s.release_at_ms));
@@ -915,8 +980,8 @@ impl ComposeEngine {
             "send_now" => {
                 let now = self.now();
                 let s = &mut self.sends[pos];
-                // Released as a hold due now: sent even while offline is
-                // believed, and never judged overdue.
+                // Released as a hold due now: it skips the backoff and is
+                // never judged overdue. Offline by choice still holds it.
                 s.state = SendState::Held;
                 s.release_at_ms = now;
                 s.next_try_ms = now;
@@ -952,15 +1017,29 @@ impl ComposeEngine {
             .collect()
     }
 
+    /// The send's account is gone from Settings: it can never go out.
+    pub fn account_removed(&self, s: &StoredSend) -> bool {
+        s.state != SendState::Sending && self.removed.contains(&AccountId::new(s.account.clone()))
+    }
+
     /// One send's line in the Outbox (D168).
     pub fn outbox_status(&self, s: &StoredSend) -> String {
         match &s.state {
+            _ if self.account_removed(s) => "Not sent: its account was removed. Edit or Discard".into(),
             SendState::Held => {
                 let secs = ((s.release_at_ms - self.now()).max(0) + 999) / 1000;
                 format!("Sending in {secs} s")
             }
             // REQ-CMP-31's words: waiting for the network, not failed.
-            SendState::Queued { error } if error.starts_with("Offline") => error.clone(),
+            SendState::Queued { error } if error.starts_with("Offline") || error.ends_with(WILL_RETRY) => {
+                if !self.online || self.unreachable.contains(&AccountId::new(s.account.clone())) {
+                    OFFLINE.into()
+                } else if error.starts_with("Offline") {
+                    format!("Not sent: {UNREACHED}")
+                } else {
+                    format!("Not sent: {error}")
+                }
+            }
             SendState::Queued { error } => format!("Not sent: {error}"),
             SendState::Sending => "Sending…".into(),
             SendState::Overdue => "Overdue — not sent. Send now, Edit or Discard".into(),
@@ -985,6 +1064,33 @@ impl ComposeEngine {
         })
     }
 
+    /// Take the network's state from the mailbox, at each tick and before
+    /// anything is released: the user's choice, and the accounts sync cannot
+    /// reach. An account that returns makes its waiting sends due at once.
+    /// `in_settings`: whether Settings lists an account. One that has no
+    /// backend yet but is listed is still being connected.
+    pub fn follow(&mut self, mb: &crate::state::mailbox::Mailbox, in_settings: impl Fn(&AccountId) -> bool) {
+        self.removed = self.sends.iter().map(|s| AccountId::new(s.account.clone())).filter(|a| !self.backends.contains_key(a) && !in_settings(a)).collect();
+        if self.online == mb.offline_by_choice {
+            self.set_online(!mb.offline_by_choice);
+        }
+        if mb.offline_by_choice {
+            return;
+        }
+        let gone: HashSet<AccountId> =
+            mb.accounts.iter().filter(|a| !mb.online || a.health == crate::state::mailbox::Health::Paused).map(|a| a.id().clone()).collect();
+        let now = self.now();
+        for s in &mut self.sends {
+            let id = AccountId::new(s.account.clone());
+            if matches!(s.state, SendState::Queued { .. }) && self.unreachable.contains(&id) && !gone.contains(&id) {
+                s.next_try_ms = now;
+            }
+        }
+        self.unreachable = gone;
+    }
+
+    /// The user's Go Offline or Go Online. Online makes every waiting send
+    /// due; the next tick releases them.
     pub fn set_online(&mut self, online: bool) {
         self.online = online;
         if online {
@@ -994,7 +1100,6 @@ impl ComposeEngine {
                     s.next_try_ms = now;
                 }
             }
-            self.release_due(false);
         }
     }
 
@@ -1034,9 +1139,10 @@ impl ComposeEngine {
                         c.saved_rev = c.saved_rev.max(rev);
                         c.saved_at_ms = Some(now);
                         let known = KnownDraft { account, draft: d.provider_draft_id.clone(), message: d.provider_message_id.clone(), thread: d.thread_id.clone(), raw: Self::content(c, now).rfc822 };
-                        self.known_drafts.retain(|k| k.draft != known.draft);
-                        self.known_drafts.push(known);
                         let id = c.id;
+                        self.forget_known(&known.draft);
+                        self.gone_drafts.remove(&known.message);
+                        self.known_drafts.push(known);
                         if self.composers[&id].dirty() {
                             let c = self.composers.get_mut(&id).unwrap();
                             c.edited_at_ms = c.edited_at_ms.or(Some(now));
@@ -1054,7 +1160,7 @@ impl ComposeEngine {
                 }
             }
             Done::DraftDeleted { draft, result, .. } => {
-                self.known_drafts.retain(|k| k.draft != draft);
+                self.forget_known(&draft);
                 if let Err(e) = result {
                     if e != ProviderError::NotFound {
                         self.notices.push(format!("Draft not deleted: {e}"));
@@ -1070,6 +1176,7 @@ impl ComposeEngine {
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
                         crate::reader::invite::mail_ended(&AccountId::new(s.account.clone()), &s.key, true);
                         if let Some(d) = s.draft {
+                            self.forget_known(&d);
                             self.jobs.push(Job::DeleteDraft { account: AccountId::new(s.account), draft: d });
                         }
                     }
@@ -1083,8 +1190,8 @@ impl ComposeEngine {
                         };
                         tracing::warn!(account = %s.account, key = %s.key, attempt = s.attempts, error = class, "send: failed");
                         let error = match &e {
-                            SendError::Transient(m) if !self.online || m.starts_with("network") => "Offline — will send".to_string(),
-                            SendError::Transient(m) => format!("{m} — will retry"),
+                            SendError::Transient(m) if m.starts_with("network") || m.starts_with("offline") => UNREACHED.to_string(),
+                            SendError::Transient(m) => format!("{m}{WILL_RETRY}"),
                             SendError::AuthExpired => "Sign in again to send".to_string(),
                             SendError::Rejected(m) => m.clone(),
                         };
@@ -1092,9 +1199,6 @@ impl ComposeEngine {
                         // Backoff: 30 s doubling, at most 15 minutes (REQ-CMP-31).
                         let delay = (30_000i64 << s.attempts.min(5)).min(15 * 60 * 1000);
                         s.next_try_ms = now + delay;
-                        if matches!(e, SendError::Transient(_)) && e.to_string().contains("network") {
-                            self.online = false;
-                        }
                     }
                 }
                 self.persist();
@@ -1295,6 +1399,18 @@ pub fn human() -> Option<&'static HumanCaller> {
     HUMAN.get()
 }
 
+/// Whether an earlier try reached the provider: its reply can be lost after
+/// the message was accepted (REQ-CMP-31). When that cannot be found out, the
+/// send waits for its next try.
+async fn already_sent(b: &Backend, msg: &OutgoingMessage) -> Result<Option<SendReceipt>, SendError> {
+    match b.drafts.find_sent(&msg.rfc822).await {
+        Ok(found) => Ok(found.map(|m| SendReceipt { message: m.provider_message_id.as_str().into(), thread: m.provider_thread_id.as_str().into() })),
+        Err(ProviderError::Auth(_)) => Err(SendError::AuthExpired),
+        Err(ProviderError::Offline(e)) => Err(SendError::Transient(format!("network: {e}"))),
+        Err(_) => Err(SendError::Transient("Could not check Sent for an earlier copy".into())),
+    }
+}
+
 async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Done> {
     let missing = || ProviderError::Protocol("account has no provider".into());
     Some(match job {
@@ -1315,9 +1431,16 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
             };
             Done::DraftDeleted { account, draft, result }
         }
-        Job::Send { key, account, msg } => {
+        Job::Send { key, account, msg, again } => {
             let result = match (backends.get(&account), human()) {
-                (Some(b), Some(h)) => fini_core::send(h, b.send.as_ref(), msg).await,
+                (Some(b), Some(h)) => match if again { already_sent(b, &msg).await } else { Ok(None) } {
+                    Ok(Some(receipt)) => {
+                        tracing::info!(account = %account, key = %key, "send: already in Sent");
+                        Ok(receipt)
+                    }
+                    Ok(None) => fini_core::send(h, b.send.as_ref(), msg).await,
+                    Err(e) => Err(e),
+                },
                 (None, _) => Err(SendError::Rejected("this account cannot send".into())),
                 (_, None) => Err(SendError::Transient("waiting for the app to start".into())),
             };

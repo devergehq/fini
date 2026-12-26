@@ -151,7 +151,9 @@ impl Category {
 }
 
 /// Features not in M1: their items are hidden everywhere (REQ-MNU-08).
-pub const UNSHIPPED: [&str; 4] = ["fini.snooze", "fini.go_to.snoozed", "fini.send_later", "fini.redirect"];
+/// Empty Trash and Empty Spam wait for a provider call that deletes: synced
+/// accounts have no Trash or Spam count, and nothing would be emptied.
+pub const UNSHIPPED: [&str; 6] = ["fini.snooze", "fini.go_to.snoozed", "fini.send_later", "fini.redirect", "fini.empty_trash", "fini.empty_spam"];
 
 /// Commands that operate a transient surface and are not listed in the palette.
 fn palette_internal(id: &str) -> bool {

@@ -212,6 +212,32 @@ fn tri_28_sidebar_counts_from_live_hub_and_done_updates_in_one_frame(cx: &mut Te
     fini_app::reader::configure(|s| s.mark_read = fini_render::readstate::MarkRead::default());
 }
 
+/// Counting goes through every thread, so a frame does it once for the counts
+/// and the Critical figure together.
+#[gpui::test]
+fn tri_28_a_frame_counts_the_mail_once(cx: &mut TestAppContext) {
+    let hub = counts_hub();
+    runtime::install(hub.clone());
+    let shared = shared_with(Mailbox::default());
+    mirror(&hub, &mut shared.borrow_mut().mailbox);
+    shared.borrow_mut().now_ms = NOW;
+    let s2 = shared.clone();
+    cx.update(|cx| app::init(cx, s2));
+    let (_view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(shared, WindowKind::Viewer), None, window, cx));
+    vcx.simulate_resize(size(px(1300.), px(800.)));
+    vcx.run_until_parked();
+    let times = || hub.triage.lock().unwrap().inbox.times_counted();
+    for _ in 0..3 {
+        let before = times();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert_eq!(times() - before, 1);
+    }
+    vcx.update(|w, _| w.remove_window());
+    vcx.run_until_parked();
+    runtime::uninstall();
+}
+
 /// One data path: without the integration the sidebar draws no counts and
 /// no Critical figure. The shell's mailbox mirrors the hub and is never a
 /// second source of numbers (docs/design/PARITY.md).

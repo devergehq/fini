@@ -48,6 +48,23 @@ impl View {
         }
     }
 
+    /// Whether a thread of this class, in the Screener or not and starred or
+    /// not, belongs here. `false` for the views these three do not decide.
+    /// The lists and the sidebar's counts both ask this.
+    pub(crate) fn shows(&self, class: Option<MailClass>, screener: bool, starred: bool) -> bool {
+        match self {
+            View::Important => {
+                !screener && (class == Some(MailClass::Important) || (starred && matches!(class, Some(c) if c != MailClass::Critical)))
+            }
+            View::Other => !screener && !starred && matches!(class, Some(MailClass::Notification | MailClass::Marketing)),
+            View::OtherNotifications => !screener && !starred && class == Some(MailClass::Notification),
+            View::OtherMarketing => !screener && !starred && class == Some(MailClass::Marketing),
+            View::Screener => screener,
+            View::Starred => starred,
+            _ => false,
+        }
+    }
+
     /// Inbox views carry the pinned Critical band; label and search views
     /// do not (REQ-TRI-04).
     pub fn is_inbox_view(&self) -> bool {
@@ -202,14 +219,9 @@ impl Inbox {
         let screener = self.in_screener(k);
         let starred = self.is_starred(k);
         match view {
-            View::Important => {
-                !screener && (class == Some(MailClass::Important) || (starred && matches!(class, Some(c) if c != MailClass::Critical)))
+            View::Important | View::Other | View::OtherNotifications | View::OtherMarketing | View::Screener | View::Starred => {
+                view.shows(class, screener, starred)
             }
-            View::Other => !screener && !starred && matches!(class, Some(MailClass::Notification | MailClass::Marketing)),
-            View::OtherNotifications => !screener && !starred && class == Some(MailClass::Notification),
-            View::OtherMarketing => !screener && !starred && class == Some(MailClass::Marketing),
-            View::Screener => screener,
-            View::Starred => starred,
             View::Snoozed => self.any_label(k, &Label::Snoozed),
             View::Muted => self.any_label(k, &Label::Muted),
             View::ScreenedOut => self.any_label(k, &Label::ScreenedOut),

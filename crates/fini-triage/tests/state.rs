@@ -160,3 +160,37 @@ fn tri_47_actions_gmail_holds_leave_nothing_to_save() {
     t.reclassify(&key(PERSONAL, "b"), MailClass::Critical, false, NOW);
     assert!(t.take_unsaved()[&PERSONAL.into()].decisions, "a class the user gave is ours to save");
 }
+
+/// The window takes a new copy of the mail only when `mail_rev` changes: it
+/// must change with every way to write to it, and not with reading, nor with
+/// the time sync notes on an account at each poll.
+#[test]
+fn mail_rev_changes_with_every_write_to_the_mail() {
+    use fini_core::{Account, AccountId, Label, LabelDelta, Message, Ownership, ProviderKind};
+    use fini_triage::{AccountInfo, MessageKey, ThreadKey, Triage};
+    let id = AccountId::new("a");
+    let info = || AccountInfo::new(Account::new(AccountId::new("a"), "a@fini.example", ProviderKind::Gmail, Ownership::Mine), "A", "account.1");
+    let k = MessageKey { account: id.clone(), message: fini_core::ids::MessageId::new("m") };
+    let th = ThreadKey { account: id.clone(), thread: fini_core::ids::ThreadId::new("t") };
+    let mut t = Triage::with_defaults();
+    let mut step = |what: &str, changes: bool, f: &mut dyn FnMut(&mut Triage)| {
+        let rev = t.inbox.mail_rev();
+        f(&mut t);
+        assert_eq!(t.inbox.mail_rev() != rev, changes, "{what}");
+    };
+    step("an account added", true, &mut |t| t.inbox.add_account(info()));
+    step("a message", true, &mut |t| {
+        let mut other = Triage::with_defaults();
+        other.inbox.add_account(info());
+        other.ingest(fini_rules::MailItem::new(Message::fixture("m", "t", "a")), 0);
+        let (m, meta) = (other.inbox.message(&k).unwrap().clone(), other.inbox.meta(&k).unwrap().clone());
+        t.inbox.insert_classified(m, meta);
+    });
+    step("its fields", true, &mut |t| t.inbox.message_mut(&k).unwrap().subject = "New".into());
+    step("its marks", true, &mut |t| t.inbox.markers_mut(&k).unwrap().clear());
+    step("its thread", true, &mut |t| t.inbox.thread_mut(&th).unwrap().class_override = None);
+    step("its labels", true, &mut |t| t.inbox.apply_delta(&id, &LabelDelta { message: k.message.clone(), add: [Label::Starred].into(), remove: Default::default() }));
+    step("the last sync", false, &mut |t| t.inbox.account_mut(&id).unwrap().last_sync_ms = Some(1));
+    step("reading", false, &mut |t| assert!(t.inbox.message(&k).is_some() && t.inbox.thread(&th).is_some()));
+    step("an account removed", true, &mut |t| assert!(t.inbox.remove_account(&id).is_some()));
+}

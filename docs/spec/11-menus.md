@@ -514,7 +514,7 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: Press `E` on a thread, open the Edit menu: the item reads "Undo Done"; choosing it returns the thread to the inbox in Gmail.
 - **REQ-MNU-07** Send exists only in the Message menu and compose context and is never exposed as an MCP tool or palette command callable by an agent.
   Acceptance: The MCP `tools/list` response contains no send, forward or redirect tool, and the Send action's handler rejects any invocation whose origin is not a human UI event.
-- **REQ-MNU-08** Items for unshipped features (Snooze, Snoozed, Send Later, Redirect) are absent from menus, the palette and context menus until their feature flag is enabled.
+- **REQ-MNU-08** Items for unshipped features (Snooze, Snoozed, Send Later, Redirect, Empty Trash, Empty Spam) are absent from menus, the palette and context menus until their feature flag is enabled.
   Acceptance: In an MVP build, searching the menu tree and the palette for "Snooze" and "Send Later" returns no results.
 - **REQ-MNU-09** The Dock menu offers New Message, New Viewer Window, Sync All Accounts, Go Offline/Online, Pause/Resume Agents, and one line per account in an error or auth-expired state.
   Acceptance: With the Acme token revoked, right-clicking the Dock icon shows "Acme: sign-in expired", and clicking it opens the Acme OAuth flow.
@@ -522,7 +522,7 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: With threads A and B selected, right-clicking C selects only C, and the menu's Done item reads "Done"; right-clicking A instead shows "Done (2)".
 - **REQ-MNU-11** The attachment context menu offers Quick Look, Open, Open With, Save to Downloads, Save As, Save All (2+ attachments), Copy, Share, Forward Attachment, Show in Attachment Library and Show File Details.
   Acceptance: Right-clicking an attachment chip on a message with three attachments shows all eleven items; on a message with one attachment, Save All is absent.
-- **REQ-MNU-12** The account context menu offers Show Only This Account, Sync Now, Pause/Resume Sync, Compose from This Account, Account Colour, Re-authenticate, Account Settings and Revoke Access and Remove, with Revoke requiring typed confirmation of the account address.
+- **REQ-MNU-12** The account context menu offers Show Only This Account, Sync Now, Pause/Resume Sync, Compose from This Account, Account Colour, Re-authenticate, Account Settings and Revoke Access and Remove, with Revoke requiring typed confirmation of the account address. Confirming it does what Settings › Accounts › − does (REQ-SEC-28), and the window says how it ended.
   Acceptance: Choosing Revoke Access and Remove shows a dialog whose Remove button stays disabled until the exact account address is typed.
 - **REQ-MNU-13** Menus that depend on accounts (Go › Account, Mailbox › Sync Account, Empty Trash, Empty Spam, Dock error lines) rebuild within one second of an account being added, removed, reordered or changing health.
   Acceptance: Adding a fourth account makes Go › Account list it with ⌘4 within 1 s, without relaunch.
@@ -546,6 +546,8 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: In a compose window, Format shows Bold ⌘B, Italic ⌘I, Insert Link ⇧⌘K, Plain Text Only ⇧⌘T and Show HTML Preview ⌥⌘P, and Message shows Send and Done ⇧⌘⏎, Choose From Address ⇧⌘M, Show Cc Field ⇧⌘C and Show Bcc Field ⇧⌘B; with the list focused, all of them are disabled.
 - **REQ-MNU-23** Message › Reject Agent Draft with Reason… (`⇧⌫` in Agent Drafts) asks for an optional reason and reports the outcome `rejected` with that reason to the authoring agent.
   Acceptance: Selecting a draft by `bob` in Agent Drafts, pressing `⇧⌫` and entering "wrong tone" removes the draft from the queue, and `bob` receives a `draft_reviewed` event with outcome `rejected` and reason "wrong tone".
+- **REQ-MNU-24** Copy on conversations (`⌘C` in the list, Edit › Copy, the palette) puts each one's subject, sender and Gmail web link on the clipboard, one line each, in the list's order with a blank line between conversations. The link opens the conversation in its own account; an account that is not Gmail has no link line. Text selected in the message being read is copied instead (REQ-RDR-37).
+  Acceptance: Selecting two conversations and pressing `⌘C` gives two blocks of three lines (subject, `Name <address>`, `https://mail.google.com/mail/?authuser=…#all/…`) separated by one blank line; a subject holding a line break still takes one line.
 
 ## Cross-file dependencies
 

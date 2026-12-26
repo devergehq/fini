@@ -790,6 +790,51 @@ impl Provider for GmailProvider {
         Ok(None)
     }
 
+    /// By Message-ID through search first. Search can lag behind a message
+    /// accepted a moment ago, and Gmail may write its own Message-ID, so then
+    /// the newest messages labelled Sent are compared one by one.
+    async fn find_sent(&self, rfc822: &[u8]) -> ProviderResult<Option<m::MessageRef>> {
+        use fini_mime::headers::SentIdentity;
+        const LOOK_AT: usize = 100;
+        /// How far this Mac's clock may be ahead of Gmail's.
+        const CLOCKS_APART_MS: i64 = 24 * 3600 * 1000;
+        let mine = SentIdentity::of(rfc822);
+        let found = |x: &MessageIdRef| m::MessageRef { provider_message_id: x.id.clone(), provider_thread_id: x.thread_id.clone() };
+        if let Some(id) = mine.message_ids.first() {
+            let q = [("labelIds", "SENT".to_string()), ("q", format!("rfc822msgid:{id}")), ("maxResults", "1".into())];
+            let r: ListMessagesResponse = self.get_json("messages", &q).await?;
+            if let Some(x) = r.messages.first() {
+                return Ok(Some(found(x)));
+            }
+        }
+        let q = [("labelIds", "SENT".to_string()), ("maxResults", LOOK_AT.to_string())];
+        let r: ListMessagesResponse = self.get_json("messages", &q).await?;
+        for x in &r.messages {
+            let q = [
+                ("format", "metadata".to_string()),
+                ("metadataHeaders", "Message-ID".into()),
+                ("metadataHeaders", "X-Google-Original-Message-ID".into()),
+                ("metadataHeaders", "Date".into()),
+                ("metadataHeaders", "Subject".into()),
+            ];
+            let msg: Message = match self.get_json(&format!("messages/{}", x.id), &q).await {
+                Ok(m) => m,
+                Err(ProviderError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            let head: String = msg.payload.iter().flat_map(|p| &p.headers).map(|h| format!("{}: {}\r\n", h.name, h.value)).collect();
+            if mine.same_message(&SentIdentity::of(format!("{head}\r\n").as_bytes())) {
+                return Ok(Some(found(x)));
+            }
+            // Newest first: everything after this was sent before ours was written.
+            let at: Option<i64> = msg.internal_date.as_deref().and_then(|d| d.parse().ok());
+            if matches!((at, mine.date), (Some(at), Some(date)) if at < date * 1000 - CLOCKS_APART_MS) {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
     async fn read_state_record(&self) -> ProviderResult<Option<serde_json::Value>> {
         let Some(label) = self.state_label_id(false).await? else { return Ok(None) };
         let Some(id) = self.state_record_ids(&label).await?.into_iter().next() else { return Ok(None) };

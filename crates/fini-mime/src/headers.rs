@@ -134,8 +134,64 @@ pub fn display_name_of(value: &str, email: &str) -> Option<String> {
     a.name().map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(email.trim())).map(str::to_string)
 }
 
+/// How every Message-ID Fini makes starts.
+pub const FINI_ID: &str = "fini.";
+
+/// What tells one sent message from another in its headers.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SentIdentity {
+    /// Message-ID, and the one a provider replaced, without angle brackets.
+    pub message_ids: Vec<String>,
+    /// The Date header, in seconds since the epoch.
+    pub date: Option<i64>,
+    /// Decoded, with runs of white space as one space.
+    pub subject: String,
+}
+
+impl SentIdentity {
+    pub fn of(raw: &[u8]) -> Self {
+        let headers = parse_header_section(&raw[..body_offset(raw)]);
+        let message_ids = ["Message-ID", "X-Google-Original-Message-ID"]
+            .iter()
+            .filter_map(|n| first(&headers, n))
+            .map(|h| h.value.trim().trim_matches(['<', '>']).to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        let date = first(&headers, "Date").and_then(|h| mail_parser::DateTime::parse_rfc822(&h.value)).map(|d| d.to_timestamp());
+        let line = first(&headers, "Subject").map(|h| format!("Subject: {}\r\n\r\n", h.value.replace(['\r', '\n'], " "))).unwrap_or_default();
+        let parsed = mail_parser::MessageParser::new().parse(line.as_bytes());
+        let subject = parsed.as_ref().and_then(|m| m.subject()).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        SentIdentity { message_ids, date, subject }
+    }
+
+    /// The same message: a shared Message-ID or, where the provider wrote
+    /// its own, the same Date to the second with the same subject.
+    pub fn same_message(&self, other: &Self) -> bool {
+        if self.message_ids.iter().any(|a| other.message_ids.contains(a)) {
+            return true;
+        }
+        // An id Fini made is still there and is another one: another message.
+        let kept = other.message_ids.iter().any(|a| a.starts_with(FINI_ID));
+        !kept && self.date.is_some() && self.date == other.date && self.subject == other.subject
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sent_message_is_known_by_its_id_or_by_date_and_subject() {
+        let of = |s: &str| super::SentIdentity::of(format!("{s}\r\n\r\nbody").as_bytes());
+        let mine = of("Message-ID: <a@example.com>\r\nDate: Sat, 26 Dec 2026 10:00:00 +1100\r\nSubject: =?utf-8?Q?Caf=C3=A9_plan?=");
+        assert!(mine.same_message(&of("Message-Id: <a@example.com>")));
+        assert!(mine.same_message(&of("Message-ID: <new@mail.example>\r\nX-Google-Original-Message-ID: <a@example.com>")));
+        assert!(mine.same_message(&of("Message-ID: <new@mail.example>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Caf\u{e9} plan")));
+        assert!(!mine.same_message(&of("Message-ID: <b@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:01 +0000\r\nSubject: Caf\u{e9} plan")), "sent a second later");
+        assert!(!mine.same_message(&of("Message-ID: <b@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Other")));
+        assert!(!of("Subject: x").same_message(&of("Subject: x")), "no id and no date: not known");
+        let sent = of("Message-ID: <fini.1.s1@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Plan");
+        assert!(!of("Message-ID: <fini.1.s2@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Plan").same_message(&sent), "two sends in one second");
+    }
+
     #[test]
     fn display_name_unquotes_and_decodes_for_that_address_only() {
         use super::display_name_of as n;

@@ -4,7 +4,7 @@
 use fini_app::calendar::{Arrived, Center, Post};
 use fini_app::design_capture::{self as dc, INVITES};
 use fini_app::integration::offline::OfflineCalendar;
-use fini_app::integration::runtime::CalendarLoop;
+use fini_app::integration::runtime::{CalendarLoop, UiLoop};
 use fini_app::settings::Settings;
 use fini_app::views::main::model::SharedRef;
 use fini_app::views::main::MainView;
@@ -13,7 +13,7 @@ use fini_core::HumanCaller;
 use fini_platform::fake::FakePlatform;
 use fini_platform::{Sound, UserNotification};
 use fini_provider::calendar::{CalendarError, CalendarEvent, Consent, Response, Upcoming};
-use gpui::TestAppContext;
+use gpui::{TestAppContext, VisualTestContext};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -489,4 +489,81 @@ fn set_28_badge_only_counts_the_invite_on_the_dock_until_it_is_read(cx: &mut Tes
     r.tick(cx, clock("09:00"));
     assert_eq!(shown(&r), before);
     assert!(hub.badged_invites.lock().unwrap().is_empty());
+}
+
+/// The app's own loop over an open window nobody touches.
+struct Idle<'a> {
+    ui: UiLoop,
+    shared: SharedRef,
+    vcx: &'a mut VisualTestContext,
+}
+
+impl Idle<'_> {
+    /// The invite open in the reader, and the loop, both at `now`.
+    fn new(cx: &mut TestAppContext, r: &Rig, now: i64) -> Idle<'static> {
+        r.shared.borrow_mut().now_ms = now;
+        dc::prepare_reader("invite");
+        let s = r.shared.clone();
+        let w = cx.add_window(move |window, cx| MainView::new(dc::scene_model(s, "invite"), None, window, cx));
+        let vcx = Box::leak(Box::new(VisualTestContext::from_window(w.into(), cx)));
+        vcx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
+        let hub = fini_app::integration::hub().unwrap();
+        let ui = UiLoop::new(hub.clone(), r.shared.clone()).with_calendar(CalendarLoop::new(&hub, r.platform.clone()));
+        let mut i = Idle { ui, shared: r.shared.clone(), vcx };
+        i.pass();
+        i
+    }
+    /// Passes of the loop at the window's time; whether the last asked for a redraw.
+    fn pass(&mut self) -> bool {
+        let mut drew = false;
+        for _ in 0..8 {
+            drew = TestAppContext::update(self.vcx, |cx| self.ui.pass(cx, 660));
+            std::thread::sleep(Duration::from_millis(5));
+            self.vcx.executor().advance_clock(Duration::from_millis(60));
+            self.vcx.run_until_parked();
+        }
+        drew
+    }
+}
+
+/// The events are read and the reminders posted though nothing in the window
+/// changes, and the text says how long is left when each is posted.
+#[gpui::test]
+fn set_28_an_idle_window_still_reminds_and_is_left_alone(cx: &mut TestAppContext) {
+    let r = Rig::new(cx, true);
+    for a in &mut r.shared.borrow_mut().settings.accounts {
+        a.calendar_access = a.id == "client";
+    }
+    r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+    let mut i = Idle::new(cx, &r, clock("10:10"));
+    assert!(!i.pass() && r.posted().is_empty());
+    // Each takes the earlier one's place, so there is one at a time.
+    let says = |r: &Rig| r.posted().iter().map(|n| n.subtitle.clone().unwrap()).collect::<Vec<_>>();
+    i.shared.borrow_mut().now_ms = clock("10:15");
+    assert!(!i.pass(), "a reminder is not in the window");
+    assert_eq!(says(&r), ["In 15 min · Client"]);
+    assert!(r.platform.click_action(&r.posted()[0].id, Some("snooze")));
+    i.pass();
+    assert_eq!(says(&r), ["In 15 min · Client"], "snoozed for five minutes");
+    i.shared.borrow_mut().now_ms = clock("10:20");
+    i.pass();
+    assert_eq!(says(&r), ["In 10 min · Client"]);
+    i.shared.borrow_mut().now_ms = clock("10:30");
+    assert!(!i.pass());
+    assert_eq!(says(&r), ["Starting now · Client"]);
+}
+
+/// Yes on a banner reaches the open card without a click in the window.
+#[gpui::test]
+fn set_28_an_idle_card_follows_an_answer_given_on_a_banner(cx: &mut TestAppContext) {
+    let r = Rig::new(cx, true);
+    let mut i = Idle::new(cx, &r, clock("09:00"));
+    assert!(!i.pass());
+    assert!(i.vcx.debug_bounds("invite-0-button-2").is_some(), "Yes, Maybe and No");
+    fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(arrived(0));
+    i.pass();
+    assert!(r.platform.click_action(&r.posted()[0].id, Some("yes")));
+    assert!(!i.pass(), "and then idle again");
+    assert!(r.cal.calls.lock().unwrap().iter().any(|c| c.ends_with("accepted")));
+    assert!(i.vcx.debug_bounds("invite-0-button-2").is_none(), "Change answer alone");
 }

@@ -105,8 +105,14 @@ pub struct Composer {
 }
 
 impl Composer {
+    /// A Message-ID for mail from `from`, unique for `n` at `now_ms`.
+    pub fn new_message_id(from: &str, now_ms: i64, n: &str) -> String {
+        let domain = from.split('@').nth(1).unwrap_or("fini.local");
+        format!("<{}{now_ms}.{n}@{domain}>", fini_mime::headers::FINI_ID)
+    }
+
     pub fn new(id: ComposerId, kind: Kind, account: AccountId, from: String, now_ms: i64) -> Composer {
-        let domain = from.split('@').nth(1).unwrap_or("fini.local").to_string();
+        let message_id = Self::new_message_id(&from, now_ms, &id.0.to_string());
         Composer {
             id,
             kind,
@@ -138,7 +144,7 @@ impl Composer {
             thread: None,
             in_reply_to: None,
             references: vec![],
-            message_id: format!("<fini.{now_ms}.{}@{domain}>", id.0),
+            message_id,
             draft_id: None,
             rev: 0,
             saved_rev: 0,

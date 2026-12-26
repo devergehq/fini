@@ -1,5 +1,6 @@
 //! A mock Gmail send endpoint on 127.0.0.1:0 for tests (no network, no real accounts).
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -21,6 +22,8 @@ pub struct MockGmail {
     pub url: String,
     pub sent: Arc<Mutex<Vec<RecordedSend>>>,
     pub fail_status: Arc<Mutex<Option<u16>>>,
+    /// Accept the message, then break the connection instead of answering.
+    pub drop_reply: Arc<Mutex<bool>>,
     server: Arc<tiny_http::Server>,
     thread: Option<JoinHandle<()>>,
 }
@@ -31,7 +34,8 @@ impl MockGmail {
         let url = format!("http://{}", server.server_addr().to_ip().expect("ip addr"));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let fail_status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
-        let (s, rec, fail) = (server.clone(), sent.clone(), fail_status.clone());
+        let drop_reply = Arc::new(Mutex::new(false));
+        let (s, rec, fail, dropping) = (server.clone(), sent.clone(), fail_status.clone(), drop_reply.clone());
         let thread = std::thread::spawn(move || {
             for mut req in s.incoming_requests() {
                 let mut body = String::new();
@@ -60,6 +64,14 @@ impl MockGmail {
                     v.push(RecordedSend { path, authorization: auth, body: json.clone() });
                     v.len()
                 };
+                if *dropping.lock().unwrap() {
+                    // Bytes that are no HTTP answer: the client's request
+                    // fails at once, as when the connection breaks.
+                    let mut out = req.into_writer();
+                    let _ = out.write_all(b"\0\r\n\r\n");
+                    let _ = out.flush();
+                    continue;
+                }
                 let thread = json["threadId"].as_str().map(str::to_string).unwrap_or(format!("t-{n}"));
                 let resp = serde_json::json!({ "id": format!("m-{n}"), "threadId": thread, "labelIds": ["SENT"] });
                 let _ = req.respond(
@@ -69,7 +81,7 @@ impl MockGmail {
                 );
             }
         });
-        MockGmail { url, sent, fail_status, server, thread: Some(thread) }
+        MockGmail { url, sent, fail_status, drop_reply, server, thread: Some(thread) }
     }
 
     /// Messages in the mock account's Sent, in order.

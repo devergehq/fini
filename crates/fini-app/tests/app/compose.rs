@@ -11,7 +11,7 @@ use fini_app::keymap::{Keymap, Platform, Preset};
 use fini_app::state::compose::ComposeFocus;
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
-use fini_app::state::mailbox::{Mailbox, View};
+use fini_app::state::mailbox::{Health, Mailbox, View};
 use fini_app::views::main::model::{Pane, Placement, Request, Shared, SharedRef, WindowModel};
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::label::Label;
@@ -1517,7 +1517,8 @@ fn cmp_30_send_and_done_then_undo_restores_both() {
 #[test]
 fn cmp_31_offline_send_waits_in_outbox_then_delivers() {
     let env = env();
-    // Networking off: the send endpoint cannot be reached.
+    // Networking off: the send endpoint cannot be reached, and sync has seen it.
+    env.shared.borrow_mut().mailbox.online = false;
     let offline = Arc::new(GmailSendProvider::with_base_url(offline_url(), Arc::new(StaticTokens("ya29.test"))));
     env.eng.borrow_mut().backends.get_mut(&AccountId::new("me")).unwrap().send = offline;
     let mut w = env.window();
@@ -1537,6 +1538,410 @@ fn cmp_31_offline_send_waits_in_outbox_then_delivers() {
     env.pump();
     assert_eq!(env.sent(&env.me).len(), 1, "delivered");
     assert!(env.eng.borrow().outbox().is_empty(), "Outbox empties");
+}
+
+/// Point an account's sends at a server that answers, or at nothing.
+fn set_network(env: &Env, id: &str, on: bool) {
+    let a = if id == "me" { &env.me } else { &env.dev };
+    let url = if on { a.send.url.clone() } else { offline_url() };
+    let send = Arc::new(GmailSendProvider::with_base_url(url, Arc::new(StaticTokens("ya29.test"))));
+    env.eng.borrow_mut().backends.get_mut(&AccountId::new(id)).unwrap().send = send;
+}
+
+fn set_health(env: &Env, id: &str, h: Health) {
+    env.shared.borrow_mut().mailbox.account_mut(&AccountId::new(id)).unwrap().health = h;
+}
+
+fn tick(env: &Env) {
+    compose::tick_engine(&env.shared, &env.eng);
+    env.pump();
+}
+
+/// What the send server accepted, put in the account's Sent as Gmail does.
+fn file_in_sent(a: &Account, change: impl Fn(String) -> String) {
+    for (i, raw) in a.send.sent_raw().into_iter().enumerate() {
+        let raw = change(String::from_utf8(raw).unwrap()).into_bytes();
+        a.gmail.with(|s| {
+            s.insert_message(fini_sync::test_support::MockMessage {
+                id: format!("sent-{i}"),
+                thread_id: format!("sent-{i}"),
+                labels: ["SENT".to_string()].into(),
+                raw: raw.clone(),
+                internal_date: T0,
+                snippet: String::new(),
+            });
+        });
+    }
+}
+
+const UNREACHED: &str = "Not sent: Could not reach Gmail — will retry";
+
+#[test]
+fn cmp_31_a_send_that_met_no_network_goes_out_by_itself() {
+    let env = env();
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    send_titled(&env, &mut w, "Plan", "Hello");
+    env.advance(10_001);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED, "sync has not found the Mac offline");
+    // Ten more tries fail: the wait never grows past 15 minutes.
+    for _ in 0..10 {
+        env.advance(15 * 60_000);
+        tick(&env);
+    }
+    assert!(env.sent(&env.me).is_empty());
+    set_network(&env, "me", true);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 1, "sent with nobody pressing anything");
+    assert!(env.eng.borrow().outbox().is_empty());
+}
+
+#[test]
+fn cmp_31_coming_back_online_makes_waiting_messages_due_at_once() {
+    // Two accounts, one still out of reach.
+    let env = env();
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    set_network(&env, "dev", false);
+    send_titled(&env, &mut w, "One", "1");
+    send_titled(&env, &mut w, "Two", "2");
+    send_titled(&env, &mut w, "Three", "3");
+    env.eng.borrow_mut().sends[2].account = "dev".into();
+    env.advance(10_001);
+    tick(&env);
+    set_health(&env, "me", Health::Paused);
+    set_health(&env, "dev", Health::Paused);
+    tick(&env);
+    let texts = |e: &Env| e.eng.borrow().outbox().into_iter().map(|(_, t)| t).collect::<Vec<_>>();
+    assert_eq!(texts(&env), vec!["Offline — will send"; 3]);
+    set_network(&env, "me", true);
+    set_health(&env, "me", Health::Ok);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 2, "due at once, with no time passed");
+    assert_eq!(env.eng.borrow().outbox(), vec![("Three".to_string(), "Offline — will send".to_string())]);
+    // The other account's network works although sync has not seen it yet:
+    // its own backoff sends the message.
+    set_network(&env, "dev", true);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.sent(&env.dev).len(), 1);
+    assert!(env.eng.borrow().sends.is_empty());
+}
+
+#[test]
+fn cmp_31_a_lost_reply_never_sends_a_second_copy() {
+    // Gmail kept our Message-ID; wrote its own but kept the date and
+    // subject; and, last, never got the message.
+    let own_id = |s: String| {
+        let line = s.lines().find(|l| l.to_ascii_lowercase().starts_with("message-id:")).unwrap().to_string();
+        s.replace(&line, "Message-ID: <gmail-made@mail.example>")
+    };
+    for (kept, change) in [(true, None), (true, Some(own_id)), (false, None)] {
+        let env = env();
+        let mut w = env.window();
+        *env.me.send.drop_reply.lock().unwrap() = true;
+        send_titled(&env, &mut w, "Café plan", "Hello");
+        env.advance(10_001);
+        tick(&env);
+        assert_eq!(env.sent(&env.me).len(), 1, "accepted");
+        assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED, "but Fini heard nothing");
+        *env.me.send.drop_reply.lock().unwrap() = false;
+        if kept {
+            file_in_sent(&env.me, |s| change.map_or(s.clone(), |f| f(s)));
+        }
+        env.advance(60_001);
+        tick(&env);
+        assert_eq!(env.sent(&env.me).len(), if kept { 1 } else { 2 });
+        assert!(env.eng.borrow().sends.is_empty(), "and the Outbox is empty");
+    }
+}
+
+#[test]
+fn cmp_31_a_retry_waits_while_sent_cannot_be_read() {
+    let env = env();
+    let mut w = env.window();
+    *env.me.send.drop_reply.lock().unwrap() = true;
+    send_titled(&env, &mut w, "Plan", "Hello");
+    env.advance(10_001);
+    tick(&env);
+    *env.me.send.drop_reply.lock().unwrap() = false;
+    env.me.gmail.go_offline();
+    env.advance(60_001);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 1, "not sent blind");
+    assert_eq!(env.eng.borrow().sends.len(), 1, "still waiting");
+    env.rt.block_on(env.me.gmail.go_online());
+    file_in_sent(&env.me, |s| s);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    assert_eq!(env.eng.borrow().outbox(), vec![], "found in Sent");
+}
+
+#[test]
+fn cmp_31_go_offline_holds_every_send_until_go_online() {
+    use fini_app::integration::{mirror::mirror, Hub};
+    let env = env();
+    let mut w = env.window();
+    let hub = Hub::new(fini_triage::Triage::with_defaults());
+    for id in ["me", "dev"] {
+        hub.status.lock().unwrap().insert(AccountId::new(id), fini_sync::AccountStatus { state: fini_sync::SyncState::Ok, ..Default::default() });
+    }
+    send_titled(&env, &mut w, "One", "1");
+    w.run("fini.toggle_offline");
+    // Sync still reaches Gmail and says so: the choice stays.
+    let agree = |w: &WindowModel, offline: bool| {
+        mirror(&hub, &mut env.shared.borrow_mut().mailbox);
+        compose::tick_engine(&env.shared, &env.eng);
+        assert_eq!(env.shared.borrow().mailbox.online, !offline);
+        assert_eq!(w.footer_status().starts_with("Offline"), offline, "{}", w.footer_status());
+        assert_eq!(w.banners().iter().any(|b| b.text.contains("offline")), offline);
+        assert_eq!(env.eng.borrow().online, !offline);
+    };
+    agree(&w, true);
+    env.advance(10_001);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox(), vec![("One".to_string(), "Offline — will send".to_string())]);
+    let key = env.eng.borrow().sends[0].key.clone();
+    env.eng.borrow_mut().outbox_action(&key, "send_now");
+    env.pump();
+    env.eng.borrow_mut().release_due(true);
+    env.pump();
+    env.advance(3_600_000);
+    tick(&env);
+    assert!(env.sent(&env.me).is_empty(), "nothing is sent while the user is offline by choice");
+    w.run("fini.toggle_offline");
+    env.pump();
+    agree(&w, false);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    assert!(env.eng.borrow().outbox().is_empty());
+}
+
+#[test]
+fn cmp_31_after_a_relaunch_waiting_messages_go_out() {
+    // Two accounts, one failing; one message on its way when the app ended.
+    let env = env();
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    for t in ["One", "Two", "Three", "Four"] {
+        send_titled(&env, &mut w, t, t);
+    }
+    env.eng.borrow_mut().sends[3].account = "dev".into();
+    env.advance(10_001);
+    tick(&env);
+    assert_eq!(env.sent(&env.dev).len(), 1);
+    *env.dev.send.fail_status.lock().unwrap() = Some(503);
+    {
+        let mut all = env.store.0.borrow_mut();
+        assert_eq!(all.len(), 3);
+        all[1].state = SendState::Sending;
+        let mut other = all[2].clone();
+        other.key = "other".into();
+        other.account = "dev".into();
+        other.snapshot.subject = "Five".into();
+        all.push(other);
+    }
+    let (shared, eng) = relaunch(&env, 3 * 3_600_000);
+    assert_eq!(env.sent(&env.me).len(), 3, "every message of the working account, once");
+    assert_eq!(eng.borrow().outbox(), vec![("Five".to_string(), "Not sent: Gmail 503 Service Unavailable — will retry".to_string())]);
+    *env.dev.send.fail_status.lock().unwrap() = None;
+    eng.borrow_mut().advance(15 * 60_000);
+    compose::tick_engine(&shared, &eng);
+    env.rt.block_on(compose::pump(&eng));
+    assert_eq!(env.sent(&env.dev).len(), 2);
+    assert!(eng.borrow().sends.is_empty());
+}
+
+#[test]
+fn cmp_31_after_sleep_waiting_messages_go_out() {
+    let env = env();
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    set_network(&env, "dev", false);
+    for t in ["One", "Two", "Three"] {
+        send_titled(&env, &mut w, t, t);
+    }
+    env.eng.borrow_mut().sends[2].account = "dev".into();
+    env.advance(10_001);
+    tick(&env);
+    // Asleep for eight hours; on waking one account's network works.
+    set_network(&env, "me", true);
+    env.advance(8 * 3_600_000);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 2);
+    assert_eq!(env.eng.borrow().outbox(), vec![("Three".to_string(), UNREACHED.to_string())]);
+}
+
+#[test]
+fn cmp_31_a_send_waits_for_its_account_to_connect_at_launch() {
+    let env = env();
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    send_titled(&env, &mut w, "One", "1");
+    env.advance(10_001);
+    tick(&env);
+    set_network(&env, "me", true);
+    env.shared.borrow_mut().settings.add_account("me", fini_core::ProviderKind::Gmail, "pat@example.com", "Me", fini_core::Ownership::Mine);
+    let b = env.eng.borrow_mut().backends.remove(&AccountId::new("me")).unwrap();
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED);
+    env.eng.borrow_mut().register(AccountId::new("me"), b);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 1, "at the next tick, not after another wait");
+}
+
+/// A draft that was sent but could not be deleted is opened and sent again:
+/// the new message is not taken for the old one, which carries its draft's id.
+#[test]
+fn cmp_31_a_draft_sent_again_is_a_new_message() {
+    let env = env();
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_field(&mut cw, "kate@client.example");
+    env.type_body(&mut cw, "First");
+    env.settle(&mut cw);
+    let (draft, raw) = env.drafts(&env.me).remove(0);
+    send_and_release(&env, &mut cw);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    file_in_sent(&env.me, |s| s);
+    // Gmail still has the draft.
+    env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: raw, thread_id: None })).unwrap();
+    env.eng.borrow_mut().sync_drafts();
+    env.pump();
+    let left = env.drafts(&env.me).remove(0).0;
+    assert_ne!(left, draft);
+    let mut w2 = env.window();
+    w2.run_arg("fini.draft.open", Some(&left));
+    let mut cw2 = env.compose_window(&mut w2);
+    env.type_body(&mut cw2, " and more");
+    set_network(&env, "me", false);
+    send_and_release(&env, &mut cw2);
+    set_network(&env, "me", true);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 2, "the second message is sent, not dropped");
+    assert!(env.eng.borrow().sends.is_empty());
+}
+
+fn ident(raw: &[u8]) -> fini_mime::headers::SentIdentity {
+    fini_mime::headers::SentIdentity::of(raw)
+}
+
+fn without_line(s: &str, name: &str) -> String {
+    s.split_inclusive("\r\n").filter(|l| !l.to_ascii_lowercase().starts_with(name)).collect()
+}
+
+#[test]
+fn cmp_31_send_undo_and_send_again_is_one_message_with_a_new_id() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t3");
+    w.run("fini.reply");
+    env.type_body(&mut w, "Once");
+    w.run("fini.send");
+    let first = ident(&env.store.load_all()[0].rfc822).message_ids;
+    env.advance(3_000);
+    w.run("fini.compose.tick");
+    w.run("fini.undo");
+    w.run("fini.compose.tick");
+    w.run("fini.send");
+    let second = ident(&env.store.load_all()[0].rfc822).message_ids;
+    assert_ne!(first, second);
+    // Its first try meets no network; the retry keeps the id.
+    set_network(&env, "me", false);
+    env.advance(10_001);
+    tick(&env);
+    set_network(&env, "me", true);
+    env.advance(15 * 60_000);
+    tick(&env);
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(ident(&sent[0]).message_ids, second);
+}
+
+#[test]
+fn cmp_31_a_retry_after_a_relaunch_is_known_by_the_id_of_its_press_of_send() {
+    let env = env();
+    let mut w = env.window();
+    *env.me.send.drop_reply.lock().unwrap() = true;
+    send_titled(&env, &mut w, "Plan", "Hello");
+    env.advance(10_001);
+    tick(&env);
+    *env.me.send.drop_reply.lock().unwrap() = false;
+    // Only the id can tell: the copy in Sent has no Date.
+    file_in_sent(&env.me, |s| without_line(&s, "date:"));
+    let (_shared, eng) = relaunch(&env, 3_600_000);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    assert!(eng.borrow().sends.is_empty(), "found in Sent");
+}
+
+/// A reply was lost, and the message is edited in the Outbox and sent again.
+/// Gmail kept Fini's id on the first copy, or wrote its own.
+#[test]
+fn cmp_31_a_message_edited_in_the_outbox_is_not_taken_for_the_first_copy() {
+    for kept in [true, false] {
+        let env = env();
+        let mut w = env.window();
+        *env.me.send.drop_reply.lock().unwrap() = true;
+        send_titled(&env, &mut w, "Plan", "Hello");
+        env.advance(10_001);
+        tick(&env);
+        file_in_sent(&env.me, |s| if kept { s } else { format!("Message-ID: <made@mail.example>\r\n{}", without_line(&s, "message-id:")) });
+        *env.me.send.drop_reply.lock().unwrap() = false;
+        let key = env.eng.borrow().sends[0].key.clone();
+        w.run_arg("fini.outbox.edit", Some(&key));
+        let id = *env.eng.borrow().composers.keys().last().unwrap();
+        env.eng.borrow_mut().get_mut(id).unwrap().body = "Hello again".into();
+        env.eng.borrow_mut().hold(id, None);
+        set_network(&env, "me", false);
+        env.advance(10_001);
+        tick(&env);
+        set_network(&env, "me", true);
+        env.advance(15 * 60_000);
+        tick(&env);
+        let sent = env.sent(&env.me);
+        assert_eq!(sent.len(), 2, "the edited message is sent");
+        let (a, b) = (ident(&sent[0]), ident(&sent[1]));
+        assert_ne!(a.message_ids, b.message_ids);
+        assert_eq!(a.subject, b.subject);
+        assert_eq!(b.date.unwrap() - a.date.unwrap(), 10, "each has the time of its own press of Send");
+    }
+}
+
+#[test]
+fn cmp_31_a_waiting_message_says_its_account_was_removed() {
+    let env = env();
+    let mut w = env.window();
+    env.shared.borrow_mut().settings.add_account("me", fini_core::ProviderKind::Gmail, "pat@example.com", "Me", fini_core::Ownership::Mine);
+    set_network(&env, "me", false);
+    send_titled(&env, &mut w, "One", "1");
+    send_titled(&env, &mut w, "Two", "2");
+    env.advance(10_001);
+    tick(&env);
+    env.eng.borrow_mut().unregister(&AccountId::new("me"));
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED, "still in Settings: not connected yet");
+    env.shared.borrow_mut().settings.remove_account("me");
+    tick(&env);
+    for (_, line) in env.eng.borrow().outbox() {
+        assert_eq!(line, "Not sent: its account was removed. Edit or Discard");
+    }
+    assert!(!env.eng.borrow().busy(), "nothing left to wait for");
+    // Added again, it is waited for again.
+    let send = Arc::new(GmailSendProvider::with_base_url(offline_url(), Arc::new(StaticTokens("ya29.test"))));
+    env.eng.borrow_mut().register(AccountId::new("me"), Backend { drafts: env.me.provider.clone(), send });
+    assert!(env.eng.borrow().busy());
+    env.eng.borrow_mut().unregister(&AccountId::new("me"));
+    tick(&env);
+    let keys: Vec<String> = env.eng.borrow().sends.iter().map(|s| s.key.clone()).collect();
+    let id = env.eng.borrow_mut().outbox_action(&keys[0], "edit").expect("Edit brings the message back");
+    assert_eq!(env.eng.borrow().get(id).unwrap().subject, "One");
+    env.eng.borrow_mut().outbox_action(&keys[1], "discard");
+    assert!(env.eng.borrow().sends.is_empty());
 }
 
 #[test]

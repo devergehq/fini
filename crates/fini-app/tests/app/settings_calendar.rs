@@ -168,3 +168,42 @@ fn set_27_every_option_round_trips(cx: &mut TestAppContext) {
     }
     let _ = &r.view;
 }
+
+/// Settings stays open and untouched while the permission is given on an
+/// invite's card, and while the Mac changes its time zone.
+#[gpui::test]
+fn set_27_an_idle_pane_follows_the_permission_and_the_time_zone(cx: &mut TestAppContext) {
+    use fini_app::reader::invite::{desk, Act};
+    let mut r = open(cx, "idle", OfflineCalendar::new(false, vec![]));
+    let hub = fini_app::integration::hub().unwrap();
+    let mut ui = fini_app::integration::runtime::UiLoop::new(hub, r.shared.clone());
+    let mut idle = |r: &mut Rig| {
+        for _ in 0..12 {
+            TestAppContext::update(&mut r.vcx, |cx| ui.pass(cx, 0));
+            std::thread::sleep(Duration::from_millis(5));
+            r.vcx.executor().advance_clock(Duration::from_millis(60));
+            r.vcx.run_until_parked();
+        }
+        assert!(!TestAppContext::update(&mut r.vcx, |cx| ui.pass(cx, 0)), "an idle window is left alone");
+    };
+    let width = |r: &mut Rig, sel: &'static str| r.vcx.debug_bounds(sel).unwrap().size.width;
+    idle(&mut r);
+    let asks = width(&mut r, "calendar-state-client");
+
+    let client = AccountId::new("client");
+    let i = dc::INVITES[0].invite();
+    let key = fini_app::reader::invite::Key::new(&client, &i);
+    let who = fini_app::views::reader::invite::accounts(&r.shared, &client);
+    desk().borrow_mut().click(&key, &i, &who, Act::Answer(fini_mime::invite::Answer::Yes));
+    desk().borrow_mut().consent_continue();
+    let shared = r.shared.clone();
+    TestAppContext::update(&mut r.vcx, |cx| fini_app::views::reader::invite::kick(&shared, cx));
+    idle(&mut r);
+    assert!(r.on("client"));
+    assert!(width(&mut r, "calendar-state-client") < asks, "Connected, not Asks Google when turned on");
+
+    let melbourne = width(&mut r, "calendar-zone");
+    desk().borrow_mut().set_zone(jiff::tz::TimeZone::get("Asia/Tokyo").unwrap());
+    idle(&mut r);
+    assert!(width(&mut r, "calendar-zone") < melbourne, "Tokyo (JST), from macOS");
+}

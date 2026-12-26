@@ -20,7 +20,7 @@ use fini_app::views::main::model::{Pane, Shared, SharedRef, WindowModel};
 use fini_app::views::main::MainView;
 use fini_core::account::{Account, Ownership, ProviderKind};
 use fini_core::class::MailClass;
-use fini_core::ids::AccountId;
+use fini_core::ids::{AccountId, MessageId};
 use fini_core::label::Label;
 use fini_mime::localauth::TxtSource;
 use fini_platform::badge::BadgeController;
@@ -2672,4 +2672,386 @@ fn tri_47_local_only_labels_come_back_when_a_failed_read_recovers() {
     let labels = |m: BTreeMap<String, Vec<u8>>| m.into_iter().filter(|(k, _)| k.starts_with("triage.labels:")).collect::<Vec<_>>();
     assert_eq!(labels(all_saved(&world)), labels(before));
     integration::runtime::uninstall();
+}
+
+/// A mirror goes through all the mail. A Done makes one: marking the next
+/// thread read, which follows it, takes only that thread, and the UI loop does
+/// not repeat what the window has already done.
+#[test]
+fn a_done_mirrors_the_mail_once() {
+    let mut world = World::new(&[("dev", "DEV")]);
+    for i in 0..4 {
+        world.deliver("dev", &format!("m{i}"), MailClass::Important);
+    }
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    let shared = w.shared.clone();
+    let loop_pass = |seen| integration::runtime::mirror_if_changed(&hub, &shared, seen);
+    let mut seen = loop_pass(0);
+    // A mirror clears the row chips, so this one is gone after a mirror.
+    let mark = fini_core::ids::ThreadId::new("not-a-thread");
+    let set = || assert!(shared.borrow_mut().mailbox.tags.insert(mark.clone(), "mark".into()).is_none(), "mirrored since the last time");
+    let mirrored = || !shared.borrow().mailbox.tags.contains_key(&mark);
+    // What the window holds is what a full mirror would give it.
+    let exact = || {
+        let mut full = Mailbox::default();
+        mirror(&hub, &mut full);
+        let s = shared.borrow();
+        assert_eq!(s.mailbox.messages, full.messages);
+        assert_eq!(s.mailbox.rows(&View::Inbox, &[]), full.rows(&View::Inbox, &[]));
+    };
+
+    set();
+    let done = row_ids(&w)[0].clone();
+    w.run("fini.done");
+    assert!(mirrored() && !row_ids(&w).contains(&done), "the Done itself");
+    set();
+    let next = w.rows()[0].thread.clone();
+    assert!(shared.borrow().mailbox.is_unread(&next));
+    assert!(fini_app::inbox::mark_read_quietly(&hub, &w, &next));
+    assert!(!shared.borrow().mailbox.is_unread(&next), "the next thread shows as read at once");
+    exact();
+    let before = seen;
+    seen = loop_pass(seen);
+    assert_ne!(seen, before, "the loop still sees a change, and redraws");
+    assert!(!mirrored(), "neither the mark-read nor the loop mirrored again");
+
+    // A change made elsewhere is mirrored.
+    hub.bump();
+    seen = loop_pass(seen);
+    assert!(mirrored());
+    // Also when the window marks a thread read before the loop has seen it.
+    set();
+    world.deliver("dev", "new", MailClass::Important);
+    world.tick();
+    let last = w.rows()[1].thread.clone();
+    assert!(fini_app::inbox::mark_read_quietly(&hub, &w, &last));
+    assert!(!mirrored());
+    loop_pass(seen);
+    assert!(mirrored(), "the new mail is not lost");
+    exact();
+    // Nor is a change to the mail alone, which nothing announced.
+    let seen = loop_pass(seen);
+    let unread = w.rows().into_iter().map(|r| r.thread).find(|t| shared.borrow().mailbox.is_unread(t)).unwrap();
+    set();
+    {
+        let mut t = hub.triage.lock().unwrap();
+        let other = t.inbox.messages().map(|(k, m)| (k.clone(), m.thread_id.clone())).find(|(_, t)| *t != unread).unwrap().0;
+        t.inbox.apply_delta(&other.account, &fini_core::LabelDelta { message: other.message, add: BTreeSet::from([Label::Starred]), remove: BTreeSet::new() });
+    }
+    assert!(fini_app::inbox::mark_read_quietly(&hub, &w, &unread));
+    loop_pass(seen);
+    assert!(mirrored(), "the star is not lost");
+    exact();
+    integration::runtime::uninstall();
+}
+
+// ── An idle window ──────────────────────────────────────────────────────
+
+/// The UI loop over an open window, a pass at a time.
+struct Idle<'a> {
+    hub: Arc<Hub>,
+    shared: SharedRef,
+    view: gpui::Entity<MainView>,
+    vcx: &'a mut VisualTestContext,
+    ui: integration::runtime::UiLoop,
+    tz: i32,
+}
+
+/// What one pass did.
+#[derive(Debug, PartialEq)]
+struct Pass {
+    asked: bool,
+    mirrored: bool,
+    frames: usize,
+}
+
+const NOTHING: Pass = Pass { asked: false, mirrored: false, frames: 0 };
+
+impl<'a> Idle<'a> {
+    /// A window over `hub` whose loop has settled.
+    fn new(cx: &'a mut TestAppContext, hub: &Arc<Hub>) -> Idle<'a> {
+        let (view, vcx) = window(cx, hub);
+        let shared = view.update(vcx, |v, _| v.model.shared.clone());
+        let ui = integration::runtime::UiLoop::new(hub.clone(), shared.clone());
+        let mut i = Idle { hub: hub.clone(), shared, view, vcx, ui, tz: 0 };
+        assert!(i.pass().asked, "the first pass draws what is there");
+        assert_eq!(i.pass(), NOTHING);
+        i
+    }
+
+    fn pass(&mut self) -> Pass {
+        // A mirror clears the row chips, so this one is gone after a mirror.
+        let mark = fini_core::ids::ThreadId::new("not-a-thread");
+        self.shared.borrow_mut().mailbox.tags.insert(mark.clone(), "mark".into());
+        self.vcx.run_until_parked();
+        // Each frame counts the mail once.
+        let drawn = |h: &Hub| h.triage.lock().unwrap().inbox.times_counted();
+        let before = drawn(&self.hub);
+        let (ui, tz) = (&mut self.ui, self.tz);
+        let asked = gpui::TestAppContext::update(self.vcx, |cx| ui.pass(cx, tz));
+        self.vcx.run_until_parked();
+        let mirrored = self.shared.borrow_mut().mailbox.tags.remove(&mark).is_none();
+        Pass { asked, mirrored, frames: drawn(&self.hub) - before }
+    }
+
+    fn end(self) {
+        self.vcx.update(|w, _| w.remove_window());
+        self.vcx.run_until_parked();
+        integration::runtime::uninstall();
+    }
+}
+
+/// Sync polls Gmail and finds nothing, again and again: the window neither
+/// rebuilds its mail nor draws a frame.
+#[gpui::test]
+fn an_idle_app_neither_mirrors_nor_redraws(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("me", "ME"), ("dev", "DEV")]);
+    world.deliver("dev", "m0", MailClass::Important);
+    world.deliver("me", "m1", MailClass::Critical);
+    world.tick();
+    world.tick();
+    let hub = world.hub();
+    let last = |h: &Hub| h.status.lock().unwrap()[&AccountId::new("dev")].last_ok_ms;
+    let mut idle = Idle::new(cx, &hub);
+    // The open thread's source, asked for by the first frame, comes in and is drawn.
+    world.tick();
+    idle.pass();
+    let first = last(&hub);
+    for n in 0..100 {
+        world.tick();
+        assert_eq!(idle.pass(), NOTHING, "tick {n}");
+    }
+    assert!(last(&hub) > first, "sync did poll");
+    // It still wakes for new mail.
+    world.deliver("dev", "m2", MailClass::Important);
+    world.tick();
+    let p = idle.pass();
+    assert!(p.asked && p.mirrored && p.frames > 0, "{p:?}");
+    assert_eq!(idle.pass(), NOTHING);
+    idle.end();
+}
+
+/// Whatever the window shows, a change to it is mirrored and drawn by the next
+/// pass, though nothing says that it changed, and only by that one.
+#[gpui::test]
+fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    use fini_core::LabelDelta;
+    use fini_triage::{AccountHealth, MessageKey, ThreadKey};
+    let mut world = World::new(&[("dev", "DEV"), ("me", "ME")]);
+    let m0 = MessageId::new("m0");
+    world.deliver("dev", "m0", MailClass::Important);
+    world.deliver("me", "m1", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    let (dev, me) = (AccountId::new("dev"), AccountId::new("me"));
+    let (key, thread) = {
+        let t = hub.triage.lock().unwrap();
+        let k = t.inbox.messages().map(|(k, _)| k.clone()).find(|k| k.account == dev && k.message == m0).unwrap();
+        let thread = ThreadKey { account: dev.clone(), thread: t.inbox.message(&k).unwrap().thread_id.clone() };
+        (k, thread)
+    };
+    let extra = MessageKey { account: me.clone(), message: MessageId::new("extra") };
+    type Change = Box<dyn Fn(&Hub)>;
+    let mut kinds: Vec<(&str, Change)> = vec![];
+    let mut kind = |name: &'static str, f: Change| kinds.push((name, f));
+    kind("a label", { let k = key.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.apply_delta(&k.account, &LabelDelta { message: k.message.clone(), add: BTreeSet::from([Label::Starred]), remove: BTreeSet::new() })) });
+    kind("a new message", { let k = extra.clone(); Box::new(move |h| {
+        let mut m = fini_core::Message::fixture(k.message.as_str(), "extra", "me");
+        m.date_ms = T0 as i64;
+        h.triage.lock().unwrap().ingest(fini_rules::MailItem::new(m), T0 as i64);
+    }) });
+    kind("a message's own fields", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.message_mut(&k).unwrap().subject = "Changed".into()) });
+    kind("a possibly-critical mark", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.markers_mut(&k).unwrap().clear()) });
+    kind("a thread's class", { let k = thread.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.thread_mut(&k).unwrap().class_override = Some(MailClass::Marketing)) });
+    kind("an allowed sender", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().screener.account_mut(&a).screened_in.insert(SenderKey::Address("new@a.example".into())); }) });
+    kind("sender memory", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().pipeline.memory.remember(&a, SenderKey::Address("new@a.example".into()), MailClass::Marketing); }) });
+    kind("an account's name", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().account.display_name = "Renamed".into()) });
+    kind("an account's label", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().short_name = "REN".into()) });
+    kind("an account that needs sign-in", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().health = AccountHealth::AuthNeeded) });
+    kind("an account that has synced", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().last_sync_ms = None) });
+    let status = |f: fn(&mut fini_sync::AccountStatus)| -> Change { let a = dev.clone(); Box::new(move |h| f(h.status.lock().unwrap().get_mut(&a).unwrap())) };
+    kind("a sync error", status(|s| s.state = fini_sync::SyncState::Error { reason: "500 no".into() }));
+    kind("offline", status(|s| s.state = fini_sync::SyncState::Offline));
+    kind("first sync's progress", status(|s| s.first_sync = Some((1, 2))));
+    kind("more of first sync's progress", status(|s| s.first_sync = Some((2, 2))));
+    kind("changes waiting", status(|s| s.pending = 3));
+    kind("catching up", status(|s| s.catching_up = true));
+    kind("never synced", status(|s| s.last_ok_ms = None));
+    kind("a notice", Box::new(|h| h.triage.lock().unwrap().banners.push("Refused".into())));
+    kind("a paperclip", { let m = m0.clone(); Box::new(move |h| h.parts.lock().unwrap().insert(m.clone(), fini_app::attachments::meta::Summary { files: 2, invite: false })) });
+    kind("the accounts' order", { let (a, b) = (dev.clone(), me.clone()); Box::new(move |h| *h.account_order.lock().unwrap() = vec![(b.clone(), 1), (a.clone(), 2)]) });
+    kind("an account's colour", { let (a, b) = (dev.clone(), me.clone()); Box::new(move |h| *h.account_order.lock().unwrap() = vec![(b.clone(), 5), (a.clone(), 2)]) });
+    kind("a removed account", { let a = me.clone(); Box::new(move |h| { h.removed.lock().unwrap().insert(a.clone()); h.triage.lock().unwrap().remove_account(&a); }) });
+
+    let mut idle = Idle::new(cx, &hub);
+    for (name, change) in &kinds {
+        change(&hub);
+        let p = idle.pass();
+        assert!(p.asked && p.mirrored && p.frames > 0, "{name}: {p:?}");
+        assert_eq!(idle.pass(), NOTHING, "{name}, once");
+        let mut full = Mailbox::default();
+        mirror(&hub, &mut full);
+        let s = idle.shared.borrow();
+        assert_eq!((&s.mailbox.messages, &s.mailbox.allowed, &s.mailbox.notices, &s.mailbox.attachments), (&full.messages, &full.allowed, &full.notices, &full.attachments), "{name}");
+        assert_eq!((s.mailbox.online, s.mailbox.accounts.len()), (full.online, full.accounts.len()), "{name}");
+    }
+
+    // What sync notes at every poll is shown nowhere here.
+    hub.status.lock().unwrap().get_mut(&dev).unwrap().next_due_ms = Some(1);
+    hub.triage.lock().unwrap().inbox.account_mut(&dev).unwrap().last_sync_ms = Some(1);
+    idle.pass();
+    hub.status.lock().unwrap().get_mut(&dev).unwrap().next_due_ms = Some(2);
+    hub.triage.lock().unwrap().inbox.account_mut(&dev).unwrap().last_sync_ms = Some(2);
+    hub.parts.lock().unwrap().insert(m0.clone(), fini_app::attachments::meta::Summary { files: 2, invite: false });
+    assert_eq!(idle.pass(), NOTHING);
+
+    // The window's own copy, changed without the hub, is put right.
+    type Own = fn(&mut WindowModel);
+    let own: [(&str, Own); 2] = [
+        ("a Draft marker", |w| {
+            let mut s = w.shared.borrow_mut();
+            s.mailbox.messages.values_mut().next().unwrap().labels.insert(Label::Draft);
+            s.mailbox.touch();
+        }),
+        ("Toggle Offline", |w| {
+            w.run("fini.toggle_offline");
+        }),
+    ];
+    for (name, f) in own {
+        idle.view.update(idle.vcx, |v, _| f(&mut v.model));
+        let p = idle.pass();
+        assert!(p.asked && p.mirrored, "{name}: {p:?}");
+        assert_eq!(idle.pass(), NOTHING, "{name}, once");
+    }
+
+    // Go Offline is the user's choice: what sync says does not undo it.
+    let online = |i: &Idle| i.shared.borrow().mailbox.online;
+    assert!(!online(&idle), "offline since Toggle Offline above");
+    for _ in 0..5 {
+        assert_eq!(idle.pass(), NOTHING);
+    }
+    use fini_sync::SyncState::{Offline, Ok as Reached};
+    for state in [Reached, Offline, Reached] {
+        hub.status.lock().unwrap().get_mut(&dev).unwrap().state = state;
+        assert!(idle.pass().mirrored);
+        assert!(!online(&idle), "still offline whatever sync finds");
+        assert_eq!(idle.pass(), NOTHING);
+    }
+    idle.view.update(idle.vcx, |v, _| v.model.run("fini.toggle_offline"));
+    idle.pass();
+    assert_eq!(idle.pass(), NOTHING);
+    assert!(online(&idle), "online again after Go Online");
+
+    // A change made in one window is not mirrored again, and the others draw it.
+    world.deliver("dev", "m2", MailClass::Important);
+    for _ in 0..2 {
+        world.tick();
+        idle.pass();
+    }
+    idle.view.update(idle.vcx, |v, _| {
+        v.model.go(View::Inbox);
+        assert_eq!(v.model.rows().len(), 1);
+        v.model.run("fini.done");
+        assert!(v.model.rows().is_empty());
+    });
+    let p = idle.pass();
+    assert!(p.asked && !p.mirrored && p.frames > 0, "{p:?}");
+    assert_eq!(idle.pass(), NOTHING);
+    idle.end();
+}
+
+/// List times change with the local date and the time zone, and with nothing else.
+#[gpui::test]
+fn midnight_a_long_sleep_and_a_new_time_zone_redraw_an_idle_window(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    const HOUR: i64 = 3_600_000;
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "m0", MailClass::Important);
+    world.tick();
+    let mut idle = Idle::new(cx, &world.hub());
+    let midnight = (T0 as i64).div_euclid(24 * HOUR) * 24 * HOUR + 24 * HOUR;
+    let at = |i: &Idle, ms: i64| i.shared.borrow_mut().now_ms = ms;
+    let redraw = |p: Pass, why: &str| assert!(p.asked && !p.mirrored && p.frames > 0, "{why}: {p:?}");
+    at(&idle, midnight - 1);
+    idle.pass();
+    assert_eq!(idle.pass(), NOTHING);
+    at(&idle, midnight);
+    redraw(idle.pass(), "midnight");
+    at(&idle, midnight + 23 * HOUR);
+    assert_eq!(idle.pass(), NOTHING, "the same day");
+    at(&idle, midnight + 71 * HOUR);
+    redraw(idle.pass(), "woke two days later");
+    assert_eq!(idle.pass(), NOTHING);
+
+    // The Mac's own clock and time zone, as the app runs.
+    idle.shared.borrow_mut().live_clock = true;
+    idle.pass();
+    assert_eq!(idle.pass(), NOTHING);
+    idle.tz = 30;
+    redraw(idle.pass(), "another time zone");
+    assert_eq!(idle.shared.borrow().tz_offset_min, 30, "times are shown in it");
+    assert_eq!(idle.pass(), NOTHING);
+    idle.end();
+}
+
+/// What waits for the UI loop is served though no mail changed.
+#[gpui::test]
+fn an_idle_app_still_serves_what_waits_for_its_loop(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    use fini_app::integration::engine::{route_notification_clicks, Cmd, PlatformNotifier};
+    let fake = Arc::new(fini_platform::fake::FakePlatform::default());
+    let mut w = World::new(&[("dev", "DEV")]);
+    let integ = std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults()));
+    w.integ = integ.with_notifier(Box::new(PlatformNotifier(fake.clone())));
+    let hub = w.hub();
+    route_notification_clicks(fake.as_ref(), &hub);
+    w.deliver("dev", "seed", MailClass::Marketing);
+    w.tick();
+    w.deliver("dev", "i1", MailClass::Important);
+    w.tick();
+    let posted = fake.state.lock().unwrap().posted[0].clone();
+    let mut idle = Idle::new(cx, &hub);
+
+    // A notification click opens its thread.
+    idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
+    assert!(fake.click_notification(&posted.id));
+    assert!(idle.pass().asked);
+    let want = fini_app::integration::engine::thread_of_notification(&posted.id).unwrap().thread;
+    idle.view.update(idle.vcx, |v, _| assert_eq!((v.model.focused_thread(), v.model.focus), (Some(want), Pane::Reader)));
+    idle.pass();
+    assert_eq!(idle.pass(), NOTHING);
+    // So does a request that comes with no change at all.
+    idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
+    hub.open_requests.lock().unwrap().push(fini_app::integration::engine::thread_of_notification(&posted.id).unwrap());
+    let p = idle.pass();
+    assert!(p.asked && p.frames > 0, "{p:?}");
+    idle.view.update(idle.vcx, |v, _| assert_eq!(v.model.focus, Pane::Reader));
+    idle.pass();
+    assert_eq!(idle.pass(), NOTHING);
+
+    // A body the reader asked for goes to sync, and is drawn when it comes.
+    let body = (AccountId::new("dev"), MessageId::new("elsewhere"));
+    hub.cmds.lock().unwrap().clear();
+    fini_app::reader::shared().borrow_mut().remote.wanted.push(body.clone());
+    assert_eq!(idle.pass(), NOTHING, "asking draws nothing");
+    assert!(matches!(&hub.cmds.lock().unwrap()[..], [Cmd::FetchBodies(l)] if *l == vec![body.clone()]));
+    hub.bodies_arrived.lock().unwrap().push(body);
+    let p = idle.pass();
+    assert!(p.asked && p.frames > 0, "a body arrived: {p:?}");
+    assert_eq!(idle.pass(), NOTHING);
+
+    // Settings reach the integration.
+    let depth = {
+        let mut s = idle.shared.borrow_mut();
+        s.settings.inbox.undo_toast_secs = 17;
+        s.settings.triage_settings()
+    };
+    assert!(idle.pass().asked);
+    assert_eq!(hub.triage.lock().unwrap().settings.undo_toast_secs, depth.undo_toast_secs);
+    assert_eq!(idle.pass(), NOTHING);
+    idle.end();
 }

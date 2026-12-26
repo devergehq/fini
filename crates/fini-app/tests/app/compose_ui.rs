@@ -847,6 +847,29 @@ fn cmp_31_the_outbox_row_shows_a_held_send_and_its_actions_work() {
     });
 }
 
+#[test]
+fn cmp_31_a_send_whose_account_was_removed_offers_edit_and_discard_only() {
+    real_text(|cx| {
+        let (main, eng) = send_from_compose_window(cx, "hi there mate");
+        let mut m = vcx(cx, main);
+        let account = fini_core::ids::AccountId::new(eng.borrow().sends[0].account.clone());
+        cx.update(|cx| {
+            let shared = fini_app::app::shared(cx);
+            shared.borrow_mut().settings.remove_account(account.as_str());
+        });
+        eng.borrow_mut().unregister(&account);
+        cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+        cx.run_until_parked();
+        click(&mut m, "sidebar-item-outbox");
+        assert_eq!(eng.borrow().outbox_status(&eng.borrow().sends[0]), "Not sent: its account was removed. Edit or Discard");
+        assert!(drawn(&mut m, "outbox-edit-0") && drawn(&mut m, "outbox-discard-0"));
+        assert!(!drawn(&mut m, "outbox-send-0"), "nothing can send it");
+        click(&mut m, "outbox-edit-0");
+        assert!(eng.borrow().sends.is_empty());
+        assert_eq!(eng.borrow().composers.len(), 1, "Edit brings the message back");
+    });
+}
+
 /// A send provider that accepts every message and records its subject.
 #[derive(Default)]
 struct Accepting(std::sync::Mutex<Vec<String>>);

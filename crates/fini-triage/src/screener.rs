@@ -52,7 +52,9 @@ impl AccountScreener {
 /// Every account's Screener state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenerBook {
-    pub accounts: BTreeMap<String, AccountScreener>,
+    accounts: BTreeMap<String, AccountScreener>,
+    #[serde(skip)]
+    rev: fini_core::rev::Rev,
 }
 
 /// The keys a message's sender is known by: its address, and its List-Id.
@@ -70,7 +72,18 @@ impl ScreenerBook {
     }
 
     pub fn account_mut(&mut self, a: &AccountId) -> &mut AccountScreener {
+        self.rev.bump();
         self.accounts.entry(a.0.clone()).or_default()
+    }
+
+    pub(crate) fn remove_account(&mut self, a: &AccountId) {
+        self.rev.bump();
+        self.accounts.remove(a.as_str());
+    }
+
+    /// Changes whenever a sender or a decision may have.
+    pub fn rev(&self) -> u64 {
+        self.rev.id()
     }
 
     /// Senders allowed on an account: the screened-in list plus Screen in
