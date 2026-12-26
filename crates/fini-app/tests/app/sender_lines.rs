@@ -327,6 +327,12 @@ fn sec_16_known_means_written_to(cx: &mut TestAppContext) {
     o.mirror();
     assert_eq!(o.lines(), NONE, "written to at this address now");
     o.close();
+    // Both of Jane's addresses are known; at a public mail domain nothing
+    // but the address itself says so.
+    let two = |t: &mut Triage| sent(t, &[("Jane Smith", "jane@acme.com.au"), ("Jane Smith", "jane.s@gmail.com")]);
+    let mut o = open(cx, &mail("Jane Smith", "jane.s@gmail.com", PASS, ""), "", false, two);
+    assert_eq!(o.lines(), NONE, "{}", o.text());
+    o.close();
     // A message waiting in the Outbox counts as written.
     let mut o = open(cx, &m, "", false, |_| {});
     assert_eq!(o.lines(), AMBER);
@@ -417,7 +423,25 @@ fn corpus() -> Vec<(String, String, String, String)> {
         .collect()
 }
 
-/// The lines over that mail and the design's, for a user who has written to `known`.
+/// The examples the shipped packs are tested with, and mail from every domain in them.
+fn pack_examples() -> Vec<(String, String, String, String)> {
+    let src = include_str!("../../../fini-rules/tests/pipeline.rs");
+    let row = |n: &str, e: &str| (n.to_string(), e.to_string(), PASS.to_string(), String::new());
+    let mut v: Vec<_> = src
+        .split("mail(\"")
+        .skip(1)
+        .filter_map(|c| {
+            let mut f = c.split('"');
+            let (name, _, email) = (f.next()?, f.next()?, f.next()?);
+            email.contains('@').then(|| row(name, email))
+        })
+        .collect();
+    assert!(v.len() > 60, "{} examples read", v.len());
+    v.extend(fini_rules::pack::shipped_domains().into_iter().map(|d| row("Service", &format!("no-reply@{d}"))));
+    v
+}
+
+/// The lines over that mail, the packs' examples and the design's mail, for a user who has written to `known`.
 fn lines_over(known: &[(&str, &str)]) -> Vec<String> {
     let shared: SharedRef = std::rc::Rc::new(std::cell::RefCell::new(fini_app::views::main::model::Shared::new(Mailbox::default(), Keymap::defaults(Platform::Mac, Preset::Fini))));
     let mut t = Triage::with_defaults();
@@ -425,6 +449,7 @@ fn lines_over(known: &[(&str, &str)]) -> Vec<String> {
     sent(&mut t, known);
     mirror(&Hub::new(t), &mut shared.borrow_mut().mailbox);
     let mut all = corpus();
+    all.extend(pack_examples());
     for scene in ["inbox", "critical", "screener", "thread", "marketing", "notifications"] {
         all.extend(fini_app::design_capture::mail(scene).letters.into_iter().map(|l| (l.from_name, l.from_email, PASS.to_string(), l.headers)));
     }
