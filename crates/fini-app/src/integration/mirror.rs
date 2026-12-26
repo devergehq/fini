@@ -29,6 +29,8 @@ pub fn shell_health(s: &SyncState) -> Health {
 
 /// Rebuild the mailbox's accounts, threads and messages from the hub.
 pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
+    // Read before the model: a change made meanwhile bumps it past this.
+    mb.generation = Some(hub.generation());
     let t = hub.triage.lock().unwrap();
     let status = hub.status.lock().unwrap().clone();
     for id in hub.removed.lock().unwrap().iter() {
@@ -55,13 +57,18 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
 /// [`mirror`] into the windows' mailbox, with what compose knows on top: the
 /// Draft marker of replies saved here (REQ-CMP-04).
 pub fn mirror_shared(hub: &Hub, shared: &crate::views::main::model::SharedRef) {
+    let mb = &mut shared.borrow_mut().mailbox;
+    mirror(hub, mb);
+    mark_drafts(shared, mb);
+}
+
+/// Put compose's Draft markers on messages just taken from the sync side.
+pub fn mark_drafts(shared: &crate::views::main::model::SharedRef, mb: &mut Mailbox) {
     let compose = crate::compose::engine(shared);
-    let mut s = shared.borrow_mut();
-    mirror(hub, &mut s.mailbox);
     // Borrowed only while compose itself is running; the next mirror marks them.
     let engine = compose.try_borrow();
     if let Ok(e) = engine {
-        e.mark_drafts(&mut s.mailbox);
+        e.mark_drafts(mb);
     }
 }
 
@@ -167,9 +174,14 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
             }),
         }
     }
-    mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
-    mb.screener_waiting =
-        t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
+    // Both go through all the mail, and most changes (a Done, say) leave them as they are.
+    let senders = Some(t.senders_rev());
+    if mb.senders_rev != senders {
+        mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
+        mb.screener_waiting =
+            t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
+        mb.senders_rev = senders;
+    }
     mb.threads.clear();
     mb.messages.clear();
     mb.possibly_critical.clear();
@@ -232,5 +244,51 @@ mod tests {
         w.auth_warning = true;
         assert_eq!(row_tag(&w), None);
         assert_eq!(row_tag(&c(Stage::Default, None, "")), None);
+    }
+
+    /// A Done reads neither the Allowed list nor the Screener's count again:
+    /// both go through all the mail. A Block, an Allow and new mail do.
+    #[test]
+    fn a_done_leaves_the_allowed_list_and_the_screener_count_alone() {
+        use super::{mirror_triage, Mailbox};
+        use fini_core::{Account, AccountId, Address, Message, Ownership, ProviderKind, TriageAction};
+        use fini_rules::{MailItem, SenderKey};
+        use fini_triage::{AccountInfo, ThreadKey, Triage};
+        const NOW: i64 = 1_800_000_000_000;
+        let me = AccountId::new("me");
+        let mut t = Triage::with_defaults();
+        t.add_account(AccountInfo::new(Account::new(me.clone(), "me@personal.example", ProviderKind::Gmail, Ownership::Mine), "ME", "blue"));
+        let mail = |t: &mut Triage, id: &str, from: &str| {
+            let mut m = Message::fixture(id, id, "me");
+            m.from = Address::new(None, from);
+            m.date_ms = NOW;
+            t.ingest(MailItem::new(m), NOW);
+        };
+        let addr = |a: &str| SenderKey::Address(a.into());
+        let mut mb = Mailbox::default();
+        let shown = |mb: &Mailbox| (mb.allowed.iter().map(|a| a.address()).collect::<Vec<_>>(), mb.screener_senders(&[]));
+
+        for from in ["ann@a.example", "bob@b.example", "cat@c.example"] {
+            mail(&mut t, from, from);
+        }
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec![], 3), "three strangers wait");
+        t.screen_in(&me, &addr("ann@a.example"), MailClass::Important, NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "Allow");
+
+        // Emptied by hand, so that reading them again would show.
+        mb.allowed.clear();
+        mb.screener_waiting.clear();
+        t.act(TriageAction::Done, &[ThreadKey::new("me", "ann@a.example")], NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec![], 0), "a Done reads neither again");
+
+        t.screen_out(&me, &addr("bob@b.example"), NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 1), "Block");
+        mail(&mut t, "d", "dan@d.example");
+        mirror_triage(&t, &mut mb);
+        assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "new mail");
     }
 }

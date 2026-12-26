@@ -47,16 +47,24 @@ pub struct MemoryEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SenderMemory {
     map: BTreeMap<(AccountId, SenderKey), MailClass>,
+    rev: fini_core::rev::Rev,
 }
 
 impl SenderMemory {
     /// Record a class; returns the entry it replaced (for undo).
     pub fn remember(&mut self, account: &AccountId, key: SenderKey, class: MailClass) -> Option<MailClass> {
+        self.rev.bump();
         self.map.insert((account.clone(), key), class)
     }
 
     pub fn forget(&mut self, account: &AccountId, key: &SenderKey) -> Option<MailClass> {
+        self.rev.bump();
         self.map.remove(&(account.clone(), key.clone()))
+    }
+
+    /// Changes whenever an entry may have.
+    pub fn rev(&self) -> u64 {
+        self.rev.id()
     }
 
     pub fn get(&self, account: &AccountId, key: &SenderKey) -> Option<MailClass> {

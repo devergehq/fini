@@ -322,3 +322,19 @@ fn cmp_04_a_synced_copy_of_a_discarded_draft_is_not_marked(cx: &mut TestAppConte
     pump(&r);
     assert!(!marked(&mut r, &t), "deleted there, not yet synced");
 }
+
+/// Opening the conversation marks it read, which takes its messages afresh
+/// from the sync side: the marker is put back with them.
+#[gpui::test]
+fn cmp_04_the_draft_marker_outlives_marking_the_conversation_read(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.close", None);
+    r.run("fini.toggle_read", None);
+    assert!(r.shared.borrow().mailbox.is_unread(&t), "unread again");
+    let hub = r.integ.hub.clone();
+    r.view.update(r.vcx, |v, _| assert!(fini_app::inbox::mark_read_quietly(&hub, &v.model, &t)));
+    let mb = &r.shared.borrow().mailbox;
+    assert!(!mb.is_unread(&t));
+    assert!(mb.thread_messages(&t).iter().any(|m| m.labels.contains(&Label::Draft)));
+}
