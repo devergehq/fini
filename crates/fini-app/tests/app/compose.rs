@@ -1783,6 +1783,7 @@ fn cmp_31_a_send_waits_for_its_account_to_connect_at_launch() {
     env.advance(10_001);
     tick(&env);
     set_network(&env, "me", true);
+    env.shared.borrow_mut().settings.add_account("me", fini_core::ProviderKind::Gmail, "pat@example.com", "Me", fini_core::Ownership::Mine);
     let b = env.eng.borrow_mut().backends.remove(&AccountId::new("me")).unwrap();
     env.advance(15 * 60_000);
     tick(&env);
@@ -1790,6 +1791,157 @@ fn cmp_31_a_send_waits_for_its_account_to_connect_at_launch() {
     env.eng.borrow_mut().register(AccountId::new("me"), b);
     tick(&env);
     assert_eq!(env.sent(&env.me).len(), 1, "at the next tick, not after another wait");
+}
+
+/// A draft that was sent but could not be deleted is opened and sent again:
+/// the new message is not taken for the old one, which carries its draft's id.
+#[test]
+fn cmp_31_a_draft_sent_again_is_a_new_message() {
+    let env = env();
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_field(&mut cw, "kate@client.example");
+    env.type_body(&mut cw, "First");
+    env.settle(&mut cw);
+    let (draft, raw) = env.drafts(&env.me).remove(0);
+    send_and_release(&env, &mut cw);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    file_in_sent(&env.me, |s| s);
+    // Gmail still has the draft.
+    env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: raw, thread_id: None })).unwrap();
+    env.eng.borrow_mut().sync_drafts();
+    env.pump();
+    let left = env.drafts(&env.me).remove(0).0;
+    assert_ne!(left, draft);
+    let mut w2 = env.window();
+    w2.run_arg("fini.draft.open", Some(&left));
+    let mut cw2 = env.compose_window(&mut w2);
+    env.type_body(&mut cw2, " and more");
+    set_network(&env, "me", false);
+    send_and_release(&env, &mut cw2);
+    set_network(&env, "me", true);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 2, "the second message is sent, not dropped");
+    assert!(env.eng.borrow().sends.is_empty());
+}
+
+fn ident(raw: &[u8]) -> fini_mime::headers::SentIdentity {
+    fini_mime::headers::SentIdentity::of(raw)
+}
+
+fn without_line(s: &str, name: &str) -> String {
+    s.split_inclusive("\r\n").filter(|l| !l.to_ascii_lowercase().starts_with(name)).collect()
+}
+
+#[test]
+fn cmp_31_send_undo_and_send_again_is_one_message_with_a_new_id() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t3");
+    w.run("fini.reply");
+    env.type_body(&mut w, "Once");
+    w.run("fini.send");
+    let first = ident(&env.store.load_all()[0].rfc822).message_ids;
+    env.advance(3_000);
+    w.run("fini.compose.tick");
+    w.run("fini.undo");
+    w.run("fini.compose.tick");
+    w.run("fini.send");
+    let second = ident(&env.store.load_all()[0].rfc822).message_ids;
+    assert_ne!(first, second);
+    // Its first try meets no network; the retry keeps the id.
+    set_network(&env, "me", false);
+    env.advance(10_001);
+    tick(&env);
+    set_network(&env, "me", true);
+    env.advance(15 * 60_000);
+    tick(&env);
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(ident(&sent[0]).message_ids, second);
+}
+
+#[test]
+fn cmp_31_a_retry_after_a_relaunch_is_known_by_the_id_of_its_press_of_send() {
+    let env = env();
+    let mut w = env.window();
+    *env.me.send.drop_reply.lock().unwrap() = true;
+    send_titled(&env, &mut w, "Plan", "Hello");
+    env.advance(10_001);
+    tick(&env);
+    *env.me.send.drop_reply.lock().unwrap() = false;
+    // Only the id can tell: the copy in Sent has no Date.
+    file_in_sent(&env.me, |s| without_line(&s, "date:"));
+    let (_shared, eng) = relaunch(&env, 3_600_000);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    assert!(eng.borrow().sends.is_empty(), "found in Sent");
+}
+
+/// A reply was lost, and the message is edited in the Outbox and sent again.
+/// Gmail kept Fini's id on the first copy, or wrote its own.
+#[test]
+fn cmp_31_a_message_edited_in_the_outbox_is_not_taken_for_the_first_copy() {
+    for kept in [true, false] {
+        let env = env();
+        let mut w = env.window();
+        *env.me.send.drop_reply.lock().unwrap() = true;
+        send_titled(&env, &mut w, "Plan", "Hello");
+        env.advance(10_001);
+        tick(&env);
+        file_in_sent(&env.me, |s| if kept { s } else { format!("Message-ID: <made@mail.example>\r\n{}", without_line(&s, "message-id:")) });
+        *env.me.send.drop_reply.lock().unwrap() = false;
+        let key = env.eng.borrow().sends[0].key.clone();
+        w.run_arg("fini.outbox.edit", Some(&key));
+        let id = *env.eng.borrow().composers.keys().last().unwrap();
+        env.eng.borrow_mut().get_mut(id).unwrap().body = "Hello again".into();
+        env.eng.borrow_mut().hold(id, None);
+        set_network(&env, "me", false);
+        env.advance(10_001);
+        tick(&env);
+        set_network(&env, "me", true);
+        env.advance(15 * 60_000);
+        tick(&env);
+        let sent = env.sent(&env.me);
+        assert_eq!(sent.len(), 2, "the edited message is sent");
+        let (a, b) = (ident(&sent[0]), ident(&sent[1]));
+        assert_ne!(a.message_ids, b.message_ids);
+        assert_eq!(a.subject, b.subject);
+        assert_eq!(b.date.unwrap() - a.date.unwrap(), 10, "each has the time of its own press of Send");
+    }
+}
+
+#[test]
+fn cmp_31_a_waiting_message_says_its_account_was_removed() {
+    let env = env();
+    let mut w = env.window();
+    env.shared.borrow_mut().settings.add_account("me", fini_core::ProviderKind::Gmail, "pat@example.com", "Me", fini_core::Ownership::Mine);
+    set_network(&env, "me", false);
+    send_titled(&env, &mut w, "One", "1");
+    send_titled(&env, &mut w, "Two", "2");
+    env.advance(10_001);
+    tick(&env);
+    env.eng.borrow_mut().unregister(&AccountId::new("me"));
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED, "still in Settings: not connected yet");
+    env.shared.borrow_mut().settings.remove_account("me");
+    tick(&env);
+    for (_, line) in env.eng.borrow().outbox() {
+        assert_eq!(line, "Not sent: its account was removed. Edit or Discard");
+    }
+    assert!(!env.eng.borrow().busy(), "nothing left to wait for");
+    // Added again, it is waited for again.
+    let send = Arc::new(GmailSendProvider::with_base_url(offline_url(), Arc::new(StaticTokens("ya29.test"))));
+    env.eng.borrow_mut().register(AccountId::new("me"), Backend { drafts: env.me.provider.clone(), send });
+    assert!(env.eng.borrow().busy());
+    env.eng.borrow_mut().unregister(&AccountId::new("me"));
+    tick(&env);
+    let keys: Vec<String> = env.eng.borrow().sends.iter().map(|s| s.key.clone()).collect();
+    let id = env.eng.borrow_mut().outbox_action(&keys[0], "edit").expect("Edit brings the message back");
+    assert_eq!(env.eng.borrow().get(id).unwrap().subject, "One");
+    env.eng.borrow_mut().outbox_action(&keys[1], "discard");
+    assert!(env.eng.borrow().sends.is_empty());
 }
 
 #[test]

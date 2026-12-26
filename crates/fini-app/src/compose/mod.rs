@@ -133,7 +133,9 @@ pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
 pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     let (resume, released) = {
         let mut e = eng.borrow_mut();
-        e.follow(&shared.borrow().mailbox);
+        let s = shared.borrow();
+        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).is_some());
+        drop(s);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
         (resume, e.release_due(false))

@@ -1166,6 +1166,10 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
             );
         if s.state != SendState::Sending {
             for (name, text, cmd) in [("discard", "Discard", "fini.outbox.discard"), ("edit", "Edit", "fini.outbox.edit"), ("send", "Send now", "fini.outbox.send_now")] {
+                // Nothing can send it: its account is gone.
+                if name == "send" && e.account_removed(s) {
+                    continue;
+                }
                 let key = s.key.clone();
                 let sel = format!("outbox-{name}-{i}");
                 row = row.child(
