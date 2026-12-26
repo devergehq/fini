@@ -150,12 +150,34 @@ pub struct UserNotification {
     /// The subject.
     pub body: String,
     /// Banner + sound (Critical by default) or banner only.
-    pub sound: bool,
+    pub sound: Option<Sound>,
+    /// The banner's buttons, in order. Clicking the banner itself reports no button.
+    pub actions: Vec<NotificationAction>,
 }
 
-/// Called with a notification's `id` when the user clicks it; the app brings Fini forward
-/// with that thread open. Called on an arbitrary thread.
-pub type NotificationClickHandler = Arc<dyn Fn(&str) + Send + Sync>;
+/// What a notification plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sound {
+    /// The system's notification sound.
+    Default,
+    /// One of the system's alert sounds by name, such as `Glass`.
+    Named(String),
+}
+
+/// A button on a notification (D180): an invite's Yes, a reminder's Join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationAction {
+    /// Reported to the click handler.
+    pub id: &'static str,
+    pub label: String,
+    /// The button brings Fini forward; the others answer without it.
+    pub opens_app: bool,
+}
+
+/// Called with a notification's `id` when the user clicks it, and the button's id when they
+/// clicked one; a click on the banner brings Fini forward with that thread open. Dismissing
+/// a banner is not a click. Called on an arbitrary thread.
+pub type NotificationClickHandler = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 /// A connected local-IPC stream whose peer has passed the same-user check.
 pub trait IpcStream: Read + Write + Send {

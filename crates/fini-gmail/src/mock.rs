@@ -629,6 +629,15 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
     }
 
+    // The user's own calendars, and one a colleague shares.
+    if path == "/calendar/v3/users/me/calendarList" {
+        let token = auth.strip_prefix("Bearer ").unwrap_or("");
+        if !s.token_scopes.get(token).is_some_and(|sc| crate::oauth::has_scope(sc, crate::oauth::CALENDAR_SCOPES[1])) {
+            return json(403, r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#);
+        }
+        return ok(&serde_json::json!({ "items": [{"id": "primary", "accessRole": "owner"}, {"id": "colleague@example.com", "accessRole": "reader"}] }));
+    }
+
     if let Some(rest) = path.strip_prefix("/calendar/v3/calendars/primary/events") {
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
         if !s.access_tokens.contains(token) {

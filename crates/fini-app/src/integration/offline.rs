@@ -414,6 +414,8 @@ pub fn remember(hub: &super::Hub, mail: &OfflineMail) {
 /// place, every call written down. It never opens a socket.
 pub struct OfflineCalendar {
     events: Mutex<Vec<CalendarEvent>>,
+    /// What `upcoming` returns.
+    pub ahead: Mutex<Vec<fini_provider::calendar::Upcoming>>,
     granted: std::sync::atomic::AtomicBool,
     /// How the next request for the permission ends.
     pub consent: Mutex<Consent>,
@@ -425,7 +427,7 @@ pub struct OfflineCalendar {
 
 impl OfflineCalendar {
     pub fn new(granted: bool, events: Vec<CalendarEvent>) -> OfflineCalendar {
-        OfflineCalendar { events: Mutex::new(events), granted: granted.into(), consent: Mutex::new(Consent::Granted), calls: Mutex::default(), failing: Mutex::default() }
+        OfflineCalendar { events: Mutex::new(events), ahead: Mutex::default(), granted: granted.into(), consent: Mutex::new(Consent::Granted), calls: Mutex::default(), failing: Mutex::default() }
     }
 
     fn call(&self, what: String) -> Result<(), CalendarError> {
@@ -451,9 +453,17 @@ impl CalendarApi for OfflineCalendar {
         }
         c
     }
+    fn forget(&self) {
+        self.calls.lock().unwrap().push("forget".into());
+        self.granted.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError> {
         self.call(format!("list {uid}"))?;
         Ok(self.events.lock().unwrap().iter().filter(|e| e.ical_uid == uid).cloned().collect())
+    }
+    async fn upcoming(&self, from: i64, to: i64) -> Result<Vec<fini_provider::calendar::Upcoming>, CalendarError> {
+        self.call("upcoming".into())?;
+        Ok(self.ahead.lock().unwrap().iter().filter(|e| e.end_ms > from && e.start_ms < to).cloned().collect())
     }
     async fn answer(&self, _: &fini_core::HumanCaller, id: &str, me: &str, r: Response) -> Result<CalendarEvent, CalendarError> {
         self.call(format!("answer {id} {me} {}", r.as_str()))?;

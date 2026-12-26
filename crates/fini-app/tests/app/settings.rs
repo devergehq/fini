@@ -53,11 +53,11 @@ fn two_accounts() -> Settings {
 // ---------------------------------------------------------------- SET-01
 
 #[test]
-fn set_01_ten_panes_in_order() {
+fn set_01_eleven_panes_in_order() {
     let titles: Vec<&str> = Pane::ALL.iter().map(|p| p.title()).collect();
     assert_eq!(
         titles,
-        ["General", "Accounts", "Inbox & Triage", "Agents & MCP", "Keyboard", "Appearance", "Signatures & Compose", "Notifications", "Privacy & Security", "Advanced"]
+        ["General", "Accounts", "Inbox & Triage", "Agents & MCP", "Keyboard", "Appearance", "Signatures & Compose", "Calendar", "Notifications", "Privacy & Security", "Advanced"]
     );
     for p in Pane::ALL {
         assert!(schema::controls(p).count() > 0, "{p:?} has controls");

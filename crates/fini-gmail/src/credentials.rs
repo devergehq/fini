@@ -77,15 +77,18 @@ impl GoogleCredentials {
         self.calendar.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// What was known at launch, before Google has answered; every token
-    /// response that names its scopes corrects it.
+    /// What was known at launch, before Google has answered; a token response
+    /// without the scope corrects it.
     pub fn set_calendar_granted(&self, on: bool) {
         self.calendar.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn note_scope(&self, tokens: &TokenResponse) {
+    /// Only a sign-in may turn the calendar on: a refresh repeats what Google
+    /// once granted, which the user may since have removed in Fini.
+    fn note_scope(&self, tokens: &TokenResponse, signed_in: bool) {
         if let Some(s) = &tokens.scope {
-            self.set_calendar_granted(oauth::has_scope(s, oauth::CALENDAR_EVENTS));
+            let has = oauth::has_scope(s, oauth::CALENDAR_EVENTS);
+            self.set_calendar_granted(has && (signed_in || self.calendar_granted()));
         }
     }
 
@@ -102,7 +105,7 @@ impl GoogleCredentials {
     /// Stores a token response from a sign-in or re-auth. The refresh token replaces the
     /// one stored for this account (never a second one).
     pub async fn install(&self, tokens: &TokenResponse, now_unix: u64) {
-        self.note_scope(tokens);
+        self.note_scope(tokens, true);
         if let Some(rt) = &tokens.refresh_token {
             let _ = self.secrets.put(&self.refresh_key, &SecretValue::from(rt.as_str()));
             self.set_grant_info(GrantInfo {
@@ -142,7 +145,7 @@ impl GoogleCredentials {
             .ok_or(TokenError::Auth(AuthFailure::InvalidGrant { code: "no_refresh_token".into() }))?;
         let client = self.client();
         let resp = oauth::refresh(http, endpoints, &client, &rt).await?;
-        self.note_scope(&resp);
+        self.note_scope(&resp, false);
         if let Some(new_rt) = &resp.refresh_token {
             let _ = self.secrets.put(&self.refresh_key, &SecretValue::from(new_rt.as_str()));
         }

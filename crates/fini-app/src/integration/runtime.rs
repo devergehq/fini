@@ -90,6 +90,7 @@ pub struct UiLoop {
     day: (i64, i32),
     /// The time zone invites were last drawn in.
     zone: jiff::tz::TimeZone,
+    calendar: Option<CalendarLoop>,
 }
 
 pub const UI_TICK: Duration = Duration::from_millis(250);
@@ -101,7 +102,13 @@ impl UiLoop {
             (s.settings.clone(), s.local_day())
         };
         let zone = crate::reader::invite::desk().borrow().zone();
-        UiLoop { hub, shared, seen: 0, applied, day, zone }
+        UiLoop { hub, shared, seen: 0, applied, day, zone, calendar: None }
+    }
+
+    /// With invite banners and meeting reminders (REQ-SET-28).
+    pub fn with_calendar(mut self, c: CalendarLoop) -> UiLoop {
+        self.calendar = Some(c);
+        self
     }
 
     /// One pass, with the Mac's UTC offset as it is now. Returns whether it
@@ -133,6 +140,10 @@ impl UiLoop {
         // read for five minutes, so a new offset has it read again.
         if day.1 != self.day.1 {
             jiff::tz::reset_system_time_zone_cache();
+        }
+        if let Some(c) = &mut self.calendar {
+            let now = self.shared.borrow().clock_ms();
+            c.tick(&self.hub, &self.shared, now, cx);
         }
         let zone = crate::reader::invite::desk().borrow().zone();
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
@@ -211,13 +222,258 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     install(hub.clone());
     crate::search::live::install(cx, std::rc::Rc::new(super::search::HubBackend::new(hub.clone())));
     start(integration);
-    let mut ui = UiLoop::new(hub.clone(), shared);
+    let mut ui = UiLoop::new(hub.clone(), shared).with_calendar(CalendarLoop::new(&hub, fini_platform::host()));
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(UI_TICK).await;
         let _ = cx.update(|cx| ui.pass(cx, fini_platform::clock::local_utc_offset_min()));
     })
     .detach();
     Boot { hub, human, writer_lock, login_launch }
+}
+
+/// How long Fini tries to open a window for the explanation sheet.
+const SHEET_WAIT_MS: i64 = 10_000;
+
+/// An answer given on a banner. It has no card in view, so its failure is
+/// posted (REQ-SET-28); only closing the explanation sheet ends it quietly.
+struct Waiting {
+    key: crate::reader::invite::Key,
+    thread: fini_triage::ThreadKey,
+    title: String,
+    answer: fini_mime::invite::Answer,
+}
+
+/// The explanation sheet waits for a window to be drawn in.
+struct ShowSheet {
+    /// The message to open under it.
+    thread: Option<fini_triage::ThreadKey>,
+    since: i64,
+    reopened: bool,
+}
+
+/// Invite banners and meeting reminders (REQ-SET-28), a step of the UI loop,
+/// so they run with the window closed too. The clock is given, for tests.
+pub struct CalendarLoop {
+    center: crate::calendar::Center,
+    platform: Arc<dyn fini_platform::PlatformServices>,
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Vec<fini_provider::calendar::Upcoming>)>>>,
+    answering: Vec<Waiting>,
+    show: Option<ShowSheet>,
+    /// The accounts whose badged invites were read back since the launch.
+    badges_read: std::collections::BTreeSet<fini_core::AccountId>,
+}
+
+impl CalendarLoop {
+    pub fn new(hub: &Hub, platform: Arc<dyn fini_platform::PlatformServices>) -> CalendarLoop {
+        hub.wants_invites.store(true, std::sync::atomic::Ordering::SeqCst);
+        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default() }
+    }
+
+    pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
+        use crate::calendar::{not_sent, Click, Post};
+        let settings = shared.borrow().settings.clone();
+        let zone = crate::reader::invite::desk().borrow().zone();
+        for (account, events) in std::mem::take(&mut *self.loaded.lock().unwrap()) {
+            self.center.loaded(&account, events);
+        }
+        for (account, from, to) in self.center.refresh(now, &settings) {
+            let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
+            let slot = self.loaded.clone();
+            spawn(async move {
+                match api.upcoming(from, to).await {
+                    Ok(e) => slot.lock().unwrap().push((account, e)),
+                    Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
+                }
+            });
+        }
+        let arrived = std::mem::take(&mut *hub.invites_arrived.lock().unwrap());
+        let mut badge = vec![];
+        for a in arrived {
+            match self.center.arrived(a, &settings, now, &zone) {
+                Post::Banner(n) => self.post(&n),
+                Post::AsMail(m) => super::engine::Notifier::post(&mut super::engine::PlatformNotifier(self.platform.clone()), &m),
+                Post::Badge(k) => badge.push(k),
+                Post::Nothing => {}
+            }
+        }
+        self.badge(hub, &settings, badge);
+        for n in self.center.due(now, &settings, &zone) {
+            self.post(&n);
+        }
+        let clicks = std::mem::take(&mut *hub.calendar_clicks.lock().unwrap());
+        for (id, action) in clicks {
+            match self.center.click(&id, action.as_deref(), now) {
+                Click::Answer { account, thread, invite, answer } => self.answer(shared, account, thread, invite, answer, now, cx),
+                Click::OpenThread(k) => open_threads(cx, &[k]),
+                Click::Stale { thread, uid, answer } => {
+                    self.post(&not_sent(&thread, &uid, "Meeting invite", format!("Fini restarted after this notification, so your {} wasn't sent. Answer in the message.", answer.label())));
+                    open_threads(cx, &[thread]);
+                }
+                Click::Join(url) => cx.open_url(&url),
+                Click::OpenFini => cx.activate(true),
+                Click::Snoozed => {}
+            }
+        }
+        self.show_sheet(now, cx);
+        self.settle(&settings, now, cx);
+    }
+
+    fn post(&self, n: &fini_platform::UserNotification) {
+        if let Err(e) = self.platform.post_notification(n) {
+            tracing::warn!(error = %e, "calendar: notification not posted");
+        }
+    }
+
+    /// Count `new` invites on the Dock, and forget those read since.
+    fn badge(&mut self, hub: &Hub, s: &crate::settings::Settings, new: Vec<fini_triage::ThreadKey>) {
+        let mut changed: std::collections::BTreeSet<_> = new.iter().map(|k| k.account.clone()).collect();
+        let mut back = vec![];
+        if crate::storage::installed().is_some() {
+            for a in s.accounts.iter().map(|a| a.account_id()) {
+                if self.badges_read.insert(a.clone()) {
+                    back.extend(crate::calendar::badged(&a));
+                }
+            }
+        }
+        let known = !back.is_empty();
+        {
+            let t = hub.triage.lock().unwrap();
+            let mut all = hub.badged_invites.lock().unwrap();
+            all.extend(back);
+            all.extend(new);
+            all.retain(|k| {
+                // Not loaded yet since the launch: still to be judged.
+                let keep = t.inbox.thread(k).is_none() || t.inbox.is_unread(k);
+                if !keep {
+                    changed.insert(k.account.clone());
+                }
+                keep
+            });
+            for a in &changed {
+                crate::calendar::keep_badged(a, &all);
+            }
+        }
+        if known || !changed.is_empty() {
+            hub.update_badge();
+        }
+    }
+
+    /// Yes, Maybe or No on a banner: the card's own path (REQ-ATT-23). Without
+    /// the permission nothing is sent and Fini opens at the explanation sheet.
+    #[allow(clippy::too_many_arguments)]
+    fn answer(&mut self, shared: &SharedRef, account: fini_core::AccountId, thread: fini_core::ids::ThreadId, i: std::rc::Rc<fini_mime::invite::Invite>, answer: fini_mime::invite::Answer, now: i64, cx: &mut gpui::App) {
+        use crate::reader::invite::{desk, Act, Key, Want};
+        use crate::views::reader::invite as card;
+        let key = Key::new(&account, &i);
+        let who = card::accounts(shared, &account);
+        let thread = fini_triage::ThreadKey { account, thread };
+        let said = answer.label();
+        let desk = desk();
+        let mut d = desk.borrow_mut();
+        let entry = d.entry(&key);
+        if entry.busy {
+            drop(d);
+            if !self.answering.iter().any(|w| w.key == key && w.answer == answer) {
+                self.post(&crate::calendar::not_sent(&thread, &key.uid, &i.summary, format!("Fini was still sending your earlier answer, so your {said} wasn't sent. Change it in the message.")));
+            }
+            return;
+        }
+        let calendar = entry.remembered.calendar_of(&key.account);
+        let asks = !who.iter().any(|w| w.id == calendar && w.granted);
+        let mut under = Some(thread.clone());
+        match d.sheet.as_mut().filter(|_| asks) {
+            // One question at a time: the open one stays, and is brought back.
+            Some(s) if s.key != key => {
+                drop(d);
+                self.post(&crate::calendar::not_sent(&thread, &key.uid, &i.summary, format!("Fini is still asking for permission to use your calendar, so your {said} wasn't sent. Finish that, then answer in the message.")));
+                under = None;
+            }
+            Some(s) => {
+                s.want = Want::Answer(answer);
+                drop(d);
+                self.wait(key, thread, &i, answer);
+            }
+            None => {
+                d.click(&key, &i, &who, Act::Answer(answer));
+                drop(d);
+                self.wait(key, thread, &i, answer);
+            }
+        }
+        if asks {
+            self.show = Some(ShowSheet { thread: under, since: now, reopened: false });
+        }
+        card::kick(shared, cx);
+        cx.refresh_windows();
+    }
+
+    fn wait(&mut self, key: crate::reader::invite::Key, thread: fini_triage::ThreadKey, i: &fini_mime::invite::Invite, answer: fini_mime::invite::Answer) {
+        self.answering.retain(|w| w.key != key);
+        self.answering.push(Waiting { key, thread, title: i.summary.clone(), answer });
+    }
+
+    /// Draw the waiting sheet, opening a window for it when there is none.
+    fn show_sheet(&mut self, now: i64, cx: &mut gpui::App) {
+        let Some(mut show) = self.show.take() else { return };
+        if crate::reader::invite::desk().borrow().sheet.is_none() || now - show.since > SHEET_WAIT_MS {
+            return;
+        }
+        if let Some(h) = crate::app::viewer_windows(cx).into_iter().next() {
+            open_threads(cx, show.thread.as_slice());
+            let shown = h.update(cx, |v, window, cx| {
+                crate::views::reader::invite::show_sheet(&mut v.model, true);
+                window.activate_window();
+                cx.notify();
+            });
+            if shown.is_ok() {
+                cx.activate(true);
+                return;
+            }
+        } else if !show.reopened {
+            show.reopened = true;
+            crate::app::show_main(cx, "calendar permission to ask for");
+        }
+        self.show = Some(show);
+    }
+
+    /// Drop the answers that ended, and post why for those that failed.
+    fn settle(&mut self, s: &crate::settings::Settings, now: i64, cx: &mut gpui::App) {
+        use crate::reader::invite::{desk, Step};
+        if self.answering.is_empty() {
+            return;
+        }
+        let waiting_for_window = self.show.as_ref().is_some_and(|w| now - w.since <= SHEET_WAIT_MS);
+        let shown = waiting_for_window || crate::app::viewer_windows(cx).into_iter().any(|h| h.read(cx).is_ok_and(|v| crate::views::reader::invite::sheet_shown(&v.model)));
+        let desk = desk();
+        let mut failed = vec![];
+        self.answering.retain(|w| {
+            let mut d = desk.borrow_mut();
+            let said = w.answer.label();
+            let why = match d.sheet.as_ref().filter(|x| x.key == w.key) {
+                Some(x) if s.account(x.calendar.as_str()).is_none() => {
+                    d.consent_close();
+                    Some(format!("This account is no longer in Fini, so your {said} wasn't sent."))
+                }
+                // While Google's page is open, its answer may still come.
+                Some(x) if x.step != Step::Waiting && !shown => {
+                    d.consent_close();
+                    Some(format!("Fini needs your permission to use this calendar, so your {said} wasn't sent. Answer in the message to give it."))
+                }
+                Some(_) => return true,
+                None => {
+                    let e = d.entry(&w.key);
+                    if e.busy {
+                        return true;
+                    }
+                    e.error.clone()
+                }
+            };
+            failed.extend(why.map(|why| crate::calendar::not_sent(&w.thread, &w.key.uid, &w.title, why)));
+            false
+        });
+        for n in failed {
+            self.post(&n);
+        }
+    }
 }
 
 /// Run the sync loop: one tick a second (each account syncs on its own

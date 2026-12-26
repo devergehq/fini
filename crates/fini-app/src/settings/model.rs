@@ -86,6 +86,69 @@ impl General {
     }
 }
 
+// ---------------------------------------------------------------- Calendar
+
+/// Settings › Calendar (12 §7a; D180, D182).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Calendar {
+    pub show_in_sidebar: bool,
+    /// `monday` | `sunday` | `saturday`
+    pub week_start: String,
+    pub show_declined: bool,
+    /// Account → its calendar turned on or off by hand. An account not here
+    /// follows its permission: on once Google has granted it.
+    pub accounts: BTreeMap<String, bool>,
+    pub notify: CalendarNotify,
+    pub reminders: Reminders,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for Calendar {
+    fn default() -> Self {
+        Calendar { show_in_sidebar: true, week_start: "monday".into(), show_declined: false, accounts: BTreeMap::new(), notify: CalendarNotify::default(), reminders: Reminders::default(), extra: Extra::new() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarNotify {
+    /// `banner_actions` | `banner` | `badge` | `none`
+    pub new_invite: String,
+    /// `banner` | `badge` | `none`
+    pub changed_invite: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for CalendarNotify {
+    fn default() -> Self {
+        CalendarNotify { new_invite: "banner_actions".into(), changed_invite: "banner".into(), extra: Extra::new() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reminders {
+    pub enabled: bool,
+    /// 5, 10, 15, 20, 30 or 60.
+    pub lead_minutes: u32,
+    pub at_start: bool,
+    /// `accepted_or_unanswered` | `accepted`
+    pub scope: String,
+    /// A system sound's name, or `none`.
+    pub sound: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for Reminders {
+    fn default() -> Self {
+        Reminders { enabled: true, lead_minutes: 15, at_start: true, scope: "accepted_or_unanswered".into(), sound: "Glass".into(), extra: Extra::new() }
+    }
+}
+
 // ---------------------------------------------------------------- Accounts
 
 /// One hand-added send-as alias (Graph and IMAP only).

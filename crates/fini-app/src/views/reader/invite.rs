@@ -351,6 +351,11 @@ pub(crate) fn show_sheet(w: &mut WindowModel, on: bool) {
     crate::areas::with_area(w, |a: &mut crate::reader::ReaderArea, _| a.consent.set(on));
 }
 
+/// Whether this window is the one asking.
+pub(crate) fn sheet_shown(w: &WindowModel) -> bool {
+    crate::areas::area_ref::<crate::reader::ReaderArea>(w).is_some_and(|a| a.consent.get())
+}
+
 /// Start the invites' waiting jobs. Each result comes back on the UI thread,
 /// whichever windows are open by then; the UI polls for it as Settings does.
 pub fn kick(shared: &SharedRef, cx: &mut App) {
@@ -409,11 +414,18 @@ pub fn sheet(w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> 
         (sh.theme(), Who { id: a.account_id(), label: a.name.clone(), address: a.address.clone(), colour: a.color, granted: false })
     };
     let body = match s.step {
-        Step::Explain => explain(&t, s, &who, cx),
-        Step::Waiting => waiting(&t, cx),
-        Step::Declined => declined(&t, s, cx),
+        Step::Explain => {
+            let (heading, pending) = asks(s, &who);
+            explain(&t, heading, Some(pending), &who, go(cx, Desk::consent_close), go(cx, Desk::consent_continue))
+        }
+        Step::Waiting => waiting(&t, go(cx, Desk::consent_close)),
+        Step::Declined => declined(&t, refused(s), go(cx, Desk::consent_close), go(cx, Desk::consent_continue)),
     };
-    Some(
+    Some(over(&t, body))
+}
+
+/// The sheet over its dimmed window.
+pub(crate) fn over(t: &Theme, body: AnyElement) -> AnyElement {
         div()
             .id("calendar-consent-scrim")
             .absolute()
@@ -425,11 +437,10 @@ pub fn sheet(w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> 
             .items_start()
             .pt(px(60.))
             .child(body)
-            .into_any_element(),
-    )
+            .into_any_element()
 }
 
-type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub(crate) type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 fn go(cx: &mut Context<MainView>, f: impl Fn(&mut Desk) + 'static) -> OnClick {
     Box::new(cx.listener(move |v: &mut MainView, _: &ClickEvent, _, cx| {
@@ -462,12 +473,16 @@ fn sheet_button(t: &Theme, id: &'static str, label: &str, primary: bool, trail: 
         .children(trail.map(|i| icon(i, 13., fg)))
 }
 
-fn explain(t: &Theme, s: &Sheet, who: &Who, cx: &mut Context<MainView>) -> AnyElement {
+/// The explanation's heading, and what waits on the permission.
+fn asks(s: &Sheet, who: &Who) -> (String, String) {
     let title = s.invite.summary.trim();
-    let (heading, pending) = match s.want {
+    match s.want {
         Want::Answer(a) => (format!("Answer invites from Fini on {}?", who.label), format!("Your {} to {title} is sent as soon as you're back.", a.label())),
         Want::Add => (format!("Use {}'s calendar in Fini?", who.label), format!("{title} is added as soon as you're back.")),
-    };
+    }
+}
+
+pub(crate) fn explain(t: &Theme, heading: String, pending: Option<String>, who: &Who, not_now: OnClick, go_on: OnClick) -> AnyElement {
     let promises: [(bool, &str); 5] = [
         (true, "Fini reads your events to show them in the calendar"),
         (true, "Fini sets only your own answer: Yes, Maybe or No"),
@@ -553,7 +568,7 @@ fn explain(t: &Theme, s: &Sheet, who: &Who, cx: &mut Context<MainView>) -> AnyEl
                 .child(tx("calendar.events, and calendar.calendarlist.readonly to list them", 11., 15., 400., t.hsla("text.tertiary"), true).probe("consent-scope-id")),
         )
         .child(list)
-        .child(
+        .children(pending.map(|pending| {
             div()
                 .debug_selector(|| "consent-pending".into())
                 .rounded(px(8.))
@@ -564,16 +579,16 @@ fn explain(t: &Theme, s: &Sheet, who: &Who, cx: &mut Context<MainView>) -> AnyEl
                 .items_center()
                 .gap(px(8.))
                 .child(icon("send", 13., t.accent_hsla(AccentRole::Link)))
-                .child(tx(pending, 12., 15., 400., t.accent_hsla(AccentRole::Link), false).flex_1().min_w_0().probe("consent-pending-text")),
-        )
+                .child(tx(pending, 12., 15., 400., t.accent_hsla(AccentRole::Link), false).flex_1().min_w_0().probe("consent-pending-text"))
+        }))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .child(tx("One time per account", 12., 15., 400., t.hsla("text.tertiary"), false).flex_1().probe("consent-footnote"))
-                .child(sheet_button(t, "consent-not-now", "Not now", false, None).on_click(go(cx, Desk::consent_close)))
-                .child(sheet_button(t, "consent-continue", "Continue to Google", true, Some("external-link")).on_click(go(cx, Desk::consent_continue))),
+                .child(sheet_button(t, "consent-not-now", "Not now", false, None).on_click(not_now))
+                .child(sheet_button(t, "consent-continue", "Continue to Google", true, Some("external-link")).on_click(go_on)),
         )
         .into_any_element()
 }
@@ -604,27 +619,27 @@ fn small(t: &Theme, id: &str, label: &str) -> gpui::Stateful<gpui::Div> {
     push(t, id.into(), &Button { label: label.into(), act: Act::Add, look: Look::Plain, icon: None, trail: None }, true)
 }
 
-fn waiting(t: &Theme, cx: &mut Context<MainView>) -> AnyElement {
-    let cancel = small(t, "consent-cancel", "Cancel").on_click(go(cx, Desk::consent_close));
+pub(crate) fn waiting(t: &Theme, cancel: OnClick) -> AnyElement {
+    let cancel = small(t, "consent-cancel", "Cancel").on_click(cancel);
     after(t, "consent-waiting", ("globe", "Waiting for Google", Tone::Muted), "Finish in your browser, then come back. Nothing is sent until Google says yes.".into(), vec![cancel.into_any_element()])
 }
 
-fn declined(t: &Theme, s: &Sheet, cx: &mut Context<MainView>) -> AnyElement {
+fn refused(s: &Sheet) -> String {
     let not = match s.want {
         Want::Answer(_) => "Your answer wasn't sent.",
         Want::Add => "The event wasn't added.",
     };
-    let body = match &s.why {
+    match &s.why {
         Some(why) => format!("{not} {why}"),
         None => format!("{not} Fini will ask again next time you answer."),
-    };
-    let open = small(t, "consent-open-google", "Open in Google Calendar").on_click({
-        let close = go(cx, Desk::consent_close);
-        move |e, window, cx| {
-            cx.open_url("https://calendar.google.com/calendar/r");
-            close(e, window, cx);
-        }
+    }
+}
+
+pub(crate) fn declined(t: &Theme, body: String, close: OnClick, again: OnClick) -> AnyElement {
+    let open = small(t, "consent-open-google", "Open in Google Calendar").on_click(move |e, window, cx| {
+        cx.open_url("https://calendar.google.com/calendar/r");
+        close(e, window, cx);
     });
-    let again = small(t, "consent-try-again", "Try again").on_click(go(cx, Desk::consent_continue));
+    let again = small(t, "consent-try-again", "Try again").on_click(again);
     after(t, "consent-declined", ("circle-alert", "Permission not given", Tone::Warn), body, vec![open.into_any_element(), again.into_any_element()])
 }

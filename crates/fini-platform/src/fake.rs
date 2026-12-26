@@ -66,10 +66,15 @@ impl FakePlatform {
     /// The user clicks the posted notification `id`, as the system would report it.
     /// Returns whether a handler received it.
     pub fn click_notification(&self, id: &str) -> bool {
+        self.click_action(id, None)
+    }
+
+    /// As [`Self::click_notification`], on one of the banner's buttons.
+    pub fn click_action(&self, id: &str, action: Option<&str>) -> bool {
         let posted = self.state.lock().unwrap().posted.iter().any(|n| n.id == id);
         match (posted, self.click.lock().unwrap().clone()) {
             (true, Some(h)) => {
-                h(id);
+                h(id, action);
                 true
             }
             _ => false,

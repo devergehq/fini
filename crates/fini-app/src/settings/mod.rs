@@ -8,7 +8,7 @@
 //! (`appearance.density`, `keyboard.preset`, `view.footer`, …). Everything
 //! else lives in one section struct per pane ([`model`]).
 //!
-//! - [`schema`]: the ten panes and every control, with its key (search, Restore Defaults).
+//! - [`schema`]: the eleven panes and every control, with its key (search, Restore Defaults).
 //! - [`store`]: the file: instant save, live reload, the invalid-file banner.
 //! - [`accounts`]: the Accounts pane over `fini_provider::accounts::AccountRegistry`.
 //! - [`apply`]: what other crates read from settings (triage, notifications, remote content).
@@ -73,6 +73,7 @@ pub struct Settings {
     pub keyboard: Keyboard,
     pub appearance: AppearanceMore,
     pub compose: Compose,
+    pub calendar: Calendar,
     pub notify: Notify,
     pub privacy: Privacy,
     pub advanced: Advanced,
@@ -98,6 +99,7 @@ impl Default for Settings {
             keyboard: Keyboard::default(),
             appearance: AppearanceMore::default(),
             compose: Compose::default(),
+            calendar: Calendar::default(),
             notify: Notify::default(),
             privacy: Privacy::default(),
             advanced: Advanced::default(),
@@ -388,6 +390,7 @@ struct SettingsFile {
     view: ViewFile,
     appearance: AppearanceFile,
     compose: Compose,
+    calendar: Calendar,
     notify: Notify,
     privacy: Privacy,
     advanced: Advanced,
@@ -407,6 +410,7 @@ impl Serialize for Settings {
             view: ViewFile { footer: self.footer, extra: Extra::new() },
             appearance: AppearanceFile::from(self),
             compose: self.compose.clone(),
+            calendar: self.calendar.clone(),
             notify: self.notify.clone(),
             privacy: self.privacy.clone(),
             advanced: self.advanced.clone(),
@@ -441,6 +445,7 @@ impl<'de> Deserialize<'de> for Settings {
             keyboard: f.keyboard.rest,
             appearance: f.appearance.more,
             compose: f.compose,
+            calendar: f.calendar,
             notify: f.notify,
             privacy: f.privacy,
             advanced: f.advanced,

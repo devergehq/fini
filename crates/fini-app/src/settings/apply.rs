@@ -70,6 +70,7 @@ impl Settings {
             notification: alert(&n.notifications),
             marketing: alert(&n.marketing),
             screener_possibly_critical: n.possibly_critical_screener,
+            sound: Some(n.sound.clone()).filter(|s| s != "none"),
             ..NotifyPolicy::default()
         };
         for (id, on) in &n.accounts {

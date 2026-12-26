@@ -1,0 +1,569 @@
+//! Invite banners and meeting reminders (REQ-SET-28), with a fake clock, the
+//! fake platform and an in-memory calendar. Nothing reaches macOS or Google.
+
+use fini_app::calendar::{Arrived, Center, Post};
+use fini_app::design_capture::{self as dc, INVITES};
+use fini_app::integration::offline::OfflineCalendar;
+use fini_app::integration::runtime::{CalendarLoop, UiLoop};
+use fini_app::settings::Settings;
+use fini_app::views::main::model::SharedRef;
+use fini_app::views::main::MainView;
+use fini_core::ids::{AccountId, ThreadId};
+use fini_core::HumanCaller;
+use fini_platform::fake::FakePlatform;
+use fini_platform::{Sound, UserNotification};
+use fini_provider::calendar::{CalendarError, CalendarEvent, Consent, Response, Upcoming};
+use gpui::{TestAppContext, VisualTestContext};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn at(s: &str) -> i64 {
+    s.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+}
+
+/// A Melbourne wall-clock time on 22 Dec 2026.
+fn clock(hm: &str) -> i64 {
+    at(&format!("2026-12-22T{hm}:00+11:00"))
+}
+
+fn meeting(id: &str, start: &str) -> Upcoming {
+    let s = clock(start);
+    Upcoming {
+        id: id.into(),
+        title: "Design review: onboarding".into(),
+        start_ms: s,
+        end_ms: s + 3_600_000,
+        organizer: "Kenji Abe".into(),
+        guests: 5,
+        location: String::new(),
+        declined: false,
+        accepted: true,
+        join: Some(("Google Meet".into(), "https://meet.google.com/abc-defg-hij".into())),
+    }
+}
+
+fn settings() -> Settings {
+    let mut s = dc::settings("inbox", false);
+    for a in &mut s.accounts {
+        a.calendar_access = a.id == "client";
+    }
+    s
+}
+
+fn center(events: Vec<Upcoming>, s: &Settings) -> Center {
+    let mut c = Center::default();
+    let asked = c.refresh(clock("08:00"), s);
+    assert_eq!(asked.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["client"], "only accounts with the permission are read");
+    c.loaded(&AccountId::new("client"), events);
+    c
+}
+
+/// Every minute from `from` to `to`: when each reminder was posted.
+fn run(c: &mut Center, s: &Settings, from: &str, to: &str) -> Vec<(String, UserNotification)> {
+    let mut out = vec![];
+    let mut now = clock(from);
+    while now <= clock(to) {
+        for n in c.due(now, s, &dc::melbourne()) {
+            let t = jiff::Timestamp::from_millisecond(now).unwrap().to_zoned(dc::melbourne());
+            out.push((format!("{:02}:{:02}", t.hour(), t.minute()), n));
+        }
+        now += 60_000;
+    }
+    out
+}
+
+fn times(v: &[(String, UserNotification)]) -> Vec<&str> {
+    v.iter().map(|x| x.0.as_str()).collect()
+}
+
+#[test]
+fn set_28_reminds_at_the_lead_time_and_at_the_start() {
+    let s = settings();
+    let r = run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "12:00");
+    assert_eq!(times(&r), ["10:15", "10:30"]);
+    let (lead, start) = (&r[0].1, &r[1].1);
+    assert_eq!(lead.title, "Design review: onboarding");
+    assert_eq!(lead.subtitle.as_deref(), Some("In 15 min · Client"));
+    assert_eq!(lead.body, "10:30 – 11:30 am · Google Meet · Kenji Abe + 4");
+    let labels = |n: &UserNotification| n.actions.iter().map(|a| a.label.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(lead), ["Join Google Meet", "Snooze 5 min"]);
+    assert_eq!((start.subtitle.as_deref(), labels(start)), (Some("Starting now · Client"), vec!["Join Google Meet".to_string()]));
+    assert_eq!(lead.id, start.id, "the start takes the earlier banner's place");
+}
+
+#[test]
+fn set_28_follows_the_settings() {
+    let mut s = settings();
+    for (lead, first) in [(5, "10:25"), (10, "10:20"), (20, "10:10"), (30, "10:00"), (60, "09:30")] {
+        s.calendar.reminders.lead_minutes = lead;
+        assert_eq!(times(&run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "11:00")), [first, "10:30"]);
+    }
+    s.calendar.reminders.at_start = false;
+    assert_eq!(times(&run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "11:00")), ["09:30"]);
+    let (mut no, mut maybe) = (meeting("no", "10:30"), meeting("maybe", "10:30"));
+    (no.declined, no.accepted, maybe.accepted) = (true, false, false);
+    assert_eq!(run(&mut center(vec![no.clone(), maybe.clone()], &s), &s, "09:00", "11:00").len(), 1, "declined never reminds");
+    s.calendar.reminders.scope = "accepted".into();
+    assert!(run(&mut center(vec![no, maybe], &s), &s, "09:00", "11:00").is_empty());
+    let mut c = center(vec![meeting("m", "10:30")], &s);
+    s.calendar.reminders.enabled = false;
+    assert!(run(&mut c, &s, "09:00", "11:00").is_empty());
+}
+
+#[test]
+fn set_28_an_account_turned_off_is_not_read_and_does_not_remind() {
+    let mut s = settings();
+    let mut c = center(vec![meeting("m", "10:30")], &s);
+    s.calendar.accounts.insert("client".into(), false);
+    assert!(c.refresh(clock("08:06"), &s).is_empty());
+    c.loaded(&AccountId::new("client"), vec![meeting("m", "10:30")]);
+    assert!(run(&mut c, &s, "09:00", "11:00").is_empty(), "a read that was already out is dropped");
+}
+
+#[test]
+fn set_28_late_moved_and_snoozed_meetings() {
+    let s = settings();
+    // Woken at 10:22: the time that is left, not the lead time.
+    let r = run(&mut center(vec![meeting("m", "10:30")], &s), &s, "10:22", "10:22");
+    assert_eq!(r[0].1.subtitle.as_deref(), Some("In 8 min · Client"));
+    // Woken long after it began: nothing.
+    assert!(run(&mut center(vec![meeting("m", "10:30")], &s), &s, "10:40", "11:00").is_empty());
+    // Moved after its reminder: it reminds for the new time.
+    let mut c = center(vec![meeting("m", "10:30")], &s);
+    assert_eq!(times(&run(&mut c, &s, "10:00", "10:16")), ["10:15"]);
+    c.loaded(&AccountId::new("client"), vec![meeting("m", "11:00")]);
+    assert_eq!(times(&run(&mut c, &s, "10:17", "11:30")), ["10:45", "11:00"]);
+    // Snoozed at 10:16: again at 10:21, then the start.
+    let mut c = center(vec![meeting("m", "10:30")], &s);
+    let id = run(&mut c, &s, "10:15", "10:15")[0].1.id.clone();
+    c.click(&id, Some("snooze"), clock("10:16"));
+    let r = run(&mut c, &s, "10:16", "11:00");
+    assert_eq!(times(&r), ["10:21", "10:30"]);
+    assert_eq!(r[0].1.subtitle.as_deref(), Some("In 9 min · Client"));
+    // Cancelled while snoozed: silent.
+    let mut c = center(vec![meeting("m", "10:30")], &s);
+    let id = run(&mut c, &s, "10:15", "10:15")[0].1.id.clone();
+    c.click(&id, Some("snooze"), clock("10:16"));
+    c.loaded(&AccountId::new("client"), vec![]);
+    assert!(run(&mut c, &s, "10:16", "11:00").is_empty());
+}
+
+fn arrived(n: usize) -> Arrived {
+    let key = fini_triage::ThreadKey { account: AccountId::new("client"), thread: ThreadId::new("t-invite") };
+    Arrived {
+        account: AccountId::new("client"),
+        thread: ThreadId::new("t-invite"),
+        raw: INVITES[n].raw(),
+        quiet: false,
+        mail: Some(fini_triage::NotificationRequest { thread: key, account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
+    }
+}
+
+#[test]
+fn set_28_invite_banners_say_what_happened() {
+    let (s, zone, now) = (settings(), dc::melbourne(), clock("09:00"));
+    let banner = |n: usize, s: &Settings, now: i64| Center::default().arrived(arrived(n), s, now, &zone);
+    let Post::Banner(b) = banner(0, &s, now) else { panic!() };
+    assert_eq!((b.title.as_str(), b.subtitle.as_deref()), ("Quarterly numbers review", Some("Invite · Client")));
+    assert_eq!(b.body, "Ava Lindqvist invited you · Today 3:00 – 3:30 pm · Teams");
+    assert_eq!(b.actions.iter().map(|a| (a.label.as_str(), a.opens_app)).collect::<Vec<_>>(), [("Yes", false), ("Maybe", false), ("No", false), ("Open in Fini", true)]);
+    let Post::Banner(b) = banner(2, &s, now) else { panic!() };
+    assert_eq!(b.subtitle.as_deref(), Some("Cancelled · Client"));
+    assert!(b.actions.is_empty() && b.body.starts_with("Lena Okoye cancelled · "), "{b:?}");
+    // Over already, or turned off: no banner, and not a mail banner either.
+    assert_eq!(banner(0, &s, clock("16:00")), Post::Nothing);
+    let mut off = s.clone();
+    off.calendar.notify.new_invite = "none".into();
+    assert_eq!(banner(0, &off, now), Post::Nothing);
+    // The account's calendar off: ordinary mail.
+    let mut off = s.clone();
+    off.calendar.accounts.insert("client".into(), false);
+    assert!(matches!(banner(0, &off, now), Post::AsMail(_)));
+}
+
+#[test]
+fn set_28_a_quiet_invite_posts_no_banner_and_no_badge() {
+    let (mut s, zone, now) = (settings(), dc::melbourne(), clock("09:00"));
+    let quiet = |n: usize, s: &Settings| Center::default().arrived(Arrived { quiet: true, ..arrived(n) }, s, now, &zone);
+    assert_eq!((quiet(0, &s), quiet(2, &s)), (Post::Nothing, Post::Nothing));
+    s.calendar.notify.new_invite = "badge".into();
+    assert_eq!(quiet(0, &s), Post::Nothing);
+    // The account's calendar off: ordinary mail, whose own rules know the Screener.
+    s.calendar.accounts.insert("client".into(), false);
+    assert!(matches!(quiet(0, &s), Post::AsMail(_)));
+}
+
+#[test]
+fn set_28_the_sound_setting_names_the_sound() {
+    let mut s = settings();
+    let sound = |s: &Settings| run(&mut center(vec![meeting("m", "10:30")], s), s, "10:15", "10:15")[0].1.sound.clone();
+    assert_eq!(sound(&s), Some(Sound::Named("Glass".into())));
+    s.calendar.reminders.sound = "none".into();
+    assert_eq!(sound(&s), None);
+}
+
+struct Rig {
+    shared: SharedRef,
+    cal: Arc<OfflineCalendar>,
+    platform: Arc<FakePlatform>,
+    calendar: CalendarLoop,
+}
+
+impl Rig {
+    fn new(cx: &mut TestAppContext, granted: bool) -> Rig {
+        fini_app::compose::install_human(HumanCaller::for_tests());
+        let shared = dc::shared_with_invite(0);
+        let uid = "quarterly";
+        let cal = Arc::new(OfflineCalendar::new(granted, vec![CalendarEvent { id: "e".into(), ical_uid: uid.into(), cancelled: false, me: Some(("patrick@client.example".into(), Response::NeedsAction)), mine: false, link: None, imported: false, original_start_ms: None }]));
+        let hub = fini_app::integration::hub().unwrap();
+        hub.calendars.lock().unwrap().insert(AccountId::new("client"), cal.clone());
+        let s2 = shared.clone();
+        cx.update(|cx| fini_app::app::init(cx, s2));
+        let platform = Arc::new(FakePlatform::default());
+        fini_app::integration::engine::route_notification_clicks(platform.as_ref(), &hub);
+        let calendar = CalendarLoop::new(&hub, platform.clone());
+        Rig { shared, cal, platform, calendar }
+    }
+    fn tick(&mut self, cx: &mut TestAppContext, now: i64) {
+        let hub = fini_app::integration::hub().unwrap();
+        for _ in 0..8 {
+            cx.update(|cx| self.calendar.tick(&hub, &self.shared, now, cx));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.executor().advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+        }
+    }
+    fn posted(&self) -> Vec<UserNotification> {
+        self.platform.state.lock().unwrap().posted.clone()
+    }
+}
+
+#[gpui::test]
+fn set_28_yes_on_a_banner_answers_once_with_no_window_open(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    let now = clock("09:00");
+    let hub = fini_app::integration::hub().unwrap();
+    hub.invites_arrived.lock().unwrap().push(arrived(0));
+    r.tick(cx, now);
+    let b = r.posted();
+    assert_eq!(b.len(), 1, "one banner, and none for the mail");
+    assert!(r.cal.calls.lock().unwrap().is_empty(), "a banner alone asks Google nothing");
+    assert!(r.platform.click_action(&b[0].id, Some("yes")));
+    r.tick(cx, now);
+    assert_eq!(*r.cal.calls.lock().unwrap(), ["list quarterly", "answer e patrick@client.example accepted"]);
+    assert_eq!(r.posted().len(), 1, "it worked, so nothing more is said");
+    // Out of reach: the answer's failure is told, not lost.
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    r.platform.click_action(&b[0].id, Some("no"));
+    r.tick(cx, now);
+    let last = r.posted().pop().unwrap();
+    assert_eq!(last.subtitle.as_deref(), Some("Your answer wasn't sent"));
+    assert!(last.body.contains("Your No wasn't sent"), "{}", last.body);
+}
+
+#[gpui::test]
+fn set_28_yes_without_the_permission_opens_the_sheet_and_calls_nothing(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    let s2 = r.shared.clone();
+    let w = cx.add_window(move |window, cx| MainView::new(dc::scene_model(s2, "inbox"), None, window, cx));
+    fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(arrived(0));
+    r.tick(cx, clock("09:00"));
+    r.platform.click_action(&r.posted()[0].id, Some("yes"));
+    r.tick(cx, clock("09:00"));
+    let mut v = gpui::VisualTestContext::from_window(w.into(), cx);
+    v.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("calendar-consent").is_some(), "the explanation sheet is open");
+    assert!(r.cal.calls.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn set_28_reminders_come_from_the_synced_events(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    for a in &mut r.shared.borrow_mut().settings.accounts {
+        a.calendar_access = a.id == "client";
+    }
+    r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+    r.tick(cx, clock("10:10"));
+    assert!(r.posted().is_empty());
+    r.tick(cx, clock("10:15"));
+    assert_eq!(r.posted().len(), 1);
+    assert_eq!(*r.cal.calls.lock().unwrap(), ["upcoming", "upcoming"], "read every five minutes, not every tick");
+}
+
+impl Rig {
+    /// A banner for the invite, clicked on `action`.
+    fn answer(&mut self, cx: &mut TestAppContext, action: &str) -> String {
+        fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(arrived(0));
+        self.tick(cx, clock("09:00"));
+        let id = self.posted().pop().unwrap().id;
+        assert!(self.platform.click_action(&id, Some(action)));
+        id
+    }
+    /// The notices that an answer was not sent.
+    fn failures(&self) -> Vec<String> {
+        self.posted().into_iter().filter(|n| n.subtitle.as_deref() == Some("Your answer wasn't sent")).map(|n| n.body).collect()
+    }
+    fn window(&self, cx: &mut TestAppContext) -> gpui::WindowHandle<MainView> {
+        let s = self.shared.clone();
+        cx.add_window(move |window, cx| MainView::new(dc::scene_model(s, "inbox"), None, window, cx))
+    }
+}
+
+fn sheet(f: impl FnOnce(&mut fini_app::reader::invite::Desk)) {
+    f(&mut fini_app::reader::invite::desk().borrow_mut());
+}
+
+fn sheet_open() -> bool {
+    fini_app::reader::invite::desk().borrow().sheet.is_some()
+}
+
+#[gpui::test]
+fn set_28_with_no_window_the_permission_is_asked_in_a_new_one(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    let dir = tempfile::tempdir().unwrap();
+    let (ring, _on) = crate::reopen::log_ring(dir.path());
+    r.answer(cx, "yes");
+    r.tick(cx, clock("09:00"));
+    let w = cx.update(fini_app::app::viewer_windows);
+    assert_eq!(w.len(), 1, "a window opened for the question");
+    assert_eq!(w[0].update(cx, |v, _, _| v.model.focused_thread()).unwrap(), Some(ThreadId::new("t-invite")), "on its message");
+    let lines = crate::reopen::window_lines(&ring);
+    assert!(lines[0].contains("main window: opened") && lines[0].contains("calendar permission to ask for"), "{lines:#?}");
+    let mut v = gpui::VisualTestContext::from_window(w[0].into(), cx);
+    v.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("calendar-consent").is_some());
+    assert!(r.failures().is_empty() && r.cal.calls.lock().unwrap().is_empty());
+    // The window closed on the open question: the answer is not lost in silence.
+    w[0].update(cx, |_, window, _| window.remove_window()).unwrap();
+    r.tick(cx, clock("09:00"));
+    assert_eq!(r.failures(), ["Fini needs your permission to use this calendar, so your Yes wasn't sent. Answer in the message to give it."]);
+    assert!(!sheet_open());
+}
+
+/// The invite's mail banner or message was clicked too, with no window open.
+#[gpui::test]
+fn set_28_the_question_and_a_clicked_thread_share_one_new_window(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    r.answer(cx, "yes");
+    let thread = fini_triage::ThreadKey { account: AccountId::new("client"), thread: ThreadId::new("t-invite") };
+    let hub = fini_app::integration::hub().unwrap();
+    // One turn of the UI loop: both ask for a window before either has opened.
+    cx.update(|cx| {
+        fini_app::integration::runtime::open_threads(cx, &[thread.clone()]);
+        r.calendar.tick(&hub, &r.shared, clock("09:00"), cx);
+    });
+    r.tick(cx, clock("09:00"));
+    let w = cx.update(fini_app::app::viewer_windows);
+    assert_eq!(w.len(), 1, "one window for both");
+    let mut v = gpui::VisualTestContext::from_window(w[0].into(), cx);
+    v.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
+    v.run_until_parked();
+    assert!(v.debug_bounds("calendar-consent").is_some(), "the question is up");
+    assert_eq!(w[0].update(cx, |v, _, _| v.model.focused_thread()).unwrap(), Some(thread.thread), "over the clicked message");
+}
+
+#[gpui::test]
+fn set_28_a_failure_after_the_permission_is_told_and_opens_its_message(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    r.window(cx);
+    r.answer(cx, "yes");
+    r.tick(cx, clock("09:00"));
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    sheet(|d| d.consent_continue());
+    cx.update(|cx| fini_app::views::reader::invite::kick(&r.shared, cx));
+    r.tick(cx, clock("09:00"));
+    let f = r.failures();
+    assert!(f.len() == 1 && f[0].contains("Your Yes wasn't sent"), "{f:?}");
+    let id = r.posted().pop().unwrap().id;
+    let opens = Center::default().click(&id, None, 0);
+    assert_eq!(opens, fini_app::calendar::Click::OpenThread(fini_triage::ThreadKey { account: AccountId::new("client"), thread: ThreadId::new("t-invite") }));
+}
+
+#[gpui::test]
+fn set_28_closing_the_question_is_not_a_failure(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    r.window(cx);
+    *r.cal.consent.lock().unwrap() = Consent::Declined;
+    r.answer(cx, "yes");
+    r.tick(cx, clock("09:00"));
+    sheet(|d| d.consent_close());
+    r.tick(cx, clock("09:00"));
+    assert!(r.failures().is_empty());
+}
+
+#[gpui::test]
+fn set_28_a_second_invite_does_not_replace_an_open_question(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    r.window(cx);
+    r.answer(cx, "yes");
+    r.tick(cx, clock("09:00"));
+    let first = fini_app::reader::invite::desk().borrow().sheet.clone().unwrap().key;
+    let raw = String::from_utf8(INVITES[0].raw()).unwrap().replace("UID:quarterly", "UID:other");
+    fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(Arrived { raw: raw.into_bytes(), ..arrived(0) });
+    r.tick(cx, clock("09:00"));
+    let id = r.posted().pop().unwrap().id;
+    assert!(id.contains("other"));
+    r.platform.click_action(&id, Some("no"));
+    r.tick(cx, clock("09:00"));
+    let f = r.failures();
+    assert!(f.len() == 1 && f[0].contains("your No wasn't sent"), "{f:?}");
+    assert_eq!(fini_app::reader::invite::desk().borrow().sheet.clone().unwrap().key, first, "the first answer still waits");
+}
+
+#[gpui::test]
+fn set_28_an_answer_during_another_one_is_told(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    let id = r.answer(cx, "yes");
+    // Both clicks reach one tick, so the first is still going at the second.
+    r.platform.click_action(&id, Some("yes"));
+    r.platform.click_action(&id, Some("no"));
+    r.tick(cx, clock("09:00"));
+    assert_eq!(r.failures(), ["Fini was still sending your earlier answer, so your No wasn't sent. Change it in the message."]);
+    assert_eq!(*r.cal.calls.lock().unwrap(), ["list quarterly", "answer e patrick@client.example accepted"]);
+}
+
+#[gpui::test]
+fn set_28_an_answer_on_a_banner_from_before_a_relaunch_is_told(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    let id = r.answer(cx, "open");
+    r.tick(cx, clock("09:00"));
+    let hub = fini_app::integration::hub().unwrap();
+    r.calendar = CalendarLoop::new(&hub, r.platform.clone());
+    r.platform.click_action(&id, Some("maybe"));
+    r.tick(cx, clock("09:00"));
+    assert_eq!(r.failures(), ["Fini restarted after this notification, so your Maybe wasn't sent. Answer in the message."]);
+    // The message opens in a new window, whose card looks the event up.
+    assert_eq!(*r.cal.calls.lock().unwrap(), ["list quarterly"], "nothing is answered");
+}
+
+#[gpui::test]
+fn set_28_an_answer_for_a_removed_account_is_told(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    r.window(cx);
+    r.answer(cx, "yes");
+    r.shared.borrow_mut().settings.accounts.retain(|a| a.id != "client");
+    r.tick(cx, clock("09:00"));
+    assert_eq!(r.failures(), ["This account is no longer in Fini, so your Yes wasn't sent."]);
+    assert!(!sheet_open());
+}
+
+#[gpui::test]
+fn set_28_badge_only_counts_the_invite_on_the_dock_until_it_is_read(cx: &mut TestAppContext) {
+    use fini_platform::badge::{BadgeController, MailClass};
+    let mut r = Rig::new(cx, true);
+    let hub = fini_app::integration::hub().unwrap();
+    let k = fini_triage::ThreadKey { account: AccountId::new("client"), thread: ThreadId::new("t-invite") };
+    let shown = |r: &Rig| r.platform.state.lock().unwrap().badge.as_deref().map_or(0, |b| b.parse::<u32>().unwrap());
+    *hub.badge.lock().unwrap() = Some(BadgeController::for_platform(&[MailClass::Critical], r.platform.clone()));
+    hub.triage.lock().unwrap().settings.badge = fini_triage::BadgeSource::CriticalOnly;
+    assert!(hub.triage.lock().unwrap().inbox.is_unread(&k), "the fixture is unread, and not Critical");
+    hub.update_badge();
+    let before = shown(&r);
+    r.shared.borrow_mut().settings.calendar.notify.new_invite = "badge".into();
+    hub.invites_arrived.lock().unwrap().push(arrived(0));
+    r.tick(cx, clock("09:00"));
+    assert!(r.posted().is_empty(), "no banner");
+    assert_eq!(shown(&r), before + 1);
+    // A class the Dock counts already is not counted twice.
+    hub.triage.lock().unwrap().settings.badge = fini_triage::BadgeSource::CriticalAndImportant;
+    hub.update_badge();
+    let both = shown(&r);
+    let kept = std::mem::take(&mut *hub.badged_invites.lock().unwrap());
+    hub.update_badge();
+    assert_eq!(shown(&r), both);
+    hub.triage.lock().unwrap().settings.badge = fini_triage::BadgeSource::None;
+    *hub.badged_invites.lock().unwrap() = kept;
+    hub.update_badge();
+    assert_eq!(shown(&r), 0, "Dock badge shows: Nothing");
+    // Relaunched: still counted, until it is read.
+    hub.triage.lock().unwrap().settings.badge = fini_triage::BadgeSource::CriticalOnly;
+    hub.badged_invites.lock().unwrap().clear();
+    hub.update_badge();
+    assert_eq!(shown(&r), before);
+    r.calendar = CalendarLoop::new(&hub, r.platform.clone());
+    r.tick(cx, clock("09:00"));
+    assert_eq!(shown(&r), before + 1);
+    hub.triage.lock().unwrap().mark_read_quietly(std::slice::from_ref(&k));
+    r.tick(cx, clock("09:00"));
+    assert_eq!(shown(&r), before);
+    assert!(hub.badged_invites.lock().unwrap().is_empty());
+}
+
+/// The app's own loop over an open window nobody touches.
+struct Idle<'a> {
+    ui: UiLoop,
+    shared: SharedRef,
+    vcx: &'a mut VisualTestContext,
+}
+
+impl Idle<'_> {
+    /// The invite open in the reader, and the loop, both at `now`.
+    fn new(cx: &mut TestAppContext, r: &Rig, now: i64) -> Idle<'static> {
+        r.shared.borrow_mut().now_ms = now;
+        dc::prepare_reader("invite");
+        let s = r.shared.clone();
+        let w = cx.add_window(move |window, cx| MainView::new(dc::scene_model(s, "invite"), None, window, cx));
+        let vcx = Box::leak(Box::new(VisualTestContext::from_window(w.into(), cx)));
+        vcx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(944.)));
+        let hub = fini_app::integration::hub().unwrap();
+        let ui = UiLoop::new(hub.clone(), r.shared.clone()).with_calendar(CalendarLoop::new(&hub, r.platform.clone()));
+        let mut i = Idle { ui, shared: r.shared.clone(), vcx };
+        i.pass();
+        i
+    }
+    /// Passes of the loop at the window's time; whether the last asked for a redraw.
+    fn pass(&mut self) -> bool {
+        let mut drew = false;
+        for _ in 0..8 {
+            drew = TestAppContext::update(self.vcx, |cx| self.ui.pass(cx, 660));
+            std::thread::sleep(Duration::from_millis(5));
+            self.vcx.executor().advance_clock(Duration::from_millis(60));
+            self.vcx.run_until_parked();
+        }
+        drew
+    }
+}
+
+/// The events are read and the reminders posted though nothing in the window
+/// changes, and the text says how long is left when each is posted.
+#[gpui::test]
+fn set_28_an_idle_window_still_reminds_and_is_left_alone(cx: &mut TestAppContext) {
+    let r = Rig::new(cx, true);
+    for a in &mut r.shared.borrow_mut().settings.accounts {
+        a.calendar_access = a.id == "client";
+    }
+    r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+    let mut i = Idle::new(cx, &r, clock("10:10"));
+    assert!(!i.pass() && r.posted().is_empty());
+    // Each takes the earlier one's place, so there is one at a time.
+    let says = |r: &Rig| r.posted().iter().map(|n| n.subtitle.clone().unwrap()).collect::<Vec<_>>();
+    i.shared.borrow_mut().now_ms = clock("10:15");
+    assert!(!i.pass(), "a reminder is not in the window");
+    assert_eq!(says(&r), ["In 15 min · Client"]);
+    assert!(r.platform.click_action(&r.posted()[0].id, Some("snooze")));
+    i.pass();
+    assert_eq!(says(&r), ["In 15 min · Client"], "snoozed for five minutes");
+    i.shared.borrow_mut().now_ms = clock("10:20");
+    i.pass();
+    assert_eq!(says(&r), ["In 10 min · Client"]);
+    i.shared.borrow_mut().now_ms = clock("10:30");
+    assert!(!i.pass());
+    assert_eq!(says(&r), ["Starting now · Client"]);
+}
+
+/// Yes on a banner reaches the open card without a click in the window.
+#[gpui::test]
+fn set_28_an_idle_card_follows_an_answer_given_on_a_banner(cx: &mut TestAppContext) {
+    let r = Rig::new(cx, true);
+    let mut i = Idle::new(cx, &r, clock("09:00"));
+    assert!(!i.pass());
+    assert!(i.vcx.debug_bounds("invite-0-button-2").is_some(), "Yes, Maybe and No");
+    fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(arrived(0));
+    i.pass();
+    assert!(r.platform.click_action(&r.posted()[0].id, Some("yes")));
+    assert!(!i.pass(), "and then idle again");
+    assert!(r.cal.calls.lock().unwrap().iter().any(|c| c.ends_with("accepted")));
+    assert!(i.vcx.debug_bounds("invite-0-button-2").is_none(), "Change answer alone");
+}
