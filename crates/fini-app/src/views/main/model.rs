@@ -320,6 +320,16 @@ pub struct WindowModel {
 
 const LIST_PAGE: usize = 20;
 
+/// Say something in the banner under the toolbar, where it stays until it is
+/// clicked: a failure has no other place on screen in a mail window. While
+/// sync runs, triage holds the notices and each mirror copies them out.
+pub fn notice(shared: &SharedRef, line: String) {
+    if let Some(hub) = crate::integration::hub() {
+        hub.triage.lock().unwrap().banners.push(line.clone());
+    }
+    shared.borrow_mut().mailbox.notices.push(line);
+}
+
 impl WindowModel {
     pub fn new(shared: SharedRef, kind: WindowKind) -> WindowModel {
         let (w, h) = kind.default_size();

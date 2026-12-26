@@ -32,6 +32,7 @@ use futures::channel::mpsc::{unbounded, UnboundedSender};
 
 use futures::StreamExt;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
+use fini_provider::ProviderError;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,7 +58,7 @@ pub trait Backend {
     /// Fetch one result thread through its account's provider, for a row
     /// the synced mailbox does not hold. `None` when the account has no
     /// provider.
-    fn fetch_thread(&self, _account: &AccountId, _thread: &ThreadId) -> Option<futures::future::BoxFuture<'static, Result<Fetched, String>>> {
+    fn fetch_thread(&self, _account: &AccountId, _thread: &ThreadId) -> Option<futures::future::BoxFuture<'static, Result<Fetched, ProviderError>>> {
         None
     }
     /// Milliseconds since the epoch.
@@ -145,6 +146,8 @@ pub fn ensure_all(cx: &mut gpui::App) {
         let Some(h) = win.downcast::<crate::views::main::MainView>() else { continue };
         let _ = h.update(cx, |v, _, cx| {
             if !matches!(v.model.view, crate::state::mailbox::View::Search(_)) {
+                // Coming back to the results selects the row again.
+                super::area(&mut v.model, |s, _| s.looked = None);
                 return;
             }
             if super::area(&mut v.model, |s, w| s.ensure_live(w)).unwrap_or(false) {
@@ -177,6 +180,7 @@ pub fn start(area: &mut SearchArea, w: &mut crate::views::main::model::WindowMod
     let Some(d) = driver() else { return };
     let Ok(Some(query)) = super::query::parse(text) else { return };
     area.current = None;
+    area.looked = None;
     let accounts = d.backend.accounts();
     for (a, _) in &accounts {
         area.account_names.insert(a.id.to_string(), a.name.clone());
@@ -363,7 +367,7 @@ pub fn open_remote(w: &mut crate::views::main::model::WindowModel) -> bool {
 }
 
 /// [`open_remote`] with the window's search area in hand.
-pub fn open_remote_from(a: &SearchArea, w: &mut crate::views::main::model::WindowModel) -> bool {
+pub fn open_remote_from(a: &mut SearchArea, w: &mut crate::views::main::model::WindowModel) -> bool {
     let Some(d) = driver() else { return false };
     // The area is detached from `w` here, so read the focused row from it.
     if w.search_preview {
@@ -371,12 +375,24 @@ pub fn open_remote_from(a: &SearchArea, w: &mut crate::views::main::model::Windo
     }
     let Some(hit) = a.query_of(&w.view).and_then(|q| a.under(w, &q, &a.tab).into_iter().nth(w.cursor)) else { return false };
     let (account, thread) = (hit.account, hit.thread);
-    if w.shared.borrow().mailbox.thread(&thread).is_some() || crate::reader::remote_known(&thread) {
+    let selected = a.looked.as_ref() != Some(&thread);
+    a.looked = Some(thread.clone());
+    if w.shared.borrow().mailbox.thread(&thread).is_some() {
         return false;
     }
+    let key = (account.clone(), thread.clone());
+    {
+        // This runs on every [`ENSURE_TICK`]: a failed fetch waits for the
+        // user to select the row again, or for the account to be back.
+        let sh = crate::reader::shared();
+        let s = sh.borrow();
+        if s.remote.threads.contains_key(&thread) || !s.remote.results.wants(&key, selected) {
+            return false;
+        }
+    }
     let Some(fut) = d.backend.fetch_thread(&account, &thread) else { return false };
-    crate::reader::shared().borrow_mut().remote.fetching.insert(thread.clone());
-    let (tx, rx) = std::sync::mpsc::channel::<Result<Fetched, String>>();
+    crate::reader::shared().borrow_mut().remote.results.start(key);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Fetched, ProviderError>>();
     let _ = crate::integration::runtime::spawn(async move {
         let _ = tx.send(fut.await);
     });
@@ -392,14 +408,14 @@ pub fn open_remote_from(a: &SearchArea, w: &mut crate::views::main::model::Windo
                     }
                     Err(e) => {
                         eprintln!("fini: fetching a search result: {e}");
-                        crate::reader::remote_failed(&thread);
+                        crate::reader::remote_failed(&account, &thread, (&e).into());
                     }
                 }
                 let _ = cx.update(|cx| cx.refresh_windows());
                 break;
             }
             if done {
-                crate::reader::remote_failed(&thread);
+                crate::reader::remote_failed(&account, &thread, crate::reader::fetch::Why::Other);
                 let _ = cx.update(|cx| cx.refresh_windows());
                 break;
             }
