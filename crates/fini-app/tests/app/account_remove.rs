@@ -451,27 +451,34 @@ fn cmp_04_an_idle_window_follows_the_known_drafts(cx: &mut TestAppContext) {
 }
 
 /// "Sending in N s" and a queued send's retry run on compose's own ticker: it
-/// draws the window at each tick though the UI loop has nothing to do, and
-/// stops once nothing waits.
+/// draws the window as each second goes by though the UI loop has nothing to
+/// do, not at a tick that leaves the words as they were, and stops once
+/// nothing waits.
 #[gpui::test]
 fn cmp_40_the_send_countdown_draws_an_idle_window_by_itself(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     reply(&mut r);
     r.run("fini.compose.save", None);
     pump(&r);
+    let eng = fini_app::compose::engine(&r.shared);
+    let now = eng.borrow().now();
+    eng.borrow_mut().set_clock(now);
     r.run("fini.send", None);
     let mut idle = Idle::new(&mut r);
     let hub = r.integ.hub.clone();
     let frames = || hub.triage.lock().unwrap().inbox.times_counted();
     let mut tick = |r: &mut Rig| {
         let before = frames();
+        eng.borrow_mut().advance(500);
         r.vcx.executor().advance_clock(Duration::from_millis(500));
         r.vcx.run_until_parked();
         frames() - before
     };
     tick(&mut r);
     for _ in 0..3 {
-        assert!(tick(&mut r) > 0, "a send is held: each tick draws");
+        let drawn = [tick(&mut r), tick(&mut r)];
+        assert!(drawn.iter().any(|n| *n > 0), "a send is held: each second draws");
+        assert!(drawn.contains(&0), "a tick with the same words does not: {drawn:?}");
         assert!(!idle.pass(&mut r), "and the loop does not");
     }
     r.run("fini.undo_send", None);

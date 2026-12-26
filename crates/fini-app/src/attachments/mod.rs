@@ -329,7 +329,7 @@ impl AttachmentsArea {
         };
         match res {
             Ok(Opened::NeedsConfirm(text)) => self.confirm = Some(Confirm { text, record: r.id.clone(), app: app.map(str::to_string) }),
-            Ok(Opened::Preview) => w.toast = Some(format!("Previewing {} in Fini", r.filename)),
+            Ok(Opened::Preview) => w.toast = Some(format!("Previewing {} in Fini", r.filename).into()),
             Ok(Opened::Opened(_)) => {}
             Err(e) => notice(&w.shared, format!("Could not open {}: {e}", r.filename)),
         }
@@ -508,7 +508,7 @@ impl Area for AttachmentsArea {
                 let Some((r, b)) = self.bytes_or_wait(w, &[id], "fini.attachment.save", None).and_then(|v| v.into_iter().next()) else { return true };
                 if let Some(s) = self.services.as_mut() {
                     match s.handoff.save(&r, &b) {
-                        Ok((_, toast)) => w.toast = Some(toast),
+                        Ok((_, toast)) => w.toast = Some(toast.into()),
                         Err(e) => notice(&w.shared, format!("Could not save: {e}")),
                     }
                 }
@@ -528,7 +528,7 @@ impl Area for AttachmentsArea {
                 if let Some(s) = self.services.as_mut() {
                     let dir = arg.map(PathBuf::from).unwrap_or_else(|| s.handoff.last_folder.clone());
                     match s.handoff.save_all(&items, &dir) {
-                        Ok(p) => w.toast = Some(format!("Saved {} attachments to {}", p.len(), dir.display())),
+                        Ok(p) => w.toast = Some(format!("Saved {} attachments to {}", p.len(), dir.display()).into()),
                         Err(e) => notice(&w.shared, format!("Could not save: {e}")),
                     }
                 }

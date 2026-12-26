@@ -7,3 +7,4 @@ pub mod layout;
 pub mod mailbox;
 pub mod session;
 pub mod text;
+pub mod toast;
