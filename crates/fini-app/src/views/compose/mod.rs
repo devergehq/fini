@@ -360,7 +360,7 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
         };
         if ready {
             eng.borrow_mut().quit = None;
-            cx.quit();
+            crate::compose::quit::quit(cx);
         }
     }
     let busy = eng.borrow().busy();
@@ -596,6 +596,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     }
     // From: always visible, in the account colour (REQ-CMP-12).
     let from_text = match &c.from_name {
+        _ if e.needs_from(c.id) => "Choose an address".into(),
         Some(n) => format!("{n} <{}>", c.from),
         None => c.from.clone(),
     };

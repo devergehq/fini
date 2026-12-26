@@ -89,6 +89,10 @@ pub trait Provider: Send + Sync {
     async fn create_draft(&self, content: &DraftContent) -> ProviderResult<Draft>;
     async fn update_draft(&self, draft_id: &str, content: &DraftContent) -> ProviderResult<Draft>;
     async fn delete_draft(&self, draft_id: &str) -> ProviderResult<()>;
+    /// This draft and its whole message as the provider has them now.
+    /// `NotFound` only when it says so about this draft: a list that lacks
+    /// it is no answer, a list can be incomplete.
+    async fn get_draft(&self, draft_id: &str) -> ProviderResult<(Draft, Vec<u8>)>;
 
     // ---- identities ----
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>>;

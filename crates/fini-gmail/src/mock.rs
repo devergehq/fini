@@ -122,6 +122,8 @@ pub struct MockState {
     counter: u64,
     /// "Now" for `newer_than:` searches; the system clock when unset.
     pub now_ms: Option<i64>,
+    /// The list of drafts is behind: it has none, though each draft answers.
+    pub drafts_list_lags: bool,
 }
 
 /// The few Gmail search operators Fini sends (`in:inbox`, `newer_than:Nd`, `from:address`), all ANDed.
@@ -802,6 +804,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             let drafts = s
                 .drafts
                 .iter()
+                .filter(|_| !s.drafts_list_lags)
                 .map(|(d, mid)| Draft { id: d.clone(), message: s.msg_ref(mid) })
                 .collect();
             ok(&ListDraftsResponse { drafts, next_page_token: None })
@@ -833,6 +836,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             s.drafts.insert(draft_id.clone(), mid.clone());
             ok(&Draft { id: draft_id, message: s.msg_ref(&mid) })
         }
+        ("GET", ["drafts", id]) => match s.drafts.get(*id) {
+            Some(mid) => {
+                let mut message = s.msg_ref(mid);
+                if q.get("format").map(String::as_str) == Some("raw") {
+                    message.raw = Some(URL_SAFE_NO_PAD.encode(&s.messages[mid].raw));
+                }
+                ok(&Draft { id: id.to_string(), message })
+            }
+            None => json(404, fixtures::ERROR_404),
+        },
         ("DELETE", ["drafts", id]) => match s.drafts.remove(*id) {
             Some(mid) => {
                 s.messages.remove(&mid);

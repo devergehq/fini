@@ -285,7 +285,9 @@ pub fn offer_install(cx: &mut App, window: gpui::WindowHandle<MainView>) {
                 InstallDecision::Install => {
                     shared.borrow_mut().update.relaunch = true;
                     tracing::info!(%version, "update: install and relaunch chosen; quitting");
-                    cx.quit();
+                    if !crate::compose::quit::quit(cx) {
+                        shared.borrow_mut().update.relaunch = false;
+                    }
                 }
                 InstallDecision::Defer(why) => {
                     let (detail, show_outbox) = refusal(&shared, why);

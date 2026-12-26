@@ -11,11 +11,12 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// One stored image as the message carries it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SigPart {
     /// The file name (`<hash>.<ext>`), as in `fini-sig:<name>`.
     pub name: String,
     pub mime: String,
+    #[serde(with = "super::kept::b64")]
     pub bytes: Vec<u8>,
 }
 
