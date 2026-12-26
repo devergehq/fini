@@ -201,7 +201,7 @@ async fn upcoming_reads_owned_calendars_and_timed_events_only() {
     };
     mock.with(|s| {
         s.events = vec![
-            ev("own", json!({"hangoutLink": "https://meet.google.com/abc-defg-hij"})),
+            ev("own", json!({"summary": "Board\r\n\u{2028} pack\u{7}", "location": "Level 2\nRoom 5", "organizer": {"email": "kenji@example.com", "displayName": "Kenji\nMori"}, "hangoutLink": "https://meet.google.com/abc-defg-hij"})),
             ev("said-no", json!({"attendees": [{"email": ME, "self": true, "responseStatus": "declined"}]})),
             ev("unanswered", json!({"attendees": [{"email": ME, "self": true, "responseStatus": "needsAction"}], "location": "https://evil.example/zoom.us"})),
             ev("day", json!({"start": {"date": "2026-12-22"}, "end": {"date": "2026-12-23"}})),
@@ -213,6 +213,7 @@ async fn upcoming_reads_owned_calendars_and_timed_events_only() {
     let got = a.calendar.upcoming(from, from + 3_600_000).await.unwrap();
     let row = |e: &fini_provider::calendar::Upcoming| (e.id.clone(), e.declined, e.accepted, e.join.is_some());
     assert_eq!(got.iter().map(row).collect::<Vec<_>>(), [("own".into(), false, true, true), ("said-no".into(), true, false, false), ("unanswered".into(), false, false, false)]);
+    assert_eq!((&*got[0].title, &*got[0].location, &*got[0].organizer), ("Board pack", "Level 2 Room 5", "Kenji Mori"), "each on one line, for the reminder");
     let asked: Vec<String> = mock.requests().iter().map(|r| r.path.clone()).collect();
     assert_eq!(asked, ["/calendar/v3/users/me/calendarList", "/calendar/v3/calendars/primary/events"], "a colleague's calendar is not read");
     assert!(mock.requests()[1].query.contains("singleEvents=true"));

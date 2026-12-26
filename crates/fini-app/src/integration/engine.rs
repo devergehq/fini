@@ -54,7 +54,7 @@ impl Notifier for PlatformNotifier {
             title: n.sender.clone(),
             subtitle: Some(n.account.clone()),
             body: n.subject.clone(),
-            sound: n.sound.then_some(fini_platform::Sound::Default),
+            sound: n.sound.clone().map(fini_platform::Sound::Named),
             actions: vec![],
         };
         // Refused (permission off, Focus) is not an error to surface here:
@@ -776,7 +776,7 @@ impl Integration {
                     // An invite posts its own banner in place of the mail's (D180).
                     let raw = raw_cache.get(&pid, mid.as_str()).filter(|r| crate::calendar::may_hold_invite(r));
                     match raw.filter(|_| self.hub.wants_invites.load(std::sync::atomic::Ordering::SeqCst)) {
-                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, screened: out.screened, mail: out.notification }),
+                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, quiet: out.quiet, mail: out.notification }),
                         None => posted.extend(out.notification),
                     }
                 }

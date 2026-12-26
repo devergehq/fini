@@ -35,8 +35,8 @@ pub struct Arrived {
     pub account: AccountId,
     pub thread: ThreadId,
     pub raw: Vec<u8>,
-    /// Its sender waits in the Screener.
-    pub screened: bool,
+    /// Its sender waits in the Screener or is blocked, or its thread is muted.
+    pub quiet: bool,
     /// What the mail rules would post for it. An invite's banner replaces it.
     pub mail: Option<fini_triage::NotificationRequest>,
 }
@@ -230,8 +230,8 @@ impl Center {
         write(&a.account, &seen_key, &true);
         let changed = i.cancelled || seen;
         let how = if changed { &s.calendar.notify.changed_invite } else { &s.calendar.notify.new_invite };
-        // D185: a stranger's invite waits in the Screener without a word.
-        if a.screened || !s.notify.enabled || invite::is_over(&i, now, zone) {
+        // D185: a stranger's, a blocked sender's or a muted thread's invite waits without a word.
+        if a.quiet || !s.notify.enabled || invite::is_over(&i, now, zone) {
             return Post::Nothing;
         }
         if how == "badge" {

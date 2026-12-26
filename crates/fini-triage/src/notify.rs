@@ -26,6 +26,8 @@ pub struct NotifyPolicy {
     pub per_account: BTreeMap<AccountId, [Alert; 4]>,
     /// "Notify for possibly critical in Screener" (default on).
     pub screener_possibly_critical: bool,
+    /// The alert sound "Banner + sound" plays, by name; `None` plays none.
+    pub sound: Option<String>,
 }
 
 impl Default for NotifyPolicy {
@@ -38,6 +40,7 @@ impl Default for NotifyPolicy {
             marketing: Alert::None,
             per_account: BTreeMap::new(),
             screener_possibly_critical: true,
+            sound: Some("Glass".into()),
         }
     }
 }
@@ -49,7 +52,8 @@ pub struct NotificationRequest {
     pub account: String,
     pub sender: String,
     pub subject: String,
-    pub sound: bool,
+    /// The alert sound to play, by name.
+    pub sound: Option<String>,
 }
 
 impl NotifyPolicy {

@@ -154,8 +154,8 @@ fn arrived(n: usize) -> Arrived {
         account: AccountId::new("client"),
         thread: ThreadId::new("t-invite"),
         raw: INVITES[n].raw(),
-        screened: false,
-        mail: Some(fini_triage::NotificationRequest { thread: key, account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: false }),
+        quiet: false,
+        mail: Some(fini_triage::NotificationRequest { thread: key, account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
     }
 }
 
@@ -182,15 +182,15 @@ fn set_28_invite_banners_say_what_happened() {
 }
 
 #[test]
-fn set_28_a_strangers_invite_waits_in_the_screener_without_a_banner() {
+fn set_28_a_quiet_invite_posts_no_banner_and_no_badge() {
     let (mut s, zone, now) = (settings(), dc::melbourne(), clock("09:00"));
-    let screened = |n: usize, s: &Settings| Center::default().arrived(Arrived { screened: true, ..arrived(n) }, s, now, &zone);
-    assert_eq!((screened(0, &s), screened(2, &s)), (Post::Nothing, Post::Nothing));
+    let quiet = |n: usize, s: &Settings| Center::default().arrived(Arrived { quiet: true, ..arrived(n) }, s, now, &zone);
+    assert_eq!((quiet(0, &s), quiet(2, &s)), (Post::Nothing, Post::Nothing));
     s.calendar.notify.new_invite = "badge".into();
-    assert_eq!(screened(0, &s), Post::Nothing);
+    assert_eq!(quiet(0, &s), Post::Nothing);
     // The account's calendar off: ordinary mail, whose own rules know the Screener.
     s.calendar.accounts.insert("client".into(), false);
-    assert!(matches!(screened(0, &s), Post::AsMail(_)));
+    assert!(matches!(quiet(0, &s), Post::AsMail(_)));
 }
 
 #[test]

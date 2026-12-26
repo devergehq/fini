@@ -1,6 +1,7 @@
 //! Google Calendar over REST (D179, D182): `events.list` by `iCalUID`,
 //! `events.patch` of the user's own attendee, `events.import`. No mail is sent here.
 
+use fini_mime::invite::{join_link, one_line};
 use crate::credentials::GoogleCredentials;
 use crate::oauth::{self, AuthFlowError, AuthRequestOptions, BrowserOpener, GoogleEndpoints, TokenError};
 use async_trait::async_trait;
@@ -65,15 +66,15 @@ fn upcoming(v: &Value) -> Option<Upcoming> {
     let organizer = [&v["organizer"]["displayName"], &v["organizer"]["email"]].into_iter().map(s).find(|x| !x.is_empty()).unwrap_or_default();
     Some(Upcoming {
         id: s(&v["id"]),
-        title: s(&v["summary"]),
+        title: one_line(&s(&v["summary"])),
         start_ms: time("start")?,
         end_ms: time("end")?,
-        organizer,
+        organizer: one_line(&organizer),
         guests: guests.map_or(0, Vec::len),
-        location: s(&v["location"]),
+        location: one_line(&s(&v["location"])),
         declined: me == Some("declined"),
         accepted: me.map_or(true, |r| r == "accepted"),
-        join: fini_mime::invite::join_link(&[&s(&v["hangoutLink"]), &video, &s(&v["location"]), &s(&v["description"])]).map(|j| (j.service.to_string(), j.url)),
+        join: join_link(&[&s(&v["hangoutLink"]), &video, &s(&v["location"]), &s(&v["description"])]).map(|j| (j.service.to_string(), j.url)),
     })
 }
 

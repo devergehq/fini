@@ -146,6 +146,9 @@ pub struct IngestOutcome {
     /// The label change written for the new message (local view).
     pub delta: LabelDelta,
     pub screened: bool,
+    /// Its sender waits in the Screener or is blocked, or its thread is muted (D185).
+    /// Critical mail the inbox takes from the last two is not.
+    pub quiet: bool,
     pub notification: Option<NotificationRequest>,
 }
 
@@ -283,6 +286,7 @@ impl Triage {
         let mut add: Vec<Label> = vec![Label::Class(c.class)];
         let mut remove: Vec<Label> = MailClass::ALL.into_iter().filter(|x| *x != c.class).map(Label::Class).collect();
         let mut screened = false;
+        let mut quiet = matches!(self.screener.decision_for(&acct, &it), Some((_, Decision::Out))) || self.inbox.any_label(&key, &Label::Muted);
         if it.message.in_inbox() && c.class != MailClass::Critical {
             let thread_muted = self.inbox.any_label(&key, &Label::Muted);
             if let Some((_, Decision::Out)) = self.screener.decision_for(&acct, &it) {
@@ -316,6 +320,9 @@ impl Triage {
         let delta = LabelDelta::effective(&it.message, &add, &remove);
         delta.apply(&mut it.message.labels);
 
+        quiet |= [Label::ScreenedOut, Label::Muted].iter().any(|l| it.message.labels.contains(l));
+        quiet = screened || quiet && !it.message.in_inbox();
+
         let possibly_critical = self.keywords.scan(&it, &c).unwrap_or_default();
         let new_sender = c.class == MailClass::Critical && first_time;
         let rule_notify = c.actions.contains(&RuleAction::Notify);
@@ -328,7 +335,7 @@ impl Triage {
                 account: self.inbox.account(&acct).map(|a| a.short_name.clone()).unwrap_or_else(|| acct.0.clone()),
                 sender: it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
                 subject: it.message.subject.clone(),
-                sound,
+                sound: self.settings.notify.sound.clone().filter(|_| sound),
             })
         };
         let local_only = self.local_only(&acct);
@@ -336,7 +343,7 @@ impl Triage {
         let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
         self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
         self.inbox.insert_classified(it.message, meta);
-        IngestOutcome { key, class: c.class, delta, screened, notification }
+        IngestOutcome { key, class: c.class, delta, screened, quiet, notification }
     }
 
     // ── Actions ─────────────────────────────────────────────────────────
