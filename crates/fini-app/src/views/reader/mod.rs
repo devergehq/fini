@@ -6,6 +6,7 @@
 //! (REQ-RDR-06, REQ-RDR-17, REQ-RDR-18). Every colour, font, size and radius
 //! comes from `crate::theme` (REQ-APP-01).
 
+mod find;
 mod select;
 pub mod strips;
 
@@ -146,6 +147,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             };
             s.set_toggle(i, want);
         }
+        s.find_settle();
     }
 
     // Layout from the inbox design frame ("Reading Pane", D134): the
@@ -827,6 +829,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             let st = area.state.clone();
             let picture = strips::layer(&st, i, rows, scale / zoom);
             let layer = select::layer(&st, s, i, zoom, bounds.clone(), t, cx);
+            let found = s.find.is_some().then(|| find::layer(&st, i, zoom, sideways, t));
             let (hv, hv_out) = (area.state.clone(), area.state.clone());
             // The cursor says what is under it (REQ-RDR-36): a pointing hand
             // only over a link, an I-beam over text, an arrow elsewhere.
@@ -842,6 +845,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                 .h(px(h_px))
                 .cursor(cursor)
                 .child(picture)
+                .children(found)
                 .child(layer)
                 // A hit test per move on the render thread; no layout or paint.
                 // Drawn again only when what is under the mouse changes.
@@ -868,8 +872,8 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             if sideways { sideways_scroll(i, t, body.into_any_element(), html_w, w_px, scroll_x, cx) } else { body.into_any_element() }
         }
         Some(Body::Simplified(_)) => {
-            let hl = s.highlights(&body_text);
-            base.max_w(px(body_max)).child(crate::views::main::label_hl(t, body_text, hl, "text.primary", "font.reader.body")).into_any_element()
+            let label = text_with_hits(s, area, i, None, t, body_text, "text.primary");
+            base.max_w(px(body_max)).child(label).into_any_element()
         }
         Some(Body::Plain(blocks)) => {
             // A text body is one paragraph per line: lines sit flush and a
@@ -880,8 +884,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                     d = d.child(selectable(&*s, area, i, j, div().h(px(14.)).into_any_element(), t, cx));
                     continue;
                 }
-                let hl = s.highlights(&p);
-                let para = crate::views::main::label_hl(t, p, hl, if depth > 0 { "text.secondary" } else { "text.primary" }, "font.reader.body");
+                let para = text_with_hits(s, area, i, Some(j), t, p, if depth > 0 { "text.secondary" } else { "text.primary" });
                 let para = if depth > 0 { para.pl(px(SPACING[3] * depth as f32)).border_l_2().border_color(t.hsla("border.subtle")) } else { para };
                 d = d.child(selectable(&*s, area, i, j, para.into_any_element(), t, cx));
             }
@@ -889,6 +892,17 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         }
         None => base.max_w(px(body_max)).into_any_element(),
     }
+}
+
+/// Text of a body, with what Find found in it tinted, or else the words of the
+/// search it was opened from (REQ-SRC-12).
+fn text_with_hits(s: &ReaderState, area: &ReaderArea, i: usize, para: Option<usize>, t: &Theme, text: String, token: &str) -> gpui::Div {
+    let hits = s.find_in_text(i, para, &text);
+    if hits.is_empty() {
+        let hl = s.highlights(&text);
+        return crate::views::main::label_hl(t, text, hl, token, "font.reader.body");
+    }
+    find::text(&area.state, s.find_bringing(), t, text, hits, token, "font.reader.body")
 }
 
 /// An HTML body `body_w` pt wide in a column only `col_w` pt wide (REQ-RDR-35,

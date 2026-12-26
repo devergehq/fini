@@ -19,6 +19,7 @@ mod parity;
 mod pixels;
 mod privacy;
 mod reopen;
+mod find;
 mod reader;
 mod search_live;
 mod search_ui;

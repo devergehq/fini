@@ -1,0 +1,493 @@
+//! Find in the open conversation (REQ-SRC-13), in a drawn window over real
+//! messages: ⌘G and ⇧⌘G step, and the reader opens and scrolls to the match.
+
+use fini_app::app;
+use fini_app::keymap::{Keymap, Platform, Preset};
+use fini_app::reader::fetch::Why;
+use fini_app::reader::find::Status;
+use fini_app::reader::state::ReaderState;
+use fini_app::reader::{self, MemorySource};
+use fini_app::state::fixture::Builder;
+use fini_app::state::layout::WindowKind;
+use fini_app::state::mailbox::Mailbox;
+use fini_app::views::main::model::{Pane, Shared, SharedRef, WindowModel};
+use fini_app::views::main::MainView;
+use fini_core::class::MailClass;
+use fini_core::ids::{AccountId, MessageId, ThreadId};
+use fini_core::label::Label;
+use fini_render::fetch::Fetcher;
+use fini_render::readstate::MarkRead;
+use fini_render::remote::RemoteMode;
+use fini_render::thread::CardState;
+use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Default)]
+struct CountingFetcher(Arc<AtomicUsize>);
+
+impl Fetcher for CountingFetcher {
+    fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("no network in tests".into())
+    }
+}
+
+fn html(body: &str) -> Vec<u8> {
+    format!("From: Vendor <billing@vendor.example>\r\nTo: me@example.com\r\nSubject: S\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>{body}</body></html>\r\n").into_bytes()
+}
+
+fn plain(body: &str) -> Vec<u8> {
+    format!("From: Vendor <billing@vendor.example>\r\nTo: me@example.com\r\nSubject: S\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n", body.replace('\n', "\r\n")).into_bytes()
+}
+
+/// `text` as quoted history under `reply`, as Gmail sends it.
+fn quoting(reply: &str, text: &str) -> Vec<u8> {
+    html(&format!("<p>{reply}</p><div class=\"gmail_quote\"><blockquote><p>{text}</p></blockquote></div>"))
+}
+
+fn filler(n: usize) -> String {
+    "<p>Some ordinary words that fill a line or two of this column and are not looked for.</p>".repeat(n)
+}
+
+/// Conversations, each of these messages, oldest first, all read. None: its
+/// source is not here yet.
+fn mailbox(threads: &[Vec<Option<Vec<u8>>>]) -> (Mailbox, MemorySource) {
+    let mut b = Builder::default().account("a1", "PER", "me@example.com");
+    for i in 1..=threads.len() {
+        b = b.thread("a1", &format!("t{i}"), "Vendor", &format!("Subject {i}"), MailClass::Important, &[]);
+    }
+    let mut mb = b.build();
+    let mut src = MemorySource::default();
+    for (i, raws) in threads.iter().enumerate() {
+        let t = ThreadId::new(format!("t{}", i + 1));
+        let first = mb.messages[&MessageId::new(format!("{t}-m1"))].clone();
+        let mut ids = vec![];
+        for (k, raw) in raws.iter().enumerate() {
+            let mut m = first.clone();
+            m.id = MessageId::new(format!("{t}-m{}", k + 1));
+            m.date_ms = 1_000_000 - i as i64 * 10_000 + k as i64;
+            m.labels.remove(&Label::Unread);
+            if let Some(raw) = raw {
+                src.insert(m.id.clone(), raw.clone());
+            }
+            ids.push(m.id.clone());
+            mb.messages.insert(m.id.clone(), m);
+        }
+        let th = mb.threads.iter_mut().find(|x| x.id == t).unwrap();
+        th.messages = ids;
+        th.last_date_ms = 1_000_000 - i as i64 * 10_000 + raws.len() as i64;
+    }
+    mb.reindex();
+    (mb, src)
+}
+
+struct Opened<'a> {
+    view: gpui::Entity<MainView>,
+    vcx: &'a mut VisualTestContext,
+    shared: SharedRef,
+    fetches: Arc<AtomicUsize>,
+    state: Rc<RefCell<ReaderState>>,
+}
+
+fn open_all(cx: &mut TestAppContext, threads: &[Vec<Option<Vec<u8>>>]) -> Opened<'static> {
+    let (mb, src) = mailbox(threads);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let f = CountingFetcher(fetches.clone());
+    reader::configure(|s| {
+        s.source = Box::new(src);
+        s.fetcher = Box::new(f);
+        s.scale = 1.0;
+        s.deadline = Duration::from_secs(30);
+        s.mark_read = MarkRead::Manually;
+        s.policy.mode = RemoteMode::Ask;
+    });
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mb, Keymap::defaults(Platform::Mac, Preset::Fini))));
+    let s2 = shared.clone();
+    cx.update(|cx| app::init(cx, s2));
+    window(cx, shared, fetches)
+}
+
+fn window(cx: &mut TestAppContext, shared: SharedRef, fetches: Arc<AtomicUsize>) -> Opened<'static> {
+    let s3 = shared.clone();
+    let (view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(s3, WindowKind::Viewer), None, window, cx));
+    let vcx: &'static mut VisualTestContext = Box::leak(Box::new(vcx.clone()));
+    vcx.simulate_resize(size(px(1300.), px(900.)));
+    vcx.update(|w, _| w.activate_window());
+    view.update(vcx, |v, cx| {
+        v.model.focus = Pane::Reader;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let state = reader::states().last().cloned().expect("a reader");
+    Opened { view, vcx, shared, fetches, state }
+}
+
+fn open(cx: &mut TestAppContext, raws: &[Vec<u8>]) -> Opened<'static> {
+    open_all(cx, &[raws.iter().cloned().map(Some).collect()])
+}
+
+impl Opened<'_> {
+    fn redraw(&mut self) {
+        for _ in 0..3 {
+            self.vcx.update(|w, _| w.refresh());
+            self.vcx.run_until_parked();
+        }
+    }
+
+    fn find(&mut self, q: &str) -> Status {
+        self.view.update_in(self.vcx, |v, w, cx| v.run("fini.find", Some(q), w, cx));
+        self.redraw();
+        self.status()
+    }
+
+    fn keys(&mut self, k: &str) -> Status {
+        self.vcx.simulate_keystrokes(k);
+        self.redraw();
+        self.status()
+    }
+
+    fn status(&self) -> Status {
+        self.state.borrow().find_status().expect("Find is open")
+    }
+
+    /// "at of total".
+    fn count(&self) -> (Option<usize>, usize) {
+        let s = self.status();
+        (s.at, s.total)
+    }
+
+    fn open_cards(&self) -> Vec<bool> {
+        self.state.borrow().cards.iter().map(|c| c.state == CardState::Expanded).collect()
+    }
+
+    fn quotes_open(&self, i: usize) -> bool {
+        self.state.borrow().cards[i].body.as_ref().is_some_and(|b| b.quotes_expanded)
+    }
+
+    fn scroll(&self) -> f32 {
+        -f32::from(self.state.borrow().scroll.offset().y)
+    }
+
+    /// Where the match shown in HTML card `i` is on screen, which must be in
+    /// the pane: its middle, in window pt.
+    fn seen(&mut self, i: usize, body: &'static str) -> f32 {
+        let b = self.vcx.debug_bounds(body).unwrap_or_else(|| panic!("{body} is not drawn"));
+        let rects = self.state.borrow_mut().find_places(i, 0.0, f32::from(b.size.height));
+        let r = rects.into_iter().find(|(now, _)| *now).expect("the match shown is drawn").1;
+        let y = f32::from(b.origin.y) + (r.y0 + r.y1) / 2.0;
+        let pane = self.state.borrow().scroll.bounds();
+        assert!(y > f32::from(pane.top()) && y < f32::from(pane.bottom()), "{y} is in the pane {pane:?}");
+        y
+    }
+}
+
+/// The spec's own case: the word is only in the quoted history of an earlier
+/// message that is folded to its line.
+#[gpui::test]
+fn src_13_find_in_thread_expands_collapsed_message_and_quote(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[quoting("Sounds good.", "On Monday: the escrow clause stays."), html("<p>Nothing here.</p>"), html("<p>Latest reply, nothing here.</p>")]);
+    assert_eq!(o.open_cards(), [false, false, true]);
+    let s = o.find("Escrow");
+    assert_eq!((s.at, s.total, s.text()), (Some(1), 1, "1 of 1".to_string()));
+    assert_eq!(o.open_cards(), [true, false, true], "only the message that has it");
+    assert!(o.quotes_open(0), "and its quote");
+    o.seen(0, "reader-body-0");
+}
+
+#[gpui::test]
+fn src_13_a_plain_text_quote_is_found_and_scrolled_to(cx: &mut TestAppContext) {
+    let long = "A line of the reply.\n\n".repeat(80);
+    let mut o = open(cx, &[plain(&format!("{long}On Monday Ana wrote:\n> the escrow clause\n> stays")), plain("Latest.")]);
+    let s = o.find("escrow");
+    assert_eq!((s.at, s.total), (Some(1), 1));
+    assert_eq!(o.open_cards(), [true, true]);
+    let (st, pane) = (o.state.clone(), o.state.borrow().scroll.bounds());
+    let j = st.borrow_mut().paragraphs(0).iter().position(|p| p.contains("escrow")).unwrap();
+    let text = st.borrow_mut().paragraphs(0)[j].clone();
+    let hit = st.borrow().find_in_text(0, Some(j), &text);
+    assert_eq!(hit.iter().map(|(now, r)| (*now, &text[r.clone()])).collect::<Vec<_>>(), [(true, "escrow")]);
+    let name: &'static str = Box::leak(format!("reader-para-0-{j}").into_boxed_str());
+    let b = o.vcx.debug_bounds(name).expect("the paragraph is drawn");
+    assert!(b.top() >= pane.top() && b.bottom() <= pane.bottom(), "{b:?} in {pane:?}");
+    assert!(o.scroll() > 100.0);
+}
+
+#[gpui::test]
+fn src_13_next_and_previous_go_round_and_scroll(cx: &mut TestAppContext) {
+    let gap = filler(40);
+    let mut o = open(cx, &[html("<p>escrow one</p>"), html(&format!("<p>escrow two</p>{gap}<p>Escrow three</p>{gap}<p>ESCROW four</p>"))]);
+    // What can be seen comes first; the folded message counts all the same.
+    let s = o.find("escrow");
+    assert_eq!((s.at, s.total), (Some(2), 4));
+    assert_eq!(o.open_cards(), [false, true]);
+    let top = o.scroll();
+    assert_eq!(o.keys("cmd-g").at, Some(3));
+    o.seen(1, "reader-body-1");
+    let lower = o.scroll();
+    assert!(lower > top + 300.0);
+    assert_eq!(o.keys("cmd-g").at, Some(4));
+    o.seen(1, "reader-body-1");
+    // Past the last is the first, in the message that was folded.
+    assert_eq!(o.keys("cmd-g").at, Some(1));
+    assert_eq!(o.open_cards(), [true, true]);
+    o.seen(0, "reader-body-0");
+    // And before the first is the last.
+    assert_eq!(o.keys("cmd-shift-g").at, Some(4));
+    o.seen(1, "reader-body-1");
+    assert_eq!(o.keys("cmd-shift-g").at, Some(3));
+}
+
+#[gpui::test]
+fn src_13_one_match_stays_and_none_says_so(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html("<p>Sounds good.</p>"), html("<p>the escrow clause</p>")]);
+    assert_eq!(o.find("escrow").text(), "1 of 1");
+    assert_eq!(o.keys("cmd-g").text(), "1 of 1");
+    assert_eq!(o.keys("cmd-shift-g").text(), "1 of 1");
+    let s = o.find("zebra");
+    assert_eq!((s.at, s.text()), (None, "No matches".to_string()));
+    assert_eq!(o.open_cards(), [false, true], "nothing was opened");
+    assert_eq!(o.keys("cmd-g").text(), "No matches");
+    assert_eq!(o.find("").text(), "");
+}
+
+/// A preheader nobody sees holds the word: it counts until its message is laid
+/// out, and the same press goes on to the next one there is.
+#[gpui::test]
+fn src_13_a_step_never_lands_on_hidden_text(cx: &mut TestAppContext) {
+    let hidden = html("<div style=\"display:none\">escrow in the preheader</div><p>Nothing to see.</p>");
+    let both = html("<div style=\"display:none\">escrow in the preheader</div><p>The escrow clause.</p>");
+    let mut o = open(cx, &[html("<p>first escrow</p>"), hidden.clone(), both, hidden, html("<p>escrow last</p>")]);
+    let s = o.find("escrow");
+    assert_eq!((s.at, s.total), (Some(6), 6), "two of these are not there to see");
+    assert_eq!(o.keys("cmd-g").at, Some(1));
+    // One press goes past the second message to the third.
+    let s = o.keys("cmd-g");
+    assert_eq!((s.at, s.total), (Some(2), 4), "the total is put right");
+    assert_eq!(o.open_cards(), [true, false, true, false, true], "what was opened for nothing is folded again");
+    assert_eq!(o.state.borrow().focus, 2);
+    o.seen(2, "reader-body-2");
+    let s = o.keys("cmd-g");
+    assert_eq!((s.at, s.total), (Some(3), 3));
+    o.seen(4, "reader-body-4");
+    // Backwards the same.
+    assert_eq!(o.keys("cmd-shift-g").at, Some(2));
+}
+
+#[gpui::test]
+fn src_13_only_hidden_text_comes_to_no_matches(cx: &mut TestAppContext) {
+    let hidden = html("<div style=\"display:none\">escrow</div><p>Nothing to see.</p>");
+    let mut o = open(cx, &[hidden.clone(), hidden, html("<p>Latest.</p>")]);
+    assert_eq!(o.find("escrow").text(), "No matches");
+    assert_eq!(o.open_cards(), [false, false, true]);
+    assert_eq!(o.state.borrow().focus, 2);
+}
+
+/// The open message has the word before, inside and after its quoted history.
+#[gpui::test]
+fn src_13_quoted_history_opens_only_for_a_match_in_it(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[quoting("The escrow clause.", "Your escrow, as I wrote, and escrow again.")]);
+    let s = o.find("escrow");
+    assert_eq!((s.at, s.total, o.quotes_open(0)), (Some(1), 3, false));
+    assert_eq!((o.keys("cmd-g").at, o.quotes_open(0)), (Some(2), true));
+    o.seen(0, "reader-body-0");
+    assert_eq!(o.keys("cmd-g").at, Some(3));
+    assert_eq!(o.keys("cmd-g").at, Some(1));
+    // Going back from the start reaches the last of a closed quote.
+    let mut o = open(cx, &[quoting("The escrow clause.", "Your escrow, as I wrote, and escrow again.")]);
+    o.find("escrow");
+    assert_eq!((o.keys("cmd-shift-g").at, o.count().1), (Some(3), 3));
+}
+
+/// Letter by letter: the match stays where it is while it still is one, and a
+/// message opened for a shorter word is folded again.
+#[gpui::test]
+fn src_13_typing_stays_put_and_folds_what_it_opened(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html("<p>esplanade</p>"), html("<p>the escrow clause</p>"), html("<p>Latest.</p>")]);
+    assert_eq!(o.find("es").total, 3, "Latest has one too");
+    assert_eq!(o.open_cards(), [false, false, true], "the one to be seen comes first");
+    o.find("esp");
+    assert_eq!(o.open_cards(), [true, false, true]);
+    o.find("escr");
+    assert_eq!(o.open_cards(), [false, true, true]);
+    assert_eq!(o.find("escrow").text(), "1 of 1");
+    assert_eq!(o.open_cards(), [false, true, true]);
+    // A step says the user wants it: it stays.
+    o.keys("cmd-g");
+    o.find("Latest");
+    assert_eq!(o.open_cards(), [false, true, true]);
+}
+
+/// Opening Find, looking and stepping ask for nothing remote, and paint
+/// nothing again to tint a match.
+#[gpui::test]
+fn src_13_nothing_remote_is_loaded_and_nothing_painted_again(cx: &mut TestAppContext) {
+    let picture = |w: &str| html(&format!("<p>{w}</p><img src=\"https://img.vendor.example/escrow.png\" width=\"30\" height=\"20\">"));
+    let mut o = open(cx, &[picture("the escrow clause"), picture("escrow and escrow")]);
+    let paints = o.state.borrow().paints;
+    assert_eq!(o.find("escrow").total, 3, "an address is not text");
+    assert_eq!(o.keys("cmd-g").at, Some(3));
+    assert_eq!(o.state.borrow().paints, paints, "tints are drawn over the picture");
+    assert_eq!(o.keys("cmd-g").at, Some(1));
+    assert_eq!(o.open_cards(), [true, true]);
+    assert_eq!(o.fetches.load(Ordering::SeqCst), 0);
+    // Where pictures always load, looking still loads none.
+    let mut o = open(cx, &[picture("the escrow clause"), html("<p>escrow</p>")]);
+    reader::set_remote_mode(RemoteMode::Always);
+    o.redraw();
+    let before = o.fetches.load(Ordering::SeqCst);
+    assert_eq!(o.find("escrow").total, 2);
+    assert_eq!(o.fetches.load(Ordering::SeqCst), before);
+    // Going to the match opens the message, as a click on it would.
+    o.keys("cmd-g");
+    assert_eq!(o.fetches.load(Ordering::SeqCst), before + 1);
+    reader::set_remote_mode(RemoteMode::Ask);
+}
+
+/// A message whose source is not here: Find asks for it again as opening it
+/// does, says it is coming or cannot be loaded, and finds it once it is here.
+#[gpui::test]
+fn src_13_a_message_not_here_yet_joins_or_is_said_to_have_failed(cx: &mut TestAppContext) {
+    let mut o = open_all(cx, &[vec![None, None, Some(html(&format!("{}<p>escrow at the end</p>", filler(60))))]]);
+    let key = |k: usize| (AccountId::new("a1"), MessageId::new(format!("t1-m{k}")));
+    assert_eq!(reader::take_wanted_bodies().len(), 2, "asked for when the conversation opened");
+    reader::bodies_failed(&[(key(1).0, key(1).1, Why::Connection), (key(2).0, key(2).1, Why::Gone)]);
+    let s = o.find("escrow");
+    assert_eq!(reader::take_wanted_bodies(), [key(1)], "one that is gone is not asked for again");
+    assert_eq!((s.at, s.total, s.waiting, s.failed), (Some(1), 1, 1, 1));
+    assert_eq!(s.text(), "1 of 1 · 1 message still loading · 1 message could not be loaded");
+    let y = o.seen(2, "reader-body-2");
+    // It arrives: the cards are built again, and the match shown is still the
+    // one shown, in view.
+    let (_, src) = mailbox(&[vec![Some(html("<p>the escrow clause</p>")), None, Some(html(&format!("{}<p>escrow at the end</p>", filler(60))))]]);
+    reader::configure(|s| s.source = Box::new(src));
+    reader::bodies_arrived(&[key(1)]);
+    o.redraw();
+    let s = o.status();
+    assert_eq!((s.at, s.total, s.waiting, s.failed), (Some(2), 2, 0, 1));
+    assert!((o.seen(2, "reader-body-2") - y).abs() < 60.0);
+    assert_eq!(o.keys("cmd-g").at, Some(1));
+}
+
+/// What was opened for a match is open after the cards are built again, its
+/// quote too.
+#[gpui::test]
+fn src_13_an_arrival_keeps_the_message_and_quote_open(cx: &mut TestAppContext) {
+    let quote = quoting("Sounds good.", "the escrow clause");
+    let mut o = open_all(cx, &[vec![Some(quote.clone()), None, Some(html("<p>Latest.</p>"))]]);
+    o.find("escrow");
+    assert_eq!((o.open_cards(), o.quotes_open(0)), (vec![true, false, true], true));
+    let (_, src) = mailbox(&[vec![Some(quote), Some(html("<p>came late</p>")), Some(html("<p>Latest.</p>"))]]);
+    reader::configure(|s| s.source = Box::new(src));
+    reader::bodies_arrived(&[(AccountId::new("a1"), MessageId::new("t1-m2"))]);
+    o.redraw();
+    assert_eq!((o.open_cards(), o.quotes_open(0)), (vec![true, false, true], true));
+    assert_eq!(o.count(), (Some(1), 1));
+    o.seen(0, "reader-body-0");
+}
+
+/// Which messages are unread, by number.
+fn unread(o: &Opened, n: usize) -> Vec<usize> {
+    let s = o.shared.borrow();
+    (1..=n).filter(|k| s.mailbox.messages[&MessageId::new(format!("t1-m{k}"))].is_unread()).collect()
+}
+
+/// Mark as read is about opening the conversation. A match shown in a folded
+/// message marks what a click on that message would: nothing.
+#[gpui::test]
+fn src_13_showing_a_match_marks_read_what_a_click_would(cx: &mut TestAppContext) {
+    for setting in [MarkRead::Manually, MarkRead::WhenOpened] {
+        let mut left = vec![];
+        for by_find in [false, true] {
+            let mut o = open(cx, &[html("<p>the escrow clause</p>"), html("<p>Latest.</p>")]);
+            reader::configure(|s| s.mark_read = setting);
+            // Unread after it was opened, as one that has just come in is.
+            o.shared.borrow_mut().mailbox.messages.get_mut(&MessageId::new("t1-m1")).unwrap().labels.insert(Label::Unread);
+            o.redraw();
+            assert_eq!(unread(&o, 2), [1]);
+            if by_find {
+                o.find("escrow");
+            } else {
+                let l = o.vcx.debug_bounds("reader-card-line-0").unwrap();
+                o.vcx.simulate_click(l.center(), Modifiers::none());
+                o.redraw();
+            }
+            assert_eq!(o.open_cards(), [true, true]);
+            left.push(unread(&o, 2));
+        }
+        assert_eq!(left[0], left[1], "{setting:?}");
+    }
+    reader::configure(|s| s.mark_read = MarkRead::default());
+}
+
+#[gpui::test]
+fn src_13_closing_leaves_the_reader_as_it_is(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[quoting("Sounds good.", &format!("{}the escrow clause", filler(40))), html(&filler(40))]);
+    o.find("escrow");
+    let was = (o.scroll(), o.open_cards(), o.quotes_open(0), o.state.borrow().focus);
+    assert!(was.0 > 100.0);
+    o.state.borrow_mut().find_close();
+    o.redraw();
+    assert_eq!((o.scroll(), o.open_cards(), o.quotes_open(0), o.state.borrow().focus), was);
+    assert!(o.state.borrow().find_status().is_none());
+}
+
+#[gpui::test]
+fn src_13_another_conversation_closes_it(cx: &mut TestAppContext) {
+    let mut o = open_all(cx, &[vec![Some(html("<p>escrow</p>"))], vec![Some(html("<p>escrow too</p>"))]]);
+    o.find("escrow");
+    o.view.update_in(o.vcx, |v, w, cx| v.run("fini.next", None, w, cx));
+    o.redraw();
+    assert!(o.state.borrow().find_status().is_none());
+}
+
+/// Each window has its own Find, on the same conversation too.
+#[gpui::test]
+fn src_13_two_windows_find_apart(cx: &mut TestAppContext) {
+    let mut a = open(cx, &[html("<p>the escrow clause</p>"), html("<p>Latest zebra, zebra.</p>")]);
+    let mut b = window(cx, a.shared.clone(), a.fetches.clone());
+    a.find("escrow");
+    assert!(b.state.borrow().find_status().is_none());
+    assert_eq!(b.open_cards(), [false, true]);
+    assert_eq!(b.find("zebra").text(), "1 of 2");
+    assert_eq!(b.keys("cmd-g").text(), "2 of 2");
+    assert_eq!(a.status().text(), "1 of 1");
+}
+
+/// A new width lays the message out again: the match shown is the same one and
+/// its tint is where the words now are.
+#[gpui::test]
+fn src_13_a_new_width_keeps_the_match(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html(&format!("{}<p>the escrow clause</p>{}<p>escrow</p>", filler(5), filler(5)))]);
+    o.find("escrow");
+    o.keys("cmd-g");
+    let y = |o: &Opened| o.state.borrow_mut().find_places(0, 0.0, 1e6).iter().find(|(now, _)| *now).unwrap().1;
+    let was = y(&o);
+    o.vcx.simulate_resize(size(px(1150.), px(900.)));
+    o.redraw();
+    assert_eq!(o.count(), (Some(2), 2));
+    let now = y(&o);
+    assert_ne!(was, now);
+    let range = o.state.borrow_mut().cards[0].body.as_mut().map(|b| match &mut b.body {
+        fini_render::reader::Body::Html(r) => {
+            let at = r.visible_text().rfind("escrow").unwrap();
+            r.select_range(at..at + 6).unwrap().rects[0]
+        }
+        _ => panic!("html"),
+    });
+    assert_eq!(range, Some(now));
+}
+
+#[gpui::test]
+fn src_13_find_next_is_grey_without_a_match(cx: &mut TestAppContext) {
+    let mut o = open(cx, &[html("<p>the escrow clause</p>")]);
+    let active = |o: &mut Opened| o.view.read_with(o.vcx, |v, _| v.model.menu_state().active_find);
+    assert!(!active(&mut o));
+    o.find("escrow");
+    assert!(active(&mut o));
+    o.find("zebra");
+    assert!(!active(&mut o));
+}

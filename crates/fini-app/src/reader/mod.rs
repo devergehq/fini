@@ -9,6 +9,7 @@
 //! keymap on the first press (REQ-RDR-06).
 
 pub mod fetch;
+pub mod find;
 pub mod select;
 pub mod source;
 pub mod state;
@@ -32,6 +33,9 @@ pub use state::{shared, ReaderShared};
 /// Commands the reader handles itself.
 pub const METADATA: &str = "fini.view.metadata";
 pub const RAW_SOURCE: &str = "fini.view.raw_source";
+pub const FIND: &str = "fini.find";
+pub const FIND_NEXT: &str = "fini.find_next";
+pub const FIND_PREVIOUS: &str = "fini.find_previous";
 pub const LOAD_IMAGES: &str = "fini.view.load_images";
 pub const ORIGINAL_COLOURS: &str = "fini.view.original_colours";
 
@@ -150,12 +154,11 @@ impl Area for ReaderArea {
         state.first_message = s.focus == 0;
         state.last_message = s.focus + 1 >= s.cards.len();
         state.blocked_remote = s.can_load_remote();
+        state.active_find |= s.find_active();
     }
 
-    fn run(&mut self, w: &mut WindowModel, cmd: &str, _arg: Option<&str>) -> bool {
-        if w.focused_thread().is_none() {
-            return false;
-        }
+    fn run(&mut self, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> bool {
+        let Some(thread) = w.focused_thread() else { return false };
         let mut s = self.state.borrow_mut();
         match cmd {
             METADATA => {
@@ -164,6 +167,14 @@ impl Area for ReaderArea {
             }
             RAW_SOURCE => {
                 s.toggle_raw();
+                true
+            }
+            FIND => {
+                s.find_open(thread, arg);
+                true
+            }
+            FIND_NEXT | FIND_PREVIOUS if s.find.is_some() => {
+                s.find_step(cmd == FIND_NEXT);
                 true
             }
             LOAD_IMAGES => {
