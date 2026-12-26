@@ -476,7 +476,7 @@ fn shots_invite_cards_in_the_reader() {
     use fini_app::reader::invite::{desk, Done, Lookup};
     use fini_mime::invite::Answer;
     use fini_provider::calendar::{CalendarEvent, Response};
-    let event = |r, imported| CalendarEvent { id: "e".into(), ical_uid: String::new(), cancelled: false, me: Some(("patrick@client.example".into(), r)), link: None, imported, original_start_ms: None };
+    let event = |r, imported| CalendarEvent { id: "e".into(), ical_uid: String::new(), cancelled: false, me: Some(("patrick@client.example".into(), r)), mine: false, link: None, imported, original_start_ms: None };
     let looked = |found| move |_: &mut _, key: &fini_app::reader::invite::Key| desk().borrow_mut().done(Done::Lookup { key: key.clone(), found }, |_| String::new(), 0);
     invite_shot("invite-new-light", 0, false, 1440., looked(Lookup::Found(event(Response::NeedsAction, false))));
     invite_shot("invite-missing-narrow-dark", 4, true, 1000., looked(Lookup::Missing));

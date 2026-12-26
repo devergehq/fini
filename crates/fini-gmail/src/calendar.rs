@@ -44,6 +44,7 @@ fn event(v: &Value) -> Option<CalendarEvent> {
             .as_array()
             .and_then(|a| a.iter().find(|a| a["self"] == true))
             .and_then(|a| Some((s(&a["email"])?, Response::parse(a["responseStatus"].as_str().unwrap_or_default())))),
+        mine: v["organizer"]["self"] == true || v["attendees"].as_array().is_some_and(|a| a.iter().any(|a| a["self"] == true && a["organizer"] == true)),
         // Only Google's own https page is ever opened from here.
         link: s(&v["htmlLink"]).filter(|l| url::Url::parse(l).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| h == "google.com" || h.ends_with(".google.com")))),
         imported: v["extendedProperties"]["private"][IMPORTED] == "1",
@@ -207,14 +208,16 @@ impl CalendarApi for GoogleCalendar {
         };
         // Installing tokens replaces the ones mail runs on, so they must be
         // this account's and still cover mail (REQ-PRV-31).
-        if let Some(email) = r.id_token.as_deref().and_then(id_token_email) {
-            if !self.address.is_empty() && email != self.address.to_lowercase() {
-                return Consent::WrongAccount(email);
-            }
+        let email = r.id_token.as_deref().and_then(id_token_email);
+        if let Some(e) = email.as_ref().filter(|e| **e != self.address.to_lowercase()) {
+            return Consent::WrongAccount(e.clone());
         }
         let scope = r.scope.clone().unwrap_or_default();
         if !oauth::has_scope(&scope, oauth::CALENDAR_EVENTS) || !oauth::has_scope(&scope, oauth::BASE_SCOPES[0]) {
             return Consent::Declined;
+        }
+        if email.is_none() {
+            return Consent::Failed("Google didn't say which account you signed in to, so Fini changed nothing. Try again.".into());
         }
         self.creds.install(&r, (self.now)()).await;
         Consent::Granted
@@ -274,6 +277,16 @@ impl CalendarApi for GoogleCalendar {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_id_token_without_an_email_names_nobody() {
+        use base64::Engine;
+        let jwt = |claims: &str| format!("h.{}.s", super::URL_SAFE_NO_PAD.encode(claims));
+        assert_eq!(super::id_token_email(&jwt(r#"{"email":"Pat@Client.example"}"#)).as_deref(), Some("pat@client.example"));
+        for bad in [jwt(r#"{"sub":"1"}"#), jwt(r#"{"email":null}"#), jwt("x"), "x".into()] {
+            assert_eq!(super::id_token_email(&bad), None);
+        }
+    }
+
     #[test]
     fn rfc3339_times_are_instants() {
         for s in ["1970-01-01T00:00:00Z", "2028-02-29T23:59:59Z", "2026-12-31T13:00:00Z", "2027-01-01T00:00:00Z"] {

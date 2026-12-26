@@ -477,10 +477,10 @@ impl ComposeArea {
                 }
                 let r = eng.borrow_mut().cancel_hold(draft.as_str());
                 // "Email my answer" was never a draft: undoing it drops it.
-                let reply = r.as_ref().is_some_and(|(id, _)| eng.borrow().get(*id).is_some_and(|c| c.calendar_reply.is_some()));
-                if let (true, Some((id, _))) = (reply, &r) {
-                    eng.borrow_mut().composers.remove(id);
-                    crate::reader::invite::mail_ended(draft.as_str(), false);
+                let reply = r.as_ref().and_then(|(id, _)| eng.borrow().get(*id).filter(|c| c.calendar_reply.is_some()).map(|c| (*id, c.account.clone())));
+                if let Some((id, account)) = reply {
+                    eng.borrow_mut().composers.remove(&id);
+                    crate::reader::invite::mail_ended(&account, draft.as_str(), false);
                     w.toast = Some("Answer not emailed".into());
                     return true;
                 }

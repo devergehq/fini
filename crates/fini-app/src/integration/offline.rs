@@ -474,7 +474,7 @@ impl CalendarApi for OfflineCalendar {
     }
     async fn import(&self, _: &fini_core::HumanCaller, n: &NewEvent) -> Result<CalendarEvent, CalendarError> {
         self.call(format!("import {} {}", n.ical_uid, n.me))?;
-        let e = CalendarEvent { id: format!("imported-{}", n.ical_uid), ical_uid: n.ical_uid.clone(), cancelled: false, me: Some((n.me.clone(), Response::NeedsAction)), link: None, imported: true, original_start_ms: None };
+        let e = CalendarEvent { id: format!("imported-{}", n.ical_uid), ical_uid: n.ical_uid.clone(), cancelled: false, me: Some((n.me.clone(), Response::NeedsAction)), mine: false, link: None, imported: true, original_start_ms: None };
         self.events.lock().unwrap().push(e.clone());
         Ok(e)
     }

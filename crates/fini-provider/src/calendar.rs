@@ -46,6 +46,9 @@ pub struct CalendarEvent {
     /// The account's own attendee row: its address and answer. `None` when the
     /// event is in the calendar but does not list the account as a guest.
     pub me: Option<(String, Response)>,
+    /// The account organises it: its row is not a guest's answer, so Fini
+    /// never patches the event.
+    pub mine: bool,
     /// Opens the event in Google Calendar.
     pub link: Option<String>,
     /// Added by Fini's Add to Google Calendar: the organiser is not told of answers (D182).

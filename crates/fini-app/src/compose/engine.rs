@@ -1038,7 +1038,7 @@ impl ComposeEngine {
                     Ok(_) => {
                         let s = self.sends.remove(pos);
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
-                        crate::reader::invite::mail_ended(&s.key, true);
+                        crate::reader::invite::mail_ended(&AccountId::new(s.account.clone()), &s.key, true);
                         if let Some(d) = s.draft {
                             self.jobs.push(Job::DeleteDraft { account: AccountId::new(s.account), draft: d });
                         }

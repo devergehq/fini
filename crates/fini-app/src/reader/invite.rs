@@ -24,6 +24,9 @@ use std::sync::Arc;
 /// Every account's calendar, by account.
 pub type Calendars = BTreeMap<AccountId, Arc<dyn CalendarApi>>;
 
+/// What an invite's key in the account's stored state starts with.
+const STATE: &str = "invite:";
+
 /// One invite: the account the mail is in, the event, and the instance of a
 /// series when it is about one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,7 +47,7 @@ impl Key {
     }
 
     fn state(&self) -> String {
-        format!("invite:{}|{}", self.uid, self.instance)
+        format!("{STATE}{}|{}", self.uid, self.instance)
     }
 }
 
@@ -100,6 +103,14 @@ impl Remembered {
     /// The send that carries the emailed answer.
     pub fn email_key(&self) -> Option<&str> {
         self.email.as_ref().map(|(k, ..)| k.as_str())
+    }
+
+    /// The email went, or was taken back and may be offered again.
+    fn email_ended(&mut self, sent: bool) {
+        match &mut self.email {
+            Some(e) if sent => e.2 = true,
+            e => *e = None,
+        }
     }
 
     pub fn answer(&self) -> Option<Answer> {
@@ -249,8 +260,9 @@ pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) ->
             };
             let result = match found {
                 Lookup::Found(e) => match e.me.clone() {
-                    Some((me, _)) => api.answer(human, &e.id, &me, response(answer)).await.map_err(Lookup::Failed),
-                    None => Err(Lookup::Found(e)),
+                    // Not a guest, or the organiser: there is no answer to set.
+                    Some((me, _)) if !e.mine => api.answer(human, &e.id, &me, response(answer)).await.map_err(Lookup::Failed),
+                    _ => Err(Lookup::Found(e)),
                 },
                 other => Err(other),
             };
@@ -642,6 +654,10 @@ pub fn face(e: &Entry, f: &Facts) -> Face {
     } else if matches!(e.lookup, Lookup::NoInstance) && target.granted {
         face.buttons = vec![open("Open in Google Calendar")];
         face.note = ("info", "This invite is for one date of a repeating event, and Fini couldn't tell which one. Answer it in Google Calendar.".into(), Tone::Muted);
+    } else if found.is_some_and(|ev| ev.mine) {
+        face.chip = ("calendar-check", "In your calendar".into(), Tone::Muted);
+        face.buttons = vec![open("Open in Google Calendar")];
+        face.note = ("info", "You organise this event, so there is no answer to send. Change it in Google Calendar.".into(), Tone::Muted);
     } else if found.is_some_and(|ev| ev.me.is_none()) {
         face.chip = ("calendar-check", "In your calendar".into(), Tone::Muted);
         face.buttons = vec![open("Open in Google Calendar")];
@@ -674,10 +690,15 @@ pub fn face(e: &Entry, f: &Facts) -> Face {
             (true, Some(_), Some(Email::Held)) => format!("Emailing {org} in a moment. Undo stops it."),
             (true, Some(_), Some(Email::Outbox)) => format!("Your email to {org} is in the Outbox."),
             _ => {
-                if i.organizer.as_ref().is_some_and(|o| o.email.contains('@')) && !changing {
-                    face.buttons.push(Button { label: "Email my answer".into(), act: Act::Email, look: Look::Plain, icon: Some("send"), trail: None });
+                let base = format!("You added this event yourself, so Google doesn't tell {org}.");
+                match &i.organizer {
+                    Some(o) if !changing => {
+                        face.buttons.push(Button { label: "Email my answer".into(), act: Act::Email, look: Look::Plain, icon: Some("send"), trail: None });
+                        // The name is the sender's choice; the address is where it goes.
+                        format!("{base} Email my answer goes to {}.", o.email)
+                    }
+                    _ => base,
                 }
-                format!("You added this event yourself, so Google doesn't tell {org}.")
             }
         };
         face.note = ("check", format!("{head} {tail}").trim_end().into(), Tone::Muted);
@@ -718,7 +739,7 @@ pub struct Letter {
 }
 
 pub fn letter(i: &Invite, me: &Person, a: Answer, now_ms: i64, zone: &TimeZone) -> Option<Letter> {
-    let to = i.organizer.as_ref().filter(|o| o.email.contains('@'))?.email.clone();
+    let to = i.organizer.as_ref()?.email.clone();
     let (head, said) = match a {
         Answer::Yes => ("Accepted", "accepted"),
         Answer::Maybe => ("Tentative", "tentatively accepted"),
@@ -830,7 +851,7 @@ impl Desk {
                 }
             }
             Act::Email => {
-                if let Lookup::Found(CalendarEvent { me: Some((_, r)), .. }) = &e.lookup {
+                if let Lookup::Found(CalendarEvent { me: Some((_, r)), mine: false, .. }) = &e.lookup {
                     let a = [Answer::Yes, Answer::Maybe, Answer::No].into_iter().find(|a| response(*a) == *r);
                     if let Some(a) = a {
                         return Next::Mail(a);
@@ -917,6 +938,7 @@ impl Desk {
                         let said = answer.label();
                         e.error = Some(match &l {
                             Lookup::Missing => format!("Google Calendar doesn't have this event, so your {said} wasn't sent. Add it first, then answer."),
+                            Lookup::Found(ev) if ev.mine => format!("You organise this event, so your {said} wasn't sent. Change it in Google Calendar."),
                             Lookup::Failed(x) => format!("{} Your {said} wasn't sent.", trouble(x)),
                             _ => format!("Your {said} wasn't sent. Answer this one in Google Calendar."),
                         });
@@ -984,19 +1006,34 @@ impl Desk {
         remember(key, &e.remembered);
     }
 
-    /// Undo took the email back (`sent` false), or it went.
-    fn mail_ended(&mut self, send: &str, sent: bool) {
-        for (k, e) in self.entries.iter_mut() {
-            if e.remembered.email.as_ref().is_some_and(|(s, ..)| s == send) {
-                if sent {
-                    e.remembered.email.as_mut().expect("checked").2 = true;
-                } else {
-                    e.remembered.email = None;
-                }
-                remember(k, &e.remembered);
+    /// Undo took the email back (`sent` false), or it went. An invite not
+    /// opened since the launch is known only to the store.
+    fn mail_ended(&mut self, m: &MailEnd) {
+        if let Some((k, e)) = self.entries.iter_mut().find(|(k, e)| k.account == m.account && e.remembered.email_key() == Some(&m.send)) {
+            e.remembered.email_ended(m.sent);
+            remember(k, &e.remembered);
+            return;
+        }
+        let Some(s) = crate::storage::installed() else { return };
+        let stored = s.store.state_with_prefix(&m.account, STATE).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "invite: emailed answer not looked up");
+            vec![]
+        });
+        for (state, bytes) in stored {
+            let Ok(mut r) = serde_json::from_slice::<Remembered>(&bytes) else { continue };
+            if r.email_key() == Some(&m.send) {
+                r.email_ended(m.sent);
+                put(&m.account, &state, &r);
             }
         }
     }
+}
+
+/// How an "Email my answer" send ended.
+struct MailEnd {
+    account: AccountId,
+    send: String,
+    sent: bool,
 }
 
 fn recall(key: &Key) -> Remembered {
@@ -1007,8 +1044,12 @@ fn recall(key: &Key) -> Remembered {
 }
 
 fn remember(key: &Key, r: &Remembered) {
+    put(&key.account, &key.state(), r);
+}
+
+fn put(account: &AccountId, state: &str, r: &Remembered) {
     if let (Some(s), Ok(b)) = (crate::storage::installed(), serde_json::to_vec(r)) {
-        if let Err(e) = s.store.put_state(&key.account, &key.state(), &b) {
+        if let Err(e) = s.store.put_state(account, state, &b) {
             tracing::warn!(error = %e, "invite: answer not remembered");
         }
     }
@@ -1016,16 +1057,24 @@ fn remember(key: &Key, r: &Remembered) {
 
 thread_local! {
     static DESK: Rc<RefCell<Desk>> = Rc::default();
+    /// Ended sends the desk has not taken yet.
+    static ENDED: RefCell<Vec<MailEnd>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The app's invites (GPUI runs on one thread).
 pub fn desk() -> Rc<RefCell<Desk>> {
-    DESK.with(Rc::clone)
+    let desk = DESK.with(Rc::clone);
+    if let Ok(mut d) = desk.try_borrow_mut() {
+        for m in ENDED.take() {
+            d.mail_ended(&m);
+        }
+    }
+    desk
 }
 
-/// The send engine delivered `send`, or its undo took it back.
-pub fn mail_ended(send: &str, sent: bool) {
-    if let Ok(mut d) = desk().try_borrow_mut() {
-        d.mail_ended(send, sent);
-    }
+/// The send engine delivered `send` from `account`, or its undo took it back.
+/// If the desk is in use now, its next user finds this first.
+pub fn mail_ended(account: &AccountId, send: &str, sent: bool) {
+    ENDED.with_borrow_mut(|v| v.push(MailEnd { account: account.clone(), send: send.into(), sent }));
+    desk();
 }

@@ -51,8 +51,10 @@ async fn account_in(secrets: Arc<MemorySecretStore>) -> (Arc<MockGmail>, GoogleA
     let a = compose(&mock, secrets, false);
     a.auth.reauthenticate().await.unwrap();
     mock.with(|s| {
+        // Google names the account whenever `openid email` is granted.
+        s.consent_email = Some(ME.into());
         s.events.push(json!({"id":"ev1","iCalUID":"u-1","htmlLink":"https://www.google.com/calendar/event?eid=1","attendees":[
-            {"email":"ava@example.com","responseStatus":"accepted"},{"email":ME,"self":true,"responseStatus":"needsAction"}]}))
+            {"email":"ava@example.com","responseStatus":"accepted"},{"email":ME,"self":true,"responseStatus":"needsAction"}]}));
     });
     mock.clear_requests();
     (mock, a)
@@ -131,6 +133,9 @@ async fn a_declined_partial_or_wrong_account_consent_leaves_mail_signed_in() {
     }
     mock.with(|s| (s.consent_scope, s.consent_email) = (None, Some("someone@else.example".into())));
     assert_eq!(a.calendar.request_access().await, Consent::WrongAccount("someone@else.example".into()));
+    // No ID token: it cannot be told whose tokens these are.
+    mock.with(|s| s.consent_email = None);
+    assert!(matches!(a.calendar.request_access().await, Consent::Failed(m) if m.contains("which account")));
     assert!(!a.calendar.granted());
     a.provider.list_mailboxes().await.expect("mail still works on its own grant");
     mock.with(|s| s.consent_email = Some(ME.to_uppercase()));
@@ -159,6 +164,21 @@ async fn an_unknown_invite_is_imported_marked_and_answerable() {
     let back = a.calendar.events_by_uid("nope").await.unwrap();
     assert!(back[0].imported && back[0].me == Some((ME.into(), Response::Declined)));
     assert_eq!(mock.count_prefix("POST", "/messages/send"), 0);
+}
+
+#[tokio::test]
+async fn an_event_the_account_organises_is_marked_as_its_own() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let me = |organizer: bool| json!([{"email":ME,"self":true,"organizer":organizer,"responseStatus":"accepted"}]);
+    mock.with(|s| {
+        s.events.push(json!({"id":"a","iCalUID":"by-organizer","organizer":{"email":ME,"self":true},"attendees":me(false)}));
+        s.events.push(json!({"id":"b","iCalUID":"by-row","organizer":{"email":"alias@client.example"},"attendees":me(true)}));
+        s.events.push(json!({"id":"c","iCalUID":"guest","organizer":{"email":"ava@example.com"},"attendees":me(false)}));
+    });
+    for (uid, mine) in [("by-organizer", true), ("by-row", true), ("guest", false)] {
+        assert_eq!(a.calendar.events_by_uid(uid).await.unwrap()[0].mine, mine, "{uid}");
+    }
 }
 
 #[tokio::test]
