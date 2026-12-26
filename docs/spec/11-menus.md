@@ -92,7 +92,7 @@ The Edit menu lists only what Fini implements. GPUI has no native text view (14)
 | Redo | `fini.redo` / `text.redo` | ⇧⌘Z | | an undone action exists |
 | — | | | | |
 | Cut | `system` | ⌘X | | text selection in an editable field |
-| Copy | `system` (text) / `fini.copy_thread` (list) | ⌘C | | text selection, or *selection* (copies subject, sender and link) |
+| Copy | `system` (text) / `fini.copy_thread` (list, or the text selected in the message being read, REQ-RDR-37) | ⌘C | | text selection, or *selection* (copies subject, sender and link) |
 | Paste | `system` | ⌘V | | an editable field has focus |
 | Paste and Match Style | `text.paste_plain` | ⌥⇧⌘V | | *compose* text |
 | Delete | text delete in a field; `fini.trash` in the list | | `⌫` | text selection, or *selection*. No key equivalent: a bare `⌫` key equivalent would fire while typing, so in the list it is 09's `List` binding only |

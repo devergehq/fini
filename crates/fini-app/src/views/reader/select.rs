@@ -5,7 +5,7 @@ use crate::reader::state::ReaderState;
 use crate::theme::{AccentRole, Theme};
 use crate::views::main::MainView;
 use gpui::prelude::*;
-use gpui::{canvas, fill, point, px, size, AnyElement, App, Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window};
+use gpui::{canvas, fill, point, px, size, AnyElement, App, Bounds, Context, DispatchPhase, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -15,12 +15,19 @@ pub fn to_body(b: Bounds<Pixels>, p: Point<Pixels>, zoom: f32) -> (f32, f32) {
 }
 
 /// Any press gives ⌘C and ⌘A back to the rest of the window; one on a message
-/// body then takes them (`ReaderState::keys`).
-pub fn press_elsewhere(state: Rc<RefCell<ReaderState>>) -> impl FnOnce(Bounds<Pixels>, (), &mut Window, &mut App) {
+/// body then takes them (`ReaderState::keys`). When the button comes up, Edit ›
+/// Copy is enabled or not for what is selected now.
+pub fn press_elsewhere(state: Rc<RefCell<ReaderState>>, view: Entity<MainView>) -> impl FnOnce(Bounds<Pixels>, (), &mut Window, &mut App) {
     move |_, _, window, _| {
         window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
             if phase == DispatchPhase::Capture {
                 state.borrow_mut().keys = false;
+            }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                let view = view.clone();
+                cx.defer(move |cx| view.update(cx, |v, cx| crate::app::refresh_menus(cx, &v.model)));
             }
         });
     }

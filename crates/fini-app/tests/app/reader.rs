@@ -1547,6 +1547,63 @@ fn rdr_37_cmd_a_selects_the_message_after_a_click_in_it_and_the_list_otherwise(c
     assert_eq!((selected(), rows_selected(&mut o)), (Some(all), 0));
 }
 
+/// Whether Edit › Copy is enabled in the menu bar as it was last built.
+fn copy_enabled(o: &mut Opened) -> bool {
+    o.vcx.update(|_, cx| {
+        let menus = cx.global::<fini_app::app::FiniGlobal>().last_menus.clone().expect("menus are built");
+        menus.iter().find(|m| m.title == "Edit").unwrap().flat().into_iter().find(|i| i.title == "Copy").expect("Edit › Copy").enabled
+    })
+}
+
+/// What Edit › Copy leaves on the pasteboard, which starts out as "before".
+fn menu_copied(o: &mut Opened) -> String {
+    o.vcx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+    o.view.update_in(o.vcx, |v, w, cx| v.run("fini.copy_thread", None, w, cx));
+    o.vcx.run_until_parked();
+    o.vcx.update(|_, cx| cx.read_from_clipboard()).and_then(|i| i.text()).unwrap_or_default()
+}
+
+fn copy_commands(o: &mut Opened) -> usize {
+    o.view.read_with(o.vcx, |v, _| v.model.ran.iter().filter(|c| *c == "fini.copy_thread").count())
+}
+
+#[gpui::test]
+fn rdr_37_edit_copy_copies_the_selected_text(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "rdr37-menu-copy");
+    drag(&mut o, at(b, 0., 28.), at(b, 700., 28.));
+    assert!(copy_enabled(&mut o));
+    assert_eq!(menu_copied(&mut o), "Alpha bravo charlie");
+    assert_eq!(copy_commands(&mut o), 0, "the conversation's copy does not run as well");
+}
+
+#[gpui::test]
+fn rdr_37_edit_copy_is_still_the_conversations_with_no_text_selected(cx: &mut TestAppContext) {
+    let (mut o, b) = prose(cx, "rdr37-menu-thread");
+    drag(&mut o, at(b, 0., 28.), at(b, 700., 28.));
+    press(&mut o, at(b, 300., 60.), 1);
+    release(&mut o, at(b, 300., 60.), 1);
+    assert_eq!(selected(), None);
+    assert!(copy_enabled(&mut o), "a conversation is selected");
+    menu_copied(&mut o);
+    assert_eq!(copy_commands(&mut o), 1, "it goes to the conversation's command");
+}
+
+/// With a reply open no conversation is selected, so only the text enables it.
+#[gpui::test]
+fn rdr_37_edit_copy_is_enabled_by_selected_text_alone(cx: &mut TestAppContext) {
+    let (mut o, _) = prose(cx, "rdr37-menu-enabled");
+    o.view.update_in(o.vcx, |v, w, cx| v.run("fini.reply", None, w, cx));
+    redraw(&mut o);
+    let b = o.vcx.debug_bounds("reader-body-0").expect("the message stays above the reply");
+    assert!(!copy_enabled(&mut o), "nothing to copy");
+    drag(&mut o, at(b, 0., 28.), at(b, 700., 28.));
+    assert!(copy_enabled(&mut o), "text is selected");
+    assert_eq!(menu_copied(&mut o), "Alpha bravo charlie");
+    press(&mut o, at(b, 300., 60.), 1);
+    release(&mut o, at(b, 300., 60.), 1);
+    assert!(!copy_enabled(&mut o), "and nothing again after a click");
+}
+
 /// R quotes only the text selected in an HTML email too (REQ-CMP-21).
 #[gpui::test]
 fn cmp_21_html_selection_limits_the_reply_quote(cx: &mut TestAppContext) {

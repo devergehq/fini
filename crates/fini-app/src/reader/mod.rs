@@ -12,6 +12,7 @@ pub mod select;
 pub mod source;
 pub mod state;
 
+use crate::menus::model::MenuState;
 use crate::areas::{Area, Slot};
 use crate::views::main::model::WindowModel;
 use crate::views::main::MainView;
@@ -99,6 +100,10 @@ impl Area for ReaderArea {
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+
+    fn menu_state(&self, w: &WindowModel, state: &mut MenuState) {
+        state.text_selection |= self.text_to_copy(w).is_some();
     }
 
     fn run(&mut self, w: &mut WindowModel, cmd: &str, _arg: Option<&str>) -> bool {

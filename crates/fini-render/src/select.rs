@@ -42,8 +42,6 @@ pub struct Rect {
 }
 
 impl Rect {
-
-
     fn intersect(self, o: Rect) -> Rect {
         Rect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
     }

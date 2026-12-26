@@ -4,6 +4,10 @@
 //! what is selected, and says when ⌘C and ⌘A are the reader's.
 
 use super::state::ReaderState;
+use super::ReaderArea;
+use crate::keymap::Contexts;
+use crate::state::layout::Mode;
+use crate::views::main::model::WindowModel;
 use fini_render::reader::Body;
 use fini_render::render::{Selected, RenderedBody};
 use fini_render::select::{Rect, SelectBy};
@@ -30,6 +34,30 @@ pub struct Press {
     pub from: (f32, f32),
     /// It has moved far enough to be a drag.
     pub dragged: bool,
+}
+
+impl ReaderArea {
+    /// Whether the messages of this reader are on screen with nothing over
+    /// them, so their text can be selected and copied.
+    pub fn text_showing(&self, w: &WindowModel) -> bool {
+        // One pane at a time, and the list is showing.
+        let hidden = w.mode() == Mode::Stacked && !w.stacked_open;
+        let s = self.state.borrow();
+        w.overlay.is_none() && w.dialog.is_none() && !hidden && s.raw.is_none() && !s.cards.is_empty()
+    }
+
+    /// The text ⌘C and Edit › Copy copy, when that is the reader's to do:
+    /// not while a text field or the attachment strip has the keys, unless
+    /// the last press was on a message.
+    pub fn text_to_copy(&self, w: &WindowModel) -> Option<String> {
+        if !self.text_showing(w) {
+            return None;
+        }
+        let ctx = w.context();
+        let s = self.state.borrow();
+        let ours = s.keys || (!Contexts::get().in_text(&ctx) && ctx != "AttachmentStrip");
+        s.selection.clone().filter(|_| ours)
+    }
 }
 
 impl ReaderState {

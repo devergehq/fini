@@ -140,28 +140,17 @@ fn reader_keys(v: &mut MainView, s: &Stroke, cx: &mut gpui::Context<MainView>) -
 /// Select the message being read (`all`), or copy what is selected in it, if
 /// that is the reader's to do now. False leaves it to the list or the field.
 pub fn reader_text(v: &mut MainView, all: bool, cx: &mut gpui::Context<MainView>) -> bool {
-    if v.model.overlay.is_some() || v.model.dialog.is_some() {
-        return false;
-    }
-    // One pane at a time, and the list is showing.
-    if v.model.mode() == crate::state::layout::Mode::Stacked && !v.model.stacked_open {
-        return false;
-    }
     let ctx = v.model.context();
-    let typing = crate::keymap::Contexts::get().in_text(&ctx);
     for a in &v.model.areas {
         let Some(r) = a.as_any().and_then(|x| x.downcast_ref::<crate::reader::ReaderArea>()) else { continue };
-        let mut st = r.state.borrow_mut();
-        if st.raw.is_some() || st.cards.is_empty() {
-            continue;
-        }
         if all {
-            if st.keys || ctx == "Reader" {
-                st.select_message();
+            let ours = r.state.borrow().keys || ctx == "Reader";
+            if ours && r.text_showing(&v.model) {
+                r.state.borrow_mut().select_message();
                 cx.notify();
                 return true;
             }
-        } else if let Some(text) = st.selection.clone().filter(|_| st.keys || (!typing && ctx != "AttachmentStrip")) {
+        } else if let Some(text) = r.text_to_copy(&v.model) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             return true;
         }

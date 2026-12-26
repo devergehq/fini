@@ -280,7 +280,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
                 window.defer(cx, |window, _| window.refresh());
             }
         },
-        select::press_elsewhere(area.state.clone()),
+        select::press_elsewhere(area.state.clone(), cx.entity()),
     )
     .absolute()
     .top_0()
