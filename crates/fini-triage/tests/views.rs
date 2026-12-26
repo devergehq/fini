@@ -550,3 +550,21 @@ fn tri_28_a_change_counts_only_its_own_thread() {
     t.ingest(important(CLIENT, "t7", NOW), NOW);
     assert_eq!((looked(&t), unread(&t)), (start + 2, 60), "new mail, under an id another account uses too");
 }
+
+/// Mail that looks urgent counts for the badge while it waits in the Screener:
+/// not once it has left the inbox, though the thread still waits.
+#[test]
+fn tri_28_urgent_mail_that_left_the_inbox_counts_no_more() {
+    let mut t = triage();
+    t.inbox.account_mut(&PERSONAL.into()).unwrap().account.screener_on = true;
+    t.ingest(msg(PERSONAL, "t", "m1", "s@new.example", "hello", NOW).attach("Services Agreement.pdf"), NOW);
+    t.ingest(msg(PERSONAL, "t", "m2", "s@new.example", "hello", NOW + 1), NOW);
+    let count = |t: &Triage| {
+        let c = t.inbox.sidebar_counts(&AccountFilter::All);
+        assert_eq!(c, counts_view_by_view(&t.inbox, &AccountFilter::All));
+        (c.view(&View::Screener), c.screener_possibly_critical)
+    };
+    assert_eq!(count(&t), (1, 1));
+    t.inbox.apply_delta(&PERSONAL.into(), &fini_core::LabelDelta { message: "m1".into(), add: Default::default(), remove: [Label::Inbox].into() });
+    assert_eq!(count(&t), (1, 0));
+}
