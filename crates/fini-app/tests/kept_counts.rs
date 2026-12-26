@@ -218,7 +218,10 @@ impl<'a> App<'a> {
         for i in 0..2 {
             VisualTestContext::from_window(app.windows[i].into(), app.vcx).simulate_accessibility_activation();
         }
+        // The first is the active one: the menu bar follows it (REQ-MNU-08).
+        app.with(0, |_, w, _| w.activate_window());
         app.settle();
+        assert!(TestAppContext::update(app.vcx, |cx| cx.global::<fini_app::app::FiniGlobal>().last_menus.is_some()), "the menu bar is built");
         app
     }
 
@@ -441,7 +444,10 @@ fn two_windows_draw_what_the_mail_gives_after_every_change(cx: &mut TestAppConte
             let frames = |app: &mut App| [app.with(0, |v, _, _| v.frames), app.with(1, |v, _, _| v.frames)];
             let (worked, drawn) = (app.worked(), frames(&mut app));
             for w in 0..2 {
-                app.with(w, |_, _, cx| cx.notify());
+                app.with(w, |v, _, cx| {
+                    v.model.menu_state(); // what the menu bar is built from
+                    cx.notify();
+                });
                 app.vcx.run_until_parked();
             }
             assert_eq!(frames(&mut app), drawn.map(|n| n + 1), "{at}: one more frame each");
