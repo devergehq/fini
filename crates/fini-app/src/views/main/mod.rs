@@ -123,6 +123,7 @@ impl MainView {
                 this.hide_hints(cx);
                 return;
             }
+            app::default_mail_again(cx);
             // The menu bar is this window's now: which windows are open may have
             // changed while another had it.
             let v = cx.entity();

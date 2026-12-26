@@ -526,6 +526,12 @@ impl SettingsView {
         let shared = app::shared(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                app::default_mail_again(cx);
+            }
+        })
+        .detach();
         let pane = current_pane(&shared.borrow().settings);
         let selected_account = shared.borrow().settings.accounts.first().map(|a| a.id.clone());
         SettingsView {
@@ -1478,6 +1484,19 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The app that opens mail links, and "Make Default" while that is not Fini.
+    fn default_mail(&self, t: &Theme, info: impl Fn(String) -> AnyElement) -> AnyElement {
+        let s = self.shared.borrow();
+        let name = s.default_mail.as_ref().map_or_else(|| "Not set".into(), |m| m.name.clone());
+        let row = div().flex().flex_row().items_center().gap(px(SPACING[2])).child(div().debug_selector(|| "default-mail-app".into()).child(info(name)));
+        if s.is_default_mail() {
+            return row.into_any_element();
+        }
+        let button = control_box(t, "Make Default").id("make-default-mail").debug_selector(|| "make-default-mail".into());
+        let button = button.role(Role::Button).aria_label("Make Default").cursor_pointer().on_click(|_, _, cx| crate::platform::default_mail::make(cx));
+        row.child(button).into_any_element()
+    }
+
     /// Controls without a generic key.
     fn special(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         // Long values (paths) end in an ellipsis rather than pushing the label.
@@ -1485,7 +1504,7 @@ impl SettingsView {
         match (c.pane, c.label) {
             // Drawn here only by a search: an account's settings belong to an account.
             (Pane::Accounts, _) => info("In the Accounts pane, for each account".into()),
-            (Pane::General, "Default mail app") => info(if self.shared.borrow().default_mailto { "Fini".into() } else { "Another app".into() }),
+            (Pane::General, "Default mail app") => self.default_mail(t, info),
             (Pane::AgentsMcp, "Local socket and stdio") => info("Unix socket mcp.sock, mode 0600 · stdio".into()),
             (Pane::AgentsMcp, "Agent label prefix") => info("ai/".into()),
             (Pane::PrivacySecurity, "Encrypt local mail cache") => info("On: key stored in Keychain".into()),

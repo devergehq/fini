@@ -38,7 +38,8 @@ pub struct Shared {
     pub system_accent: SystemAccent,
     pub reduce_motion: bool,
     pub high_contrast: bool,
-    pub default_mailto: bool,
+    /// What opens `mailto:` links. `None`: nothing, or not known.
+    pub default_mail: Option<fini_platform::MailHandler>,
     /// Milliseconds since the epoch, for frecency, and for list times
     /// when `live_clock` is off (tests and design captures).
     pub now_ms: i64,
@@ -54,6 +55,11 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Fini opens `mailto:` links.
+    pub fn is_default_mail(&self) -> bool {
+        self.default_mail.as_ref().is_some_and(|m| m.is_fini)
+    }
+
     pub fn new(mailbox: Mailbox, keymap: Keymap) -> Shared {
         Shared {
             mailbox,
@@ -65,7 +71,7 @@ impl Shared {
             system_accent: SystemAccent::Blue,
             reduce_motion: false,
             high_contrast: false,
-            default_mailto: false,
+            default_mail: None,
             now_ms: 1_800_000_000_000,
             live_clock: false,
             windows_open: 1,
@@ -161,6 +167,8 @@ pub enum Request {
     SyncActivity,
     /// "Check for Updates…" (REQ-PLT-14).
     CheckForUpdates,
+    /// "Make Fini the Default Mail App" (REQ-PLT-10).
+    MakeDefaultMail,
     /// About Fini: name and version, as a native alert.
     About,
     /// Put text on the clipboard.
@@ -923,7 +931,7 @@ impl WindowModel {
             saved_searches: mb.saved_searches.len(),
             screener_on: true,
             possibly_critical: !mb.possibly_critical.is_empty(),
-            default_mailto: s.default_mailto,
+            default_mailto: s.is_default_mail(),
             at_top: self.scroll_top == 0,
             list_has_more: rows.len() > self.scroll_top + LIST_PAGE,
             history_back: !self.back.is_empty(),
@@ -1724,6 +1732,7 @@ impl WindowModel {
             }
             "fini.settings" => self.requests.push(Request::Settings),
             "fini.check_updates" => self.requests.push(Request::CheckForUpdates),
+            "fini.make_default_mail_app" => self.requests.push(Request::MakeDefaultMail),
             "fini.about" => self.requests.push(Request::About),
             "window.full_screen" => {
                 self.full_screen = !self.full_screen;
@@ -2559,6 +2568,9 @@ fn unavailable_reason(id: &str, st: &MenuState) -> Option<String> {
     let needs_sel = Category::of(id) == Category::Triage || Category::of(id) == Category::Classify;
     if needs_sel && st.selection == 0 {
         return Some("Needs a selected thread".into());
+    }
+    if id == "fini.make_default_mail_app" && st.default_mailto {
+        return Some("Fini is the default mail app".into());
     }
     None
 }
