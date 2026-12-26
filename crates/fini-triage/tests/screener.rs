@@ -359,3 +359,73 @@ fn tri_28_screener_counts_waiting_senders_read_or_unread() {
     t.screen_in(&PERSONAL.into(), &SenderKey::Address("one@new.example".into()), MailClass::Important, NOW);
     assert_eq!(t.inbox.sidebar_counts(&AccountFilter::All).screener_senders, 1, "a decision does");
 }
+
+/// Whoever shows the Allowed list and the Screener's count reads them again
+/// only when `senders_rev` changes: it must change with every step that
+/// changes either, and stay put for the triage that changes neither.
+#[test]
+fn tri_49_senders_rev_changes_with_the_allowed_list_and_the_waiting_count() {
+    type Lists = (Vec<(String, Option<String>, Option<MailClass>, bool)>, Vec<usize>);
+    fn lists(t: &Triage) -> Lists {
+        let allowed = t.allowed_senders(&AccountFilter::All).iter().map(|s| (format!("{} {}", s.account.as_str(), s.address()), s.name.clone(), s.lane, s.decided)).collect();
+        (allowed, [PERSONAL, DEVERGE, CLIENT].map(|a| t.inbox.screener_senders(&AccountFilter::one(a))).to_vec())
+    }
+    /// Run a step; the lists must change exactly when `changes` says so.
+    fn step(t: &mut Triage, what: &str, changes: bool, f: impl FnOnce(&mut Triage)) {
+        let (rev, before) = (t.senders_rev(), lists(t));
+        f(t);
+        assert_eq!(lists(t) != before, changes, "{what}: the lists");
+        assert_eq!(t.senders_rev() != rev, changes, "{what}: the revision");
+    }
+    fn named(thread: &str, name: &str, email: &str, at: i64) -> fini_rules::MailItem {
+        let mut it = msg(PERSONAL, thread, &format!("{thread}-m"), email, "Hello", at);
+        it.message.from = Address::new(Some(name.into()), email);
+        it
+    }
+    let acct: fini_core::AccountId = PERSONAL.into();
+    let addr = |a: &str| SenderKey::Address(a.into());
+    let act = |a: fini_core::TriageAction, th: &'static str| move |t: &mut Triage| drop(t.act(a, &[key(PERSONAL, th)], NOW));
+    use fini_core::TriageAction as A;
+
+    let t = &mut triage();
+    step(t, "new mail from a stranger", true, |t| drop(t.ingest(named("s1", "One", "one@new.example", NOW - 9 * MIN), NOW)));
+    step(t, "new mail from another", true, |t| drop(t.ingest(named("s2", "Two", "two@new.example", NOW - 8 * MIN), NOW)));
+    step(t, "and a third", true, |t| drop(t.ingest(named("s3", "Three", "three@new.example", NOW - 7 * MIN), NOW)));
+    step(t, "Allow", true, |t| drop(t.screen_in(&acct, &addr("one@new.example"), MailClass::Important, NOW)));
+    step(t, "undo Allow", true, |t| drop(t.undo(NOW)));
+    step(t, "Allow again", true, |t| drop(t.screen_in(&acct, &addr("one@new.example"), MailClass::Important, NOW)));
+    step(t, "a later name of an allowed sender", true, |t| drop(t.ingest(named("a1", "One Ltd", "one@new.example", NOW - 6 * MIN), NOW)));
+
+    // The triage of ordinary mail.
+    step(t, "Done", false, act(A::Done, "a1"));
+    step(t, "undo Done", false, |t| drop(t.undo(NOW)));
+    step(t, "Star", false, act(A::ToggleStar, "a1"));
+    step(t, "Mark as Read", false, act(A::MarkRead, "a1"));
+    step(t, "opened in the reader", false, |t| assert!(t.mark_read_quietly(&[key(PERSONAL, "s1")])));
+
+    step(t, "Move", true, |t| drop(t.move_sender(&acct, &addr("one@new.example"), MailClass::Marketing, NOW)));
+    step(t, "a sender let in by the history", true, |t| assert!(t.screener.account_mut(&acct).screened_in.insert(addr("four@old.example"))));
+    step(t, "their name, with their mail", true, |t| drop(t.ingest(named("a4", "Four", "four@old.example", NOW - 5 * MIN), NOW)));
+    step(t, "Always for this sender", true, |t| drop(t.reclassify(&key(PERSONAL, "a4"), MailClass::Notification, true, NOW)));
+    step(t, "undo Always", true, |t| drop(t.undo(NOW)));
+    step(t, "Block an allowed sender", true, |t| drop(t.screen_out(&acct, &addr("one@new.example"), NOW)));
+    step(t, "Block a waiting sender", true, |t| drop(t.screen_out(&acct, &addr("three@new.example"), NOW)));
+    step(t, "undo Block", true, |t| drop(t.undo(NOW)));
+    step(t, "Done in the Screener", true, act(A::Done, "s3"));
+    step(t, "undo it", true, |t| drop(t.undo(NOW)));
+    step(t, "Critical leaves the Screener", true, act(A::Reclassify(MailClass::Critical), "s3"));
+
+    step(t, "back to Important", true, |t| t.inbox.thread_mut(&key(PERSONAL, "s3")).unwrap().class_override = Some(MailClass::Important));
+    step(t, "saved labels put back", true, |t| t.restore_labels(&acct, vec![("s3-m".into(), vec![])]));
+
+    let saved = t.snapshot();
+    step(t, "saved state put back over an empty one", true, |t| {
+        t.restore(triage().snapshot());
+        assert!(t.allowed_senders(&AccountFilter::All).is_empty());
+    });
+    step(t, "and the real one", true, |t| t.restore(saved));
+    let info = t.inbox.account(&acct).unwrap().clone();
+    step(t, "account and its mail removed", true, |t| drop(t.inbox.remove_account(&acct)));
+    step(t, "account added", true, |t| t.add_account(info));
+    step(t, "account removed with its decisions", true, |t| drop(t.remove_account(&acct)));
+}

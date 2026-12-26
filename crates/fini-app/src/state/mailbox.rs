@@ -309,6 +309,8 @@ pub struct Mailbox {
     pub allowed: Vec<fini_triage::AllowedSender>,
     /// Senders waiting in the Screener per account, read or unread (D171).
     pub screener_waiting: BTreeMap<AccountId, usize>,
+    /// The [`fini_triage::Triage::senders_rev`] those two were read at.
+    pub senders_rev: Option<[u64; 3]>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
     pub tags: BTreeMap<ThreadId, String>,
