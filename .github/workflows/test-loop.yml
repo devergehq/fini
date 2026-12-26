@@ -21,6 +21,7 @@ jobs:
           - { package: fini-sync, test: sync, minutes: 15 }
           - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: usr_08, test: history, minutes: 0 }
+          - { package: usr_28, test: palette, minutes: 0 }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -33,10 +34,12 @@ jobs:
           save-if: false
       - if: matrix.test == 'history'
         run: bash .github/history.sh
-      - if: matrix.test != 'history'
+      - if: matrix.test == 'palette'
+        run: bash .github/palette.sh
+      - if: matrix.minutes > 0
         run: cargo test -p ${{ matrix.package }} --test ${{ matrix.test }} --no-run
       - name: Loop
-        if: matrix.test != 'history'
+        if: matrix.minutes > 0
         env:
           P: ${{ matrix.package }}
           T: ${{ matrix.test }}
