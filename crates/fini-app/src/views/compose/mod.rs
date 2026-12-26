@@ -794,6 +794,21 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     for (i, warn) in c.warnings.iter().enumerate() {
         col = col.child(div().id(SharedString::from(format!("compose-warning-{i}"))).role(Role::Alert).aria_label(SharedString::from(warn.clone())).mt(px(8.)).p(px(SPACING[2])).rounded(px(RADIUS_INPUT)).bg(h(t, "bg.warning.tint")).child(label(t, warn.clone(), "warning.text", "font.ui")));
     }
+    // A compose window has no footer to say why Send did not go ahead.
+    if let Some((_, why)) = c.refused.as_ref().filter(|(rev, _)| window && *rev == c.rev) {
+        col = col.child(
+            div()
+                .id("compose-refused")
+                .debug_selector(|| "compose-refused".into())
+                .role(Role::Alert)
+                .aria_label(SharedString::from(why.clone()))
+                .mt(px(8.))
+                .p(px(SPACING[2]))
+                .rounded(px(RADIUS_INPUT))
+                .bg(h(t, "bg.warning.tint"))
+                .child(label(t, why.clone(), "warning.text", "font.ui")),
+        );
+    }
     if let Some(conf) = &c.conflict {
         col = col.child(
             div()

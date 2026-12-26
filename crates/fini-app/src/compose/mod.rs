@@ -543,8 +543,10 @@ impl ComposeArea {
         let pre = eng.borrow_mut().preflight(id);
         match pre {
             Err(m) | Ok(Some(m)) => {
-                w.hint = Some(m.clone());
-                w.toast = Some(m);
+                if let Some(c) = eng.borrow_mut().get_mut(id) {
+                    c.refused = Some((c.rev, m.clone()));
+                }
+                w.hint = Some(m);
                 return true;
             }
             Ok(None) => {}
