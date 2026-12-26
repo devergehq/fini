@@ -11,13 +11,13 @@
 use super::composer::Composer;
 use super::{addr, markdown, sig_images, signature};
 use base64::Engine as _;
-use mail_builder::headers::address::Address as MbAddress;
 use mail_builder::mime::MimePart;
 use mail_builder::MessageBuilder;
 
-fn mb_addrs(field: &str) -> Option<MbAddress<'static>> {
-    let v: Vec<MbAddress<'static>> = addr::addresses(field).into_iter().map(|a| MbAddress::new_address(a.name, a.email)).collect();
-    (!v.is_empty()).then(|| MbAddress::new_list(v))
+/// The value of To, Cc or Bcc, one recipient to a line; `None` without any.
+fn recipients(field: &str) -> Option<String> {
+    let v: Vec<String> = addr::addresses(field).into_iter().map(|a| mailbox(a.name.as_deref(), &a.email)).collect();
+    (!v.is_empty()).then(|| v.join(",\r\n "))
 }
 
 /// The `text/plain` part: body, signature, quote. The `-- ` delimiter
@@ -81,19 +81,23 @@ fn one_line(s: &str) -> String {
     s.split(brk).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// The From header's value (REQ-CMP-12, D183): `"Patrick D'Orival" <p@…>`.
-/// A printable ASCII name is a quoted string (RFC 5322); any other name is
-/// one or more RFC 2047 encoded words, which may not stand inside quotes
+/// One address in From, To, Cc or Bcc (REQ-CMP-12, D183):
+/// `"Patrick D'Orival" <p@…>`. A printable ASCII name is a quoted string (RFC
+/// 5322); any other name, one too long for a line and one that looks encoded
+/// already are RFC 2047 encoded words, which may not stand inside quotes
 /// (mail-builder writes them there). Control characters never reach it.
-pub fn from_header(name: Option<&str>, email: &str) -> String {
+pub fn mailbox(name: Option<&str>, email: &str) -> String {
     let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
     let email = clean(email);
     let name = clean(name.unwrap_or("")).trim().to_string();
     if name.is_empty() {
         return format!("<{email}>");
     }
-    if name.is_ascii() {
-        return format!("\"{}\" <{email}>", name.replace('\\', "\\\\").replace('"', "\\\""));
+    let quoted = addr::quoted(&name);
+    // `From: ` before it, and a comma after the address: 76 to a line.
+    if name.is_ascii() && !name.contains("=?") && quoted.len() <= 70 {
+        let fold = if 6 + quoted.len() + email.len() + 4 > 76 { "\r\n" } else { "" };
+        return format!("{quoted}{fold} <{email}>");
     }
     // 42 bytes of UTF-8 are 56 of base64: with `=?utf-8?B?…?=` and `From: `,
     // under the 76 characters a line holding an encoded word may have.
@@ -115,15 +119,6 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         .subject(one_line(&c.subject))
         .message_id(one_line(c.message_id.trim_matches(['<', '>'])))
         .date(date_secs);
-    if let Some(a) = mb_addrs(&c.to) {
-        b = b.to(a);
-    }
-    if let Some(a) = mb_addrs(&c.cc) {
-        b = b.cc(a);
-    }
-    if let Some(a) = mb_addrs(&c.bcc) {
-        b = b.bcc(a);
-    }
     if let Some(irt) = &c.in_reply_to {
         b = b.in_reply_to(one_line(irt.trim_matches(['<', '>'])));
     }
@@ -171,7 +166,13 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         body = MimePart::new("multipart/mixed", parts);
     }
     let Ok(rest) = b.body(body).write_to_vec() else { return vec![] };
-    let mut out = format!("From: {}\r\n", from_header(c.from_name.as_deref(), &c.from)).into_bytes();
+    let mut head = format!("From: {}\r\n", mailbox(c.from_name.as_deref(), &c.from));
+    for (name, field) in [("To", &c.to), ("Cc", &c.cc), ("Bcc", &c.bcc)] {
+        if let Some(v) = recipients(field) {
+            head.push_str(&format!("{name}: {v}\r\n"));
+        }
+    }
+    let mut out = head.into_bytes();
     out.extend(rest);
     out
 }
