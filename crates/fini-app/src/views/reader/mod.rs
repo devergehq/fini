@@ -25,6 +25,7 @@ use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::Method;
 use fini_mime::raw::RawMode;
 use fini_render::darkmode::DarkToggle;
+use crate::views::question;
 use fini_render::export::BROWSER_WARNING;
 use fini_render::links::LinkAction;
 use fini_render::reader::Body;
@@ -308,11 +309,12 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     if let Some(p) = panel {
         root = root.child(p);
     }
-    if let Some(d) = confirm_sheet(area, &t, cx) {
-        root = root.child(d);
-    }
-    if let Some(d) = export_sheet(area, &t, cx) {
-        root = root.child(d);
+    // One question at a time, and only one that is drawn has the keys.
+    if question::over(w).is_none() {
+        area.asking.set(true);
+        if let Some(d) = confirm_sheet(area, &t, w, cx).or_else(|| export_sheet(area, &t, w, cx)) {
+            root = root.child(d);
+        }
     }
     root.into_any_element()
 }
@@ -1519,6 +1521,17 @@ fn raw_view(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> AnyElem
         .into_any_element()
 }
 
+/// Answer the reader's question.
+pub fn answer(this: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(state) = crate::areas::area_ref::<ReaderArea>(&this.model).map(|r| r.state.clone()) else { return };
+    let e = match id {
+        "link-confirm-open" | "link-confirm-cancel" => state.borrow_mut().resolve_confirm(id == "link-confirm-open"),
+        "export-open" | "export-cancel" => state.borrow_mut().accept_export_warning(id == "export-open"),
+        _ => return,
+    };
+    apply(this, e, window, cx);
+}
+
 fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1538,13 +1551,12 @@ fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
         .border_color(t.hsla("border.strong"))
 }
 
-fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn confirm_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let (real, shown) = match &area.state.borrow().confirm {
         Some(LinkAction::Confirm { real_host, shown, .. }) => (real_host.clone(), shown.clone()),
         _ => return None,
     };
     let msg = format!("This link goes to {real}, not {shown}.");
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "link-confirm")
             .aria_label(msg.clone())
@@ -1554,22 +1566,15 @@ fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Op
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().resolve_confirm(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().resolve_confirm(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "link-confirm-open", button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-open", window, cx)))))
+                    .child(question::ringed(t, w, "link-confirm-cancel", button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-cancel", window, cx))))),
             )
             .into_any_element(),
     )
 }
 
-fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn export_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     area.state.borrow().export_warning?;
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "export-warning")
             .aria_label(BROWSER_WARNING)
@@ -1579,14 +1584,8 @@ fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Opt
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().accept_export_warning(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().accept_export_warning(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "export-open", button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-open", window, cx)))))
+                    .child(question::ringed(t, w, "export-cancel", button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-cancel", window, cx))))),
             )
             .into_any_element(),
     )
