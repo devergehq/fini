@@ -510,7 +510,7 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: Typing "es" in a reply body inserts "es" and leaves the thread in the inbox and unstarred.
 - **REQ-MNU-05** Menu shortcuts are read from the live keymap, so rebinding a command in Settings › Keyboard updates the menu immediately.
   Acceptance: Rebind Reply from ⌘R to ⌥⌘R: the Message menu shows ⌥⌘R next to Reply without relaunch, and ⌘R no longer replies.
-- **REQ-MNU-06** Edit › Undo names the last action ("Undo Done", "Undo Star") and reverses it through the triage undo stack when the list or reader has focus.
+- **REQ-MNU-06** Edit › Undo names the last action ("Undo Done", "Undo Star"), Edit › Redo the one it would do again ("Redo Done"), and reverses it through the triage undo stack when the list or reader has focus.
   Acceptance: Press `E` on a thread, open the Edit menu: the item reads "Undo Done"; choosing it returns the thread to the inbox in Gmail.
 - **REQ-MNU-07** Send exists only in the Message menu and compose context and is never exposed as an MCP tool or palette command callable by an agent.
   Acceptance: The MCP `tools/list` response contains no send, forward or redirect tool, and the Send action's handler rejects any invocation whose origin is not a human UI event.
