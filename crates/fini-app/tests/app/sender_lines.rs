@@ -327,6 +327,27 @@ fn sec_16_known_means_written_to(cx: &mut TestAppContext) {
     o.mirror();
     assert_eq!(o.lines(), NONE, "written to at this address now");
     o.close();
+    // A message waiting in the Outbox counts as written.
+    let mut o = open(cx, &m, "", false, |_| {});
+    assert_eq!(o.lines(), AMBER);
+    let send = fini_app::compose::store::StoredSend {
+        key: "k1".into(),
+        account: "me".into(),
+        draft: None,
+        thread: None,
+        rfc822: vec![],
+        release_at_ms: i64::MAX,
+        state: fini_app::compose::store::SendState::Held,
+        done_thread: None,
+        snapshot: fini_app::compose::store::Snapshot { cc: "Jane <jane@new-job.example>".into(), ..Default::default() },
+        attempts: 0,
+        next_try_ms: i64::MAX,
+    };
+    fini_app::compose::engine(&o.shared).borrow_mut().sends.push(send);
+    o.vcx.update(|w, _| w.refresh());
+    o.vcx.run_until_parked();
+    assert_eq!(o.lines(), NONE, "in the Outbox");
+    o.close();
     // Lee wrote first from one address; another Lee is no surprise.
     let mut o = open(cx, &mail("Lee Wong", "lee@two.example", PASS, ""), "", false, |t| {
         let mut m = Message::fixture("l1", "l1", "me");
