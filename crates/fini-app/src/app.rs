@@ -311,7 +311,9 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::Minimize => window.minimize_window(),
             Request::Hide => cx.hide(),
             Request::HideOthers => cx.hide_other_apps(),
-            Request::Quit => cx.quit(),
+            Request::Quit => cx.defer(|cx| {
+                crate::compose::quit::quit(cx);
+            }),
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
             Request::Settings => cx.defer(|cx| crate::views::settings::open(cx)),
@@ -552,13 +554,35 @@ pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
     } else {
         crate::reader::shared().borrow_mut().opening = Some(dir.into());
     }
-    let mut models: Vec<_> = saved.windows.iter().map(|w| (WindowModel::restore(shared.clone(), w), "launch, as at the last quit")).collect();
+    // Drafts that were open or not saved at the last quit: each in the window
+    // it had, a reply in one of its own (REQ-CMP-56). One the file had and
+    // has no more went on in Gmail: its window would start a second draft.
+    let mut kept = crate::compose::kept_hosts(shared);
+    let read = crate::compose::engine(shared).borrow().kept_read;
+    let mut models: Vec<_> = saved
+        .windows
+        .iter()
+        .filter_map(|w| {
+            let mut m = WindowModel::restore(shared.clone(), w);
+            if let Some(key) = w.kept.as_ref().filter(|_| w.kind == WindowKind::Compose) {
+                match kept.iter().position(|(k, _)| k == key) {
+                    Some(i) => m.compose.as_mut()?.draft = kept.remove(i).1,
+                    None if read => return None,
+                    None => {}
+                }
+            }
+            Some((m, "launch, as at the last quit"))
+        })
+        .collect();
     if models.is_empty() {
         models.push((WindowModel::new(shared.clone(), WindowKind::Viewer), "launch"));
     }
     for (mut m, why) in models {
         m.nothing_open = nothing_open;
         open_main(cx, m, why).detach();
+    }
+    for (_, d) in kept {
+        open(cx, move |s| WindowModel::compose_window(s, d), None);
     }
 }
 

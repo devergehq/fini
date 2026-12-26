@@ -780,6 +780,12 @@ impl Provider for GmailProvider {
         Ok(())
     }
 
+    async fn get_draft(&self, draft_id: &str) -> ProviderResult<(m::Draft, Vec<u8>)> {
+        let d: Draft = self.get_json(&format!("drafts/{draft_id}"), &[("format", "raw".into())]).await?;
+        let raw = decode_b64url(d.message.raw.as_deref().ok_or_else(|| ProviderError::Protocol("no raw".into()))?)?;
+        Ok((draft_model(&d), raw))
+    }
+
     async fn list_send_as(&self) -> ProviderResult<Vec<m::SendAsAlias>> {
         let r: ListSendAsResponse = self.get_json("settings/sendAs", &[]).await?;
         Ok(r.send_as

@@ -7,10 +7,10 @@ use super::original::{Attachment, Original};
 use super::quote::Quote;
 use fini_core::ids::{AccountId, ThreadId};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ComposerId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     New,
     Reply,
@@ -19,7 +19,7 @@ pub enum Kind {
 }
 
 /// The signature block for this message (05 D3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SigState {
     Block,
     Removed,
@@ -28,7 +28,7 @@ pub enum SigState {
 }
 
 /// Which header field the shell's single field buffer is editing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Field {
     To,
     Cc,
@@ -37,14 +37,14 @@ pub enum Field {
 }
 
 /// Both versions of a draft changed (REQ-CMP-10).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Conflict {
     pub other_body: String,
     pub other_subject: String,
     pub other_to: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Composer {
     pub id: ComposerId,
     pub kind: Kind,

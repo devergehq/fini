@@ -606,6 +606,64 @@ fn shots_toast() {
     }
 }
 
+/// The line on a draft kept on this Mac (REQ-CMP-56), light and dark, wide and
+/// narrow, offscreen for the PR (fixture data only).
+#[test]
+fn shots_draft_kept() {
+    use fini_app::compose::kept::{CHANGED, GONE, NO_ACCOUNT};
+    for dark in [false, true] {
+        for (name, w, line) in [("wide", 821., CHANGED), ("narrow", 520., CHANGED), ("gone", 821., GONE), ("no-account", 821., NO_ACCOUNT)] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("compose", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            let model = fini_app::design_capture::compose_window(&shared);
+            {
+                let eng = fini_app::compose::engine(&shared);
+                let mut e = eng.borrow_mut();
+                let id = *e.hosts.values().next().unwrap();
+                let c = e.get_mut(id).unwrap();
+                c.warnings.push(line.into());
+                c.saved_at_ms = None;
+            }
+            let model = if name == "no-account" {
+                // As the start shows it: From waits for an address.
+                let (eng, dir) = (fini_app::compose::engine(&shared), tempfile::tempdir().unwrap());
+                {
+                    let mut e = eng.borrow_mut();
+                    e.keep_drafts_in(dir.path().join("drafts.json"));
+                    let id = *e.hosts.values().next().unwrap();
+                    let c = e.get_mut(id).unwrap();
+                    c.account = fini_core::ids::AccountId::new("old");
+                    c.warnings.clear();
+                    c.touch(0);
+                    e.keep_unsaved().unwrap();
+                    e.composers.clear();
+                    e.keep_drafts_in(dir.path().join("drafts.json"));
+                }
+                let (_, d) = fini_app::compose::kept_hosts(&shared).remove(0);
+                fini_app::views::main::model::WindowModel::compose_window(shared.clone(), d)
+            } else {
+                model
+            };
+            let handle: gpui::AnyWindowHandle = cx.open_window(size(px(w), px(721.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle).expect("headless render");
+            cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("draft-kept-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
 /// Text selected in an HTML email, light and dark, narrow and wide (the same
 /// email with nothing selected is `shots_reader_table`), offscreen for the PR.
 /// The tint must change only pixels in the reader's body (REQ-RDR-37).

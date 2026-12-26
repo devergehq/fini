@@ -1,0 +1,493 @@
+//! Drafts kept on this Mac (REQ-CMP-56): what a quit could not save to
+//! Gmail, and the saved drafts that were open, whole, in `drafts.json`
+//! beside the Outbox. Nothing here is ever sent or handed to the Outbox.
+//!
+//! At the next start each opens in a window of its own. Before Fini saves
+//! one, it looks at the draft in Gmail. Changed or gone there since, it is
+//! not written over: a text Gmail never got becomes a new draft once the
+//! person edits, saves or closes it, and the window of any other closes.
+
+use super::composer::{Composer, ComposerId};
+use super::engine::{ComposeEngine, Job, KnownDraft};
+use super::{addr, mime};
+use fini_core::ids::AccountId;
+use fini_provider::model::Draft as ProviderDraft;
+use fini_provider::ProviderError;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub const CHANGED: &str = "This draft was changed on another device. This is your text from this Mac. If you edit, save or close it, it becomes a new draft.";
+pub const GONE: &str = "This draft was sent or deleted on another device. This is your text from this Mac. If you edit, save or close it, it becomes a new draft.";
+pub const NO_ACCOUNT: &str = "The account of this draft is no longer in Fini. Choose a From address to save or send it.";
+pub const UNREADABLE: &str = "Fini could not read the drafts it kept on this Mac. Their file was set aside, not deleted.";
+/// A look at Gmail that failed is tried again after this long.
+const AGAIN_MS: i64 = 30_000;
+
+/// One draft in the file.
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    composer: Composer,
+    /// The Gmail message this text was based on.
+    based_on: Option<String>,
+    /// Fingerprints of texts a save may have delivered with no answer: such
+    /// a draft in Gmail is Fini's own.
+    tried: Vec<String>,
+    /// It waits for the person: [`CHANGED`] or [`GONE`].
+    ask: bool,
+    /// Gmail has this text, as the message `based_on`: it is here because
+    /// its window was open.
+    saved: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    version: u32,
+    drafts: Vec<Entry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Check {
+    /// Gmail is to be looked at, from this time on.
+    Due(i64),
+    Asked,
+    /// It may be saved like any other.
+    Clear,
+    /// Only the person's edit or save makes it a new draft.
+    Ask,
+    NoAccount,
+    /// Gmail had this text and has another one now, or none: its window
+    /// closes, unless something was typed there ([`CHANGED`] or [`GONE`]).
+    Stale(&'static str),
+}
+
+/// What a draft from the file remembers until Gmail has its text.
+#[derive(Clone, Debug)]
+pub(super) struct Kept {
+    based_on: Option<String>,
+    tried: Vec<String>,
+    /// The revision it was opened at: a later one is the person's edit.
+    opened_rev: u64,
+    pub(super) check: Check,
+}
+
+/// Bytes as base64 in the file.
+pub(super) mod b64 {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn encode(b: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+    pub fn decode(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+        base64::engine::general_purpose::STANDARD.decode(s)
+    }
+    pub fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&encode(b))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        decode(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The quote's inline parts in the file: (Content-ID, type, base64).
+pub(super) mod parts {
+    use super::b64;
+    use fini_mime::message::InlinePart;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &[InlinePart], s: S) -> Result<S::Ok, S::Error> {
+        v.iter().map(|p| (&p.content_id, &p.mime_type, b64::encode(&p.bytes))).collect::<Vec<_>>().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<InlinePart>, D::Error> {
+        Vec::<(String, String, String)>::deserialize(d)?
+            .into_iter()
+            .map(|(content_id, mime_type, b)| Ok(InlinePart { content_id, mime_type, bytes: b64::decode(&b).map_err(serde::de::Error::custom)? }))
+            .collect()
+    }
+}
+
+fn digest(subject: &str, fields: [&str; 3], text: &str, files: &[String]) -> String {
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut h = Sha256::new();
+    h.update(words(subject));
+    for f in fields {
+        let mut a: Vec<String> = addr::addresses(f).into_iter().map(|a| a.email.to_lowercase()).collect();
+        a.sort();
+        h.update([1]);
+        h.update(a.join(","));
+    }
+    h.update([2]);
+    h.update(words(text));
+    h.update([3]);
+    h.update(files.join("\u{1}"));
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The text of a composer, as [`fingerprint`] reads it back from Gmail.
+pub(super) fn of_composer(c: &Composer) -> String {
+    let files: Vec<String> = c.attachments.iter().filter(|a| a.inline_cid.is_none()).map(|a| a.name.clone()).collect();
+    digest(&c.subject, [&c.to, &c.cc, &c.bcc], &mime::plain_part(c), &files)
+}
+
+/// Subject, recipients, words and file names of a draft in Gmail.
+pub(super) fn fingerprint(raw: &[u8]) -> String {
+    let p = fini_mime::ParsedMessage::parse(raw);
+    let field = |n: &str| p.headers.iter().find(|h| h.name.eq_ignore_ascii_case(n)).map(|h| h.value.clone()).unwrap_or_default();
+    let files: Vec<String> = fini_mime::message::attachment_parts(raw).into_iter().map(|a| a.file_name).collect();
+    digest(p.subject.as_deref().unwrap_or(""), [&field("To"), &field("Cc"), &field("Bcc")], p.text_bodies.first().map(|b| b.text.as_str()).unwrap_or(""), &files)
+}
+
+pub(super) fn message_id(raw: &[u8]) -> Option<String> {
+    let p = fini_mime::ParsedMessage::parse(raw);
+    p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Message-ID")).map(|h| bare(&h.value))
+}
+
+pub(super) fn bare(id: &str) -> String {
+    id.trim().trim_matches(['<', '>']).to_string()
+}
+
+/// Written whole beside the file, for this user only, then renamed over it.
+fn write(path: &Path, f: &File) -> io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut out = o.open(&tmp)?;
+    out.write_all(&serde_json::to_vec(f).map_err(io::Error::other)?)?;
+    out.sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+fn read(path: &Path) -> io::Result<Vec<Entry>> {
+    match std::fs::read(path) {
+        Ok(b) => {
+            let f: File = serde_json::from_slice(&b).map_err(io::Error::other)?;
+            if f.version != 1 {
+                return Err(io::Error::other("another version"));
+            }
+            Ok(f.drafts)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e),
+    }
+}
+
+/// A name beside `path` that is free.
+fn aside(path: &Path) -> PathBuf {
+    (1..).map(|n| path.with_extension(format!("unreadable-{n}.json"))).find(|p| p.symlink_metadata().is_err()).expect("a free name")
+}
+
+impl ComposeEngine {
+    /// Use this file, and open what the last quit left in it. One that
+    /// cannot be read is set aside, never written over. Whether it was read.
+    pub fn keep_drafts_in(&mut self, path: PathBuf) -> bool {
+        self.kept_read = true;
+        let entries = match read(&path) {
+            Ok(e) => e,
+            Err(e) => {
+                let to = aside(&path);
+                // The error's kind only: its text may quote the file.
+                tracing::warn!(kind = ?e.kind(), "kept drafts: the file could not be read");
+                self.kept_read = false;
+                if std::fs::rename(&path, to).is_err() {
+                    tracing::warn!("kept drafts: the file could not be set aside; nothing is kept in this run");
+                    self.kept_file = None;
+                    return false;
+                }
+                vec![]
+            }
+        };
+        self.kept_file = Some(path);
+        let now = self.now();
+        for e in entries {
+            let id = self.alloc();
+            let mut c = e.composer;
+            c.id = id;
+            c.saving = false;
+            c.refused = None;
+            c.confirm_pending = None;
+            if e.saved {
+                c.saved_rev = c.rev;
+            } else {
+                c.saved_at_ms = None;
+                c.edited_at_ms = Some(now);
+                // Never equal to a revision Gmail has.
+                if !c.dirty() {
+                    c.rev += 1;
+                }
+            }
+            let check = if e.ask { Check::Ask } else { Check::Due(now) };
+            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check });
+            self.composers.insert(id, c);
+        }
+        if !self.kept.is_empty() {
+            tracing::info!(drafts = self.kept.len(), "kept drafts: opened");
+        }
+        self.kept_read
+    }
+
+    /// Drafts Gmail does not have as they are here.
+    pub fn unsaved(&self) -> Vec<ComposerId> {
+        self.composers.values().filter(|c| c.dirty() && (c.has_content() || c.draft_id.is_some())).map(|c| c.id).collect()
+    }
+
+    /// The name a window remembers its draft by, if the file has it.
+    pub fn kept_key(&self, id: ComposerId) -> Option<String> {
+        self.filed.contains(&id).then(|| Some(self.composers.get(&id)?.message_id.clone()))?
+    }
+
+    /// Drafts from the file, to show at a start. Those of an account no
+    /// longer in Settings wait for another From, if Gmail never got them.
+    pub fn kept_drafts(&mut self, in_settings: impl Fn(&AccountId) -> bool) -> Vec<ComposerId> {
+        let mut ids: Vec<ComposerId> = self.kept.keys().copied().collect();
+        ids.sort();
+        ids.retain(|id| {
+            let c = &self.composers[id];
+            let show = c.dirty() || in_settings(&c.account);
+            if !show {
+                self.kept.remove(id);
+                self.composers.remove(id);
+            }
+            show
+        });
+        for id in &ids {
+            let Some(c) = self.composers.get_mut(id) else { continue };
+            if !in_settings(&c.account) {
+                c.draft_id = None;
+                c.thread = None;
+                line(c, Some(NO_ACCOUNT));
+                self.kept.get_mut(id).unwrap().check = Check::NoAccount;
+            }
+        }
+        ids
+    }
+
+    /// Write every unsaved draft to the file, and the saved ones a window
+    /// shows: before a quit saves to Gmail, and again after it.
+    pub fn keep_unsaved(&mut self) -> io::Result<()> {
+        let unsaved = self.unsaved();
+        let open = self.open.iter().filter(|id| self.composers.get(id).is_some_and(|c| !c.dirty() && c.draft_id.is_some()));
+        let all: Vec<ComposerId> = unsaved.iter().chain(open).copied().collect();
+        if all.len() == unsaved.len() {
+            return self.keep(unsaved);
+        }
+        self.keep(all).or_else(|e| {
+            // No room for both: the texts that are nowhere else go first.
+            tracing::warn!(kind = ?e.kind(), "kept drafts: only the unsaved ones are written");
+            self.keep(unsaved)
+        })
+    }
+
+    /// The file follows its own drafts while Fini runs.
+    pub(super) fn keep_kept(&mut self) {
+        let unsaved = self.unsaved();
+        let ids = self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect();
+        if let Err(e) = self.keep(ids) {
+            // The old entry stays: at the next start Gmail is looked at first.
+            tracing::warn!(kind = ?e.kind(), "kept drafts: the file could not be written");
+        }
+    }
+
+    fn keep(&mut self, ids: Vec<ComposerId>) -> io::Result<()> {
+        let Some(path) = &self.kept_file else {
+            return if ids.is_empty() { Ok(()) } else { Err(io::Error::other("no file for kept drafts")) };
+        };
+        if ids.is_empty() {
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => {
+                    self.filed.clear();
+                    Ok(())
+                }
+            };
+        }
+        let drafts = ids
+            .iter()
+            .map(|id| {
+                let c = &self.composers[id];
+                let k = self.kept.get(id);
+                let known = || Some(self.known_drafts.iter().find(|k| Some(&k.draft) == c.draft_id.as_ref())?.message.clone());
+                // Until Fini looked at it, what Gmail has now may be another
+                // device's: this text is still based on what it was.
+                let based_on = if self.unchecked(*id) { k.and_then(|k| k.based_on.clone()) } else { known().or_else(|| k?.based_on.clone()) };
+                let mut tried = k.map(|k| k.tried.clone()).unwrap_or_default();
+                let saved = !c.dirty();
+                // The id Gmail confirmed says more than the words.
+                if !saved || based_on.is_none() {
+                    tried.extend(self.out.get(id).cloned());
+                    tried.push(of_composer(c));
+                    tried.dedup();
+                }
+                Entry { composer: c.clone(), based_on, tried, ask: k.is_some_and(|k| k.check == Check::Ask), saved }
+            })
+            .collect();
+        write(path, &File { version: 1, drafts })?;
+        self.filed = ids.into_iter().collect();
+        Ok(())
+    }
+
+    /// Gmail has the text, or the person sent or discarded it.
+    pub(super) fn kept_done(&mut self, id: ComposerId) {
+        if self.kept.remove(&id).is_some() {
+            if let Some(c) = self.composers.get_mut(&id) {
+                line(c, None);
+            }
+            self.keep_kept();
+        }
+    }
+
+    /// Unsaved until the person acts: time changes nothing (D168).
+    pub(super) fn waits_for_person(&self, id: ComposerId) -> bool {
+        self.kept.get(&id).is_some_and(|k| matches!(k.check, Check::Ask | Check::NoAccount))
+    }
+
+    /// Fini did not look at its draft in Gmail since the start, or found
+    /// another one there: that one is not to be touched.
+    pub(super) fn unchecked(&self, id: ComposerId) -> bool {
+        self.kept.get(&id).is_some_and(|k| matches!(k.check, Check::Due(_) | Check::Asked | Check::Stale(_)))
+    }
+
+    /// Some draft in Gmail is still to be looked at.
+    pub(super) fn looks(&self) -> bool {
+        self.kept.values().any(|k| matches!(k.check, Check::Due(_) | Check::Asked))
+    }
+
+    /// Its account is gone, and no other From is chosen yet.
+    pub fn needs_from(&self, id: ComposerId) -> bool {
+        self.kept.get(&id).is_some_and(|k| k.check == Check::NoAccount)
+    }
+
+    /// The window that shows it, with all that was typed there in it, is to
+    /// close: Gmail had this text, and has another one now or none.
+    pub(super) fn stale(&mut self, id: ComposerId) -> bool {
+        let Some(Check::Stale(why)) = self.kept.get(&id).map(|k| k.check) else { return false };
+        if self.composers.get(&id).is_some_and(|c| c.dirty()) {
+            self.on_its_own(id, why);
+            return false;
+        }
+        tracing::info!("kept drafts: a saved draft changed in Gmail; its window closes");
+        self.kept.remove(&id);
+        self.composers.remove(&id);
+        self.hosts.retain(|_, v| *v != id);
+        self.parked.retain(|_, v| *v != id);
+        self.keep_kept();
+        true
+    }
+
+    /// The person edited or saved it: a draft that asked is saved from now on.
+    pub fn person_saves(&mut self, id: ComposerId) {
+        if let Some(k) = self.kept.get_mut(&id).filter(|k| k.check == Check::Ask) {
+            k.check = Check::Clear;
+        }
+    }
+
+    /// Its From moved to an account that is here.
+    pub(super) fn kept_moved(&mut self, id: ComposerId) {
+        let unchecked = self.unchecked(id);
+        let Some(k) = self.kept.get_mut(&id) else { return };
+        k.check = Check::Clear;
+        k.based_on = None;
+        if let Some(c) = self.composers.get_mut(&id) {
+            line(c, None);
+            if unchecked {
+                c.draft_id = None;
+            }
+        }
+    }
+
+    /// Look at the drafts in Gmail that texts from the file belong to.
+    pub(super) fn check_kept(&mut self) {
+        if !self.online {
+            return;
+        }
+        let now = self.now();
+        for (id, k) in self.kept.iter_mut() {
+            let Some(c) = self.composers.get(id) else { continue };
+            if matches!(k.check, Check::Due(at) if at <= now) && self.backends.contains_key(&c.account) {
+                k.check = Check::Asked;
+                self.jobs.push(Job::CheckKept { composer: *id, account: c.account.clone(), draft: c.draft_id.clone(), message_id: bare(&c.message_id) });
+            }
+        }
+    }
+
+    pub(super) fn kept_checked(&mut self, id: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError>) {
+        let now = self.now();
+        let (Some(k), Some(c)) = (self.kept.get_mut(&id), self.composers.get_mut(&id)) else { return };
+        if k.check != Check::Asked || c.account != account {
+            return;
+        }
+        let found = match result {
+            Ok(f) => f,
+            Err(_) => {
+                k.check = Check::Due(now + AGAIN_MS);
+                return;
+            }
+        };
+        let why = match found {
+            Some((d, raw)) => {
+                let there = fingerprint(&raw);
+                if k.based_on.as_deref() == Some(d.provider_message_id.as_str()) || k.tried.contains(&there) {
+                    // As Fini left it.
+                    k.check = Check::Clear;
+                    k.based_on = Some(d.provider_message_id.clone());
+                    c.draft_id = Some(d.provider_draft_id.clone());
+                    let dirty = c.dirty();
+                    self.known_drafts.retain(|k| k.draft != d.provider_draft_id);
+                    self.known_drafts.push(KnownDraft { account, draft: d.provider_draft_id, message: d.provider_message_id, thread: d.thread_id, raw });
+                    if dirty {
+                        // Also when the words agree: a fingerprint does not
+                        // see line breaks, or another file of the same name.
+                        self.save_now(id);
+                    } else {
+                        self.kept_done(id);
+                    }
+                    return;
+                }
+                CHANGED
+            }
+            // It never reached Gmail.
+            None if c.draft_id.is_none() => {
+                k.check = Check::Clear;
+                self.save_now(id);
+                return;
+            }
+            None => GONE,
+        };
+        if !c.dirty() {
+            // Its window may hold letters that did not reach it yet.
+            k.check = Check::Stale(why);
+            return;
+        }
+        self.on_its_own(id, why);
+    }
+
+    /// A text that is not in Gmail, whose draft there is another one now or
+    /// gone: a new draft, once the person did something with it.
+    fn on_its_own(&mut self, id: ComposerId, why: &str) {
+        let now = self.now();
+        let (Some(k), Some(c)) = (self.kept.get_mut(&id), self.composers.get_mut(&id)) else { return };
+        let edited = c.rev != k.opened_rev;
+        k.check = if edited { Check::Clear } else { Check::Ask };
+        k.based_on = None;
+        k.tried.clear();
+        c.draft_id = None;
+        // A message of its own: the other one keeps its id.
+        c.message_id = Composer::new_message_id(&c.from, now, &format!("k{}", id.0));
+        line(c, Some(why));
+        self.keep_kept();
+        if edited {
+            self.save_now(id);
+        }
+    }
+}
+
+/// At most one of this module's lines on a composer.
+fn line(c: &mut Composer, text: Option<&str>) {
+    c.warnings.retain(|w| ![CHANGED, GONE, NO_ACCOUNT].contains(&w.as_str()));
+    c.warnings.extend(text.map(str::to_string));
+}
