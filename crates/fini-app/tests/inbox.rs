@@ -3202,6 +3202,38 @@ fn tri_26_clicking_undo_undoes_the_action_named(cx: &mut TestAppContext) {
     s.end();
 }
 
+/// VoiceOver hears the toast as a status, in the words on screen, and finds
+/// its Undo as a button.
+#[gpui::test]
+fn tri_26_the_toast_is_a_status_with_its_words_as_label(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.vcx.simulate_accessibility_activation();
+    s.main.on("th-a", "fini.done");
+    let json = s.main.vcx.update(|w, _| w.debug_a11y_tree_json()).expect("a11y tree");
+    fn roles(v: &serde_json::Value, label: &str, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if m.get("label").and_then(|l| l.as_str()) == Some(label) {
+                    out.extend(m.get("role").and_then(|r| r.as_str()).map(str::to_lowercase));
+                }
+                m.values().for_each(|x| roles(x, label, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| roles(x, label, out)),
+            _ => {}
+        }
+    }
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let role = |label: &str| {
+        let mut out = vec![];
+        roles(&tree, label, &mut out);
+        out
+    };
+    assert_eq!(role("Done · U to undo"), ["status"]);
+    assert!(role("Undo").contains(&"button".to_string()), "{:?}", role("Undo"));
+    s.end();
+}
+
 /// Something newer done in another window takes the first toast's Undo away:
 /// what it names is no longer what U would undo.
 #[gpui::test]
@@ -3213,7 +3245,8 @@ fn tri_26_undo_is_withdrawn_when_another_window_acts(cx: &mut TestAppContext) {
     let undo = s.main.vcx.debug_bounds("toast-undo").expect("Undo");
     thread.run("fini.star");
     assert!(thread.toast().is_some(), "a thread window draws its toast");
-    // Even before the first window is drawn again, its Undo does nothing.
+    // Even a click that beats the redraw undoes nothing.
+    assert!(!s.main.with(|v, _, _| v.model.undo_toast()));
     s.main.vcx.simulate_click(undo.center(), gpui::Modifiers::none());
     assert!(s.has("th-b", &Label::Starred), "the star stays");
     assert!(!s.has("th-a", &Label::Inbox));
