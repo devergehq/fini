@@ -399,7 +399,7 @@ mod tests {
         KnownSenders::new(
             [a("Pat Example", "pat@fini-user.com.au")],
             [a("Jane Smith", "jane@acme.com.au"), a("PayPal", "service@paypal.com"), a("Ana Gómez", "ana@gmail.com"), a("Kim", "kim@harbourside.com"), a("", "x@tiny.com")],
-            ["paypal.com", "github.com", "xero.com", "accounts.google.com"].map(String::from),
+            ["paypal.com", "github.com", "microsoft.com", "xero.com", "accounts.google.com"].map(String::from),
         )
     }
 
@@ -460,10 +460,13 @@ mod tests {
         let look = |d: &str| matches!(check(&facts(a("", &format!("x@{d}")), Auth::Pass), &known(), false), Some(SenderNotice::Lookalike { .. }));
         assert!(look("harboursyde.com") && look("harbuorside.com"), "two changes, from eight letters");
         assert!(!look("harbursyd.com"), "three changes");
-        assert!(look("gthub.com") && !look("gtub.com"), "a service: one change, not two");
+        assert!(look("poypal.com") && !look("poypol.com"), "one change, up to seven letters");
+        assert!(look("gthub.com") && !look("gothab.com") && !look("mikrosofd.com"), "a service: one change, not two");
         assert!(!look("tony.com") && !look("tini.com"), "under five letters only letters that look alike");
         assert!(look("xer0.com"));
         assert!(!look("gmial.com") && !look("gmail.com"), "public mail domains are not compared with");
+        let near = KnownSenders::new([], [a("", "x@yahoot.com")], []);
+        assert_eq!(check(&facts(a("", "x@yahoo.com"), Auth::Pass), &near, false), None, "nor named");
         assert!(!look("mail.paypal.com") && !look("docs.google.com"), "known, or under a known one");
         assert!(!look("paypal.example"), "another ending is another name");
     }
