@@ -225,12 +225,14 @@ fn rdr_37_long_mail_selection_is_quick() {
         let t = Instant::now();
         b.select(SelectBy::Char, (20.0, 30.0), (200.0, 60.0));
         let first = t.elapsed();
-        let mut worst = Duration::ZERO;
+        let mut steps = vec![];
         for i in 0..50 {
             let t = Instant::now();
             b.select(SelectBy::Char, (20.0, 30.0), (300.0, h * i as f32 / 50.0));
-            worst = worst.max(t.elapsed());
+            steps.push(t.elapsed());
         }
+        steps.sort();
+        let (usual, worst) = (steps[25], steps[49]);
         let t = Instant::now();
         let s = b.select_all().unwrap();
         let all = t.elapsed();
@@ -239,5 +241,7 @@ fn rdr_37_long_mail_selection_is_quick() {
         println!("{} KB, {h:.0} px tall, {} rects, {len} chars: first press {first:?}, worst drag step {worst:?}, all {all:?}, copy {:?}", html.len() / 1024, s.rects.len(), t.elapsed());
         assert!(s.rects.len() > n, "every row is selected");
         assert!(first < Duration::from_secs(2) && worst < Duration::from_millis(500), "first press {first:?}, drag step {worst:?}");
+        // The text is read once, on the first press, not on every step.
+        assert!(n < 1000 || usual * 3 < first, "first press {first:?}, usual drag step {usual:?}");
     }
 }
