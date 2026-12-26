@@ -17,6 +17,8 @@ pub enum Undoes {
 pub struct Toast {
     text: String,
     pub undoes: Option<Undoes>,
+    /// The send this toast follows, by its Outbox key.
+    send: Option<String>,
     /// Tells two toasts with the same text apart: each has its own time.
     pub id: u64,
 }
@@ -24,21 +26,23 @@ pub struct Toast {
 impl Toast {
     pub fn new(text: impl Into<String>, undoes: Option<Undoes>) -> Toast {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Toast { text: text.into(), undoes, id: NEXT.fetch_add(1, Ordering::Relaxed) }
+        Toast { text: text.into(), undoes, send: None, id: NEXT.fetch_add(1, Ordering::Relaxed) }
     }
 
     /// The undo-send countdown (REQ-CMP-28).
     pub fn sending(secs: i64, key: &str) -> Toast {
-        Toast::new(format!("Sending in {secs} s · Undo"), Some(Undoes::Send(key.into())))
+        Toast { send: Some(key.into()), ..Toast::new(format!("Sending in {secs} s · Undo"), Some(Undoes::Send(key.into()))) }
     }
 
-    /// The send this toast counts down. Such a toast has no time of its own:
-    /// it ends with the hold.
+    /// Handed to the provider, which has not answered yet: too late to undo.
+    pub fn on_its_way(key: &str) -> Toast {
+        Toast { send: Some(key.into()), ..Toast::new("Sending…", None) }
+    }
+
+    /// The send this toast follows. Such a toast has no time of its own: it
+    /// ends when the send's hold, and then its sending, does.
     pub fn send_key(&self) -> Option<&str> {
-        match &self.undoes {
-            Some(Undoes::Send(k)) => Some(k),
-            _ => None,
-        }
+        self.send.as_deref()
     }
 
     /// What happened, and the words of the Undo: "Done" and "U to undo".

@@ -65,7 +65,9 @@ impl MainView {
                 .flex()
                 .items_center()
                 .gap(px(SPACING[2]))
-                .px(px(SPACING[3]))
+                .pl(px(SPACING[3]))
+                // The Undo has room of its own for its hover.
+                .pr(px(if undo.is_some() { SPACING[1] } else { SPACING[3] }))
                 .py(px(SPACING[2]))
                 .rounded(px(RADIUS_INPUT))
                 .bg(h(t, "bg.raised"))
@@ -78,8 +80,8 @@ impl MainView {
     }
 
     /// Give a newly drawn toast its time, then take it away and draw once
-    /// more: nothing else redraws an idle window (#92). A countdown ends with
-    /// its hold instead ([`crate::compose::countdown`]).
+    /// more: nothing else redraws an idle window (#92). A send's toast ends
+    /// with the send instead ([`crate::compose::countdown`]).
     pub(super) fn ensure_toast_ends(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.model.toast.as_ref().filter(|x| x.send_key().is_none()).map(|x| x.id) else { return };
         if self.toast_timed == id {

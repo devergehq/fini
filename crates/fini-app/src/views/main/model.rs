@@ -294,8 +294,9 @@ pub struct WindowModel {
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
     pub toast: Option<Toast>,
-    /// This window counts a send down, or will again once a newer toast ends.
-    pub counting: bool,
+    /// The send whose toast this window shows, or will again once a newer
+    /// toast ends, by its Outbox key.
+    pub following: Option<String>,
     pub requests: Vec<Request>,
     /// Every command run, in order (the audit trail tests read).
     pub ran: Vec<String>,
@@ -365,7 +366,7 @@ impl WindowModel {
             full_screen: false,
             dialog: None,
             toast: None,
-            counting: false,
+            following: None,
             requests: vec![],
             ran: vec![],
             highlight: vec![],

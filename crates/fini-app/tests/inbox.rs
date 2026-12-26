@@ -3376,26 +3376,124 @@ fn cmp_39_a_discarded_compose_window_leaves_an_undo(cx: &mut TestAppContext) {
     s.end();
 }
 
-/// The hold ends with nobody at the keys: the countdown gives way to what
-/// became of the message, that goes too, and then nothing is drawn.
+/// Lets the hold of the one send end. The toast then says it is on its way,
+/// and offers no Undo.
+fn on_its_way(s: &mut Stage, thread: &str) -> String {
+    s.main.reply_and_send(thread);
+    let key = s.eng.borrow().held_keys()[0].clone();
+    s.wait(9_000);
+    assert!(s.main.toast().unwrap().starts_with("Sending in "));
+    s.wait(1_500);
+    assert_eq!(s.held(), 0);
+    assert_eq!(s.main.toast().as_deref(), Some("Sending…"));
+    assert!(s.main.vcx.debug_bounds("toast-undo").is_none(), "too late to undo");
+    key
+}
+
+/// The provider's answer to the send `key`.
+fn answer(s: &Stage, key: &str, result: Result<(), fini_core::send::SendError>) {
+    let result = result.map(|()| fini_core::send::SendReceipt { message: "m-sent".into(), thread: "th-sent".into() });
+    s.eng.borrow_mut().apply(fini_app::compose::engine::Done::Sent { key: key.into(), result });
+}
+
+/// The toast says `end`, goes after its time, and then nothing is drawn.
+fn ends_with(s: &mut Stage, end: &str) {
+    assert_eq!(s.main.toast().as_deref(), Some(end));
+    s.wait(5_500);
+    assert_eq!(s.main.toast(), None);
+    let asked = s.main.asked.get();
+    s.wait(3_000);
+    assert_eq!(s.main.asked.get(), asked, "at rest");
+}
+
+/// The hold ends with nobody at the keys and the provider is slow: the
+/// window says "Sending…" and rests until the answer, and only then "sent".
 #[gpui::test]
-fn cmp_28_a_hold_that_ends_in_an_idle_window(cx: &mut TestAppContext) {
+fn cmp_28_a_send_confirmed_late_is_called_sent_only_then(cx: &mut TestAppContext) {
     let _shared = timing_shared();
     let mut s = Stage::new(cx);
-    for (thread, offline, end) in [("th-a", false, "Message sent"), ("th-b", true, "Message in Outbox")] {
-        s.main.reply_and_send(thread);
-        s.shared.borrow_mut().mailbox.offline_by_choice = offline;
-        s.wait(9_000);
-        assert!(s.main.toast().unwrap().starts_with("Sending in "));
-        s.wait(1_500);
-        assert_eq!(s.main.toast().as_deref(), Some(end));
-        assert_eq!(s.held(), 0);
-        s.wait(5_500);
-        assert_eq!(s.main.toast(), None);
-        let asked = s.main.asked.get();
-        s.wait(3_000);
-        assert_eq!(s.main.asked.get(), asked, "at rest");
+    let key = on_its_way(&mut s, "th-a");
+    let asked = s.main.asked.get();
+    s.wait(20_000);
+    assert_eq!(s.main.toast().as_deref(), Some("Sending…"), "still no answer");
+    assert_eq!(s.main.asked.get(), asked, "nothing new to draw");
+    answer(&s, &key, Ok(()));
+    s.wait(500);
+    ends_with(&mut s, "Message sent");
+    s.end();
+}
+
+/// A send the provider refuses, or cannot be reached for, is never "sent".
+#[gpui::test]
+fn cmp_28_a_send_that_fails_is_in_the_outbox(cx: &mut TestAppContext) {
+    use fini_core::send::SendError;
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    for (thread, error) in [("th-a", SendError::Rejected("refused".into())), ("th-b", SendError::Transient("network: gone".into()))] {
+        let key = on_its_way(&mut s, thread);
+        answer(&s, &key, Err(error));
+        s.wait(500);
+        ends_with(&mut s, "Message in Outbox");
+        s.eng.borrow_mut().sends.clear();
     }
+    s.end();
+}
+
+/// Offline by choice, the hold ends in the Outbox.
+#[gpui::test]
+fn cmp_28_a_hold_that_ends_offline_is_in_the_outbox(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.reply_and_send("th-a");
+    s.shared.borrow_mut().mailbox.offline_by_choice = true;
+    s.wait(10_500);
+    assert_eq!(s.held(), 0);
+    ends_with(&mut s, "Message in Outbox");
+    s.end();
+}
+
+/// The account goes during the hold: the message can never go out, so the
+/// countdown stops at once and the Outbox has it.
+#[gpui::test]
+fn cmp_28_an_account_removed_during_the_hold_sends_nothing(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.reply_and_send("th-a");
+    s.wait(3_000);
+    assert!(s.main.toast().unwrap().starts_with("Sending in "));
+    s.eng.borrow_mut().unregister(&AccountId::new("dev"));
+    s.wait(500);
+    assert_eq!(s.eng.borrow().outbox_status(&s.eng.borrow().sends[0]), "Not sent: its account was removed. Edit or Discard");
+    ends_with(&mut s, "Message in Outbox");
+    s.end();
+}
+
+/// A send that is gone with no answer is not called anything.
+#[gpui::test]
+fn cmp_28_a_send_that_vanishes_is_not_called_sent(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    on_its_way(&mut s, "th-a");
+    s.eng.borrow_mut().sends.clear();
+    s.wait(500);
+    assert_eq!(s.main.toast(), None);
+    s.end();
+}
+
+/// A Done while a message is on its way keeps its toast and its time; what
+/// became of the message comes after it, though the answer came before.
+#[gpui::test]
+fn cmp_28_a_newer_toast_has_its_time_before_the_result(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let key = on_its_way(&mut s, "th-a");
+    s.main.on("th-b", "fini.done");
+    s.wait(1_000);
+    answer(&s, &key, Ok(()));
+    s.wait(3_500);
+    assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+    s.wait(750);
+    ends_with(&mut s, "Message sent");
     s.end();
 }
 

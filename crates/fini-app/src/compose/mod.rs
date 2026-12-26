@@ -154,29 +154,35 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     !resume.is_empty()
 }
 
-/// The undo-send countdown toast (REQ-CMP-28). `start` puts it up (a send, or
+/// The toast of a send (REQ-CMP-28): the countdown, then "Sending…" until the
+/// provider answers, then what became of it. `start` puts it up (a send, or
 /// holds resumed at launch). Main windows always carry it (a compose window
 /// closes on Send); other windows only one they showed, so a thread window
-/// does not grow one (D168). A newer toast has its time first, and the
-/// countdown comes back after it if the hold still runs.
+/// does not grow one (D168). A newer toast has its time first, and the send's
+/// comes back after it.
 pub fn countdown(w: &mut WindowModel, eng: &EngineRef, start: bool) {
     let e = eng.borrow();
-    let counted = w.toast.as_ref().and_then(|t| t.send_key()).map(str::to_string);
-    let Some(s) = e.sends.iter().filter(|s| s.state == store::SendState::Held).max_by_key(|s| s.release_at_ms) else {
-        w.counting = false;
-        if let Some(key) = counted {
-            w.toast = e.hold_ended(&key).map(Toast::from);
-        }
-        return;
-    };
-    w.counting |= start;
-    let other = w.toast.is_some() && counted.is_none();
-    if !start && (other || !(w.counting || w.kind == WindowKind::Viewer)) {
-        return;
+    let shown = w.toast.as_ref().and_then(|t| t.send_key()).map(str::to_string);
+    let covered = w.toast.is_some() && shown.is_none();
+    if shown.is_some() {
+        w.following = shown.clone(); // also a toast handed over by another window
     }
-    let toast = Toast::sending(((s.release_at_ms - e.now()).max(0) + 999) / 1000, &s.key);
-    if counted.as_deref() != Some(s.key.as_str()) || w.toast.as_deref() != Some(&*toast) {
-        w.toast = Some(toast);
+    let next = if let Some(s) = e.counting_down().filter(|_| start || w.following.is_some() || w.kind == WindowKind::Viewer) {
+        w.following = Some(s.key.clone());
+        if covered && !start {
+            return;
+        }
+        Some(Toast::sending(((s.release_at_ms - e.now()).max(0) + 999) / 1000, &s.key))
+    } else {
+        let Some(key) = w.following.clone().filter(|_| !covered) else { return };
+        let next = e.after_hold(&key);
+        if !next.as_ref().is_some_and(|t| t.send_key().is_some()) {
+            w.following = None;
+        }
+        next
+    };
+    if w.toast.as_deref() != next.as_deref() || shown.as_deref() != next.as_ref().and_then(|t| t.send_key()) {
+        w.toast = next;
     }
 }
 
