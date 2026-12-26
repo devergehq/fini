@@ -447,7 +447,7 @@ impl ComposeArea {
         // Text selected in this thread's reader becomes the quote (REQ-CMP-21).
         let picked = crate::reader::states().into_iter().find_map(|s| {
             let mut s = s.borrow_mut();
-            if s.thread.as_ref() == Some(&t) { s.selection.take() } else { None }
+            if s.thread.as_ref() == Some(&t) { s.take_selection() } else { None }
         });
         if picked.is_some() {
             eng.borrow_mut().reader_selection = picked;
