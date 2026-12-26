@@ -515,3 +515,55 @@ fn the_unread_filter_follows_the_cursor_over_read_threads() {
     assert_eq!(shown(Some("t2")), set(&["t2"]));
     assert_eq!(shown(None), set(&["t2"]));
 }
+
+/// The sidebar counts the hub's mail and the list the window's copy of it.
+/// Whichever of them changes, and though nobody announces it, they differ for
+/// no longer than one pass of the app's loop.
+#[gpui::test]
+fn one_pass_brings_the_list_and_the_sidebar_together(cx: &mut TestAppContext) {
+    let hub = Hub::new(Triage::with_defaults());
+    let a = AccountId::new("a");
+    let unread = |i: usize, on: bool| {
+        let (add, remove) = if on { ([Label::Unread].into(), BTreeSet::new()) } else { (BTreeSet::new(), [Label::Unread].into()) };
+        LabelDelta { message: MessageId::new(format!("m{i}")), add, remove }
+    };
+    {
+        let mut t = hub.triage.lock().unwrap();
+        t.add_account(info("a", false));
+        for i in 0..4 {
+            let mut m = Message::fixture(&format!("m{i}"), &format!("t{i}"), "a");
+            m.date_ms = NOW - i as i64 * 60_000;
+            t.ingest(fini_rules::MailItem::new(m), NOW);
+            t.inbox.thread_mut(&ThreadKey { account: a.clone(), thread: ThreadId::new(format!("t{i}")) }).unwrap().class_override = Some(MailClass::Important);
+            t.inbox.apply_delta(&a, &unread(i, true));
+        }
+    }
+    let mut app = App::new(cx, hub.clone());
+    app.with(0, |v, _, cx| {
+        v.model.go(View::Important);
+        cx.notify();
+    });
+    app.settle();
+    // The Important row of the sidebar and the Unread tab over that list.
+    let numbers = |app: &mut App, passes: usize| {
+        for _ in 0..passes {
+            let ui = &mut app.ui;
+            TestAppContext::update(app.vcx, |cx| ui.pass(cx, 0));
+        }
+        app.with(0, |_, _, cx| cx.notify());
+        app.vcx.run_until_parked();
+        let drawn = labels(&app.with(0, |_, w, _| w.debug_a11y_tree_json()).unwrap());
+        let of = |start: &str| drawn.iter().find_map(|l| l.strip_prefix(start)?.split(' ').next()?.parse::<usize>().ok()).unwrap_or(0);
+        (of("Important, "), of("Unread, "))
+    };
+    // Opening the first conversation marked it read.
+    assert_eq!(numbers(&mut app, 0), (3, 3));
+
+    hub.triage.lock().unwrap().inbox.apply_delta(&a, &unread(2, false));
+    assert_eq!(numbers(&mut app, 0), (2, 3), "sync wrote to the hub: until the next pass the sidebar is ahead");
+    assert_eq!(numbers(&mut app, 1), (2, 2), "one pass later they agree");
+
+    app.shared.borrow_mut().mailbox.messages.get_mut(&MessageId::new("m3")).unwrap().labels.clear();
+    assert_eq!(numbers(&mut app, 0), (2, 1), "something wrote to the window's copy only");
+    assert_eq!(numbers(&mut app, 1), (2, 2), "one pass later it is the hub's again");
+}
