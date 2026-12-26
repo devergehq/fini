@@ -3746,3 +3746,284 @@ fn cmp_29_u_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
 fn cmp_29_the_toast_after_a_relaunch_cancels_the_resumed_send(cx: &mut TestAppContext) {
     undo_after_relaunch(cx, true);
 }
+
+// ── Settings that take effect at once ───────────────────────────────────
+
+const HOUR_MS: i64 = 3_600_000;
+
+impl Idle<'_> {
+    /// Change a setting as the Settings window does; the next pass applies it.
+    fn set(&mut self, key: &str, value: serde_json::Value) {
+        self.shared.borrow_mut().settings.set(key, value).unwrap();
+        self.pass();
+    }
+    /// What the Dock tile shows.
+    fn dock(&self) -> Arc<Mutex<Option<String>>> {
+        let shown: Arc<Mutex<Option<String>>> = Arc::default();
+        let s = shown.clone();
+        *self.hub.badge.lock().unwrap() = Some(BadgeController::new(
+            &BadgeController::DEFAULT_CLASSES,
+            Box::new(move |l| {
+                *s.lock().unwrap() = l.map(String::from);
+                Ok(())
+            }),
+        ));
+        self.hub.update_badge();
+        shown
+    }
+}
+
+impl World {
+    /// One account that has synced once, so that mail from now on may notify.
+    fn connected() -> World {
+        let mut w = World::new(&[("dev", "DEV")]);
+        w.deliver("dev", "seed", MailClass::Marketing);
+        w.tick();
+        w
+    }
+    /// What was posted when `class` mail arrived: the subject and the sound.
+    fn arrives(&mut self, id: &str, class: MailClass) -> Option<(String, bool)> {
+        self.deliver("dev", id, class);
+        self.tick();
+        let mut n = std::mem::take(&mut *self.notes.0.lock().unwrap());
+        assert!(n.len() < 2, "{n:?}");
+        n.pop().map(|n| (n.subject, n.sound))
+    }
+    /// Sleep until the next tick is at `hour`:`min` UTC.
+    fn sleep_until(&mut self, hour: i64, min: i64) {
+        let at = hour * HOUR_MS + min * 60_000;
+        let ms = (at - (self.clock_ms() + 31_000)).rem_euclid(24 * HOUR_MS);
+        self.clock.advance(ms as u64);
+    }
+}
+
+/// `notify.enabled` off: nothing is posted, not even for Critical mail; on
+/// again, the next mail notifies.
+#[gpui::test]
+fn set_15_notifications_off_posts_nothing(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    assert!(w.arrives("i0", MailClass::Important).is_some());
+    idle.set("notify.enabled", false.into());
+    assert_eq!(w.arrives("i1", MailClass::Important), None);
+    assert_eq!(w.arrives("c1", MailClass::Critical), None);
+    idle.set("notify.enabled", true.into());
+    assert_eq!(w.arrives("i2", MailClass::Important), Some(("Important i2".into(), false)));
+    idle.end();
+}
+
+/// Quiet hours, 22:00 to 07:00 on the Mac's clock: Important mail is silent
+/// across midnight, Critical mail still notifies with its sound.
+#[gpui::test]
+fn set_15_quiet_hours_hold_across_midnight_but_not_for_critical(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    w.sleep_until(23, 0);
+    assert!(w.arrives("before", MailClass::Important).is_some(), "quiet hours are off");
+    idle.set("notify.quiet_hours.enabled", true.into());
+    for (i, (h, m, posts)) in [(21, 59, true), (22, 0, false), (23, 59, false), (0, 0, false), (6, 59, false), (7, 0, true), (12, 0, true)].into_iter().enumerate() {
+        w.sleep_until(h, m);
+        assert_eq!(w.arrives(&format!("i{i}"), MailClass::Important).is_some(), posts, "Important at {h}:{m:02}");
+        w.sleep_until(h, m);
+        assert_eq!(w.arrives(&format!("c{i}"), MailClass::Critical), Some((format!("Security alert c{i}"), true)), "Critical at {h}:{m:02}");
+    }
+    // The hours themselves are read from the file.
+    idle.set("notify.quiet_hours.from", "11:30".into());
+    idle.set("notify.quiet_hours.to", "12:30".into());
+    w.sleep_until(12, 0);
+    assert_eq!(w.arrives("noon", MailClass::Important), None);
+    w.sleep_until(23, 0);
+    assert!(w.arrives("late", MailClass::Important).is_some());
+    idle.end();
+}
+
+/// The Mac moves to another time zone: quiet hours follow its clock at once.
+#[gpui::test]
+fn set_15_quiet_hours_follow_a_changed_time_zone(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::connected();
+    let mut idle = Idle::new(cx, &w.hub());
+    idle.shared.borrow_mut().live_clock = true;
+    idle.set("notify.quiet_hours.enabled", true.into());
+    let mut n = 0;
+    for (tz, posts) in [(0, true), (11 * 60, false), (0, true), (-13 * 60, false), (9 * 60 + 30, true), (10 * 60, false)] {
+        idle.tz = tz;
+        idle.pass();
+        w.sleep_until(12, 0);
+        n += 1;
+        assert_eq!(w.arrives(&format!("i{n}"), MailClass::Important).is_some(), posts, "12:00 UTC with an offset of {tz} minutes");
+    }
+    // A later change of settings keeps the zone.
+    idle.set("notify.sound", "Ping".into());
+    w.sleep_until(12, 0);
+    assert_eq!(w.arrives("after", MailClass::Important), None);
+    idle.end();
+}
+
+/// *Show message preview* › Never: nothing of the mail is in any field of the
+/// notification, Critical or not, and a click still opens its thread. The old
+/// "When unlocked", still in people's files, shows the preview.
+#[gpui::test]
+fn set_15_no_preview_hides_the_mail_and_the_click_still_opens_it(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    use fini_app::integration::engine::{route_notification_clicks, thread_of_notification, PlatformNotifier};
+    let fake = Arc::new(fini_platform::fake::FakePlatform::default());
+    let mut w = World::connected();
+    let integ = std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults()));
+    w.integ = integ.with_notifier(Box::new(PlatformNotifier(fake.clone())));
+    route_notification_clicks(fake.as_ref(), &w.hub());
+    let mut idle = Idle::new(cx, &w.hub());
+    let mut seen = 0;
+    let mut posted = |w: &mut World, id: &str, class| {
+        w.deliver("dev", id, class);
+        w.tick();
+        let p = &mut fake.state.lock().unwrap().posted;
+        // Only the newest is left there, for the click.
+        let new = p.split_off(std::mem::replace(&mut seen, 1).min(p.len()));
+        assert_eq!(new.len(), 1, "{new:?}");
+        *p = new.clone();
+        new[0].clone()
+    };
+    for stored in ["always", "unlocked"] {
+        idle.set("notify.preview", stored.into());
+        let n = posted(&mut w, &format!("i-{stored}"), MailClass::Important);
+        assert_eq!((n.title.as_str(), n.subtitle.as_deref(), n.body), ("Important", Some("DEV"), format!("Important i-{stored}")));
+    }
+    idle.set("notify.preview", "never".into());
+    for (id, class, sound) in [("c1", MailClass::Critical, true), ("i1", MailClass::Important, false)] {
+        let n = posted(&mut w, id, class);
+        // The id is not shown; it says which thread the click opens.
+        let want = thread_of_notification(&n.id).unwrap();
+        assert_eq!(want.thread.as_str(), format!("th-{id}"));
+        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound });
+        idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
+        assert!(fake.click_notification(&n.id));
+        idle.pass();
+        let open = idle.view.update(idle.vcx, |v, _| v.model.focused_thread());
+        assert_eq!(open, Some(want.thread), "the click opens that thread");
+    }
+    idle.end();
+}
+
+/// *Dock badge shows*: each choice changes the number on the Dock at once.
+#[gpui::test]
+fn set_21_the_dock_badge_follows_its_setting(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("dev", "DEV")]);
+    for (class, n) in [(MailClass::Critical, 1), (MailClass::Important, 2), (MailClass::Notification, 3), (MailClass::Marketing, 4)] {
+        for i in 0..n {
+            w.deliver("dev", &format!("{}{i}", class.short_name().to_lowercase()), class);
+        }
+    }
+    w.tick();
+    let mut idle = Idle::new(cx, &w.hub());
+    // The open thread's source comes in and is drawn; opening read it.
+    idle.set("inbox.mark_read", "manual".into());
+    let shown = idle.dock();
+    let label = || shown.lock().unwrap().clone().map(|l| l.parse::<usize>().unwrap()).unwrap_or(0);
+    let all = label();
+    idle.set("general.badge", "critical".into());
+    let critical = label();
+    idle.set("general.badge", "all_inbox".into());
+    let inbox = label();
+    assert_eq!(inbox - all, 7, "Notifications and Marketing as well");
+    assert_eq!(all - critical, 2, "without Important");
+    idle.set("general.badge", "nothing".into());
+    assert_eq!(*shown.lock().unwrap(), None, "no badge");
+    idle.set("general.badge", "critical_important".into());
+    assert_eq!(label(), all);
+    idle.end();
+}
+
+/// *Mark as read* reaches the window that is already open, and goes back.
+#[gpui::test]
+fn set_09_mark_as_read_changes_an_open_window(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let set = |s: &mut Stage, v: &str| {
+        s.shared.borrow_mut().settings.inbox.mark_read = v.into();
+        s.wait(250);
+    };
+    // The first row is open since launch; the others are unread.
+    let first = s.main.with(|v, _, _| v.model.focused_thread()).unwrap();
+    let rest: Vec<String> = ["th-a", "th-b", "th-c"].into_iter().filter(|t| *t != first.as_str()).map(str::to_string).collect();
+    let [one, two] = rest.as_slice() else { panic!("{rest:?}") };
+    assert!(s.has(one, &Label::Unread) && s.has(two, &Label::Unread));
+    set(&mut s, "manual");
+    s.main.on(one, "fini.open");
+    s.wait(3_000);
+    assert!(s.has(one, &Label::Unread), "Manually: opening it leaves it unread");
+    set(&mut s, "opened");
+    s.main.on(two, "fini.open");
+    s.wait(250);
+    assert!(!s.has(two, &Label::Unread), "When opened: read at once");
+    s.end();
+}
+
+/// *Undo send delay*: the next send is held for the time chosen, and Off
+/// holds nothing. A send already held keeps its own time.
+#[gpui::test]
+fn set_14_undo_send_delay_holds_the_next_send(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let set = |s: &mut Stage, secs: u32| {
+        s.shared.borrow_mut().settings.compose.undo_send_secs = secs;
+        s.wait(250);
+    };
+    set(&mut s, 30);
+    s.main.reply_and_send("th-a");
+    s.wait(15_000);
+    assert_eq!(s.held(), 1, "held longer than the 10 s of before");
+    set(&mut s, 5);
+    s.main.reply_and_send("th-b");
+    assert_eq!(s.held(), 2);
+    s.wait(5_500);
+    assert_eq!(s.held(), 1, "the 5 s one has gone, the 30 s one still waits");
+    set(&mut s, 0);
+    s.main.reply_and_send("th-c");
+    assert_eq!(s.held(), 1, "Off holds nothing: only the 30 s one still waits");
+    s.end();
+}
+
+/// The delay stored from last time holds from the first send after a launch.
+#[gpui::test]
+fn set_14_undo_send_delay_is_there_at_launch(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let s = Stage::new(cx);
+    s.shared.borrow_mut().settings.compose.undo_send_secs = 20;
+    let _next = integration::runtime::UiLoop::new(s.hub.clone(), s.shared.clone());
+    assert_eq!(s.eng.borrow().settings.undo_secs, 20);
+    s.end();
+}
+
+/// The same settings changed by hand in `settings.json` while the app runs.
+#[gpui::test]
+fn set_04_an_edited_settings_file_takes_effect_without_a_relaunch(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Stage::new(cx);
+    let d = dir.path().to_path_buf();
+    s.cx.update(|cx| fini_app::views::settings::init_in(cx, d.clone(), d.join("keymap.json")));
+    let text = serde_json::json!({
+        "general": { "badge": "nothing" },
+        "inbox": { "mark_read": "manual" },
+        "notify": { "enabled": false, "preview": "never", "quiet_hours": { "enabled": true } },
+        "compose": { "undo_send_secs": 30 },
+    });
+    std::fs::write(d.join("settings.json"), text.to_string()).unwrap();
+    s.wait(1_000);
+    {
+        let t = s.hub.triage.lock().unwrap();
+        assert_eq!(t.settings.badge, BadgeSource::None);
+        assert!(!t.settings.notify.enabled && !t.settings.notify.preview && t.settings.notify.quiet.is_some());
+    }
+    s._world.deliver("dev", "c1", MailClass::Critical);
+    s._world.tick();
+    assert!(s._world.notes.0.lock().unwrap().is_empty(), "notifications are off");
+    s.main.reply_and_send("th-a");
+    s.wait(15_000);
+    assert_eq!(s.held(), 1, "held for 30 s");
+    s.end();
+}

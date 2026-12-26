@@ -158,7 +158,7 @@ fn set_03_first_launch_shows_every_default() {
         ("notify.notifications", "None"),
         ("notify.marketing", "None"),
         ("notify.screener", "Badge only"),
-        ("notify.preview", "When unlocked"),
+        ("notify.preview", "Always"),
         ("privacy.remote_content", "Ask"),
         ("privacy.lock_after", "Never"),
         ("advanced.log_level", "Info"),
