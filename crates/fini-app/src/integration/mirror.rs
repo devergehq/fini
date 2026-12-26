@@ -54,6 +54,24 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
     mb.online = status.is_empty() || status.values().any(|s| s.state != SyncState::Offline);
 }
 
+/// [`mirror`] into the windows' mailbox, with what compose knows on top: the
+/// Draft marker of replies saved here (REQ-CMP-04).
+pub fn mirror_shared(hub: &Hub, shared: &crate::views::main::model::SharedRef) {
+    let mb = &mut shared.borrow_mut().mailbox;
+    mirror(hub, mb);
+    mark_drafts(shared, mb);
+}
+
+/// Put compose's Draft markers on messages just taken from the sync side.
+pub fn mark_drafts(shared: &crate::views::main::model::SharedRef, mb: &mut Mailbox) {
+    let compose = crate::compose::engine(shared);
+    // Borrowed only while compose itself is running; the next mirror marks them.
+    let engine = compose.try_borrow();
+    if let Ok(e) = engine {
+        e.mark_drafts(mb);
+    }
+}
+
 /// A row's reason chip from what classed it (D139): a critical detector's
 /// kind ("Contract", "Money due", "Security") or a notification pack's
 /// ("Failed", "Invoice", "Digest", "Alert"). None when nothing named it.

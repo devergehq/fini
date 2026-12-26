@@ -125,6 +125,9 @@ pub struct ComposeEngine {
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
+    /// Draft messages that are no more (replaced, sent or deleted here): the
+    /// synced copy loses its Draft marker before the provider says so.
+    gone_drafts: std::collections::HashSet<String>,
     pub settings: ComposeSettings,
     pub online: bool,
     pub picker: Option<Picker>,
@@ -205,6 +208,7 @@ impl ComposeEngine {
             held: HashMap::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
+            gone_drafts: Default::default(),
             settings: ComposeSettings::default(),
             online: true,
             picker: None,
@@ -566,6 +570,35 @@ impl ComposeEngine {
         for account in self.backends.keys().cloned().collect::<Vec<_>>() {
             self.jobs.push(Job::ListDrafts { account });
         }
+    }
+
+    fn forget_known(&mut self, draft: &str) {
+        self.gone_drafts.extend(self.known_drafts.iter().filter(|k| k.draft == draft).map(|k| k.message.clone()));
+        self.known_drafts.retain(|k| k.draft != draft);
+    }
+
+    /// Put the Draft marker (REQ-CMP-04) on a freshly mirrored mailbox: the
+    /// mirror holds the provider's labels only, and a reply saved here is
+    /// compose's to know. A draft being sent or discarded has none.
+    pub fn mark_drafts(&self, mb: &mut crate::state::mailbox::Mailbox) {
+        use fini_core::label::Label;
+        let ended: std::collections::HashSet<&str> =
+            self.sends.iter().filter_map(|s| s.draft.as_deref()).chain(self.discarded.values().filter_map(|c| c.draft_id.as_deref())).collect();
+        let (over, live): (Vec<&KnownDraft>, Vec<&KnownDraft>) = self.known_drafts.iter().partition(|k| ended.contains(k.draft.as_str()));
+        for id in self.gone_drafts.iter().chain(over.iter().map(|k| &k.message)) {
+            if let Some(m) = mb.messages.get_mut(&MessageId::new(id.as_str())) {
+                m.labels.remove(&Label::Draft);
+            }
+        }
+        let open = self.composers.values().filter(|c| c.has_content() && (c.draft_id.is_some() || c.saving || self.closed.contains(&c.id)));
+        let threads = open.filter_map(|c| Some((&c.account, c.reply_thread.clone()?))).chain(live.iter().filter_map(|k| Some((&k.account, ThreadId::new(k.thread.as_deref()?)))));
+        for (account, t) in threads.collect::<Vec<_>>() {
+            let Some(last) = mb.thread(&t).filter(|t| t.account_id == *account).and_then(|t| t.messages.last().cloned()) else { continue };
+            if let Some(m) = mb.messages.get_mut(&last) {
+                m.labels.insert(Label::Draft);
+            }
+        }
+        mb.touch();
     }
 
     fn apply_remote(c: &mut Composer, raw: &[u8]) {
@@ -1014,9 +1047,10 @@ impl ComposeEngine {
                         c.saved_rev = c.saved_rev.max(rev);
                         c.saved_at_ms = Some(now);
                         let known = KnownDraft { account, draft: d.provider_draft_id.clone(), message: d.provider_message_id.clone(), thread: d.thread_id.clone(), raw: Self::content(c, now).rfc822 };
-                        self.known_drafts.retain(|k| k.draft != known.draft);
-                        self.known_drafts.push(known);
                         let id = c.id;
+                        self.forget_known(&known.draft);
+                        self.gone_drafts.remove(&known.message);
+                        self.known_drafts.push(known);
                         if self.composers[&id].dirty() {
                             let c = self.composers.get_mut(&id).unwrap();
                             c.edited_at_ms = c.edited_at_ms.or(Some(now));
@@ -1034,7 +1068,7 @@ impl ComposeEngine {
                 }
             }
             Done::DraftDeleted { draft, result, .. } => {
-                self.known_drafts.retain(|k| k.draft != draft);
+                self.forget_known(&draft);
                 if let Err(e) = result {
                     if e != ProviderError::NotFound {
                         self.notices.push(format!("Draft not deleted: {e}"));
@@ -1049,6 +1083,7 @@ impl ComposeEngine {
                         let s = self.sends.remove(pos);
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
                         if let Some(d) = s.draft {
+                            self.forget_known(&d);
                             self.jobs.push(Job::DeleteDraft { account: AccountId::new(s.account), draft: d });
                         }
                     }

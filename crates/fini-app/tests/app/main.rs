@@ -3,6 +3,7 @@
 //! set process-wide state (google_client_file.rs) or time real delays under
 //! load (inbox.rs, search.rs) stay separate binaries.
 
+mod account_remove;
 mod accounts;
 mod activity;
 mod attachments;

@@ -742,7 +742,10 @@ fn mnu_12_revoke_requires_typed_address() {
     typed(&mut m, "dev@deverge.example");
     assert!(m.dialog.as_ref().unwrap().confirm_enabled());
     assert!(m.dialog_confirm());
-    assert!(m.shared.borrow().mailbox.account(&AccountId::new("dev")).is_none());
+    // The window asks for the removal (account_remove.rs runs it); it does
+    // not take the account out of its own list.
+    assert!(matches!(m.requests.last(), Some(Request::RemoveAccount { account, address }) if account.as_str() == "dev" && address == "dev@deverge.example"));
+    assert!(m.shared.borrow().mailbox.account(&AccountId::new("dev")).is_some());
     let items: Vec<String> = menus::account_menu(false).into_iter().flatten().collect();
     for want in ["Show Only This Account", "Sync Now", "Pause Sync", "Compose from This Account", "Account Colour", "Re-authenticate", "Account Settings…", "Revoke Access and Remove…"] {
         assert!(items.iter().any(|i| i.trim_end_matches('…') == want.trim_end_matches('…')), "{want} in {items:?}");
@@ -779,12 +782,17 @@ fn mnu_13_account_menus_rebuild_on_add() {
 #[test]
 fn mnu_17_destructive_items_confirm_with_count() {
     let mut m = viewer(important(1));
+    // Hidden until they work (REQ-MNU-08); their dialogs stay as specified.
     m.run_arg("fini.empty_trash", Some("dev"));
+    m.run_arg("fini.empty_spam", Some("dev"));
+    assert!(m.dialog.is_none());
+    let (account, label) = (AccountId::new("dev"), "DEV".to_string());
+    m.dialog = Some(Dialog::EmptyTrash { account: account.clone(), label: label.clone(), count: 4 });
     let d = m.dialog.clone().unwrap();
     assert_eq!(d.title(), "Empty Trash for DEV? 4 messages will be deleted permanently.");
     m.dialog_cancel();
     assert_eq!(m.shared.borrow().mailbox.account(&AccountId::new("dev")).unwrap().trash, 4);
-    m.run_arg("fini.empty_spam", Some("dev"));
+    m.dialog = Some(Dialog::EmptySpam { account, label, count: 2 });
     assert!(m.dialog.as_ref().unwrap().title().contains("2 messages"));
     m.dialog_confirm();
     assert_eq!(m.shared.borrow().mailbox.account(&AccountId::new("dev")).unwrap().spam, 0);
