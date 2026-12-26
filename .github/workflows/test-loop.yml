@@ -18,9 +18,10 @@ jobs:
       max-parallel: 1 # leave the other runners to pull requests and master
       matrix:
         include:
+          - { package: usr_08, test: history, which: ends, minutes: 0 }
+          - { package: usr_08, test: history, which: all, minutes: 0 }
           - { package: fini-sync, test: sync, minutes: 15 }
           - { package: fini-sendd, test: lock_protocol, minutes: 8 }
-          - { package: usr_08, test: history, minutes: 0 }
           - { package: usr_28, test: palette, minutes: 0 }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -33,7 +34,7 @@ jobs:
           prefix-key: v1-rust
           save-if: false
       - if: matrix.test == 'history'
-        run: bash .github/history.sh
+        run: bash .github/history.sh ${{ matrix.which }}
       - if: matrix.test == 'palette'
         run: bash .github/palette.sh
       - if: matrix.minutes > 0
