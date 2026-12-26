@@ -456,26 +456,30 @@ pub fn take_open_requests(hub: &Hub) -> Vec<fini_triage::ThreadKey> {
     std::mem::take(&mut *hub.open_requests.lock().unwrap())
 }
 
-/// Open each thread in the frontmost main window and bring the app forward.
+/// Open the first of `keys` that a main window lists, and bring that window
+/// and the app forward. With no main window open, one is opened and shows it.
 pub fn open_threads(cx: &mut gpui::App, keys: &[fini_triage::ThreadKey]) {
+    use crate::app;
     if keys.is_empty() {
         return;
     }
-    cx.activate(true);
-    for w in cx.windows() {
-        let Some(h) = w.downcast::<crate::views::main::MainView>() else { continue };
-        let ok = h
-            .update(cx, |v, window, cx| {
-                let opened = keys.iter().any(|k| v.model.open_thread(&k.thread));
-                if opened {
-                    window.activate_window();
-                    cx.notify();
-                }
-                opened
-            })
-            .unwrap_or(false);
-        if ok {
-            return;
+    const WHY: &str = "notification click";
+    let viewers = app::viewer_windows(cx);
+    if viewers.is_empty() {
+        if cx.has_global::<app::FiniGlobal>() {
+            cx.global_mut::<app::FiniGlobal>().open_when_ready = keys.to_vec();
+        }
+        return app::show_main(cx, WHY);
+    }
+    for h in &viewers {
+        let opened = h.update(cx, |v, _, cx| {
+            cx.notify();
+            keys.iter().any(|k| v.model.open_thread(&k.thread))
+        });
+        if opened.unwrap_or(false) {
+            return app::bring_forward(cx, *h, WHY);
         }
     }
+    tracing::warn!("notification click: no main window lists that mail");
+    app::bring_forward(cx, viewers[0], WHY);
 }
