@@ -30,6 +30,7 @@ pub mod log;
 pub mod login;
 pub mod mailto;
 pub mod notify;
+pub mod process;
 pub mod secrets;
 pub mod sendagent;
 pub mod spelling;

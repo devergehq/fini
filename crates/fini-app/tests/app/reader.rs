@@ -595,6 +595,33 @@ fn rdr_32_launch_deletes_previous_session_exports() {
     assert!(!stale.exists());
 }
 
+/// A second copy of Fini starts while another has a page open in the browser.
+#[test]
+fn rdr_32_launch_keeps_the_exports_of_a_fini_that_still_runs() {
+    use std::process::{Command, Stdio};
+    let run = || Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let (mut other, mut over) = (run(), run());
+    drop(over.stdin.take());
+    over.wait().unwrap();
+    let page = |name: String| reader::export_root().join(name).join("message-1.html");
+    let (open, left, no_session) = (page(other.id().to_string()), page(over.id().to_string()), page(format!("notes-{}", other.id())));
+    {
+        let _seeding = reader::export_root_lock();
+        for p in [&open, &left, &no_session] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "page").unwrap();
+        }
+    }
+    std::thread::spawn(|| drop(reader::shared())).join().unwrap();
+    let there = [&open, &left, &no_session].map(|p| p.exists());
+    for p in [&open, &no_session] {
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+    drop(other.stdin.take());
+    other.wait().unwrap();
+    assert_eq!(there, [true, false, true], "still running, over, no session's folder");
+}
+
 /// A renderer that always fails (REQ-RDR-08's injected error).
 struct Failing;
 

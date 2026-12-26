@@ -74,19 +74,7 @@ impl ReaderShared {
     fn new() -> Self {
         let root = super::export_root();
         let export_dir = root.join(std::process::id().to_string());
-        // At launch, delete whatever a previous session left behind (REQ-RDR-32), but never
-        // this process's own exports: a second reader context in the same process (another
-        // thread) must not delete files a browser may still be showing.
-        {
-            let _guard = super::export_root_lock();
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for e in entries.flatten() {
-                    if e.path() != export_dir {
-                        let _ = fini_render::export::wipe_session_dir(&e.path());
-                    }
-                }
-            }
-        }
+        super::delete_left_exports(&root);
         Self {
             source: Box::new(MemorySource::default()),
             policy: RemotePolicy::default(),
