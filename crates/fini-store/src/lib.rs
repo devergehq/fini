@@ -135,8 +135,7 @@ impl Store {
         Self::open_waiting(paths, secrets, Duration::ZERO)
     }
 
-    /// As [`Store::open`], waiting up to `wait` for the lock (the app waits
-    /// 30 s for a fini-sendd run, 14 "Hand-over").
+    /// As [`Store::open`], waiting up to `wait` for the lock.
     pub fn open_waiting(paths: StorePaths, secrets: &dyn SecretStore, wait: Duration) -> Result<Store, StoreError> {
         std::fs::create_dir_all(&paths.data_dir)?;
         let lock = WriterLock::acquire_within(&paths.data_dir, wait, || {})?.ok_or(StoreError::Locked)?;

@@ -418,13 +418,10 @@ pub fn store_paths() -> fini_store::StorePaths {
 /// system browser and the encrypted store opened under `writer.lock`.
 /// `None` when the Keychain or the store is unavailable (an unsigned build
 /// without the access group); Settings then says accounts cannot be added.
-pub fn production(lock: Option<&fini_platform::lock::WriterLock>) -> Option<Connector> {
+pub fn production(lock: &fini_platform::lock::WriterLock) -> Option<Connector> {
     let secrets = fini_platform::host().secret_store().ok()?;
     let paths = store_paths();
-    let store = Arc::new(match lock {
-        Some(l) => fini_store::Store::open_under_lock(paths, secrets.as_ref(), l).ok()?,
-        None => fini_store::Store::open(paths, secrets.as_ref()).ok()?,
-    });
+    let store = Arc::new(fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).ok()?);
     Some(Connector {
         origin: GoogleOrigin::Google,
         secrets,
