@@ -283,8 +283,9 @@ impl Hub {
     }
 }
 
-/// The badge classes for `general.badge` and the counts to feed them, so the
-/// controller's label equals `Inbox::badge(source)` (REQ-TRI-29, REQ-TRI-40).
+/// The badge classes for `general.badge` and the counts to feed them: the Dock
+/// tile shows their sum (REQ-TRI-29, REQ-TRI-40). It counts by the sidebar's
+/// views, so mail waiting in the Screener is in it only if possibly critical.
 pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
     let c = t.inbox.sidebar_counts(&AccountFilter::All);
     let classes = match t.settings.badge {

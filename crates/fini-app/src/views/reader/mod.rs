@@ -96,6 +96,10 @@ fn mark_read(w: &WindowModel, ids: &[String]) -> bool {
     }
 }
 
+/// A drawing given up on runs on for a while (`RENDER_DEADLINE` is 2 s), so
+/// a conversation counts as drawn this long after its first frame.
+const OPENED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Draw the reading pane.
 pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) -> AnyElement {
     let t = w.shared.borrow().theme();
@@ -125,6 +129,17 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         }
         marked.extend(s.tick(now));
         s.set_dark(dark);
+        // The launch's first conversation, whole: its sources are there, and
+        // the pictures are painted with this frame.
+        let whole = !s.cards.is_empty() && !s.cards.iter().any(|c| c.missing && c.state == CardState::Expanded);
+        let opening = whole.then(|| crate::reader::shared().borrow_mut().opening.take()).flatten();
+        if let Some(dir) = opening {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(OPENED_AFTER).await;
+                crate::state::session::opened(&dir);
+            })
+            .detach();
+        }
         if mark_read(w, &marked) {
             cx.notify();
         }
