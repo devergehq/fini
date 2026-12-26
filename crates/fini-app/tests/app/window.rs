@@ -103,38 +103,6 @@ fn key_05_mnu_04_single_keys_insert_text_in_text_contexts() {
 }
 
 #[test]
-fn key_06_e_removes_row_and_focuses_next_within_a_frame() {
-    let mb = {
-        let mut b = Builder::default().account("dev", "DEV", "d@example.com");
-        for i in 0..1000 {
-            b = b.thread("dev", &format!("t{i:04}"), "S", "x", MailClass::Important, &[]);
-        }
-        b.build()
-    };
-    let mut m = viewer(mb);
-    m.cursor = 10;
-    let target = m.focused_thread().unwrap();
-    let next = m.rows()[11].thread.clone();
-    let t = Instant::now();
-    keys(&mut m, "e");
-    let rows = m.rows();
-    let elapsed = t.elapsed();
-    assert!(!rows.iter().any(|r| r.thread == target));
-    assert_eq!(m.focused_thread(), Some(next));
-    assert!(elapsed < Duration::from_millis(16), "{elapsed:?}");
-    // S, U, J, K act on the focused thread too.
-    let f = m.focused_thread().unwrap();
-    keys(&mut m, "s");
-    assert!(m.shared.borrow().mailbox.is_starred(&f));
-    keys(&mut m, "shift-u");
-    assert!(!m.shared.borrow().mailbox.is_unread(&f));
-    keys(&mut m, "j");
-    assert_eq!(m.cursor, 11);
-    keys(&mut m, "k");
-    assert_eq!(m.cursor, 10);
-}
-
-#[test]
 fn key_07_chords_resolve_hint_and_time_out() {
     let mut m = viewer(important(3));
     m.go(View::Starred);

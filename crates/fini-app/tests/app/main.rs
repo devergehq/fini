@@ -1,7 +1,8 @@
 //! fini-app's integration tests, one binary: each file was its own test
 //! binary linking gpui, which made CI's test step mostly linking. Tests that
 //! set process-wide state (google_client_file.rs) or time real delays under
-//! load (inbox.rs, search.rs) stay separate binaries.
+//! load (inbox.rs, search.rs) stay separate binaries, and so do the tests that
+//! hold wall-clock time to a budget (timed.rs).
 
 mod account_remove;
 mod accounts;

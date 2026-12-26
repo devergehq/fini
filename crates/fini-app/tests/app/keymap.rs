@@ -169,27 +169,6 @@ fn key_12_palette_shows_user_override_shortcut() {
 }
 
 #[test]
-fn key_13_palette_query_under_16ms_with_2000_entries() {
-    let km = Keymap::defaults(Platform::Mac, Preset::Fini);
-    let mut entries = palette_entries(&km);
-    let mut i = 0;
-    while entries.len() < 2000 {
-        entries.push(Entry::command(&format!("label.{i}"), &format!("Label {i} Project folder"), &[]));
-        i += 1;
-    }
-    let mut times = Vec::new();
-    for q in ["d", "do", "don", "reply", "lab", "label 19", "proj", "zzz", "sad", "raw"].iter().cycle().take(100) {
-        let t = Instant::now();
-        let _ = palette::rank(&entries, q, &Usage::default(), 0);
-        times.push(t.elapsed());
-    }
-    times.sort();
-    let p95 = times[94];
-    eprintln!("key_13 palette p95 {p95:?} at {} entries", entries.len());
-    assert!(p95 < Duration::from_millis(16), "p95 {p95:?}");
-}
-
-#[test]
 fn mnu_15_palette_lists_raw_source_with_platform_shortcut() {
     for (p, want) in [(Platform::Mac, "⌥⌘U"), (Platform::Windows, "Ctrl+U")] {
         let km = Keymap::defaults(p, Preset::Fini);
