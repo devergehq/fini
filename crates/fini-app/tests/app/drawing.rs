@@ -62,6 +62,20 @@ fn att_36_html_and_svg_are_drawn() {
     assert!(count(&mut open(Kind::Svg, &z.finish().unwrap()).unwrap(), GREEN) > 15_000, "svgz");
 }
 
+/// The page lies on white. A pixel left partly clear would be drawn too dark.
+#[test]
+fn att_36_edges_blend_into_white() {
+    let round = svg("<rect width='200' height='100' rx='30' fill='#e8eef7'/>");
+    for (kind, file) in [(Kind::Svg, round.as_str()), (Kind::Html, "<p style='color:#e8eef7;font-size:40px'>Soft</p>")] {
+        let mut d = open(kind, file.as_bytes()).unwrap();
+        let p = d.paint(0, d.rows).unwrap();
+        assert!(p.rgba.chunks(4).all(|c| c[3] == 255), "{kind:?}: nothing is left clear");
+        let darkest = p.rgba.chunks(4).map(|c| c[0]).min().unwrap();
+        assert!(darkest >= 0xe8 - 2, "{kind:?}: no pixel is darker than the colour drawn: {darkest}");
+        assert_eq!(p.rgba[p.rgba.len() - 4..], [255; 4], "{kind:?}: the page is white");
+    }
+}
+
 #[test]
 fn att_36_what_cannot_be_drawn_is_refused() {
     assert!(open(Kind::Svg, b"not a drawing").is_none());

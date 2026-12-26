@@ -116,7 +116,10 @@ pub fn run() -> ! {
                 None => answer(&[&[0]]),
             },
             (Ask::Paint { y, rows }, Some(b)) => match b.paint_rows(y, rows.min(PAINT_ROWS)) {
-                Ok(p) => answer(&[&[1], &p.width.to_le_bytes(), &p.height.to_le_bytes(), &p.rgba]),
+                Ok(mut p) => {
+                    on_white(&mut p.rgba);
+                    answer(&[&[1], &p.width.to_le_bytes(), &p.height.to_le_bytes(), &p.rgba])
+                }
                 Err(_) => answer(&[&[0]]),
             },
             (Ask::Link { x, y }, Some(b)) => answer(&[&[b.link_at(x, y).is_some() as u8]]),
@@ -146,6 +149,16 @@ fn open(kind: Kind, width: u32, scale: f32, file: &[u8]) -> Option<(Box<dyn Rend
     let b = BlitzEngine.render(req, MOST_TIME * 2).ok()?;
     // A picture the engine could not read has no size.
     (kind == Kind::Html || b.height() >= 1.0).then_some((b, blocked))
+}
+
+/// Lay premultiplied pixels on a white page, so that none is left partly clear.
+fn on_white(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        let clear = 255 - p[3];
+        for c in p {
+            *c = c.saturating_add(clear);
+        }
+    }
 }
 
 /// The file itself, or what a `.svgz` holds.
