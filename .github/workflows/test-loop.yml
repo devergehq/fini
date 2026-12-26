@@ -20,12 +20,12 @@ jobs:
         include:
           - { package: usr_08, test: history, which: pair, minutes: 0 }
           - { package: fini-app, test: allowed, minutes: 0 }
-          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: usr_08, test: as-ci, which: 1, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 2, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 3, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 4, minutes: 0 }
           - { package: usr_08, test: as-ci, which: 5, minutes: 0 }
+          - { package: fini-sendd, test: lock_protocol, minutes: 8 }
           - { package: fini-sync, test: sync, minutes: 15 }
           - { package: usr_28, test: palette, minutes: 0 }
     steps:

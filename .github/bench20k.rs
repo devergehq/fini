@@ -37,6 +37,7 @@ fn bench_done_on_20k(cx: &mut TestAppContext) {
             cx.notify();
         });
         let action = us(t0);
+        eprintln!("B-FRAME");
         let t1 = Instant::now();
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
