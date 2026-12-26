@@ -886,6 +886,16 @@ fn cmp_12_set_07_from_name_prefilled_from_sent_mail_then_typed() {
     w.run("fini.signatures.refresh");
     env.pump();
     compose::sync_signatures(&env.shared, &env.eng);
+    // A message started after the name was typed has it too, and so does one
+    // moved to another address and back.
+    let new = env.eng.borrow_mut().new_message(&AccountId::new("me"));
+    let from = |id| env.eng.borrow().get(id).unwrap().from_name.clone();
+    assert_eq!(from(new).as_deref(), Some("Pat D'Example"), "a new message");
+    assert!(env.eng.borrow_mut().set_from(new, "alias@example.com"));
+    assert_eq!(from(new).as_deref(), Some("Pat (Alias)"));
+    assert!(env.eng.borrow_mut().set_from(new, "pat@example.com"));
+    assert_eq!(from(new).as_deref(), Some("Pat D'Example"), "From changed back");
+    env.eng.borrow_mut().composers.remove(&new);
     env.type_field(&mut cw, "kate@client.example");
     env.type_body(&mut cw, "Hello");
     send_and_release(&env, &mut cw);
