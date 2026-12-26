@@ -133,6 +133,7 @@ pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
 pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     let (resume, released) = {
         let mut e = eng.borrow_mut();
+        e.follow(&shared.borrow().mailbox);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
         (resume, e.release_due(false))
@@ -1152,6 +1153,7 @@ impl ComposeArea {
                 Self::shell(w, cmd, arg);
                 let online = w.shared.borrow().mailbox.online;
                 eng.borrow_mut().set_online(online);
+                tick_engine(&w.shared, &eng);
                 true
             }
             "app.quit" => {

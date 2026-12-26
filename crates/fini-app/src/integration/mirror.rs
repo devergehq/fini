@@ -51,7 +51,7 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
             }
         }
     }
-    mb.online = status.is_empty() || status.values().any(|s| s.state != SyncState::Offline);
+    mb.online = !mb.offline_by_choice && (status.is_empty() || status.values().any(|s| s.state != SyncState::Offline));
 }
 
 /// [`mirror`] into the windows' mailbox, with what compose knows on top: the
