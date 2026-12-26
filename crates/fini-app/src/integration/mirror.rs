@@ -732,6 +732,29 @@ mod tests {
         mb.messages.get_mut(&MessageId::new("m5")).unwrap().labels.insert(Label::Muted);
         assert_eq!(taken(&mut mb), 41, "after an edit in the window");
         assert!(!mb.messages[&MessageId::new("m5")].labels.contains(&Label::Muted));
+
+        // Classified again, the row gets its chip and loses it.
+        let k = MessageKey { account: AccountId::new("me"), message: MessageId::new("m6") };
+        let classed = |as_: Classification| {
+            let mut t = hub.triage.lock().unwrap();
+            let (m, mut meta) = (t.inbox.message(&k).unwrap().clone(), t.inbox.meta(&k).unwrap().clone());
+            meta.classification = as_;
+            t.inbox.insert_classified(m, meta);
+        };
+        for (as_, chip) in [(c(Stage::CriticalDetector, Some("DocuSign envelope to sign"), ""), Some("Contract")), (c(Stage::NotificationPack, None, ""), None)] {
+            classed(as_);
+            assert_eq!((taken(&mut mb), mb.tags.get(&"t6".into()).map(String::as_str)), (1, chip));
+        }
+
+        // What the window writes beside the mail goes too.
+        hub.parts.lock().unwrap().insert(MessageId::new("m6"), crate::attachments::meta::Summary { files: 2, invite: true });
+        assert_eq!((taken(&mut mb), mb.attachments.get(&MessageId::new("m6"))), (0, Some(&2)));
+        mb.tags.insert("t8".into(), "Mine".into());
+        assert_eq!((taken(&mut mb), mb.tags.len()), (41, 0), "a chip");
+        mb.attachments.clear();
+        assert_eq!((taken(&mut mb), mb.attachments.len()), (41, 1), "the paperclips");
+        mb.invites.clear();
+        assert_eq!((taken(&mut mb), mb.invites.len()), (41, 1), "the invites");
     }
 
     /// The window and the model share a message until one of them changes it.
