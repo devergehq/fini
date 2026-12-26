@@ -186,6 +186,53 @@ fn plt_25_a_holder_that_does_not_let_go_is_waited_for(cx: &mut TestAppContext) {
     over(cx);
 }
 
+/// The reason on screen, as the last frame has it.
+#[cfg(unix)]
+fn reason_shown(cx: &mut TestAppContext) -> bool {
+    let w = line(cx).expect("the small window");
+    VisualTestContext::from_window(w, cx).debug_bounds("waiting-reason").is_some()
+}
+
+/// No rights on the folder: nobody holds the lock, so Fini must not say so.
+#[cfg(unix)]
+#[gpui::test]
+fn plt_25_a_folder_that_cannot_be_opened_is_said_at_once_and_tried_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let rights = |m: &Mac, mode| std::fs::set_permissions(m.dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    let failure = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Waiting>().failure.clone());
+    let mut m = mac();
+    drop(m.first.take());
+    std::fs::remove_file(m.path("writer.lock")).unwrap();
+    rights(&m, 0o500);
+    let before = m.files();
+    m.start(cx);
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(failure(cx).as_deref(), Some("Permission denied"), "the system's own words");
+    assert!(reason_shown(cx), "at once, not after 6 s");
+    wait(cx, Duration::from_secs(60));
+    assert!(!m.has_started() && cx.windows().len() == 1);
+    assert_eq!(m.files(), before);
+
+    // Repaired, but now another Fini has the lock: the usual line.
+    rights(&m, 0o700);
+    m.first = WriterLock::try_acquire(m.dir.path()).unwrap();
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(failure(cx), None);
+    assert!(!reason_shown(cx) && !m.has_started());
+
+    // Broken again, then repaired for good: it starts.
+    drop(m.first.take());
+    std::fs::remove_file(m.path("writer.lock")).unwrap();
+    rights(&m, 0o500);
+    wait(cx, Duration::from_millis(100));
+    assert!(reason_shown(cx) && !m.has_started());
+    rights(&m, 0o700);
+    wait(cx, Duration::from_millis(100));
+    assert!(m.has_started() && line(cx).is_none());
+    assert_eq!(mail_windows(cx, WindowKind::Viewer).len(), 1);
+    over(cx);
+}
+
 /// ⌘Q before and after the line shows, and closing its window.
 #[gpui::test]
 fn plt_25_ending_a_fini_that_waits_writes_nothing(cx: &mut TestAppContext) {

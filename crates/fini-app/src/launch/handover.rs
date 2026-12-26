@@ -4,18 +4,20 @@
 //! directory, and none of its quit hooks exist: ⌘Q ends it and leaves no trace.
 
 use crate::integration::engine::thread_of_notification;
-use crate::theme::{Appearance, Theme};
+use crate::theme::{Appearance, Theme, SPACING};
 use fini_platform::lock::{WriterLock, HANDOVER_LINE_AFTER};
 use fini_platform::PlatformServices;
 use gpui::{
-    actions, div, px, size, App, AppContext, Bounds, Context, Global, IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render, Styled, Window, WindowAppearance,
+    actions, div, px, size, App, AppContext, Bounds, Context, Global, InteractiveElement, IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render, Styled, Window, WindowAppearance,
     WindowBounds, WindowHandle, WindowOptions,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const LINE: &str = "Waiting for Fini to finish…";
+/// The lock could not even be tried: nobody holds it, as far as Fini knows.
+pub const NO_FOLDER: &str = "Fini can't open its folder in Application Support.";
 /// How often a held lock is tried again.
 const TRY: Duration = Duration::from_millis(50);
 /// Mail comes back from the store a moment after the start. A notification
@@ -31,19 +33,23 @@ pub struct Waiting {
     /// ⌘Q, or the window was closed: this Fini is ending and starts nothing.
     ended: bool,
     pub window: Option<WindowHandle<Line>>,
+    /// Why the lock could not be tried, in the system's words. `None`: it is held.
+    pub failure: Option<String>,
 }
 impl Global for Waiting {}
 
 type Clicks = Arc<Mutex<Vec<String>>>;
 
 /// Run `start` with the lock of `dir`: at once if it is free, otherwise as
-/// soon as its holder lets go, however long that takes.
+/// soon as its holder lets go, however long that takes. If the lock cannot be
+/// tried (no rights, a read-only disk), nothing starts either, the window says
+/// so at once, and Fini keeps trying: it may pass.
 pub fn when_free(cx: &mut App, dir: PathBuf, start: impl FnOnce(&mut App, WriterLock) + 'static) {
     when_free_on(cx, fini_platform::host().as_ref(), dir, start);
 }
 
 pub fn when_free_on(cx: &mut App, platform: &dyn PlatformServices, dir: PathBuf, start: impl FnOnce(&mut App, WriterLock) + 'static) {
-    if let Some(lock) = take(&dir) {
+    if let Ok(Some(lock)) = WriterLock::try_acquire(&dir) {
         return start(cx, lock);
     }
     let clicks = Clicks::default();
@@ -58,14 +64,15 @@ pub fn when_free_on(cx: &mut App, platform: &dyn PlatformServices, dir: PathBuf,
     let began = cx.background_executor().now();
     cx.spawn(async move |cx| {
         let mut start = Some(start);
-        let mut line = false;
+        let (mut line, mut told) = (false, false);
         loop {
             cx.background_executor().timer(TRY).await;
             let over = cx.update(|cx| {
                 if cx.global::<Waiting>().ended {
                     return true;
                 }
-                if let Some(lock) = take(&dir) {
+                let tried = WriterLock::try_acquire(&dir);
+                if let Ok(Some(lock)) = tried {
                     let window = cx.remove_global::<Waiting>().window;
                     cx.clear_key_bindings();
                     if let Some(start) = start.take() {
@@ -77,7 +84,19 @@ pub fn when_free_on(cx: &mut App, platform: &dyn PlatformServices, dir: PathBuf,
                     open_clicked(cx, std::mem::take(&mut *clicks.lock().unwrap()));
                     return true;
                 }
-                if !line && cx.background_executor().now().duration_since(began) >= HANDOVER_LINE_AFTER {
+                let failure = tried.err();
+                if let Some(e) = failure.as_ref().filter(|_| !told) {
+                    // The log is in that folder too.
+                    eprintln!("fini: writer.lock cannot be opened: {:?}", e.kind());
+                    told = true;
+                }
+                let failure = failure.map(|e| reason(&e));
+                let failed = failure.is_some();
+                if cx.global::<Waiting>().failure != failure {
+                    cx.global_mut::<Waiting>().failure = failure;
+                    cx.refresh_windows();
+                }
+                if !line && (failed || cx.background_executor().now().duration_since(began) >= HANDOVER_LINE_AFTER) {
                     line = true;
                     show_line(cx);
                 }
@@ -91,8 +110,10 @@ pub fn when_free_on(cx: &mut App, platform: &dyn PlatformServices, dir: PathBuf,
     .detach();
 }
 
-fn take(dir: &Path) -> Option<WriterLock> {
-    WriterLock::try_acquire(dir).ok().flatten()
+/// "Permission denied", without Rust's " (os error 13)".
+fn reason(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    s.split(" (os error").next().unwrap_or(&s).to_string()
 }
 
 fn end(cx: &mut App) {
@@ -135,7 +156,7 @@ fn open_clicked(cx: &mut App, ids: Vec<String>) {
 fn show_line(cx: &mut App) {
     crate::icons::register_fonts(cx);
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(320.), px(96.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(380.), px(96.)), cx))),
         titlebar: Some(gpui::TitlebarOptions { title: Some("Fini".into()), appears_transparent: false, traffic_light_position: None }),
         is_resizable: false,
         is_minimizable: false,
@@ -167,22 +188,26 @@ fn show_line(cx: &mut App) {
 pub struct Line;
 
 impl Render for Line {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-        line(&Theme { appearance: if dark { Appearance::Dark } else { Appearance::Light }, ..Default::default() })
+        line(&Theme { appearance: if dark { Appearance::Dark } else { Appearance::Light }, ..Default::default() }, cx.try_global::<Waiting>().and_then(|w| w.failure.clone()))
     }
 }
 
-pub fn line(t: &Theme) -> impl IntoElement {
-    let f = t.font("font.ui");
+pub fn line(t: &Theme, failure: Option<String>) -> impl IntoElement {
+    let (f, small) = (t.font("font.ui"), t.font("font.footer"));
+    let text = if failure.is_some() { NO_FOLDER } else { LINE };
     div()
         .size_full()
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
+        .gap(px(SPACING[1]))
         .bg(t.hsla("bg.window"))
         .font_family(f.family)
         .text_size(px(f.size))
         .text_color(t.hsla("text.primary"))
-        .child(LINE)
+        .child(text)
+        .children(failure.map(|why| div().debug_selector(|| "waiting-reason".into()).text_size(px(small.size)).text_color(t.hsla("text.secondary")).child(why)))
 }
