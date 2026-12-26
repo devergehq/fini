@@ -123,7 +123,6 @@ pub struct Inbox {
     moved: HashSet<MessageKey>,
     /// Every account with mail here, also one that is not in `accounts`.
     holding: BTreeSet<AccountId>,
-    pub(crate) counted: Cell<usize>,
     pub(crate) senders: RefCell<crate::senders::KeptSenders>,
     pub(crate) counts: RefCell<crate::counts::KeptCounts>,
 }

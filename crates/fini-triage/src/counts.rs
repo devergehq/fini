@@ -2,10 +2,10 @@
 //! REQ-TRI-40). Both are computed from the model, so an optimistic action
 //! changes them in the same frame.
 
-use crate::model::{Inbox, MessageKey};
+use crate::model::{Inbox, MessageKey, ThreadKey, ThreadState};
 use crate::view::{AccountFilter, View};
-use fini_core::{AccountId, Label, MailClass};
-use std::collections::{BTreeMap, BTreeSet};
+use fini_core::{AccountId, Label, MailClass, Message};
+use std::collections::{BTreeMap, HashMap};
 
 /// `general.badge` (12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -46,13 +46,51 @@ impl SidebarCounts {
 pub const SIDEBAR_VIEWS: [View; 8] =
     [View::Important, View::Other, View::OtherNotifications, View::OtherMarketing, View::Screener, View::Starred, View::Snoozed, View::Muted];
 
-/// Counts kept from the mail as it was, one per account filter: two windows
-/// may show different accounts.
+/// What one thread adds to the counts, a bit each: first one per view of
+/// [`SIDEBAR_VIEWS`], then these.
+type Adds = u16;
+const CRITICAL: usize = SIDEBAR_VIEWS.len();
+const OF_ACCOUNT: usize = CRITICAL + 1;
+const SCREENER_CRITICAL: usize = CRITICAL + 2;
+const FIGURES: usize = CRITICAL + 3;
+
+/// The counts, kept from one change of the mail to the next per account: a
+/// filter's counts are the sum of its accounts'.
 #[derive(Debug, Default)]
 pub(crate) struct KeptCounts {
-    /// [`Inbox::mail_rev`] and the accounts they were counted at.
-    of: Option<(u64, Vec<AccountId>)>,
-    by_filter: Vec<(AccountFilter, SidebarCounts)>,
+    /// [`Inbox::mail_rev`] of the mail they were kept from.
+    at: Option<u64>,
+    /// What each thread adds; not here if nothing.
+    adds: HashMap<ThreadKey, Adds>,
+    totals: BTreeMap<AccountId, [usize; FIGURES]>,
+    looked: usize,
+}
+
+impl KeptCounts {
+    /// Take one thread, which adds `now`.
+    fn take(&mut self, k: &ThreadKey, now: Adds) {
+        self.looked += 1;
+        let was = if now == 0 { self.adds.remove(k) } else { self.adds.insert(k.clone(), now) }.unwrap_or(0);
+        if was == now {
+            return;
+        }
+        if !self.totals.contains_key(&k.account) {
+            self.totals.insert(k.account.clone(), Default::default());
+        }
+        let Some(totals) = self.totals.get_mut(&k.account) else { return };
+        for (i, n) in totals.iter_mut().enumerate() {
+            // Off before on: never below zero, as `was` is in the total.
+            *n = *n - usize::from(was >> i & 1) + usize::from(now >> i & 1);
+        }
+        if totals.iter().all(|n| *n == 0) {
+            self.totals.remove(&k.account);
+        }
+    }
+
+    fn take_all(&mut self, ib: &Inbox) {
+        *self = KeptCounts { looked: self.looked, ..Default::default() };
+        ib.each_thread(|k, t, messages| self.take(k, ib.adds(k, t, messages)));
+    }
 }
 
 impl Inbox {
@@ -64,80 +102,82 @@ impl Inbox {
         self.holding().filter(|a| filter.allows(a)).map(|a| kept.waiting(a)).sum()
     }
 
-    /// Every count the sidebar and the Dock badge show, in one pass over the
-    /// threads: no lists and no sorting. Kept until the mail or the accounts
-    /// change, since the window asks on every frame.
+    /// Every count the sidebar and the Dock badge show. Kept from change to
+    /// change: only the threads that changed are looked at again.
     pub fn sidebar_counts(&self, filter: &AccountFilter) -> SidebarCounts {
-        let mut kept = self.counts.borrow_mut();
-        // The one place that throws them away. The accounts are asked for by
-        // name, as the field is open to everyone.
-        if !kept.of.as_ref().is_some_and(|(mail, accounts)| *mail == self.mail_rev() && accounts.iter().eq(self.accounts.keys())) {
-            *kept = KeptCounts { of: Some((self.mail_rev(), self.accounts.keys().cloned().collect())), by_filter: vec![] };
+        self.count_changes();
+        let kept = self.counts.borrow();
+        let mut sum = [0; FIGURES];
+        for (_, totals) in kept.totals.iter().filter(|(a, _)| filter.allows(a)) {
+            sum.iter_mut().zip(totals).for_each(|(n, t)| *n += t);
         }
-        if let Some((_, c)) = kept.by_filter.iter().find(|(f, _)| f == filter) {
-            return c.clone();
+        SidebarCounts {
+            critical: sum[CRITICAL],
+            views: SIDEBAR_VIEWS.into_iter().zip(sum).collect(),
+            // Every account there is, whatever the filter.
+            accounts: self.accounts.keys().map(|a| (a.clone(), kept.totals.get(a).map_or(0, |t| t[OF_ACCOUNT]))).collect(),
+            screener_senders: self.screener_senders(filter),
+            screener_possibly_critical: sum[SCREENER_CRITICAL],
         }
-        let c = self.count_sidebar(filter);
-        kept.by_filter.push((filter.clone(), c.clone()));
-        c
     }
 
-    fn count_sidebar(&self, filter: &AccountFilter) -> SidebarCounts {
-        self.counted.set(self.counted.get() + 1);
-        let mut critical = 0;
-        let mut views = [0; SIDEBAR_VIEWS.len()];
-        let mut accounts: BTreeMap<&AccountId, usize> = self.accounts.keys().map(|a| (a, 0)).collect();
-        let mut senders = BTreeSet::new();
-        let mut screener_possibly_critical = 0;
-        self.each_thread(|k, t, messages| {
-            let class = fini_core::class::thread_view_class(t.class_override, messages.iter().copied());
-            let unread = messages.iter().any(|m| m.is_unread());
-            if unread && class.is_some() {
-                if let Some(n) = accounts.get_mut(&k.account) {
-                    *n += 1;
+    /// Bring the kept counts to the mail as it is now.
+    fn count_changes(&self) {
+        let now = self.mail_rev();
+        let mut kept = self.counts.borrow_mut();
+        if kept.at == Some(now) {
+            return;
+        }
+        match kept.at.and_then(|at| self.changed_since(at)) {
+            Some(changed) => {
+                for k in &changed {
+                    let adds = self.thread(k).map_or(0, |t| self.adds(k, t, &self.thread_messages(k)));
+                    kept.take(k, adds);
                 }
             }
-            if !filter.allows(&k.account) {
-                return;
-            }
-            let labelled = |l: &Label| messages.iter().any(|m| m.labels.contains(l));
-            // As `in_screener`: a class means there is a message in the inbox.
-            let screener = class.is_some_and(|c| c != MailClass::Critical)
-                && messages.iter().filter(|m| m.in_inbox()).all(|m| m.labels.contains(&Label::Screener));
-            if screener {
-                let metas = messages.iter().filter(|m| m.in_inbox()).filter_map(|m| self.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }));
-                let mut possibly_critical = false;
-                for meta in metas {
-                    senders.insert((&k.account, &meta.sender_key));
-                    possibly_critical |= !meta.possibly_critical.is_empty();
-                }
-                screener_possibly_critical += usize::from(possibly_critical);
-            }
-            if !unread {
-                return;
-            }
-            critical += usize::from(class == Some(MailClass::Critical));
+            None => kept.take_all(self),
+        }
+        kept.at = Some(now);
+        #[cfg(debug_assertions)]
+        if self.message_count() <= 400 {
+            let mut whole = KeptCounts::default();
+            whole.take_all(self);
+            assert_eq!((&kept.adds, &kept.totals), (&whole.adds, &whole.totals), "the counts are not what the mail says: a change was not noted");
+        }
+    }
+
+    /// Which counts a thread is in.
+    fn adds(&self, k: &ThreadKey, t: &ThreadState, messages: &[&Message]) -> Adds {
+        let class = fini_core::class::thread_view_class(t.class_override, messages.iter().copied());
+        let labelled = |l: &Label| messages.iter().any(|m| m.labels.contains(l));
+        // As `in_screener`: a class means there is a message in the inbox.
+        let screener = class.is_some_and(|c| c != MailClass::Critical)
+            && messages.iter().filter(|m| m.in_inbox()).all(|m| m.labels.contains(&Label::Screener));
+        let possibly_critical = |m: &&Message| {
+            self.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).is_some_and(|meta| !meta.possibly_critical.is_empty())
+        };
+        let mut adds = 0;
+        let mut add = |figure: usize, yes: bool| adds |= Adds::from(yes) << figure;
+        // Read or unread.
+        add(SCREENER_CRITICAL, screener && messages.iter().filter(|m| m.in_inbox()).any(possibly_critical));
+        if messages.iter().any(|m| m.is_unread()) {
+            add(OF_ACCOUNT, class.is_some());
+            add(CRITICAL, class == Some(MailClass::Critical));
             let starred = labelled(&Label::Starred);
-            for (n, v) in views.iter_mut().zip(&SIDEBAR_VIEWS) {
-                *n += usize::from(match v {
+            for (i, v) in SIDEBAR_VIEWS.iter().enumerate() {
+                add(i, match v {
                     View::Snoozed => labelled(&Label::Snoozed),
                     View::Muted => labelled(&Label::Muted),
                     v => v.shows(class, screener, starred),
                 });
             }
-        });
-        SidebarCounts {
-            critical,
-            views: SIDEBAR_VIEWS.into_iter().zip(views).collect(),
-            accounts: accounts.into_iter().map(|(a, n)| (a.clone(), n)).collect(),
-            screener_senders: senders.len(),
-            screener_possibly_critical,
         }
+        adds
     }
 
-    /// How many times [`Self::sidebar_counts`] went through the mail: not at all
-    /// by a frame without a change.
+    /// How many threads were gone through for the counts, over all changes:
+    /// none by a frame without a change.
     pub fn times_counted(&self) -> usize {
-        self.counted.get()
+        self.counts.borrow().looked
     }
 }
