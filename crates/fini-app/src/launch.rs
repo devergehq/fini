@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub mod handover;
+pub mod links;
 
 /// Where the mail comes from.
 pub enum MailSource {

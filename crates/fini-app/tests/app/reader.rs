@@ -316,7 +316,7 @@ fn rdr_01_view_unread_7_to_10_expanded_focus_on_7(cx: &mut TestAppContext) {
 
 const LINKS: &str = "<a href=\"https://example.net/pay\" style=\"display:block;height:60px;font-size:30px\">paypal.com</a>\
 <a href=\"https://example.org/ok\" style=\"display:block;height:60px;font-size:30px\">example.org</a>\
-<a href=\"mailto:help@vendor.com\" style=\"display:block;height:60px;font-size:30px\">Write to us</a>";
+<a href=\"mailto:help@vendor.com?subject=Order%2012&amp;cc=desk@vendor.com\" style=\"display:block;height:60px;font-size:30px\">Write to us</a>";
 
 #[gpui::test]
 fn rdr_17_rdr_18_body_clicks_go_through_link_handler(cx: &mut TestAppContext) {
@@ -347,8 +347,13 @@ fn rdr_17_rdr_18_body_clicks_go_through_link_handler(cx: &mut TestAppContext) {
     let windows = o.vcx.update(|_, cx| cx.windows().len());
     o.vcx.simulate_click(at(body, 30., 150.), Modifiers::none());
     redraw(&mut o);
-    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.ran.last().cloned()).as_deref(), Some("fini.compose"));
+    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.ran.last().cloned()).as_deref(), Some("fini.mailto"));
     assert_eq!(o.vcx.update(|_, cx| cx.windows().len()), windows + 1, "compose window opened for mailto:");
+    let shared = o.view.read_with(o.vcx, |v, _| v.model.shared.clone());
+    let eng = fini_app::compose::engine(&shared);
+    let eng = eng.borrow();
+    let c: Vec<_> = eng.composers.values().map(|c| (c.to.as_str(), c.cc.as_str(), c.subject.as_str())).collect();
+    assert_eq!(c, [("help@vendor.com", "desk@vendor.com", "Order 12")], "filled from the link");
     assert_eq!(o.vcx.opened_url().as_deref(), Some("https://example.org/ok"), "nothing sent to the browser");
 }
 

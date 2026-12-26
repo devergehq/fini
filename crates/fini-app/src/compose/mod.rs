@@ -339,6 +339,32 @@ pub fn from_address(w: &WindowModel) -> Option<String> {
     e.hosts.get(&host.draft.id).and_then(|id| e.get(*id)).map(|c| c.from.clone())
 }
 
+/// A draft filled from a `mailto:` link, for a window to show. `None`: the
+/// link cannot be read.
+pub fn from_link(shared: &SharedRef, url: &str, account: &AccountId) -> Option<HostDraft> {
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let id = e.mailto(url, account)?;
+    let d = host_draft(e.get(id)?);
+    e.hosts.insert(d.id, id);
+    Some(d)
+}
+
+/// The account a link from macOS is written from: the default for new mail
+/// once it is there, or, when that takes too `long`, another one.
+pub fn link_account(shared: &SharedRef, long: bool) -> Option<AccountId> {
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let s = shared.borrow();
+    let there = |a: &AccountId| s.mailbox.accounts.iter().any(|x| x.id() == a);
+    let first = s.mailbox.registry.default_compose_account().map(|a| a.id.clone());
+    let wanted = e.settings.default_account.clone().or_else(|| first.clone());
+    let account = wanted.filter(there).or_else(|| if long { first.filter(there).or_else(|| s.mailbox.accounts.first().map(|a| a.id().clone())) } else { None })?;
+    // No window may have shown the engine this account yet.
+    e.sync_accounts(&s.mailbox.accounts);
+    Some(account)
+}
+
 pub fn host_draft(c: &composer::Composer) -> HostDraft {
     let mut d = HostDraft::new(c.account.clone(), c.reply_thread.clone());
     d.body = TextBuffer::new(&c.body);
@@ -920,10 +946,7 @@ impl ComposeArea {
                     eng.borrow().settings.default_account.clone().or_else(|| s.mailbox.registry.default_compose_account().map(|a| a.id.clone()))
                 };
                 let (Some(a), Some(url)) = (account, arg) else { return false };
-                let id = eng.borrow_mut().mailto(url, &a);
-                if let Some(id) = id {
-                    let d = host_draft(eng.borrow().get(id).unwrap());
-                    eng.borrow_mut().hosts.insert(d.id, id);
+                if let Some(d) = from_link(&w.shared, url, &a) {
                     w.requests.push(Request::OpenCompose(Box::new(d)));
                 }
                 true

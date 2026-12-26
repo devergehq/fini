@@ -51,7 +51,7 @@ Settings keys use dotted paths (`inbox.done_action`). Each table below lists the
 
 | Control | Type | Default | Key / notes |
 |---|---|---|---|
-| Default mail app | Info + Button "Make Default" | Info shows the current handler | `mailto:` registration; Button hidden when Fini is already the default |
+| Default mail app | Info + Button "Make Default" | Info shows the current handler | `mailto:` registration. Info is the app's name as the system gives it, or "Not set"; it is read again when Fini comes to the front. The Button is to its right and hidden when Fini is already the default. Fini never asks to be the default by itself |
 | Open at login | Toggle | off | `general.open_at_login` (SMAppService on macOS, Run key on Windows) |
 | Keep running when the last window closes | Toggle | on | `general.keep_running`; sync and MCP keep working; Dock icon stays (D25) |
 | Show in menu bar | Toggle | on while Keep running is on; off and disabled otherwise | `general.menu_bar_extra`; the menu bar extra of REQ-PLT-09 (counts, agent activity, Pause agents, Open Fini, Quit) |
