@@ -3025,3 +3025,298 @@ fn an_idle_app_still_serves_what_waits_for_its_loop(cx: &mut TestAppContext) {
     assert_eq!(idle.pass(), NOTHING);
     idle.end();
 }
+
+// ── The toast ───────────────────────────────────────────────────────────
+
+/// Open windows on live mail as the app runs them: the clock, the compose
+/// ticker and the UI loop go on together, and nothing here asks for a redraw.
+struct Stage {
+    hub: Arc<Hub>,
+    shared: SharedRef,
+    eng: fini_app::compose::EngineRef,
+    ui: integration::runtime::UiLoop,
+    main: Win,
+    cx: TestAppContext,
+    _world: World,
+}
+
+struct Win {
+    handle: gpui::WindowHandle<MainView>,
+    vcx: VisualTestContext,
+    /// How often the window was asked to draw again.
+    asked: Rc<std::cell::Cell<usize>>,
+}
+
+impl Win {
+    fn open(cx: &mut TestAppContext, model: WindowModel, origin: Option<gpui::AnyWindowHandle>) -> Win {
+        let handle = cx.add_window(move |window, cx| MainView::new(model, origin, window, cx));
+        let vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.simulate_resize(size(px(1300.), px(900.)));
+        vcx.run_until_parked();
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let (n, view) = (asked.clone(), handle.root(cx).unwrap());
+        cx.update(|cx| cx.observe(&view, move |_, _| n.set(n.get() + 1)).detach());
+        Win { handle, vcx, asked }
+    }
+    fn with<R>(&mut self, f: impl FnOnce(&mut MainView, &mut gpui::Window, &mut gpui::Context<MainView>) -> R) -> R {
+        let r = self.handle.update(&mut self.vcx, f).unwrap();
+        self.vcx.run_until_parked();
+        r
+    }
+    fn run(&mut self, cmd: &str) {
+        self.with(|v, w, cx| v.run(cmd, None, w, cx));
+    }
+    fn on(&mut self, thread: &str, cmd: &str) {
+        self.with(|v, _, _| {
+            v.model.focus = Pane::List;
+            put_cursor_on(&mut v.model, thread);
+        });
+        self.run(cmd);
+    }
+    fn reply_and_send(&mut self, thread: &str) {
+        self.on(thread, "fini.open");
+        self.run("fini.reply");
+        self.with(|v, _, _| {
+            v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
+            v.model.edit(Some("Thanks"));
+        });
+        self.run("fini.send");
+    }
+    /// The toast on screen, checked against where and how it may be drawn.
+    fn toast(&mut self) -> Option<String> {
+        let text = self.with(|v, _, _| v.model.toast.as_deref().map(str::to_string));
+        let drawn = self.vcx.debug_bounds("toast");
+        assert_eq!(drawn.is_some(), text.is_some(), "the window shows what the model says: {text:?}");
+        if let (Some(t), Some(r)) = (drawn, self.vcx.debug_bounds("reader")) {
+            assert!(!t.intersects(&r), "the toast {t:?} covers the message {r:?}");
+        }
+        text
+    }
+    fn click_undo(&mut self) {
+        let b = self.vcx.debug_bounds("toast-undo").expect("an Undo to click");
+        self.vcx.simulate_click(b.center(), gpui::Modifiers::none());
+        self.vcx.run_until_parked();
+    }
+}
+
+impl Stage {
+    fn new(cx: &mut TestAppContext) -> Stage {
+        fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+        let mut world = World::new(&[("dev", "DEV")]);
+        for id in ["a", "b", "c"] {
+            world.deliver("dev", id, MailClass::Important);
+        }
+        world.tick();
+        let hub = world.hub();
+        integration::install(hub.clone());
+        let shared = shared();
+        mirror(&hub, &mut shared.borrow_mut().mailbox);
+        let eng = fini_app::compose::engine(&shared);
+        eng.borrow_mut().set_clock(T0 as i64);
+        let s = shared.clone();
+        cx.update(|cx| fini_app::app::init(cx, s));
+        let main = Win::open(cx, WindowModel::new(shared.clone(), WindowKind::Viewer), None);
+        let ui = integration::runtime::UiLoop::new(hub.clone(), shared.clone());
+        let mut s = Stage { hub, shared, eng, ui, main, cx: cx.clone(), _world: world };
+        s.wait(1_000);
+        assert_eq!(s.main.toast(), None);
+        s
+    }
+    fn wait(&mut self, ms: u64) {
+        for _ in 0..ms / 250 {
+            self.eng.borrow_mut().advance(250);
+            self.cx.executor().advance_clock(Duration::from_millis(250));
+            self.cx.run_until_parked();
+            let ui = &mut self.ui;
+            self.cx.update(|cx| ui.pass(cx, 0));
+            self.cx.run_until_parked();
+        }
+    }
+    fn has(&self, thread: &str, label: &Label) -> bool {
+        let s = self.shared.borrow();
+        s.mailbox.thread_messages(&fini_core::ids::ThreadId::new(thread)).iter().any(|m| m.labels.contains(label))
+    }
+    fn held(&self) -> usize {
+        self.eng.borrow().held_keys().len()
+    }
+    fn end(self) {
+        integration::runtime::uninstall();
+    }
+}
+
+/// Done draws its toast outside the reading pane, in an idle window it goes
+/// by itself after the time set in Settings, and the window then rests.
+#[gpui::test]
+fn tri_26_the_toast_is_drawn_and_goes_by_itself(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    for secs in [5u64, 8] {
+        s.shared.borrow_mut().settings.inbox.undo_toast_secs = secs as u32;
+        s.wait(250);
+        let row = row_ids(&viewer(&s.hub))[0].clone();
+        s.main.on(&row, "fini.done");
+        assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+        s.wait(secs * 1000 - 500);
+        assert!(s.main.toast().is_some(), "still there just before {secs} s");
+        s.wait(500);
+        assert_eq!(s.main.toast(), None);
+        let asked = s.main.asked.get();
+        s.wait(5_000);
+        assert_eq!(s.main.asked.get(), asked, "a window with no toast is not drawn");
+    }
+    s.end();
+}
+
+/// The toast names one action, and its Undo undoes that one.
+#[gpui::test]
+fn tri_26_clicking_undo_undoes_the_action_named(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.main.on("th-a", "fini.done");
+    s.main.on("th-b", "fini.star");
+    assert!(s.has("th-b", &Label::Starred));
+    s.main.click_undo();
+    assert!(!s.has("th-b", &Label::Starred), "the star, which the toast named");
+    assert!(!s.has("th-a", &Label::Inbox), "not the Done before it");
+    assert!(s.main.toast().unwrap().starts_with("Undid "));
+    assert!(s.main.vcx.debug_bounds("toast-undo").is_none(), "nothing left to undo here");
+    s.end();
+}
+
+/// Something newer done in another window takes the first toast's Undo away:
+/// what it names is no longer what U would undo.
+#[gpui::test]
+fn tri_26_undo_is_withdrawn_when_another_window_acts(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let mut thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(s.main.handle.into()));
+    s.main.on("th-a", "fini.done");
+    let undo = s.main.vcx.debug_bounds("toast-undo").expect("Undo");
+    thread.run("fini.star");
+    assert!(thread.toast().is_some(), "a thread window draws its toast");
+    // Even before the first window is drawn again, its Undo does nothing.
+    s.main.vcx.simulate_click(undo.center(), gpui::Modifiers::none());
+    assert!(s.has("th-b", &Label::Starred), "the star stays");
+    assert!(!s.has("th-a", &Label::Inbox));
+    s.wait(500);
+    assert!(s.main.toast().is_some());
+    assert!(s.main.vcx.debug_bounds("toast-undo").is_none());
+    s.end();
+}
+
+/// Done closes a thread window: the toast shows in the window it came from.
+#[gpui::test]
+fn tri_26_a_closing_window_leaves_its_toast_behind(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let main = s.main.handle.into();
+    let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
+    // The window is gone once this has run: do not look at it again.
+    thread.handle.update(cx, |v, w, cx| v.run("fini.done", None, w, cx)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+    s.main.click_undo();
+    assert!(s.has("th-b", &Label::Inbox));
+    s.end();
+}
+
+/// The hold counts down on screen, second by second; its Undo cancels the
+/// send. A window with no toast is left alone meanwhile.
+#[gpui::test]
+fn cmp_28_the_countdown_is_drawn_and_its_undo_cancels_the_send(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let mut other = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), None);
+    s.main.reply_and_send("th-a");
+    assert_eq!(s.main.toast().as_deref(), Some("Sending in 10 s · Undo"));
+    s.wait(1_000);
+    let quiet = other.asked.get();
+    for left in (1..9).rev() {
+        s.wait(1_000);
+        let text = s.main.toast().unwrap();
+        assert!([left, left + 1].iter().any(|n| text == format!("Sending in {n} s · Undo")), "{left}: {text}");
+    }
+    assert_eq!(other.toast(), None);
+    assert_eq!(other.asked.get(), quiet, "nothing to show there");
+    assert_eq!(s.held(), 1);
+    s.main.click_undo();
+    assert_eq!(s.held(), 0, "cancelled");
+    assert_eq!(s.main.toast().as_deref(), Some("Send cancelled"));
+    assert!(s.main.with(|v, _, _| v.model.compose.is_some()), "the draft is back");
+    s.wait(6_000);
+    assert_eq!(s.main.toast(), None);
+    s.end();
+}
+
+/// Send, then Done: the toast names the Done, and both the click and U undo
+/// the Done, not the send. After the Done's time the countdown returns.
+#[gpui::test]
+fn tri_25_after_send_then_done_undo_undoes_the_done(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    s.eng.borrow_mut().settings.undo_secs = 30;
+    s.main.reply_and_send("th-a");
+    for click in [true, false] {
+        s.main.on("th-b", "fini.done");
+        assert_eq!(s.main.with(|v, _, _| v.model.dynamic().undo_title), "Undo Done");
+        s.wait(1_000);
+        assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"), "the countdown waits its turn");
+        if click {
+            s.main.click_undo();
+        } else {
+            s.main.run("fini.undo");
+        }
+        assert!(s.has("th-b", &Label::Inbox), "the Done is undone (click: {click})");
+        assert_eq!(s.held(), 1, "the send still counts down (click: {click})");
+    }
+    s.main.on("th-b", "fini.done");
+    s.wait(5_250);
+    assert!(s.main.toast().unwrap().starts_with("Sending in "), "the countdown is back");
+    // It names the send, so its Undo cancels that, with a Done above it.
+    s.main.click_undo();
+    assert_eq!(s.held(), 0);
+    assert!(!s.has("th-b", &Label::Inbox), "the Done stays");
+    s.end();
+}
+
+/// A send cancelled in one window is not "sent" in another that counted it.
+#[gpui::test]
+fn cmp_29_a_send_cancelled_elsewhere_is_not_called_sent(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let mut second = Win::open(cx, WindowModel::new(s.shared.clone(), WindowKind::Viewer), None);
+    s.main.reply_and_send("th-a");
+    s.wait(1_000);
+    assert!(second.toast().unwrap().starts_with("Sending in "), "every main window counts");
+    s.main.click_undo();
+    s.wait(1_000);
+    assert_eq!(second.toast(), None);
+    s.end();
+}
+
+/// Discarding in a compose window closes it: the main window offers the
+/// Undo, and that opens the draft again.
+#[gpui::test]
+fn cmp_39_a_discarded_compose_window_leaves_an_undo(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let draft = fini_app::state::compose::Draft::new(AccountId::new("dev"), None);
+    let main = s.main.handle.into();
+    let mut compose = Win::open(cx, WindowModel::compose_window(s.shared.clone(), draft), Some(main));
+    compose.run("fini.compose.tick");
+    compose.with(|v, _, cx| {
+        v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
+        v.model.edit(Some("Not yet"));
+        v.model.toast = Some("Saved to /a/b.pdf".into());
+        cx.notify();
+    });
+    assert_eq!(compose.toast().as_deref(), Some("Saved to /a/b.pdf"), "a compose window draws a toast");
+    let (toast, composer) = (compose.vcx.debug_bounds("toast").unwrap(), compose.vcx.debug_bounds("toolbar").unwrap());
+    assert!(!toast.intersects(&composer));
+    compose.handle.update(cx, |v, w, cx| v.run("fini.compose.discard", None, w, cx)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.main.toast().as_deref(), Some("Draft discarded · Undo"));
+    s.main.click_undo();
+    assert_eq!(s.main.toast().as_deref(), Some("Draft restored"));
+    s.end();
+}
