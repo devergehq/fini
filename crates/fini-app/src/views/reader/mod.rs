@@ -7,6 +7,7 @@
 //! comes from `crate::theme` (REQ-APP-01).
 
 pub mod invite;
+mod select;
 
 use crate::views::probe::Probe;
 use crate::areas::Slot;
@@ -280,7 +281,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
                 window.defer(cx, |window, _| window.refresh());
             }
         },
-        |_, _, _, _| {},
+        select::press_elsewhere(area.state.clone(), cx.entity()),
     )
     .absolute()
     .top_0()
@@ -803,9 +804,9 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                 column = column.child(img(ImageSource::Render(image)).w(px(w_px)).h(px(rows as f32 / scale * zoom)));
             }
             let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
-            let b2 = bounds.clone();
             let b3 = bounds.clone();
             let st = area.state.clone();
+            let layer = select::layer(&st, s, i, zoom, bounds.clone(), t, cx);
             let (hv, hv_out) = (area.state.clone(), area.state.clone());
             // The cursor says what is under it (REQ-RDR-36): a pointing hand
             // only over a link, an I-beam over text, an arrow elsewhere.
@@ -821,7 +822,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                 .h(px(h_px))
                 .cursor(cursor)
                 .child(column)
-                .child(canvas(move |b, _, _| b2.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .child(layer)
                 // A hit test per move on the render thread; no layout or paint.
                 // Drawn again only when what is under the mouse changes.
                 .on_mouse_move(cx.listener(move |_, e: &MouseMoveEvent, _, cx| {
@@ -838,11 +839,10 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                        let b = bounds.get();
-                        let (x, y) = (f32::from(e.position.x - b.origin.x) / zoom, f32::from(e.position.y - b.origin.y) / zoom);
-                        let eff = st.borrow_mut().click(i, x, y);
-                        apply(this, eff, window, cx);
+                    // A link opens when the button comes up without a drag (REQ-RDR-37).
+                    cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                        st.borrow_mut().press_body(i, select::to_body(bounds.get(), e.position, zoom), e.click_count);
+                        cx.notify();
                     }),
                 );
             if sideways { sideways_scroll(i, t, body.into_any_element(), html_w, w_px, scroll_x, cx) } else { body.into_any_element() }

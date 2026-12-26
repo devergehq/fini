@@ -251,7 +251,12 @@ impl MainView {
     }
 
     pub fn run(&mut self, cmd: &str, arg: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.run_arg(cmd, arg);
+        // Edit › Select All and Copy are ⌘A and ⌘C: the message's text while
+        // it has the keys or a selection (REQ-RDR-37).
+        let text = matches!(cmd, "fini.select_all" | "fini.copy_thread") && app::reader_text(self, cmd == "fini.select_all", cx);
+        if !text {
+            self.model.run_arg(cmd, arg);
+        }
         self.after_change(window, cx);
     }
 

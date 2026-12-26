@@ -17,11 +17,13 @@ blitz-traits = "0.3.0-beta.7"
 getrandom = "0.4.4"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40.1"
+parley = { version = "0.14", default-features = false, features = ["std"] }
 psl = "2.1.276"
 fini-core = { path = "../fini-core" }
 fini-mime = { path = "../fini-mime" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+style = { package = "stylo", version = "0.25" }
 url = "2.5.9"
 
 [target.'cfg(unix)'.dependencies]

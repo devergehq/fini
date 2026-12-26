@@ -276,6 +276,14 @@ pub struct ReaderState {
     pub drag: Option<(usize, usize)>,
     /// Text selected in the reader; R/A/F quote only it (REQ-CMP-21).
     pub selection: Option<String>,
+    /// The same selection when it is in an HTML body, and where it is drawn
+    /// (REQ-RDR-37).
+    pub html_selection: Option<super::select::HtmlSelection>,
+    /// The mouse button held down on an HTML body.
+    pub press: Option<super::select::Press>,
+    /// The last press was on a message body, so ⌘C and ⌘A are the reader's
+    /// even though the press never takes key focus.
+    pub keys: bool,
     selected: Option<(usize, std::ops::RangeInclusive<usize>)>,
     /// Search terms to highlight in text bodies (REQ-SRC-12).
     pub highlight: Vec<String>,
@@ -418,7 +426,8 @@ impl ReaderState {
     /// Mouse down on a paragraph: start a selection there.
     pub fn press_paragraph(&mut self, card: usize, para: usize) {
         self.drag = Some((card, para));
-        self.selection = None;
+        self.keys = true;
+        self.clear_selection();
     }
 
     /// Mouse up on a paragraph: select from where the drag started to here,
@@ -435,6 +444,7 @@ impl ReaderState {
     pub fn select_paragraphs(&mut self, card: usize, r: std::ops::RangeInclusive<usize>) {
         let ps = self.paragraphs(card);
         let picked: Vec<String> = ps.into_iter().enumerate().filter(|(i, p)| r.contains(i) && !p.trim().is_empty()).map(|(_, p)| p).collect();
+        self.html_selection = None;
         self.selection = (!picked.is_empty()).then(|| picked.join("\n\n"));
         self.selected = Some((card, r));
     }
@@ -536,6 +546,7 @@ impl ReaderState {
             c.body = None;
             c.open(dark);
         }
+        (0..self.cards.len()).for_each(|i| self.refind(i));
     }
 
     /// Messages the "After 2 s" setting marks read now.
@@ -561,6 +572,8 @@ impl ReaderState {
         if let Some(c) = self.cards.get_mut(i) {
             c.state = CardState::Collapsed;
             self.focus = i;
+            // What is folded away is not left selected.
+            self.clear_selection();
         }
     }
 
@@ -608,6 +621,10 @@ impl ReaderState {
     /// test it, with no layout or paint (REQ-RDR-36). True when what is
     /// under the mouse changed, so the cursor must be drawn again.
     pub fn hover(&mut self, i: usize, x: f32, y: f32) -> bool {
+        // A drag keeps the cursor it started with.
+        if self.press.is_some() {
+            return false;
+        }
         let Some(c) = self.cards.get_mut(i) else { return false };
         let Some(Body::Html(r)) = c.body.as_mut().map(|b| &mut b.body) else { return false };
         let h = r.hover_at(x, y);
@@ -658,6 +675,7 @@ impl ReaderState {
                 c.invalidate();
             }
         }
+        self.refind(i);
     }
 
     /// A banner choice: loads in place, without reopening (REQ-RDR-11).

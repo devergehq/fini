@@ -30,6 +30,11 @@ fn thresholds() -> Value {
 
 /// Render the frame's scene offscreen through the offline provider.
 fn render(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32) -> RgbaImage {
+    render_with(frame, scene, dark, window, w, h, || {})
+}
+
+/// [`render`], with `then` run once the scene has been drawn.
+fn render_with(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32, then: impl FnOnce()) -> RgbaImage {
     let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
         Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
     });
@@ -63,6 +68,7 @@ fn render(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f32) ->
     };
     cx.run_until_parked();
     fini_app::design_capture::show_metadata();
+    then();
     cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
     cx.run_until_parked();
     let img = cx.capture_screenshot(handle).expect("headless render");
@@ -529,5 +535,32 @@ fn shots_invite_cards_in_the_reader() {
         let out = root().join("target/design-diff/shots");
         std::fs::create_dir_all(&out).unwrap();
         s.save(out.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+/// Text selected in an HTML email, light and dark, narrow and wide (the same
+/// email with nothing selected is `shots_reader_table`), offscreen for the PR.
+/// The tint must change only pixels in the reader's body (REQ-RDR-37).
+#[test]
+fn rdr_37_shots_reader_selection_tints_only_the_text() {
+    let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    for dark in [false, true] {
+        let mode = if dark { "dark" } else { "light" };
+        for (width, w) in [("narrow", 1060.), ("wide", 1600.)] {
+            let name = format!("reader-selection-{width}-{mode}");
+            let plain = render(&name, "reader-table", dark, "main", w, 1000.);
+            let selected = render_with(&name, "reader-table", dark, "main", w, 1000., || {
+                let state = fini_app::reader::states().last().cloned().unwrap();
+                state.borrow_mut().select_message();
+                assert!(state.borrow().selection.as_ref().is_some_and(|s| s.contains("Thanks. Noted")));
+            });
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            selected.save(out.join(format!("{name}.png"))).unwrap();
+            let changed: Vec<u32> = plain.enumerate_pixels().filter(|(x, y, p)| *p != selected.get_pixel(*x, *y)).map(|(x, _, _)| x).collect();
+            assert!(changed.len() > 5_000, "{name}: the selection is drawn: {} pixels", changed.len());
+            // The list and the sidebar are the window's left half.
+            assert!(changed.iter().all(|x| *x > plain.width() / 3), "{name}: only the reading pane changed");
+        }
     }
 }
