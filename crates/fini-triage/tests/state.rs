@@ -122,19 +122,41 @@ fn tri_47_saving_before_the_mail_has_loaded_loses_nothing() {
     t.reclassify(&key(CLIENT, "one"), MailClass::Critical, false, NOW);
     t.reclassify(&key(CLIENT, "two"), MailClass::Marketing, true, NOW);
     t.snooze(&key(CLIENT, "two"), SnoozePreset::Custom(NOW + DAY), NOW);
-    let saved = t.snapshot_account(&CLIENT.into());
-    assert_eq!((saved.overrides.len(), saved.local_labels.len(), saved.memory.len(), saved.snoozes.due.len()), (2, 2, 1, 1));
+    let ids: Vec<fini_core::MessageId> = t.take_unsaved()[&CLIENT.into()].labels.iter().cloned().collect();
+    let save = |t: &Triage| {
+        let mut s = t.snapshot_account(&CLIENT.into());
+        s.overrides.sort_by(|a, b| a.thread.cmp(&b.thread));
+        (s, ids.iter().map(|m| (m.clone(), t.labels_to_save(&CLIENT.into(), m))).collect::<Vec<_>>())
+    };
+    let saved = save(&t);
+    assert_eq!((saved.0.overrides.len(), saved.0.memory.len(), saved.0.snoozes.due.len()), (2, 1, 1));
+    assert!(saved.1.len() == 2 && saved.1.iter().all(|(_, l)| !l.is_empty()), "{:?}", saved.1);
 
     let mut r = triage();
-    r.restore_account(&CLIENT.into(), saved.clone());
-    let sorted = |mut s: state::AccountState| {
-        s.overrides.sort_by(|a, b| a.thread.cmp(&b.thread));
-        s
-    };
-    assert_eq!(sorted(r.snapshot_account(&CLIENT.into())), sorted(saved.clone()), "nothing loaded");
+    r.restore_account(&CLIENT.into(), saved.0.clone());
+    r.restore_labels(&CLIENT.into(), saved.1.clone());
+    assert_eq!(save(&r), saved, "nothing loaded");
     let mut it = important(CLIENT, "one", NOW - MIN);
     it.message.labels = g.get(CLIENT, "one-m");
     r.hydrate(it);
-    assert_eq!(sorted(r.snapshot_account(&CLIENT.into())), sorted(saved), "one of two loaded");
+    assert_eq!(save(&r), saved, "one of two loaded");
     assert_eq!(r.snapshot_account(&PERSONAL.into()).memory, vec![], "another account's state holds none of it");
+}
+
+/// Done, Star and Mute on an ordinary account are Gmail's to hold: they leave
+/// nothing to save, so the key press writes nothing (D187).
+#[test]
+fn tri_47_actions_gmail_holds_leave_nothing_to_save() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+        deliver(&mut t, &mut g, important(PERSONAL, id, NOW - i as i64), NOW);
+    }
+    t.take_unsaved();
+    t.act(TriageAction::Done, &[key(PERSONAL, "a")], NOW);
+    t.act(TriageAction::ToggleStar, &[key(PERSONAL, "b")], NOW);
+    t.act(TriageAction::Mute, &[key(PERSONAL, "c")], NOW);
+    assert!(t.take_unsaved().is_empty());
+    t.reclassify(&key(PERSONAL, "b"), MailClass::Critical, false, NOW);
+    assert!(t.take_unsaved()[&PERSONAL.into()].decisions, "a class the user gave is ours to save");
 }

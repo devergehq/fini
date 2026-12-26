@@ -9,7 +9,7 @@
 //!   `messages` row (via `upsert_synced_message`), which the views read and which carries the
 //!   sync-time authentication verdict (`set_auth_verdict`, REQ-SEC-14).
 //!
-//! Apart from `saved_state` and `save_state`, `SyncStore` is infallible, so a store error here is logged and the operation reads as
+//! Apart from the app's saved state (`saved_state` and the rest), `SyncStore` is infallible, so a store error here is logged and the operation reads as
 //! empty: sync then re-fetches, and label operations are idempotent, so nothing is lost
 //! that a later cycle does not restore.
 
@@ -165,11 +165,10 @@ impl SyncStore for Store {
     fn saved_state(&self, a: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String> {
         self.get_state(a, key).map_err(|e| e.to_string())
     }
-    fn save_state(&self, a: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String> {
-        match value {
-            Some(v) => self.put_state(a, key, v),
-            None => self.delete_state(a, key),
-        }
-        .map_err(|e| e.to_string())
+    fn saved_states(&self, a: &AccountId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.state_with_prefix(a, prefix).map_err(|e| e.to_string())
+    }
+    fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
+        self.put_states(a, changes).map_err(|e| e.to_string())
     }
 }

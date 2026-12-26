@@ -2568,3 +2568,78 @@ fn tri_47_local_only_classes_survive_a_relaunch() {
     assert!(!world.gmail("me").label_names("l1").iter().any(|l| l.starts_with("Fini/")));
     integration::runtime::uninstall();
 }
+
+/// Every key saved for "me", with its bytes.
+fn all_saved(world: &World) -> BTreeMap<String, Vec<u8>> {
+    let keys = world.accts[0].store.saved_keys(&AccountId::new("me"));
+    keys.into_iter().map(|k| (k.clone(), saved_bytes(world, &k).unwrap())).collect()
+}
+
+/// "me", Local only, with mail let in ("l1") and mail waiting in the Screener ("l2", "l3").
+fn local_only_world() -> World {
+    let mut world = screened_world(|i| i.account.state_storage = fini_core::StateStorage::LocalOnly);
+    for id in ["l1", "l2", "l3"] {
+        arrive(&mut world, id, &format!("{id}@x.example"));
+    }
+    decide(&world.hub(), "th-l1", &["fini.screener.allow_notifications"]);
+    world
+}
+
+/// An action on a Local-only account writes the labels of the mail it touched
+/// and no others: the mailbox may hold tens of thousands.
+#[test]
+fn tri_47_an_action_saves_only_the_local_only_labels_it_changed() {
+    let _shared = timing_shared();
+    let world = local_only_world();
+    let hub = world.hub();
+    let before = all_saved(&world);
+    assert_eq!(before.keys().filter(|k| k.starts_with("triage.labels:")).count(), 3, "{:?}", before.keys());
+    let mut w = viewer(&hub);
+    w.go(View::Notifications);
+    put_cursor_on(&mut w, "th-l1");
+    w.run("fini.mute");
+    let after = all_saved(&world);
+    let changed: Vec<&String> = after.iter().filter(|(k, v)| before.get(*k) != Some(v)).map(|(k, _)| k).collect();
+    assert_eq!(changed, ["triage.labels:l1"], "one message's record, and no decision");
+    assert_eq!(after.len(), before.len());
+    integration::runtime::uninstall();
+}
+
+/// One damaged label record is kept as a copy; the rest are restored.
+#[test]
+fn tri_47_one_unreadable_label_record_does_not_cost_the_others() {
+    use fini_app::integration::saved::KEPT_PREFIX;
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    world.accts[0].store.save_state(&AccountId::new("me"), "triage.labels:l2", Some(b"[\"Fini/")).unwrap();
+    world.relaunch();
+    world.tick();
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-l1"), vec![View::Other, View::Notifications]);
+    assert_eq!(listed_in(&hub, "th-l3"), vec![View::Screener]);
+    let kept: Vec<Vec<u8>> = all_saved(&world).into_iter().filter(|(k, _)| k.starts_with(KEPT_PREFIX) && k.ends_with(":l2")).map(|(_, v)| v).collect();
+    assert_eq!(kept, [b"[\"Fini/".to_vec()]);
+    integration::runtime::uninstall();
+}
+
+/// A Local-only mailbox that loaded while its store could not be read takes its
+/// saved labels back when the store answers, and nothing is written over them.
+#[test]
+fn tri_47_local_only_labels_come_back_when_a_failed_read_recovers() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    let before = all_saved(&world);
+    world.accts[0].store.fail_state_reads(true);
+    world.relaunch();
+    world.tick();
+    world.accts[0].store.fail_state_reads(false);
+    assert_eq!(all_saved(&world), before, "untouched while it could not be read");
+    world.tick();
+    let hub = world.hub();
+    assert_eq!(listed_in(&hub, "th-l1"), vec![View::Other, View::Notifications]);
+    assert_eq!(listed_in(&hub, "th-l2"), vec![View::Screener]);
+    let labels = |m: BTreeMap<String, Vec<u8>>| m.into_iter().filter(|(k, _)| k.starts_with("triage.labels:")).collect::<Vec<_>>();
+    assert_eq!(labels(all_saved(&world)), labels(before));
+    integration::runtime::uninstall();
+}

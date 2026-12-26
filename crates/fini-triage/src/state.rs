@@ -1,17 +1,19 @@
 //! Persisted triage state: the UI filter and view (REQ-TRI-03), snooze due
 //! times, Screener decisions, sender memory, thread overrides, and for
 //! Local-only accounts the `fini/*` labels that never reach the provider
-//! (REQ-TRI-47). The store keeps each account's [`AccountState`] as JSON
-//! (D187); this crate defines it and marks the accounts whose state changed.
+//! (REQ-TRI-47). The store keeps each account's [`AccountState`] as JSON, and
+//! a Local-only account's `Fini/*` labels one message at a time (D187); this
+//! crate defines both and marks what changed.
 
 use crate::engine::Triage;
-use crate::model::{MessageMeta, ThreadKey};
+use crate::model::{MessageKey, MessageMeta, ThreadKey};
 use crate::screener::{AccountScreener, ScreenerBook};
 use crate::snooze::Snoozes;
 use crate::view::{AccountFilter, View};
 use fini_core::{AccountId, Label, MailClass, MessageId};
 use fini_rules::{classname, ClassifyContext, MailItem, MemoryEntry, SenderKey, SenderMemory};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +69,20 @@ pub struct AccountState {
     pub memory: Vec<MemoryEntry>,
     #[serde(default)]
     pub overrides: Vec<ThreadOverride>,
-    #[serde(default)]
-    pub local_labels: Vec<LocalLabels>,
+}
+
+/// What is out of date in an account's saved state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unsaved {
+    /// The [`AccountState`].
+    pub decisions: bool,
+    /// The Local-only messages whose `Fini/*` labels changed. Each is saved on
+    /// its own: a mailbox holds tens of thousands, and an action changes a few.
+    pub labels: BTreeSet<MessageId>,
+}
+
+fn fini_labels(m: &fini_core::Message) -> Vec<String> {
+    m.labels.iter().map(Label::name).filter(|n| fini_core::label::is_fini_name(n)).collect()
 }
 
 impl AccountState {
@@ -103,7 +117,33 @@ impl Triage {
             screener: self.screener.account(account).cloned().unwrap_or_default(),
             memory: self.pipeline.memory.entries().into_iter().filter(|e| e.account == account.0).collect(),
             overrides: self.overrides().into_iter().filter(|o| &o.thread.account == account).collect(),
-            local_labels: self.local_labels(Some(account)),
+        }
+    }
+
+    /// The `Fini/*` labels to save for a Local-only message; none means there is
+    /// nothing to keep.
+    pub fn labels_to_save(&self, account: &AccountId, message: &MessageId) -> Vec<String> {
+        match self.inbox.message(&MessageKey { account: account.clone(), message: message.clone() }) {
+            Some(m) => fini_labels(m),
+            None => self.pending_local.get(&(account.0.clone(), message.0.clone())).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Put a Local-only account's saved labels back: at launch they wait for
+    /// their mail to load. Mail that loaded before the store could be read was
+    /// classified afresh; it takes its saved labels back here.
+    pub fn restore_labels(&mut self, account: &AccountId, saved: Vec<(MessageId, Vec<String>)>) {
+        for (message, names) in saved {
+            let k = MessageKey { account: account.clone(), message };
+            let Some(m) = self.inbox.message_mut(&k) else {
+                self.pending_local.insert((k.account.0, k.message.0), names);
+                continue;
+            };
+            m.labels.retain(|l| !fini_core::label::is_fini_name(&l.name()));
+            m.labels.extend(names.iter().map(|n| Label::parse(n)));
+            if let Some(u) = self.unsaved.get_mut(account) {
+                u.labels.remove(&k.message);
+            }
         }
     }
 
@@ -126,7 +166,6 @@ impl Triage {
             }
         }
         self.pending_overrides.extend(s.overrides);
-        self.add_pending_local(s.local_labels);
     }
 
     /// Whether saved `Fini/*` labels are waiting for this message to load
@@ -147,17 +186,20 @@ impl Triage {
         self.unsaved.remove(account);
     }
 
-    /// The accounts whose saved state is out of date, and start over.
-    pub fn take_unsaved(&mut self) -> Vec<AccountId> {
-        std::mem::take(&mut self.unsaved).into_iter().collect()
+    /// What is out of date in each account's saved state, and start over.
+    pub fn take_unsaved(&mut self) -> BTreeMap<AccountId, Unsaved> {
+        std::mem::take(&mut self.unsaved)
+    }
+
+    /// Saving failed: `what` is still to be saved.
+    pub fn still_unsaved(&mut self, account: &AccountId, what: Unsaved) {
+        let u = self.unsaved.entry(account.clone()).or_default();
+        u.decisions |= what.decisions;
+        u.labels.extend(what.labels);
     }
 
     pub fn mark_unsaved(&mut self, account: &AccountId) {
-        self.unsaved.insert(account.clone());
-    }
-
-    fn add_pending_local(&mut self, labels: Vec<LocalLabels>) {
-        self.pending_local.extend(labels.into_iter().map(|l| ((l.account, l.message), l.labels)));
+        self.unsaved.entry(account.clone()).or_default().decisions = true;
     }
 
     /// Thread overrides: the loaded threads', then restored ones whose thread
@@ -171,22 +213,20 @@ impl Triage {
 
     /// Local-only messages' `Fini/*` labels, and restored ones whose message
     /// has not loaded.
-    fn local_labels(&self, only: Option<&AccountId>) -> Vec<LocalLabels> {
-        let wanted = |a: &str| only.is_none_or(|o| o.as_str() == a);
+    fn local_labels(&self) -> Vec<LocalLabels> {
         let mut out: Vec<LocalLabels> = self
             .inbox
             .messages()
-            .filter(|(k, _)| wanted(k.account.as_str()) && self.inbox.account(&k.account).is_some_and(|a| a.local_only()))
+            .filter(|(k, _)| self.inbox.account(&k.account).is_some_and(|a| a.local_only()))
             .map(|(k, m)| LocalLabels {
                 account: k.account.0.clone(),
                 message: k.message.0.clone(),
-                labels: m.labels.iter().filter(|l| fini_core::label::is_fini_name(&l.name())).map(Label::name).collect(),
+                labels: fini_labels(m),
                 note: None,
             })
             .filter(|l| !l.labels.is_empty())
             .collect();
-        let waiting = self.pending_local.iter().filter(|((a, _), _)| wanted(a));
-        out.extend(waiting.map(|((a, m), l)| LocalLabels { account: a.clone(), message: m.clone(), labels: l.clone(), note: None }));
+        out.extend(self.pending_local.iter().map(|((a, m), l)| LocalLabels { account: a.clone(), message: m.clone(), labels: l.clone(), note: None }));
         out.sort_by(|a, b| (&a.account, &a.message).cmp(&(&b.account, &b.message)));
         out
     }
@@ -198,7 +238,7 @@ impl Triage {
             screener: self.screener.clone(),
             memory: self.pipeline.memory.entries(),
             overrides: self.overrides(),
-            local_labels: self.local_labels(None),
+            local_labels: self.local_labels(),
         }
     }
 
@@ -210,8 +250,7 @@ impl Triage {
         self.screener = s.screener;
         self.pipeline.memory = SenderMemory::from_entries(s.memory);
         self.pending_overrides = s.overrides;
-        self.pending_local.clear();
-        self.add_pending_local(s.local_labels);
+        self.pending_local = s.local_labels.into_iter().map(|l| ((l.account, l.message), l.labels)).collect();
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {

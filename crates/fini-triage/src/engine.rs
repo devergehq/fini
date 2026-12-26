@@ -12,7 +12,7 @@ use crate::view::{AccountFilter, View};
 use fini_core::undo::UNDO_CAPACITY;
 use fini_core::{AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
 use fini_rules::{ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Settings the engine reads (12 Settings › Inbox & Triage, Notifications).
 #[derive(Clone, Debug)]
@@ -198,8 +198,8 @@ pub struct Triage {
     pub(crate) pending_overrides: Vec<crate::state::ThreadOverride>,
     /// Restored Local-only labels by (account, message), until the message loads.
     pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
-    /// Accounts whose saved state is out of date (D187).
-    pub(crate) unsaved: BTreeSet<AccountId>,
+    /// What is out of date in each account's saved state (D187).
+    pub(crate) unsaved: BTreeMap<AccountId, crate::state::Unsaved>,
 }
 
 /// The provider half of a local delta: Local-only accounts keep every
@@ -232,7 +232,7 @@ impl Triage {
             redo: vec![],
             pending_overrides: vec![],
             pending_local: HashMap::new(),
-            unsaved: BTreeSet::new(),
+            unsaved: BTreeMap::new(),
         }
     }
 
@@ -372,18 +372,20 @@ impl Triage {
         }
     }
 
-    /// Mark the accounts whose saved state an action changed (D187): what
-    /// `x` records, and on a Local-only account any `Fini/*` label, which
-    /// only Fini holds.
+    /// Mark what an action changed in the saved state (D187): the decisions
+    /// `x` records, and on a Local-only account each message whose `Fini/*`
+    /// labels changed, which only Fini holds.
     fn note_state(&mut self, x: &Extras, deltas: &[(AccountId, LabelDelta)]) {
-        let local = deltas
-            .iter()
-            .filter(|(a, d)| self.local_only(a) && d.add.iter().chain(&d.remove).any(|l| fini_core::label::is_fini_name(&l.name())))
-            .map(|(a, _)| a);
+        for (a, d) in deltas {
+            if self.local_only(a) && d.add.iter().chain(&d.remove).any(|l| fini_core::label::is_fini_name(&l.name())) {
+                self.unsaved.entry(a.clone()).or_default().labels.insert(d.message.clone());
+            }
+        }
         let threads = x.overrides.iter().map(|(k, _)| &k.account).chain(x.snoozes.iter().map(|(k, _)| &k.account));
         let senders = x.memory.iter().map(|(a, _, _)| a).chain(x.decisions.iter().map(|(a, _, _)| a));
-        let changed: Vec<AccountId> = threads.chain(senders).chain(local).cloned().collect();
-        self.unsaved.extend(changed);
+        for a in threads.chain(senders) {
+            self.unsaved.entry(a.clone()).or_default().decisions = true;
+        }
     }
 
     /// Apply planned deltas locally, push one undo entry, queue them.
@@ -509,6 +511,7 @@ impl Triage {
             self.snoozes.set(k, None);
             self.mark_unsaved(&k.account);
             let (deltas, thread_of) = self.plan_threads(&TriageAction::Unsnooze, std::slice::from_ref(k));
+            self.note_state(&Extras::default(), &deltas);
             for (a, d) in &deltas {
                 self.inbox.apply_delta(a, d);
             }

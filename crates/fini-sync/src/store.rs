@@ -115,8 +115,15 @@ pub trait SyncStore: Send + Sync {
     /// D187). A failed read is an error, never "nothing saved": the caller must
     /// not write over what it could not read.
     fn saved_state(&self, account: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String>;
-    /// Keeps `value` under `key`; `None` deletes it. On disk when this returns.
-    fn save_state(&self, account: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String>;
+    /// Every key saved under `prefix`, with its bytes. Fails like `saved_state`.
+    fn saved_states(&self, account: &AccountId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String>;
+    /// Keeps each value under its key; `None` deletes it. All of them or none,
+    /// and on disk when this returns.
+    fn save_states(&self, account: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String>;
+    /// One key of [`SyncStore::save_states`].
+    fn save_state(&self, account: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String> {
+        self.save_states(account, vec![(key.into(), value.map(<[u8]>::to_vec))])
+    }
 }
 
 #[derive(Default)]
@@ -150,7 +157,7 @@ impl MemorySyncStore {
         f(g.entry(a.clone()).or_default())
     }
 
-    /// Makes `saved_state` fail while writes still work, so a caller that
+    /// Makes reading saved state fail while writes still work, so a caller that
     /// writes over what it could not read is caught.
     pub fn fail_state_reads(&self, fails: bool) {
         self.state_reads_fail.store(fails, Ordering::SeqCst);
@@ -240,10 +247,20 @@ impl SyncStore for MemorySyncStore {
         }
         Ok(self.with(a, |d| d.saved.get(key).cloned()))
     }
-    fn save_state(&self, a: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String> {
-        self.with(a, |d| match value {
-            Some(v) => d.saved.insert(key.into(), v.to_vec()),
-            None => d.saved.remove(key),
+    fn saved_states(&self, a: &AccountId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+        if self.state_reads_fail.load(Ordering::SeqCst) {
+            return Err("saved state unavailable".into());
+        }
+        Ok(self.with(a, |d| d.saved.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()))
+    }
+    fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
+        self.with(a, |d| {
+            for (k, v) in changes {
+                match v {
+                    Some(v) => d.saved.insert(k, v),
+                    None => d.saved.remove(&k),
+                };
+            }
         });
         Ok(())
     }

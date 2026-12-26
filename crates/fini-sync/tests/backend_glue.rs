@@ -392,4 +392,8 @@ fn tri_47_saved_state_survives_reopening_the_store() {
     assert_eq!(s.saved_state(&a, "k"), Ok(Some(b"two".to_vec())));
     assert_eq!(s.saved_state(&a, "gone"), Ok(None));
     assert_eq!(s.saved_state(&b, "k"), Ok(None));
+    // Several keys at once, and every key under a prefix.
+    s.save_states(&a, vec![("p:1".into(), Some(b"1".to_vec())), ("p:2".into(), Some(b"2".to_vec())), ("k".into(), None)]).unwrap();
+    assert_eq!(s.saved_states(&a, "p:"), Ok(vec![("p:1".into(), b"1".to_vec()), ("p:2".into(), b"2".to_vec())]));
+    assert_eq!(s.saved_state(&a, "k"), Ok(None));
 }
