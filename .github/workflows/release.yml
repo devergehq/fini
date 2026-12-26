@@ -6,15 +6,16 @@ name: release
 #
 #   push a `v*` tag        the normal path; the tag must equal Cargo.toml's version
 #   Run workflow (manual)  `check` only: verifies the secrets and lists the App IDs and
-#                          profiles, creating nothing; or a release of an arbitrary ref
+#                          profiles, creating nothing; or a release of an existing tag
+#
+# Three jobs, one after the other: `tag` checks the tag, `build` compiles the app, and
+# `sign` signs, notarises and publishes it. Each has only what it needs. No job uses a
+# build cache: a release is built from scratch (about 11 minutes). Actions are pinned to a
+# commit. crates/fini-platform/tests/bundle.rs keeps it so.
 
 on:
   push:
     tags: ['v*']
-    # Every merge warms the release build cache (the `warm` job), so a tag only
-    # recompiles Fini's own crates. GitHub lets a tag's run restore master's cache,
-    # never another tag's, so without this every release built gpui from scratch.
-    branches: [master]
   workflow_dispatch:
     inputs:
       mode:
@@ -27,8 +28,7 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
@@ -36,24 +36,31 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
+  # Every signed copy of Fini shows it.
+  TEAM: X5QKPRCC72
 
 jobs:
   check:
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'check'
     runs-on: macos-15
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Secrets are present
         env:
           P12: ${{ secrets.MACOS_CERT_P12 }}
           P12_PW: ${{ secrets.MACOS_CERT_PASSWORD }}
-          TEAM: ${{ secrets.APPLE_TEAM_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           missing=0
-          for n in P12 P12_PW TEAM ASC_KEY_P8 ASC_KEY_ID ASC_ISSUER_ID; do
+          for n in P12 P12_PW ASC_KEY_P8 ASC_KEY_ID ASC_ISSUER_ID; do
             v="${!n}"
             if [ -n "$v" ]; then echo "$n: set (${#v} characters)"; else echo "::error::$n is empty"; missing=1; fi
           done
@@ -83,75 +90,113 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/AuthKey.p8"' EXIT
           ASC_KEY_P8="$RUNNER_TEMP/AuthKey.p8" python3 scripts/asc-provision.py --check
 
-  # Release-profile build of the dependencies on master, saved as the cache the
-  # `release` job restores. Publishes nothing and needs no secrets.
-  warm:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain (rust-toolchain.toml)
-        run: rustup show
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-release
-          shared-key: release
-          cache-on-failure: false
-      - name: Build the release profile
-        run: cargo build --release -p fini-app -p fini-cli -p fini-sendd
-
-  release:
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event.inputs.mode == 'release'
-    runs-on: macos-15
+  tag:
+    if: github.event_name == 'push' || github.event.inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+      version: ${{ steps.vars.outputs.version }}
+      prerelease: ${{ steps.vars.outputs.prerelease }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - name: Resolve tag and version
         id: vars
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          case "$TAG" in v*) ;; *) echo "::error::tag '$TAG' must start with v"; exit 1 ;; esac
-          VERSION="${TAG#v}"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "::error::a release tag looks like v1.2.3 or v1.2.3-beta.1"; exit 1; }
           # 0.x and hyphenated tags are pre-releases, as in Allele.
           case "$TAG" in v0.*|*-*) PRE=true ;; *) PRE=false ;; esac
-          { echo "tag=$TAG"; echo "version=$VERSION"; echo "prerelease=$PRE"; } >> "$GITHUB_OUTPUT"
+          { echo "tag=$TAG"; echo "version=${TAG#v}"; echo "prerelease=$PRE"; } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ steps.vars.outputs.tag }}
-          fetch-depth: 0
+          ref: refs/tags/${{ steps.vars.outputs.tag }}
+          persist-credentials: false
 
       - name: Tag matches Cargo.toml version
+        id: commit
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
         run: |
           set -euo pipefail
           CARGO="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          [ "$CARGO" = "${{ steps.vars.outputs.version }}" ] \
-            || { echo "::error::Cargo.toml version $CARGO does not match tag ${{ steps.vars.outputs.tag }}"; exit 1; }
+          [ "$CARGO" = "$VERSION" ] || { echo "::error::Cargo.toml version $CARGO does not match tag v$VERSION"; exit 1; }
+          # The later jobs check out this commit, even if the tag moves meanwhile.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tag
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      sum: ${{ steps.wrap.outputs.sum }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.tag.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show
 
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v1-release
-          shared-key: release
-          # Restore master's warm cache; a tag's own cache is never reused.
-          save-if: false
-
       - name: Build and bundle Fini.app
         env:
-          FINI_VERSION: ${{ steps.vars.outputs.version }}
+          FINI_VERSION: ${{ needs.tag.outputs.version }}
           # Compiled in with option_env!: turns the in-app updater on. Local builds never
           # set it, so they never update themselves (Allele DEV-1494).
           FINI_UPDATE_CHANNEL: stable
           # Compiled in with option_env!: a release build without it refuses the Keychain
           # (15 D1, KeychainSpec::select), so it could not store a sign-in.
-          FINI_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          FINI_TEAM_ID: ${{ env.TEAM }}
+        run: bash scripts/bundle-mac.sh --release
+
+      - name: Wrap it for the next job
+        id: wrap
         run: |
           set -euo pipefail
-          [ -n "$FINI_TEAM_ID" ] || { echo "::error::APPLE_TEAM_ID is not set"; exit 1; }
-          bash scripts/bundle-mac.sh --release
+          ditto -c -k --sequesterRsrc --keepParent target/release/Fini.app "$RUNNER_TEMP/unsigned.zip"
+          echo "sum=$(shasum -a 256 "$RUNNER_TEMP/unsigned.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-not-a-release
+          path: ${{ runner.temp }}/unsigned.zip
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Compiles nothing, and starts nothing out of the app.
+  sign:
+    needs: [tag, build]
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.tag.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-not-a-release
+          path: ${{ runner.temp }}/handed-over
+
+      - name: Unwrap the app the build job made
+        env:
+          SUM: ${{ needs.build.outputs.sum }}
+        run: bash scripts/unwrap-app.sh "$RUNNER_TEMP/handed-over/unsigned.zip" "$SUM" "$RUNNER_TEMP/app"
 
       # Unlike Allele, there is no ad-hoc fallback: an unprovisioned build cannot use the
       # shared Keychain group (15 D1), so it could not store a Google sign-in.
@@ -190,9 +235,7 @@ jobs:
         run: python3 scripts/asc-provision.py --out "$RUNNER_TEMP/profiles"
 
       - name: Sign (helper, CLI, app; hardened runtime)
-        env:
-          TEAM: ${{ secrets.APPLE_TEAM_ID }}
-        run: bash scripts/sign-mac.sh target/release/Fini.app "$TEAM" "$RUNNER_TEMP/profiles" "$KC"
+        run: bash scripts/sign-mac.sh "$RUNNER_TEMP/app/Fini.app" "$TEAM" "$RUNNER_TEMP/profiles" "$KC"
 
       - name: Notarise and staple
         env:
@@ -200,7 +243,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           set -euo pipefail
-          APP=target/release/Fini.app
+          APP="$RUNNER_TEMP/app/Fini.app"
           SUBMIT="$RUNNER_TEMP/Fini-notarize.zip"
           ditto -c -k --keepParent "$APP" "$SUBMIT"
           xcrun notarytool submit "$SUBMIT" --key "$ASC_KEY_P8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
@@ -217,31 +260,36 @@ jobs:
           xcrun stapler validate "$APP"
           spctl --assess --type execute -vvv "$APP"
 
+      - name: Remove the keychain and key
+        if: always()
+        run: |
+          [ -n "${KC:-}" ] && [ -f "$KC" ] && security delete-keychain "$KC" || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
+
       - name: Package
         id: package
+        env:
+          TAG: ${{ needs.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          ASSET="Fini-${{ steps.vars.outputs.tag }}-macos.zip"
-          ditto -c -k --sequesterRsrc --keepParent target/release/Fini.app "$ASSET"
+          ASSET="Fini-$TAG-macos.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/app/Fini.app" "$ASSET"
           shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
           { echo "asset=$ASSET"; echo "checksum=$ASSET.sha256"; } >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          PRERELEASE: ${{ needs.tag.outputs.prerelease }}
+          ASSET: ${{ steps.package.outputs.asset }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.vars.outputs.tag }}"
-          PRE=""; [ "${{ steps.vars.outputs.prerelease }}" = true ] && PRE=--prerelease
+          PRE=""; [ "$PRERELEASE" = true ] && PRE=--prerelease
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ steps.package.outputs.asset }}" "${{ steps.package.outputs.checksum }}" --clobber
+            gh release upload "$TAG" "$ASSET" "$CHECKSUM" --clobber
           else
-            gh release create "$TAG" "${{ steps.package.outputs.asset }}" "${{ steps.package.outputs.checksum }}" \
+            gh release create "$TAG" "$ASSET" "$CHECKSUM" \
               --verify-tag --title "Fini $TAG" --generate-notes $PRE
           fi
-
-      - name: Remove the keychain and key
-        if: always()
-        run: |
-          [ -n "${KC:-}" ] && [ -f "$KC" ] && security delete-keychain "$KC" || true
-          rm -f "$RUNNER_TEMP/AuthKey.p8"
