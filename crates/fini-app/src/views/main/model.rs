@@ -498,13 +498,15 @@ impl WindowModel {
 
     /// Where the cursor's row is now: the anchored thread's position while
     /// the cursor has not been moved since, else the cursor itself.
+    /// Never past the last row, as after Done.
     fn cursor_in(&self, rows: &[Row]) -> usize {
-        match &self.anchor {
+        let at = match &self.anchor {
             Some((at, id)) if *at == self.cursor && rows.get(*at).map(|r| &r.thread) != Some(id) => {
                 rows.iter().position(|r| &r.thread == id).unwrap_or(self.cursor)
             }
             _ => self.cursor,
-        }
+        };
+        at.min(rows.len().saturating_sub(1))
     }
 
     /// Put the cursor on row `i` of the list as it is now, and anchor it to

@@ -69,6 +69,9 @@ impl PlatformServices for StubPlatform {
     fn post_notification(&self, _: &crate::UserNotification) -> Result<()> {
         no("user notifications")
     }
+    fn withdraw_notification(&self, _: &str) -> Result<()> {
+        no("user notifications")
+    }
     fn set_notification_click_handler(&self, _: crate::NotificationClickHandler) -> Result<()> {
         no("user notifications")
     }

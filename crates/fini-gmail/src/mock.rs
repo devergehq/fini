@@ -161,6 +161,15 @@ impl MockState {
         id
     }
 
+    /// Gone for good, and told in the history as Gmail does.
+    fn delete_message(&mut self, id: &str) {
+        if self.messages.contains_key(id) {
+            let r = self.msg_ref(id);
+            self.messages.remove(id);
+            self.push_history(History { messages: vec![r.clone()], messages_deleted: vec![HistoryMessage { message: r }], ..Default::default() });
+        }
+    }
+
     fn msg_ref(&self, id: &str) -> Message {
         let m = &self.messages[id];
         Message { id: m.id.clone(), thread_id: m.thread_id.clone(), label_ids: m.labels.iter().cloned().collect(), ..Default::default() }
@@ -399,6 +408,11 @@ impl MockGmail {
     pub fn hang_up(&self, method: Option<&str>, path_contains: &str, times: usize) {
         self.script(method, path_contains, 200, "", None, times);
         self.with(|s| s.scripted.back_mut().expect("just scripted").hang_up = true);
+    }
+
+    /// Delete a message for good, as from Trash on another device.
+    pub fn external_delete(&self, id: &str) {
+        self.with(|s| s.delete_message(id));
     }
 
     /// Gmail web adds a label to a message.
@@ -811,6 +825,9 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
         ("POST", ["drafts"]) | ("PUT", ["drafts", _]) => {
             let d: Draft = serde_json::from_value(jbody()).expect("draft body");
+            if !d.message.thread_id.is_empty() && !s.messages.values().any(|m| m.thread_id == d.message.thread_id) {
+                return json(404, fixtures::ERROR_404);
+            }
             let raw = decode(d.message.raw.as_deref().unwrap_or(""));
             let draft_id = if let ["drafts", id] = parts.as_slice() {
                 if !s.drafts.contains_key(*id) {
@@ -821,7 +838,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 s.next("r-")
             };
             if let Some(old) = s.drafts.get(&draft_id).cloned() {
-                s.messages.remove(&old);
+                s.delete_message(&old);
             }
             let mid = s.next("19f0");
             let thread = if d.message.thread_id.is_empty() { mid.clone() } else { d.message.thread_id.clone() };
@@ -848,7 +865,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         },
         ("DELETE", ["drafts", id]) => match s.drafts.remove(*id) {
             Some(mid) => {
-                s.messages.remove(&mid);
+                s.delete_message(&mid);
                 json(204, "")
             }
             None => json(404, fixtures::ERROR_404),

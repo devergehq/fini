@@ -221,6 +221,8 @@ pub trait PlatformServices: Send + Sync {
 
     /// Posts a user notification (REQ-TRI-42). On macOS this needs the installed app bundle.
     fn post_notification(&self, n: &UserNotification) -> Result<()>;
+    /// Takes the notification posted with this id out of Notification Centre.
+    fn withdraw_notification(&self, id: &str) -> Result<()>;
     /// Installs the handler clicks are reported to (replacing any earlier one).
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()>;
 

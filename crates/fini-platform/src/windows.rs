@@ -290,6 +290,10 @@ impl PlatformServices for WindowsPlatform {
         Ok(())
     }
 
+    fn withdraw_notification(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+
     fn set_notification_click_handler(&self, _: crate::NotificationClickHandler) -> Result<()> {
         Ok(())
     }

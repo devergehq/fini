@@ -110,3 +110,19 @@ async fn plt_17_gmail_send_maps_draft_thread_and_errors() {
     *gmail.fail_status.lock().unwrap() = Some(503);
     assert!(matches!(fini_core::send(&human, &p, msg("x")).await, Err(SendError::Transient(_))));
 }
+
+/// The conversation a reply answers was deleted for good: the reply goes out
+/// once, on its own. Its headers still name what it answers.
+#[tokio::test]
+async fn a_reply_is_sent_once_when_its_conversation_is_gone() {
+    let human = HumanCaller::for_tests();
+    let gmail = MockGmail::start();
+    let p = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    gmail.gone_threads.lock().unwrap().push("thread-9".into());
+    let mut reply = msg("re");
+    reply.thread = Some("thread-9".into());
+    let bytes = reply.rfc822.clone();
+    fini_core::send(&human, &p, reply).await.unwrap();
+    assert_eq!(gmail.sent_raw(), vec![bytes]);
+    assert!(gmail.sent()[0].body.get("threadId").is_none());
+}
