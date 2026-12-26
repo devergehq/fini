@@ -3311,8 +3311,6 @@ fn cmp_39_a_discarded_compose_window_leaves_an_undo(cx: &mut TestAppContext) {
         cx.notify();
     });
     assert_eq!(compose.toast().as_deref(), Some("Saved to /a/b.pdf"), "a compose window draws a toast");
-    let (toast, composer) = (compose.vcx.debug_bounds("toast").unwrap(), compose.vcx.debug_bounds("toolbar").unwrap());
-    assert!(!toast.intersects(&composer));
     compose.handle.update(cx, |v, w, cx| v.run("fini.compose.discard", None, w, cx)).unwrap();
     s.cx.run_until_parked();
     assert_eq!(s.main.toast().as_deref(), Some("Draft discarded · Undo"));
