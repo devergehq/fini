@@ -317,13 +317,26 @@ fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
 
 #[test]
 fn cmp_01_r_opens_inline_reply_with_body_focus() {
-    let env = env();
-    let mut w = env.window();
-    env.select(&mut w, "t1");
-    w.focus = Pane::Reader;
-    let start = std::time::Instant::now();
-    w.run("fini.reply");
-    assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    // Seven first replies, judged on the median: one pause of the machine does
+    // not count, slowness that most of them have does.
+    let mut times = vec![];
+    let mut reply = || {
+        let env = env();
+        let mut w = env.window();
+        env.select(&mut w, "t1");
+        w.focus = Pane::Reader;
+        let start = std::time::Instant::now();
+        w.run("fini.reply");
+        times.push(start.elapsed());
+        (env, w)
+    };
+    for _ in 0..6 {
+        reply();
+    }
+    let (_env, mut w) = reply();
+    eprintln!("cmp_01 R {times:?}");
+    times.sort();
+    assert!(times[3] < std::time::Duration::from_millis(100), "the median of {times:?}");
     let host = w.compose.as_ref().expect("inline composer");
     assert_eq!(host.placement, Placement::Inline);
     assert_eq!(host.draft.reply_to, Some(ThreadId::new("t1")));
