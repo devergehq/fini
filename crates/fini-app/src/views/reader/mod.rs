@@ -7,6 +7,7 @@
 //! comes from `crate::theme` (REQ-APP-01).
 
 mod select;
+pub mod strips;
 
 use crate::views::probe::Probe;
 use crate::areas::Slot;
@@ -19,7 +20,7 @@ use crate::views::main::model::{Placement, WindowModel};
 use crate::views::main::MainView;
 use accesskit::Role;
 use gpui::prelude::*;
-use gpui::{canvas, div, img, px, AnyElement, Hsla, Bounds, ClickEvent, Context, ImageSource, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
+use gpui::{canvas, div, px, AnyElement, Hsla, Bounds, ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::Method;
 use fini_mime::raw::RawMode;
@@ -32,37 +33,9 @@ use fini_render::render::{Bitmap, Hover};
 use fini_render::simplified::SIMPLIFIED_CHIP;
 use fini_render::thread::CardState;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-
-/// GPUI images of painted bodies, by message and render generation: one
-/// image per tile, top to bottom.
-#[derive(Default)]
-pub struct ImageCache {
-    map: HashMap<(MessageId, u64), Vec<(Arc<RenderImage>, u32)>>,
-}
-
-/// Rows of device pixels in one body tile. A long newsletter at full height
-/// is taller than a GPU texture may be (16384 px on Apple silicon), so the
-/// bitmap is drawn as a column of images no taller than this.
-pub const TILE_ROWS: u32 = 4096;
-
-/// A bitmap as tiles of at most [`TILE_ROWS`] rows, each with its height in
-/// device pixels.
-pub fn to_render_tiles(b: &Bitmap) -> Vec<(Arc<RenderImage>, u32)> {
-    let row = b.width as usize * 4;
-    (0..b.height)
-        .step_by(TILE_ROWS as usize)
-        .map(|y0| {
-            let h = TILE_ROWS.min(b.height - y0);
-            let start = y0 as usize * row;
-            let tile = Bitmap { width: b.width, height: h, rgba: b.rgba[start..start + h as usize * row].to_vec() };
-            (to_render_image(&tile), h)
-        })
-        .collect()
-}
 
 /// Premultiplied RGBA → the BGRA GPUI images hold.
 pub fn to_render_image(b: &Bitmap) -> Arc<RenderImage> {
@@ -773,7 +746,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         s.fit_width(i, html_w);
     }
     let c: &Card = &s.cards[i];
-    let (id, gen, scroll_x, hover) = (c.id.clone(), c.generation, c.scroll_x.clone(), c.hover);
+    let (scroll_x, hover) = (c.scroll_x.clone(), c.hover);
     // The column the body was laid out for; an email wider than it was laid
     // out at its own width and is drawn shrunk to this.
     let fit_w = c.body.as_ref().map(|b| b.width() as f32).unwrap_or(f32::MAX);
@@ -781,29 +754,18 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         // Drawn at its full laid-out size: the card is as tall as the email
         // and scrolls with the reader; there is no inner scroll or clip.
         Some(Body::Html(_)) => {
-            let Some(bitmap) = s.ensure_bitmap(i) else { return base.into_any_element() };
+            let Some((cols, rows)) = c.painted_size() else { return base.into_any_element() };
             let scale = crate::reader::shared().borrow().scale.max(0.01);
-            let laid_w = bitmap.width as f32 / scale;
+            let laid_w = cols as f32 / scale;
             // A column too narrow for mail: full size, scrolled sideways (D176).
             let sideways = scrolls_sideways(html_w);
             // Logical px drawn per laid-out px: 1, or less for a shrunk email.
             let zoom = if laid_w > fit_w && !sideways { fit_w / laid_w } else { 1.0 };
-            let (w_px, h_px) = (laid_w * zoom, bitmap.height as f32 / scale * zoom);
-            let tiles = {
-                let mut cache = area.images.borrow_mut();
-                if !cache.map.contains_key(&(id.clone(), gen)) {
-                    cache.map.retain(|(m, _), _| *m != id);
-                    cache.map.insert((id.clone(), gen), to_render_tiles(bitmap));
-                }
-                cache.map[&(id.clone(), gen)].clone()
-            };
-            let mut column = div().flex().flex_col().w(px(w_px));
-            for (image, rows) in tiles {
-                column = column.child(img(ImageSource::Render(image)).w(px(w_px)).h(px(rows as f32 / scale * zoom)));
-            }
+            let (w_px, h_px) = (laid_w * zoom, rows as f32 / scale * zoom);
             let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
             let b3 = bounds.clone();
             let st = area.state.clone();
+            let picture = strips::layer(&st, i, rows, scale / zoom);
             let layer = select::layer(&st, s, i, zoom, bounds.clone(), t, cx);
             let (hv, hv_out) = (area.state.clone(), area.state.clone());
             // The cursor says what is under it (REQ-RDR-36): a pointing hand
@@ -819,7 +781,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                 .w(px(w_px))
                 .h(px(h_px))
                 .cursor(cursor)
-                .child(column)
+                .child(picture)
                 .child(layer)
                 // A hit test per move on the render thread; no layout or paint.
                 // Drawn again only when what is under the mouse changes.
