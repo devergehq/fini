@@ -1693,9 +1693,7 @@ impl WindowModel {
             return;
         }
         self.selection.clear();
-        if self.kind == WindowKind::Thread && removes {
-            self.requests.push(Request::Close);
-            self.requests.push(Request::FocusOrigin);
+        if removes && self.thread_taken() {
             return;
         }
         self.clamp_cursor();
@@ -1703,6 +1701,19 @@ impl WindowModel {
             self.stacked_open = false;
             self.focus = Pane::List;
         }
+    }
+
+    /// Done, Mute, Block, Delete or Spam took the open thread away: a thread
+    /// window closes, and the window it came from has the focus again
+    /// (REQ-WIN-10). Every path that runs one of these comes here. Returns
+    /// whether the window closes.
+    pub fn thread_taken(&mut self) -> bool {
+        if self.kind != WindowKind::Thread {
+            return false;
+        }
+        self.requests.push(Request::Close);
+        self.requests.push(Request::FocusOrigin);
+        true
     }
 
     fn clamp_cursor(&mut self) {

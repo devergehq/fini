@@ -16,7 +16,7 @@ use fini_app::integration::{self, Integration, RecordingNotifier};
 use fini_app::keymap::{Keymap, Platform, Preset, Stroke};
 use fini_app::state::layout::WindowKind;
 use fini_app::state::mailbox::{Mailbox, View};
-use fini_app::views::main::model::{Pane, Shared, SharedRef, WindowModel};
+use fini_app::views::main::model::{Pane, Shared, SharedRef, WindowModel, Request};
 use fini_app::views::main::MainView;
 use fini_core::account::{Account, Ownership, ProviderKind};
 use fini_core::class::MailClass;
@@ -3266,13 +3266,169 @@ fn tri_26_a_closing_window_leaves_its_toast_behind(cx: &mut TestAppContext) {
     // The window is gone once this has run: do not look at it again.
     thread.handle.update(cx, |v, w, cx| {
         v.run("fini.done", None, w, cx);
-        v.run("window.close", None, w, cx);
     }).unwrap();
     s.cx.run_until_parked();
     assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
     s.main.click_undo();
     assert!(s.has("th-b", &Label::Inbox));
     s.end();
+}
+
+/// Done in a thread window closes it and gives the window it came from the
+/// focus and the toast; U there lists the thread again (REQ-WIN-10).
+#[gpui::test]
+fn win_10_undo_after_the_thread_window_closed_brings_the_thread_back(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let main = s.main.handle.into();
+    let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
+    thread.handle.update(cx, |v, w, cx| v.run("fini.done", None, w, cx)).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.cx.update(|cx| cx.windows().len()), 1, "the thread window is gone");
+    assert_eq!(s.cx.update(|cx| cx.active_window()), Some(main), "back where it came from");
+    assert!(!s.main.with(|v, _, _| row_ids(&v.model)).contains(&"th-b".to_string()));
+    assert_eq!(s.main.toast().as_deref(), Some("Done · U to undo"));
+    s.main.run("fini.undo");
+    assert!(s.main.with(|v, _, _| row_ids(&v.model)).contains(&"th-b".to_string()), "listed again");
+    s.end();
+}
+
+/// Send and Done in a thread window closes it like Done. The countdown goes
+/// on in the main window, and its Undo brings back the thread and the reply.
+#[gpui::test]
+fn win_10_send_and_done_closes_the_thread_window(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut s = Stage::new(cx);
+    let main = s.main.handle.into();
+    let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
+    thread.handle.update(cx, |v, w, cx| {
+        v.run("fini.reply", None, w, cx);
+        v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
+        v.model.edit(Some("Thanks, all done"));
+        v.run("fini.send_and_done", None, w, cx);
+    }).unwrap();
+    s.cx.run_until_parked();
+    assert_eq!(s.cx.update(|cx| cx.windows().len()), 1, "the thread window is gone");
+    assert!(!s.has("th-b", &Label::Inbox));
+    assert_eq!(s.main.toast().as_deref(), Some("Sending in 10 s · Undo"));
+    s.main.click_undo();
+    assert_eq!(s.held(), 0);
+    assert!(s.has("th-b", &Label::Inbox), "the thread is back");
+    assert_eq!(s.main.with(|v, _, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone())).as_deref(), Some("Thanks, all done"));
+    s.end();
+}
+
+/// The commands that take a thread away.
+const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam", "fini.screener.block"];
+
+/// Runs `test` on live mail, and on the same mail with no hub, where the
+/// shell's own code runs the commands: both must behave the same.
+fn on_both_paths(test: impl Fn(&SharedRef, &str)) {
+    let _shared = timing_shared();
+    for live in [true, false] {
+        for cmd in TAKE_AWAY {
+            let mut world = World::new(&[("dev", "DEV")]);
+            world.deliver("dev", "a", MailClass::Important);
+            world.deliver("dev", "b", MailClass::Important);
+            world.tick();
+            let shared = viewer(&world.hub()).shared;
+            if !live {
+                integration::runtime::uninstall();
+            }
+            assert_eq!(fini_app::inbox::live_hub().is_some(), live);
+            test(&shared, &format!("{cmd}{}", if live { "" } else { " offline" }));
+            integration::runtime::uninstall();
+        }
+    }
+}
+
+/// How many steps U has, on both stacks.
+fn undo_steps(shared: &SharedRef) -> usize {
+    let own = shared.borrow().mailbox.undo.len();
+    own + fini_app::inbox::live_hub().map_or(0, |h| h.triage.lock().unwrap().undo_len())
+}
+
+/// Every command that takes the open thread away closes its thread window
+/// and gives the focus back, whichever code runs it (REQ-WIN-10).
+#[test]
+fn win_10_what_takes_the_thread_away_closes_its_window_on_both_paths() {
+    on_both_paths(|shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
+        assert!(w.run(cmd));
+        assert_eq!(w.requests, [Request::Close, Request::FocusOrigin], "{case}");
+        // A main window stays, and so does a window whose thread stays.
+        let mut main = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        put_cursor_on(&mut main, "th-b");
+        main.run(cmd);
+        assert_eq!(main.requests, [], "{case}");
+        let mut star = WindowModel::thread_window(shared.clone(), "th-b".into());
+        star.run("fini.star");
+        assert_eq!(star.requests, [], "{case}");
+    });
+}
+
+/// A command that changes nothing leaves no trace: no undo step, no toast,
+/// the selection as it was and the window open.
+#[test]
+fn tri_25_a_command_that_changes_nothing_leaves_no_trace_on_both_paths() {
+    on_both_paths(|shared, case| {
+        let cmd = case.split(' ').next().unwrap();
+        WindowModel::thread_window(shared.clone(), "th-a".into()).run(cmd);
+        let steps = undo_steps(shared);
+        assert_eq!(steps, 1, "{case}");
+        let mut thread = WindowModel::thread_window(shared.clone(), "th-a".into());
+        thread.run(cmd);
+        assert_eq!(thread.requests, [], "{case}: the window stays");
+        assert_eq!(thread.toast, None, "{case}");
+        let mut main = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        main.selection.insert("th-a".into());
+        main.run(cmd);
+        assert_eq!(main.toast, None, "{case}");
+        assert_eq!(main.selection.len(), 1, "{case}: still selected");
+        assert_eq!(undo_steps(shared), steps, "{case}");
+    });
+}
+
+/// Blocking the sender of a Critical thread leaves that thread where it is,
+/// and so its window.
+#[test]
+fn win_10_blocking_a_critical_senders_other_mail_keeps_the_window() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "a", MailClass::Critical);
+    world.tick();
+    let shared = viewer(&world.hub()).shared;
+    let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
+    w.run("fini.screener.block");
+    assert!(w.toast.is_some(), "the sender is blocked");
+    assert!(shared.borrow().mailbox.in_inbox(&"th-a".into()));
+    assert_eq!(w.requests, []);
+    integration::runtime::uninstall();
+}
+
+/// Send and Done on a thread that is Done already: undoing the send leaves
+/// the earlier Done alone, and the window with nothing taken away stays.
+#[test]
+fn cmp_30_send_and_done_on_a_done_thread_claims_no_done() {
+    let _shared = timing_shared();
+    fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    let shared = viewer(&world.hub()).shared;
+    WindowModel::thread_window(shared.clone(), "th-a".into()).run("fini.done");
+    let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
+    w.run("fini.reply");
+    w.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
+    w.edit(Some("One more thing"));
+    w.run("fini.send_and_done");
+    assert_eq!(w.requests, []);
+    assert_eq!(undo_steps(&shared), 2, "the Done and the send");
+    w.run("fini.undo");
+    assert!(w.compose.is_some(), "the reply is back");
+    assert!(!shared.borrow().mailbox.in_inbox(&"th-a".into()), "the thread is still Done");
+    integration::runtime::uninstall();
 }
 
 /// The hold counts down on screen, second by second; its Undo cancels the
