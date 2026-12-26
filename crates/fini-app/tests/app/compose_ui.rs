@@ -1127,6 +1127,9 @@ fn typing_on_does_not_answer_the_overdue_question_that_appears() {
         assert!(drawn(&mut m, "ring-overdue-discard"));
         keys(&mut m, "tab tab");
         assert!(drawn(&mut m, "ring-overdue-send"));
+        keys(&mut m, "shift-tab");
+        assert!(drawn(&mut m, "ring-overdue-edit"), "Shift-Tab goes back");
+        keys(&mut m, "tab");
         keys(&mut m, "enter");
         assert!(!drawn(&mut m, "overdue-sheet"));
         assert_ne!(eng.borrow().sends.first().map(|s| s.state.clone()), Some(SendState::Overdue), "sent when asked to");
