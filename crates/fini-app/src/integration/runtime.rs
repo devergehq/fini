@@ -71,6 +71,26 @@ pub fn mirror_if_changed(hub: &Hub, shared: &SharedRef, seen: u64) -> u64 {
     g
 }
 
+/// Run `fut` on the app's runtime and hand its result to `done` on the UI
+/// thread.
+pub fn then<T: Send + 'static>(cx: &gpui::App, fut: impl Future<Output = T> + Send + 'static, done: impl FnOnce(T, &mut gpui::App) + 'static) {
+    let slot: Arc<std::sync::Mutex<Option<T>>> = Default::default();
+    let s2 = slot.clone();
+    spawn(async move {
+        let r = fut.await;
+        *s2.lock().unwrap() = Some(r);
+    });
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        let r = slot.lock().unwrap().take();
+        if let Some(r) = r {
+            let _ = cx.update(|cx| done(r, cx));
+            return;
+        }
+    })
+    .detach();
+}
+
 /// What startup produced. Keep it alive for the life of the app.
 pub struct Boot {
     pub hub: Arc<Hub>,

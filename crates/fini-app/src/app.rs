@@ -312,6 +312,15 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
             Request::Settings => cx.defer(|cx| crate::views::settings::open(cx)),
+            Request::RemoveAccount { account, address } => {
+                let shared = view.model.shared.clone();
+                let s2 = shared.clone();
+                let r = crate::accounts::remove_everywhere(cx, &shared, &account, move |r, cx| notice(cx, &s2, crate::accounts::removal_line(&address, &r)));
+                match r {
+                    Ok(()) => view.model.filter.retain(|a| a != &account),
+                    Err(e) => notice(cx, &shared, e),
+                }
+            }
             Request::SyncActivity => cx.defer(move |cx| crate::views::activity::open(cx, Some(me))),
             Request::CheckForUpdates => {
                 if let Some(h) = me.downcast::<MainView>() {
@@ -324,6 +333,16 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::OAuth(_) | Request::AgentActivity => {}
         }
     }
+}
+
+/// Say `line` in the main windows' banner until it is clicked. With sync
+/// running, triage holds the notices and each mirror copies them out.
+fn notice(cx: &mut App, shared: &SharedRef, line: String) {
+    if let Some(hub) = crate::integration::hub() {
+        hub.triage.lock().unwrap().banners.push(line.clone());
+    }
+    shared.borrow_mut().mailbox.notices.push(line);
+    cx.refresh_windows();
 }
 
 /// "Fini 0.1.3": the About alert's title, from the version Cargo built.
