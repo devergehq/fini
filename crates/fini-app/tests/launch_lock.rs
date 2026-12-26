@@ -281,8 +281,8 @@ fn plt_25_a_draft_kept_during_the_wait_is_opened_by_the_second_fini(cx: &mut Tes
 #[gpui::test]
 fn tri_42_a_notification_clicked_during_the_wait_opens_its_mail_after_the_start(cx: &mut TestAppContext) {
     let mut m = mac();
-    let key = fini_triage::ThreadKey { account: "client".into(), thread: "t-sam".into() };
-    let n = fini_platform::UserNotification { id: notification_id(&key), title: "Sam".into(), subtitle: None, body: "Re".into(), sound: false };
+    let key = fini_triage::ThreadKey { account: "deverge".into(), thread: "t-xero".into() };
+    let n = fini_platform::UserNotification { id: notification_id(&key), title: "Xero".into(), subtitle: None, body: "Re".into(), sound: false };
     m.platform.post_notification(&n).unwrap();
     m.start(cx);
     wait(cx, Duration::from_secs(1));
@@ -290,7 +290,9 @@ fn tri_42_a_notification_clicked_during_the_wait_opens_its_mail_after_the_start(
     wait(cx, Duration::from_secs(1));
     assert!(cx.windows().is_empty(), "not early");
     m.first_ends(cx);
-    // The mail comes from the sync worker, in its own time.
+    // The click is looked at first with, as a rule, no mail there. The mail comes from
+    // the sync worker, in its own time.
+    wait(cx, Duration::from_millis(500));
     let mut open = None;
     for _ in 0..200 {
         wait(cx, Duration::from_millis(250));
