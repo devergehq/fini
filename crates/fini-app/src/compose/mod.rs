@@ -570,8 +570,10 @@ impl ComposeArea {
         let pre = eng.borrow_mut().preflight(id);
         match pre {
             Err(m) | Ok(Some(m)) => {
-                w.hint = Some(m.clone());
-                w.toast = Some(m);
+                if let Some(c) = eng.borrow_mut().get_mut(id) {
+                    c.refused = Some((c.rev, m.clone()));
+                }
+                w.hint = Some(m);
                 return true;
             }
             Ok(None) => {}
@@ -1074,7 +1076,7 @@ impl ComposeArea {
                                     let name = std::path::Path::new(p.trim()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
                                     eng.borrow_mut().attach(id, original::Attachment { name, mime: mime_of(p), bytes, inline_cid: None });
                                 }
-                                Err(e) => w.toast = Some(format!("Could not attach {p}: {e}")),
+                                Err(e) => crate::views::main::model::notice(&w.shared, format!("Could not attach {p}: {e}")),
                             }
                         }
                         self.push(w, &eng);
@@ -1168,7 +1170,7 @@ impl ComposeArea {
                             eng.borrow_mut().focus_requests.push(id);
                         }
                     }
-                    None => w.toast = Some("Draft not found".into()),
+                    None => crate::views::main::model::notice(&w.shared, "Draft not found".into()),
                 }
                 true
             }

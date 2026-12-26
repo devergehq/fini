@@ -98,6 +98,9 @@ pub struct Composer {
     pub bcc_only: bool,
     /// A Send that asked for confirmation; the next Send goes ahead.
     pub confirm_pending: Option<String>,
+    /// Why the last Send did not go ahead, and the `rev` it was pressed at:
+    /// an edit answers it.
+    pub refused: Option<(u64, String)>,
     pub conflict: Option<Conflict>,
     /// "Email my answer" (REQ-ATT-41): the iTIP `REPLY` this message carries.
     /// Such a message is never shown in a composer; undoing it drops it.
@@ -153,6 +156,7 @@ impl Composer {
             warnings: vec![],
             bcc_only: false,
             confirm_pending: None,
+            refused: None,
             conflict: None,
             calendar_reply: None,
         }
