@@ -300,6 +300,8 @@ pub struct WindowModel {
     /// The list shows results for a query still being typed (D177): no row
     /// is selected, so none is opened or marked read.
     pub search_preview: bool,
+    /// No row is selected until the user picks one (`app::open_windows`).
+    pub nothing_open: bool,
     pub compose: Option<ComposeHost>,
     pub back: Vec<View>,
     pub forward: Vec<View>,
@@ -374,6 +376,7 @@ impl WindowModel {
             chord: ChordState::default(),
             search: TextBuffer::default(),
             search_preview: false,
+            nothing_open: false,
             compose: None,
             back: vec![],
             forward: vec![],
@@ -503,12 +506,14 @@ impl WindowModel {
     /// Put the cursor on row `i` of the list as it is now, and anchor it to
     /// that row's thread. Use this, not `cursor = i`, when placing it.
     pub fn put_cursor(&mut self, i: usize) {
+        self.nothing_open = false;
         self.cursor = i;
         self.anchor = self.list().get(i).map(|r| (i, r.thread.clone()));
     }
 
     /// Put the cursor at `i`, anchored to `thread` wherever it is now.
     pub fn place_cursor(&mut self, i: usize, thread: Option<ThreadId>) {
+        self.nothing_open = false;
         self.cursor = i;
         self.anchor = thread.map(|t| (i, t));
     }
@@ -529,13 +534,17 @@ impl WindowModel {
         self.anchor = rows.get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
     }
 
+    pub fn none_selected(&self) -> bool {
+        self.search_preview || self.nothing_open
+    }
+
     /// The thread the reader shows and R / A / F answer: the cursor's row
     /// in [`list`](Self::list), by thread id (D162).
     pub fn focused_thread(&self) -> Option<ThreadId> {
         if let Some(t) = &self.thread {
             return Some(t.clone());
         }
-        if self.search_preview {
+        if self.none_selected() {
             return None;
         }
         let rows = self.list();
@@ -1881,6 +1890,7 @@ impl WindowModel {
     }
 
     fn set_cursor(&mut self, i: usize) {
+        self.nothing_open = false;
         self.cursor = i;
         self.clamp_cursor();
         self.anchor = self.list().get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
@@ -1929,6 +1939,7 @@ impl WindowModel {
     }
 
     pub fn go(&mut self, v: View) {
+        self.nothing_open = false;
         if v != self.view {
             // Each list opens on All (D169).
             self.unread_only = false;

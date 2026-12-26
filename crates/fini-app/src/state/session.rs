@@ -43,6 +43,32 @@ impl Session {
     }
 }
 
+/// There while a launch opens its first conversation: a start that finds it
+/// follows one that ended before that conversation was drawn.
+fn opening_note(dir: &Path) -> std::path::PathBuf {
+    dir.join("opening")
+}
+
+/// The windows to open at a launch, and whether to open them with nothing
+/// selected: the last start ended while it opened its first conversation, and
+/// would again. Notes that this one is opening its own.
+pub fn at_launch(dir: &Path) -> (Session, bool) {
+    let mut s = Session::load(dir);
+    let note = opening_note(dir);
+    if std::fs::remove_file(&note).is_ok() {
+        s.windows.retain(|w| w.kind != WindowKind::Thread);
+        return (s, true);
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(note, "");
+    (s, false)
+}
+
+/// The first conversation is drawn, or the app is quitting as it should.
+pub fn opened(dir: &Path) {
+    let _ = std::fs::remove_file(opening_note(dir));
+}
+
 use super::mailbox::View;
 use fini_core::ids::AccountId;
 
