@@ -911,7 +911,7 @@ impl WindowModel {
             draft_has_recipient: self.compose.as_ref().is_some_and(|c| !c.draft.recipients.is_empty()),
             undo: crate::inbox::newest_undo(self).is_some(),
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
-            redo: !mb.redo.is_empty(),
+            redo: crate::inbox::redo_title(self).is_some(),
             text_selection: false,
             editable_focus: text_ctx,
             quoted_lines_selected: false,
@@ -941,6 +941,7 @@ impl WindowModel {
             original_colours: false,
             full_screen: self.full_screen,
             undo_title: crate::inbox::undo_title(self),
+            redo_title: crate::inbox::redo_title(self).unwrap_or("Redo".into()),
             spellcheck: self.spellcheck,
             plain_text: false,
             account_sync_paused: false,
@@ -1266,13 +1267,16 @@ impl WindowModel {
             return false;
         }
         self.settle_cursor();
+        // Compose's tick runs by itself: it is nobody's next command.
+        if cmd != "fini.compose.tick" {
+            self.hint = None;
+        }
         let mut areas = std::mem::take(&mut self.areas);
         let handled = areas.iter_mut().any(|a| a.run(self, cmd, arg));
         self.areas = areas;
         if handled {
             return true;
         }
-        self.hint = None;
         let targets = self.targets();
         match cmd {
             "fini.palette" => self.open_palette(),

@@ -111,6 +111,15 @@ pub fn undo_title(w: &WindowModel) -> String {
     w.shared.borrow().mailbox.undo_title()
 }
 
+/// The Edit menu's Redo title: what Redo does again, `None` when nothing. On
+/// live mail that is triage's to say, as it is triage that redoes.
+pub fn redo_title(w: &WindowModel) -> Option<String> {
+    match live_hub() {
+        Some(hub) => hub.triage.lock().unwrap().peek_redo().map(crate::state::mailbox::redo_title_of),
+        None => w.shared.borrow().mailbox.redo.last().map(crate::state::mailbox::redo_title_of),
+    }
+}
+
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
@@ -169,8 +178,10 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // On a blocked thread, Allow is Unblock: screen_in replaces the
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
-            let Some(k) = keys.first() else { return Some(true) };
-            let Some(sender) = sender_of(&t, k) else { return Some(true) };
+            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
+            if senders.is_empty() {
+                return Some(true);
+            }
             if cmd != "fini.screener.block" {
                 // The lane: P and M pick Notifications and Marketing (D138).
                 let lane = match cmd {
@@ -179,9 +190,9 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(t.screen_in(&k.account, &sender, class, now))
+                Some(t.screen_in_all(&senders, class, now))
             } else {
-                Some(t.screen_out(&k.account, &sender, now))
+                Some(t.screen_out_all(&senders, now))
             }
         }
         "fini.undo" => t.undo(now).map(|(toast, _)| toast),
@@ -207,13 +218,16 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
     Some(true)
 }
 
-/// A Screener decision on the Allowed tab's cursor row (D171): Y / P / M
+/// A Screener decision on the Allowed tab's selected rows, else the cursor's (D171): Y / P / M
 /// move the sender to Inbox / Notifications / Marketing, N blocks them.
 /// Always handled: an Allowed row is a sender, never a thread.
 fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
     let now = now_ms(w);
-    let Some(row) = w.focused_row() else { return true };
-    let Some(sender) = w.shared.borrow().mailbox.allowed_sender(&row).cloned() else { return true };
+    let rows: Vec<_> = if w.selection.is_empty() { w.focused_row().into_iter().collect() } else { w.rows().into_iter().filter(|r| w.selection.contains(&r.thread)).collect() };
+    let senders: Vec<_> = rows.iter().filter_map(|r| w.shared.borrow().mailbox.allowed_sender(r).map(|s| (s.account.clone(), s.key.clone()))).collect();
+    if senders.is_empty() {
+        return true;
+    }
     let class = match cmd {
         "fini.screener.allow" | "fini.screener.unblock" => Some(MailClass::Important),
         "fini.screener.allow_notifications" => Some(MailClass::Notification),
@@ -226,14 +240,15 @@ fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
         let mut t = hub.triage.lock().unwrap();
         let before = t.peek_undo_id();
         let toast = match class {
-            Some(c) => t.move_sender(&sender.account, &sender.key, c, now),
-            None => t.screen_out(&sender.account, &sender.key, now),
+            Some(c) => t.move_senders(&senders, c, now),
+            None => t.screen_out_all(&senders, now),
         };
         toast_naming(&t, before, toast)
     };
     if toast.is_some() {
         w.toast = toast;
         after_change(hub, w);
+        w.selection.clear();
     }
     true
 }

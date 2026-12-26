@@ -429,3 +429,36 @@ fn tri_49_senders_rev_changes_with_the_allowed_list_and_the_waiting_count() {
     step(t, "account added", true, |t| t.add_account(info));
     step(t, "account removed with its decisions", true, |t| drop(t.remove_account(&acct)));
 }
+
+/// Two selected senders in one thread: the thread's labels change once, and
+/// one undo puts back the mail and both decisions.
+#[test]
+fn tri_19_two_senders_of_one_thread_are_one_change() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for (id, who) in [("m1", "ann@x.example"), ("m2", "bob@x.example")] {
+        deliver(&mut t, &mut g, msg(PERSONAL, "talk", id, who, "Hello", NOW), NOW);
+    }
+    drain(&mut t, &mut g, NOW);
+    let k = key(PERSONAL, "talk");
+    let me = fini_core::AccountId::from(PERSONAL);
+    let senders: Vec<_> = ["ann@x.example", "bob@x.example", "ann@x.example"].map(|a| (me.clone(), SenderKey::Address(a.into()))).into();
+    let before: Vec<_> = t.inbox.thread_messages_cloned(&k).iter().map(|m| m.labels.clone()).collect();
+    assert!(before.iter().any(|l| l.contains(&Label::Screener)));
+    for block in [false, true] {
+        if block {
+            t.screen_out_all(&senders, NOW);
+        } else {
+            t.screen_in_all(&senders, MailClass::Marketing, NOW);
+        }
+        let Some(fini_core::UndoEntry::Triage { deltas, .. }) = t.peek_undo() else { panic!() };
+        let mut seen = std::collections::HashSet::new();
+        assert!(deltas.iter().all(|d| seen.insert(format!("{d:?}"))), "no change twice: {deltas:?}");
+        assert!(senders.iter().all(|(a, s)| t.screener.account(a).unwrap().decision(s).is_some()));
+        t.undo(NOW);
+        let after: Vec<_> = t.inbox.thread_messages_cloned(&k).iter().map(|m| m.labels.clone()).collect();
+        assert_eq!(after, before, "block: {block}");
+        assert!(senders.iter().all(|(a, s)| t.screener.account(a).unwrap().decision(s).is_none()));
+        assert_eq!(t.undo_len(), 0);
+    }
+}
