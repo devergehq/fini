@@ -143,6 +143,8 @@ pub struct ComposeEngine {
     /// Accounts sync cannot reach now. They hold nothing back: their sends
     /// keep their own backoff, and are due at once when the account returns.
     unreachable: HashSet<AccountId>,
+    /// Accounts of sends here that are no longer in Settings.
+    removed: HashSet<AccountId>,
     pub picker: Option<Picker>,
     pub quit: Option<QuitState>,
     pub jobs: Vec<Job>,
@@ -225,6 +227,7 @@ impl ComposeEngine {
             settings: ComposeSettings::default(),
             online: true,
             unreachable: HashSet::new(),
+            removed: HashSet::new(),
             picker: None,
             quit: None,
             jobs: vec![],
@@ -258,7 +261,7 @@ impl ComposeEngine {
     /// true, whether or not any composer is drawn (D168). An overdue send
     /// waits on the person, not on time, and does not keep it ticking.
     pub fn busy(&self) -> bool {
-        self.sends.iter().any(|s| s.state != SendState::Overdue) || self.composers.values().any(|c| c.dirty()) || self.quit.is_some() || !self.recovered
+        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty()) || self.quit.is_some() || !self.recovered
     }
 
     /// Ask the app to tick while the engine is busy (D168).
@@ -333,6 +336,9 @@ impl ComposeEngine {
 
     pub fn register(&mut self, account: AccountId, backend: Backend) {
         self.backends.insert(account.clone(), backend);
+        // Its waiting sends can go again.
+        self.removed.remove(&account);
+        self.wake();
         self.jobs.push(Job::ListSendAs { account });
     }
 
@@ -786,6 +792,9 @@ impl ComposeEngine {
         c.saving = false;
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-{}-{}", now, self.seq));
+        // Each press of Send is its own message, whatever its draft was
+        // called: a retry is recognised in Sent by this id (REQ-CMP-31).
+        c.message_id = Composer::new_message_id(&c.from, now, &format!("s{}", self.seq));
         let release = now + self.settings.undo_secs as i64 * 1000;
         let entry = StoredSend {
             key: key.clone(),
@@ -994,9 +1003,15 @@ impl ComposeEngine {
             .collect()
     }
 
+    /// The send's account is gone from Settings: it can never go out.
+    pub fn account_removed(&self, s: &StoredSend) -> bool {
+        s.state != SendState::Sending && self.removed.contains(&AccountId::new(s.account.clone()))
+    }
+
     /// One send's line in the Outbox (D168).
     pub fn outbox_status(&self, s: &StoredSend) -> String {
         match &s.state {
+            _ if self.account_removed(s) => "Not sent: its account was removed. Edit or Discard".into(),
             SendState::Held => {
                 let secs = ((s.release_at_ms - self.now()).max(0) + 999) / 1000;
                 format!("Sending in {secs} s")
@@ -1038,7 +1053,10 @@ impl ComposeEngine {
     /// Take the network's state from the mailbox, at each tick and before
     /// anything is released: the user's choice, and the accounts sync cannot
     /// reach. An account that returns makes its waiting sends due at once.
-    pub fn follow(&mut self, mb: &crate::state::mailbox::Mailbox) {
+    /// `in_settings`: whether Settings lists an account. One that has no
+    /// backend yet but is listed is still being connected.
+    pub fn follow(&mut self, mb: &crate::state::mailbox::Mailbox, in_settings: impl Fn(&AccountId) -> bool) {
+        self.removed = self.sends.iter().map(|s| AccountId::new(s.account.clone())).filter(|a| !self.backends.contains_key(a) && !in_settings(a)).collect();
         if self.online == mb.offline_by_choice {
             self.set_online(!mb.offline_by_choice);
         }

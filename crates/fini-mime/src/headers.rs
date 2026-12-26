@@ -134,6 +134,9 @@ pub fn display_name_of(value: &str, email: &str) -> Option<String> {
     a.name().map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(email.trim())).map(str::to_string)
 }
 
+/// How every Message-ID Fini makes starts.
+pub const FINI_ID: &str = "fini.";
+
 /// What tells one sent message from another in its headers.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SentIdentity {
@@ -164,7 +167,12 @@ impl SentIdentity {
     /// The same message: a shared Message-ID or, where the provider wrote
     /// its own, the same Date to the second with the same subject.
     pub fn same_message(&self, other: &Self) -> bool {
-        self.message_ids.iter().any(|a| other.message_ids.contains(a)) || (self.date.is_some() && self.date == other.date && self.subject == other.subject)
+        if self.message_ids.iter().any(|a| other.message_ids.contains(a)) {
+            return true;
+        }
+        // An id Fini made is still there and is another one: another message.
+        let kept = other.message_ids.iter().any(|a| a.starts_with(FINI_ID));
+        !kept && self.date.is_some() && self.date == other.date && self.subject == other.subject
     }
 }
 
@@ -180,6 +188,8 @@ mod tests {
         assert!(!mine.same_message(&of("Message-ID: <b@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:01 +0000\r\nSubject: Caf\u{e9} plan")), "sent a second later");
         assert!(!mine.same_message(&of("Message-ID: <b@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Other")));
         assert!(!of("Subject: x").same_message(&of("Subject: x")), "no id and no date: not known");
+        let sent = of("Message-ID: <fini.1.s1@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Plan");
+        assert!(!of("Message-ID: <fini.1.s2@example.com>\r\nDate: Fri, 25 Dec 2026 23:00:00 +0000\r\nSubject: Plan").same_message(&sent), "two sends in one second");
     }
 
     #[test]
