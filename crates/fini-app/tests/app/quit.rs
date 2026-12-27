@@ -3,13 +3,13 @@
 //! the local mock; no network and no real send.
 
 use fini_app::compose::composer::{Composer, ComposerId};
-use fini_app::compose::engine::Backend;
+use fini_app::compose::engine::{Backend, Job};
 use fini_app::compose::original::Attachment;
 use fini_app::compose::quit::{save_unsaved, Results, WAIT};
 use fini_app::compose::{self, kept, EngineRef};
 use fini_app::state::layout::{Frame, WindowKind};
 use fini_app::state::session::Session;
-use fini_app::views::main::model::SharedRef;
+use fini_app::views::main::model::{Placement, SharedRef};
 use fini_app::views::main::MainView;
 use fini_core::HumanCaller;
 use fini_provider::model::DraftContent;
@@ -505,6 +505,112 @@ fn cmp_56_a_kept_draft_leaves_the_file_when_it_is_discarded() {
     assert_eq!(w.drafts(), before, "the other device's draft stays");
     assert!(!w.file().exists());
     r.quit();
+}
+
+/// A reply from the last quit that asks, in its conversation: going past it,
+/// or Done on that conversation, is no answer. Nothing is saved, and it asks
+/// again when the person comes back, and after another start.
+#[test]
+fn cmp_56_going_past_a_kept_reply_does_not_answer_it() {
+    for (gone, how) in [(false, "click"), (true, "click"), (false, "next"), (false, "view"), (false, "done"), (false, "esc")] {
+        let w = world();
+        let mut r = w.start(true);
+        let main = r.windows(WindowKind::Viewer)[0].1;
+        r.keys(main, "r");
+        r.type_text(main, "First words");
+        r.command(main, "fini.compose.save", None);
+        r.settle(&w);
+        assert_eq!(w.drafts().len(), 1);
+        r.type_text(main, " and the last");
+        w.gmail.go_offline();
+        r.quit();
+        w.online();
+        let draft: &'static str = w.drafts()[0].0.clone().leak();
+        w.elsewhere(gone);
+        let before = w.drafts();
+        w.gmail.go_offline();
+
+        // Without a network its window is closed and the draft opened again:
+        // now it is in its conversation. Then Gmail is there.
+        let mut r = w.start(false);
+        let win = r.windows(WindowKind::Compose)[0].1;
+        r.command(win, "window.close", None);
+        let (view, main) = r.windows(WindowKind::Viewer).remove(0);
+        r.command(main, "fini.draft.open", Some(draft));
+        w.online();
+        r.eng.borrow_mut().advance(60_000);
+        r.settle(&w);
+        let line = if gone { kept::GONE } else { kept::CHANGED };
+        let state = |r: &mut Run| view.read_with(&r.cx, |v, _| (v.model.focused_thread(), v.model.compose.as_ref().map(|c| (c.placement, c.draft.reply_to.clone(), c.draft.body.text.clone()))));
+        let inline = state(&mut r);
+        let t = inline.0.clone().unwrap();
+        assert_eq!(inline.1, Some((Placement::Inline, Some(t.clone()), TEXT.to_string())), "{how}");
+        assert_eq!(r.with(TEXT).warnings, [line], "{how}: it asks");
+
+        match how {
+            "click" => {
+                let h = main.downcast::<MainView>().unwrap();
+                h.update(&mut r.cx, |v, window, cx| {
+                    let i = v.model.list().iter().position(|x| x.thread != t).unwrap();
+                    v.model.click_row(i, false);
+                    v.after_change(window, cx);
+                })
+                .unwrap();
+            }
+            "next" => r.command(main, "fini.next", None),
+            "view" => r.command(main, "fini.go_to.sent", None),
+            "done" => r.command(main, "fini.done", None),
+            // On the reply itself: the person's own answer.
+            _ => {
+                r.command(main, "fini.compose.close", None);
+                r.settle(&w);
+                assert_eq!(state(&mut r).1, None);
+                assert_eq!(w.drafts().len(), before.len() + 1, "a new draft");
+                assert!(r.with(TEXT).warnings.is_empty());
+                r.quit();
+                continue;
+            }
+        }
+        r.cx.run_until_parked();
+        assert_eq!(state(&mut r).1, None, "{how}: it closes");
+        assert!(!r.eng.borrow().jobs.iter().any(|j| matches!(j, Job::SaveDraft { .. })), "{how}: no save");
+        r.eng.borrow_mut().advance(600_000);
+        r.settle(&w);
+        assert_eq!(w.drafts(), before, "{how}: nothing is written");
+        assert!(r.eng.borrow().draft_marks().replies.iter().any(|(_, x)| *x == t), "{how}: its row has the marker");
+
+        if how == "done" {
+            r.command(main, "fini.undo", None);
+        }
+        r.command(main, "fini.go_to.all_mail", None);
+        main.downcast::<MainView>()
+            .unwrap()
+            .update(&mut r.cx, |v, window, cx| {
+                let i = v.model.list().iter().position(|x| x.thread == t).expect("its row");
+                v.model.click_row(i, false);
+                v.after_change(window, cx);
+            })
+            .unwrap();
+        r.command(main, "fini.open", None);
+        assert_eq!(state(&mut r), inline, "{how}: back, in its conversation");
+        assert_eq!(r.with(TEXT).warnings, [line], "{how}: it still asks");
+        r.command(main, "fini.next", None);
+        r.quit();
+        assert_eq!(w.drafts(), before, "{how}: nor by quitting");
+
+        let mut r = w.start(false);
+        r.settle(&w);
+        assert_eq!(r.with(TEXT).warnings, [line], "{how}: and after another start");
+        assert_eq!(w.drafts(), before, "{how}");
+        let win = r.windows(WindowKind::Compose)[0].1;
+        r.type_text(win, "!");
+        r.reach();
+        r.eng.borrow_mut().advance(3_000);
+        r.settle(&w);
+        assert_eq!(w.drafts().len(), before.len() + 1, "{how}: an edit makes it a draft");
+        w.nothing_sent(&r);
+        r.quit();
+    }
 }
 
 /// Before Gmail was looked at, a draft it had is not sent: it may be gone

@@ -648,6 +648,8 @@ impl ComposeArea {
             eng.borrow_mut().picker = None;
             self.close_picker(w);
         }
+        // Going past is no answer: a draft that asks before it is saved
+        // (REQ-CMP-56) closes as it is, and asks again when it is back.
         if !self.save_and_close(w, eng, id, true) {
             return false;
         }
@@ -663,7 +665,6 @@ impl ComposeArea {
     /// Save a composer and let go of it. False, and still open, when it asks.
     fn save_and_close(&self, w: &mut WindowModel, eng: &EngineRef, id: ComposerId, inline: bool) -> bool {
         let mut e = eng.borrow_mut();
-        e.person_saves(id);
         e.save_now(id);
         let Some(c) = e.get(id) else { return true };
         if c.asks() {
@@ -1233,6 +1234,7 @@ impl ComposeArea {
                     _ => placement != Some(Placement::Inline) || w.kind == WindowKind::Compose,
                 };
                 if closes {
+                    eng.borrow_mut().person_saves(id);
                     // Its text may be nowhere else yet: the question first.
                     return !self.save_and_close(w, &eng, id, placement == Some(Placement::Inline));
                 }
