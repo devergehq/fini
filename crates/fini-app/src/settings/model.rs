@@ -425,6 +425,10 @@ pub struct Leaving {
     /// told yet that Fini does not know what became of it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unconfirmed: bool,
+    /// The pictures of its signatures, files in `signature-images/`, until
+    /// each is deleted or found in another signature (D203).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
 }
 
 // ---------------------------------------------------------------- Signatures & Compose

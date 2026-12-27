@@ -1028,3 +1028,281 @@ fn sec_29_the_question_names_the_draft_that_goes(cx: &mut TestAppContext) {
     r.run("fini.compose.tick", None);
     assert!(eng.borrow().composers.is_empty(), "and the text does not come back");
 }
+
+// ---- its signatures (D203) -------------------------------------------------
+
+const SAM: &str = "sam@example.com";
+
+fn picture(n: u8) -> Vec<u8> {
+    [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..], &[n; 8]].concat()
+}
+
+/// The rig with a second account, Sam, and signatures: Pat's shows a logo of
+/// its own and one that Sam's shows too. Returns both file names.
+fn signed(cx: &mut TestAppContext) -> (Rig<'_>, String, String) {
+    let r = rig(cx);
+    let files = r.pictures();
+    let name = |n| files.put(&picture(n)).unwrap().trim_start_matches("fini-sig:").to_string();
+    let (own, both) = (name(1), name(2));
+    let mut s = r.shared.borrow().settings.clone();
+    s.compose.signatures.clear();
+    s.add_account("google-9", ProviderKind::Gmail, SAM, "Sam", fini_core::account::Ownership::Mine);
+    s.set_signature(r.account.as_str(), ADDRESS, &format!("<b>Pat</b><img src=\"fini-sig:{own}\"><img src=\"fini-sig:{both}\">")).unwrap();
+    s.set_signature("google-9", SAM, &format!("<b>Sam</b><img src=\"fini-sig:{both}\">")).unwrap();
+    r.shared.borrow_mut().settings = s;
+    (r, own, both)
+}
+
+impl Rig<'_> {
+    fn pictures(&self) -> fini_app::compose::sig_images::SigImages {
+        fini_app::compose::sig_images::SigImages::new(self.dir.path().join("settings/signature-images"))
+    }
+    fn has_picture(&self, name: &str) -> bool {
+        self.pictures().dir().join(name).exists()
+    }
+    /// The clean-up of the next start, until the account is wiped.
+    fn next_start(&mut self) {
+        let c = accounts::connector().unwrap();
+        let (shared, hub) = (self.shared.clone(), self.integ.hub.clone());
+        self.vcx.update(|_, cx| accounts::leaving::finish(cx, &shared, &c, &hub, vec![], Duration::ZERO));
+        for _ in 0..500 {
+            if self.integ.hub.wiped.lock().unwrap().contains(&self.account) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            self.vcx.executor().advance_clock(Duration::from_millis(60));
+            self.vcx.run_until_parked();
+        }
+        accounts::leaving::settle(&self.integ.hub, &self.shared);
+    }
+}
+
+/// One write takes the account and its signature out; then its picture goes,
+/// and one that Sam's signature shows stays.
+#[gpui::test]
+fn sec_29_signatures_and_their_pictures_go_with_the_account(cx: &mut TestAppContext) {
+    let (mut r, own, both) = signed(cx);
+    r.remove(ADDRESS);
+    let file: serde_json::Value = serde_json::from_str(&r.settings_file()).unwrap();
+    let rows = file["compose"]["signatures"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["address"], SAM);
+    assert_eq!(file["removing"][0]["id"], r.account.as_str(), "with the mark, in one write");
+    assert!(!r.has_picture(&own) && r.has_picture(&both));
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    accounts::leaving::settle(&r.integ.hub, &r.shared);
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(!r.settings_file().contains(ADDRESS), "{}", r.settings_file());
+}
+
+#[gpui::test]
+fn sec_29_without_the_settings_write_signatures_and_pictures_stay(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut r, own, both) = signed(cx);
+    let before = r.shared.borrow().settings.clone();
+    let dir = r.dir.path().join("settings");
+    let rights = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    rights(0o500);
+    r.remove(ADDRESS);
+    rights(0o700);
+    assert!(r.said().starts_with("The account was not removed: "));
+    assert_eq!(r.shared.borrow().settings, before);
+    assert!(r.has_picture(&own) && r.has_picture(&both));
+}
+
+/// Cut off right after the write, the next start deletes the picture. The
+/// mark waits for one that cannot be deleted, and says so.
+#[gpui::test]
+fn sec_29_a_removal_cut_off_leaves_no_signature_after_the_next_start(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut r, own, both) = signed(cx);
+    r.shared.borrow_mut().settings.remove_account(r.account.as_str()).unwrap();
+    let text = r.shared.borrow().settings.to_json();
+    assert!(text.contains(&own) && !text.contains("Pat</b>"), "only its picture's name is left: {text}");
+    r.shared.borrow_mut().settings = fini_app::settings::Settings::parse(&text).unwrap();
+    let dir = r.pictures().dir().to_path_buf();
+    let rights = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    rights(0o500);
+    r.next_start();
+    rights(0o700);
+    assert!(r.has_picture(&own));
+    assert_eq!(r.shared.borrow().settings.removing.len(), 1, "the mark waits");
+    assert_eq!(r.shared.borrow().mailbox.notices, [format!("Removed {ADDRESS}, but some of its files could not be deleted from this Mac.")]);
+    r.integ.hub.wiped.lock().unwrap().clear();
+    r.next_start();
+    assert!(!r.has_picture(&own) && r.has_picture(&both));
+    assert!(r.shared.borrow().settings.removing.is_empty());
+}
+
+/// Only a name that Fini gives its pictures is deleted, whatever the mark says.
+#[gpui::test]
+fn sec_29_a_mark_with_another_name_deletes_nothing(cx: &mut TestAppContext) {
+    let (r, own, _) = signed(cx);
+    let dir = r.pictures().dir().to_path_buf();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let hash = "0123456789abcdef0123";
+    let names = [
+        format!("../{hash}.png"),
+        format!("sub/{hash}.png"),
+        dir.join(format!("{hash}.png")).to_str().unwrap().to_string(),
+        "logo.png".into(),
+        format!("{hash}.txt"),
+        format!("{}.png", hash.to_uppercase()),
+        format!("{hash}0.png"),
+        format!("{hash}.png.png"),
+    ];
+    for n in &names {
+        std::fs::write(dir.join(n), b"not Fini's").unwrap();
+    }
+    let mut text = serde_json::to_value(&r.shared.borrow().settings).unwrap();
+    let mut all = names.to_vec();
+    all.extend(["".into(), ".".into(), "..".into()]);
+    text["removing"] = serde_json::json!([{ "id": "google-7", "address": "x@example.com", "pictures": all }]);
+    r.shared.borrow_mut().settings = fini_app::settings::Settings::parse(&text.to_string()).unwrap();
+    accounts::leaving::pictures(&r.shared, &[]);
+    for n in &names {
+        assert!(dir.join(n).exists(), "{n}");
+        assert!(r.pictures().delete(n).is_err(), "{n}");
+    }
+    assert!(r.has_picture(&own));
+    assert!(r.shared.borrow().settings.removing[0].pictures.is_empty(), "and the mark does not wait for them");
+}
+
+/// Added again in the same run, the account has Gmail's signature with its
+/// logo: the link is downloaded again. A download that ends after the removal
+/// stores nothing.
+#[gpui::test]
+fn sec_29_an_account_added_again_has_its_logo_again(cx: &mut TestAppContext) {
+    use fini_app::compose::{sig_fetch, sig_images};
+    struct Logo;
+    impl fini_render::fetch::Fetcher for Logo {
+        fn get(&self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(picture(7))
+        }
+    }
+    const LINK: &str = "<b>Pat</b><img src=\"https://img.example/logo.png\">";
+    let mut r = rig(cx);
+    sig_fetch::set_fetcher(Some(Arc::new(Logo)));
+    let from_gmail = |r: &mut Rig, id: &str| {
+        let list = [fini_provider::model::SendAsAlias { email: ADDRESS.into(), display_name: None, reply_to: None, signature_html: Some(LINK.into()), is_primary: true, is_default: true, verified: true }];
+        r.shared.borrow_mut().settings.apply_send_as(id, &list);
+    };
+    let count = |r: &Rig| std::fs::read_dir(r.pictures().dir()).map(|d| d.count()).unwrap_or(0);
+    r.shared.borrow_mut().settings.compose.signatures.clear();
+    let id = r.account.to_string();
+    from_gmail(&mut r, &id);
+    // Downloaded, and its row not looked at since: it still has the link.
+    for (url, f) in sig_fetch::begin(LINK) {
+        sig_fetch::finish(&url, f.get(&url), &r.pictures());
+    }
+    assert_eq!(count(&r), 1);
+    r.remove(ADDRESS);
+    assert_eq!(count(&r), 0, "its picture is known all the same");
+    r.said();
+
+    let again = |r: &mut Rig, id: &str| {
+        r.shared.borrow_mut().settings.add_account(id, ProviderKind::Gmail, ADDRESS, "Pat", fini_core::account::Ownership::Mine);
+        from_gmail(r, id);
+    };
+    again(&mut r, "google-8");
+    for _ in 0..3 {
+        r.vcx.update(|_, cx| sv::poll(cx));
+        r.vcx.run_until_parked();
+    }
+    let html = r.shared.borrow().settings.signature_for(ADDRESS).unwrap();
+    let names = sig_images::refs(&html);
+    assert!(names.len() == 1 && r.has_picture(&names[0]), "{html}");
+
+    // Removed while the logo is on its way.
+    r.shared.borrow_mut().settings.remove_account("google-8").unwrap();
+    accounts::leaving::pictures(&r.shared, &[]);
+    again(&mut r, "google-10");
+    let jobs = sig_fetch::begin(LINK);
+    assert_eq!(jobs.len(), 1);
+    r.shared.borrow_mut().settings.remove_account("google-10").unwrap();
+    accounts::leaving::pictures(&r.shared, &[]);
+    for (url, f) in jobs {
+        sig_fetch::finish(&url, f.get(&url), &r.pictures());
+    }
+    let left = count(&r);
+    sig_fetch::set_fetcher(None);
+    assert_eq!(left, 0);
+}
+
+/// An open editor of the account's signature closes. Another account's stays,
+/// and a picture in it that is not saved yet stays with it.
+#[gpui::test]
+fn sec_29_open_signature_editors_and_a_removal(cx: &mut TestAppContext) {
+    let (mut r, own, both) = signed(cx);
+    r.vcx.update(|_, cx| sv::open(cx));
+    r.vcx.run_until_parked();
+    let h = r.vcx.update(|_, cx| sv::window(cx)).unwrap();
+    let edit = |r: &mut Rig, account: &str, address: &str, html: &str| {
+        r.vcx.update(|_, cx| h.update(cx, |v, w, cx| v.open_signature_editor(account, address, html, w, cx))).unwrap();
+    };
+    let editor = |r: &mut Rig| r.vcx.update(|_, cx| h.update(cx, |v, _, _| v.sig_editor.as_ref().map(|e| e.account.clone()))).unwrap();
+    // Pat's own logo, dropped into Sam's editor: the page has not posted yet.
+    edit(&mut r, "google-9", SAM, "");
+    use base64::Engine;
+    let data = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(picture(1)));
+    r.vcx.update(|_, cx| h.update(cx, |v, _, _| v.sig_editor.as_mut().unwrap().handle(sv::sig_editor::PageMsg::Image { id: "p".into(), data }))).unwrap();
+    r.remove(ADDRESS);
+    assert_eq!(editor(&mut r).as_deref(), Some("google-9"));
+    assert!(r.has_picture(&own) && r.has_picture(&both));
+    assert_eq!(r.shared.borrow().settings.removing[0].pictures, [own.clone()], "looked at again at the next start");
+
+    edit(&mut r, "google-9", SAM, "");
+    r.vcx.update(|_, cx| h.update(cx, |v, w, cx| v.cancel_signature(w, cx))).unwrap();
+    r.said();
+    let shared = r.shared.clone();
+    r.vcx.update(|_, cx| {
+        let open = sv::editor_pictures(cx, None);
+        accounts::leaving::pictures(&shared, &open);
+    });
+    assert!(!r.has_picture(&own));
+
+    edit(&mut r, "google-9", SAM, "");
+    r.vcx.update(|_, cx| {
+        accounts::remove_everywhere(cx, &shared, &AccountId::new("google-9"), |_, _| {}).unwrap();
+    });
+    r.vcx.run_until_parked();
+    assert_eq!(editor(&mut r), None, "nothing is left to save it to");
+}
+
+/// The menu's question names the signature, only when one goes. Enter deletes
+/// nothing.
+#[gpui::test]
+fn sec_29_the_question_names_the_signature_that_goes(cx: &mut TestAppContext) {
+    let (mut r, own, _) = signed(cx);
+    let ask = |r: &mut Rig| {
+        r.run("fini.account.remove", Some(r.account.to_string()));
+        r.vcx.debug_bounds("dialog-signatures").is_some()
+    };
+    let before = r.shared.borrow().settings.clone();
+    assert!(ask(&mut r));
+    r.vcx.simulate_keystrokes("enter");
+    r.vcx.run_until_parked();
+    assert_eq!(r.shared.borrow().settings, before);
+    assert!(r.has_picture(&own));
+    r.untouched();
+    let id = r.account.to_string();
+    r.shared.borrow_mut().settings.set_signature(&id, ADDRESS, "").unwrap();
+    assert!(!ask(&mut r), "nothing to say");
+}
+
+/// A send-as list that was read, but not looked at yet when the account is
+/// removed, does not bring its signature back.
+#[gpui::test]
+fn sec_29_a_send_as_list_read_before_the_removal_brings_no_signature_back(cx: &mut TestAppContext) {
+    let (mut r, _, _) = signed(cx);
+    let list = fini_provider::model::SendAsAlias { email: ADDRESS.into(), display_name: None, reply_to: None, signature_html: Some("Pat".into()), is_primary: true, is_default: true, verified: true };
+    let (shared, id) = (r.shared.clone(), r.account.clone());
+    r.vcx.update(|_, cx| {
+        fini_app::compose::engine(&shared).borrow_mut().seeds.push((id.clone(), vec![list]));
+        accounts::remove_everywhere(cx, &shared, &id, |_, _| {}).unwrap();
+    });
+    r.vcx.run_until_parked();
+    r.run("fini.compose.tick", None);
+    let left: Vec<String> = r.shared.borrow().settings.compose.signatures.iter().map(|x| x.address.clone()).collect();
+    assert_eq!(left, [SAM]);
+}

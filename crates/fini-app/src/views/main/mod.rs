@@ -2397,11 +2397,15 @@ impl MainView {
             Dialog::Revoke { account, .. } => crate::compose::engine(&self.model.shared).borrow().unsent_of(account).line(),
             _ => None,
         };
+        let signatures = match d {
+            Dialog::Revoke { account, .. } => self.model.shared.borrow().settings.signatures_line(account.as_str()),
+            _ => None,
+        };
         let mut sheet = div()
             .id("dialog")
             .debug_selector(|| "dialog".into())
             .role(Role::AlertDialog)
-            .aria_label(unsent.iter().fold(d.title(), |t, l| format!("{t} {l}")))
+            .aria_label(unsent.iter().chain(&signatures).fold(d.title(), |t, l| format!("{t} {l}")))
             .w(px(420.))
             .p(px(SPACING[4]))
             .rounded(px(RADIUS_CARD))
@@ -2410,7 +2414,8 @@ impl MainView {
             .flex_col()
             .gap(px(SPACING[3]))
             .child(label(t, d.title(), "text.primary", "font.ui"))
-            .children(unsent.map(|l| div().debug_selector(|| "dialog-unsent".into()).child(label(t, l, "text.primary", "font.ui"))));
+            .children(unsent.map(|l| div().debug_selector(|| "dialog-unsent".into()).child(label(t, l, "text.primary", "font.ui"))))
+            .children(signatures.map(|l| div().debug_selector(|| "dialog-signatures".into()).child(label(t, l, "text.primary", "font.ui"))));
         if let Some(cb) = d.checkbox() {
             sheet = sheet.child(div().id("dialog-checkbox").role(Role::CheckBox).aria_label(cb.clone()).child(label(t, cb, "text.primary", "font.ui")).on_click(cx.listener(|this, _, _, cx| {
                 this.model.dialog_toggle_checkbox();
