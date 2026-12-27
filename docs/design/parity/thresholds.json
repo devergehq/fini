@@ -1,5 +1,5 @@
 {
- "_about": "Pixel gate thresholds (tests/app/pixels.rs, scripts/design-gate.sh, docs/design/PARITY.md): per frame, the scene and window size the live offline app is rendered at (offscreen, headless Metal, 2x, box-averaged to 1x), and the largest mean absolute difference (0..255) and share of pixels changed by more than 24 it may show against docs/design/frames/<frame>.png. Lower a threshold as the app converges; raising one is a review-flagged change (PR template).",
+ "_about": "Pixel gate thresholds (tests/app/pixels.rs, scripts/design-gate.sh, docs/design/PARITY.md): per frame, the scene and window size the live offline app is rendered at (offscreen, headless Metal, 2x, box-averaged to 1x), and the largest mean absolute difference (0..255) and share of pixels changed by more than 24 it may show against docs/design/frames/<frame>.png. Lower a threshold as the app converges; raising one is a review-flagged change (PR template). \"crop\" [x, y, w, h] compares only that part of the frame, for a sheet drawn over a view this build does not have.",
  "window-unified-inbox-light": {
   "scene": "inbox",
   "appearance": "light",
@@ -86,6 +86,62 @@
   "size": [
    1440,
    944
+  ]
+ },
+ "reader-invite-cards-light": {
+  "scene": "inbox",
+  "appearance": "light",
+  "max_mean_abs_diff": 2.2,
+  "max_changed_px": 2.5,
+  "window": "invites",
+  "size": [
+   1440,
+   1183
+  ]
+ },
+ "calendar-consent-light": {
+  "scene": "consent",
+  "appearance": "light",
+  "max_mean_abs_diff": 9.4,
+  "max_changed_px": 10.0,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ],
+  "crop": [
+   440,
+   60,
+   560,
+   507
+  ]
+ },
+ "reader-invite-cards-dark": {
+  "scene": "inbox",
+  "appearance": "dark",
+  "max_mean_abs_diff": 2.4,
+  "max_changed_px": 2.9,
+  "window": "invites",
+  "size": [
+   1440,
+   1183
+  ]
+ },
+ "calendar-consent-dark": {
+  "scene": "consent",
+  "appearance": "dark",
+  "max_mean_abs_diff": 9.4,
+  "max_changed_px": 9.6,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ],
+  "crop": [
+   440,
+   60,
+   560,
+   507
   ]
  }
 }

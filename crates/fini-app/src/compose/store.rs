@@ -37,6 +37,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_written: Option<super::composer::AsWritten>,
     pub reply_thread: Option<String>,
+    /// "Email my answer" (D182): its calendar part, so Undo knows it after a relaunch.
+    pub calendar_reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

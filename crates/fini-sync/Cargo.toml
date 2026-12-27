@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
 url = "2"
 
 [dev-dependencies]
+fini-core = { path = "../fini-core", features = ["test-support"] }
 fini-sync = { path = ".", features = ["test-support"] }
 tempfile = "3"
 base64 = "0.22"

@@ -312,6 +312,7 @@ fn snapshot(c: &Composer) -> Snapshot {
         body: c.body.clone(),
         as_written: c.as_written.clone(),
         reply_thread: c.reply_thread.as_ref().map(|t| t.to_string()),
+        calendar_reply: c.calendar_reply.clone(),
     }
 }
 
@@ -592,6 +593,23 @@ impl ComposeEngine {
         }
         self.composers.insert(id, c);
         id
+    }
+
+    /// "Email my answer" (REQ-ATT-41): put the answer into the undo-send hold
+    /// from `from` (the invited address when it is one of the account's own,
+    /// else the default). Only a click on the invite card calls this.
+    pub fn hold_invite_reply(&mut self, account: &AccountId, from: &str, l: crate::reader::invite::Letter) -> Option<(String, i64)> {
+        let id = self.new_message(account);
+        let alias = self.identities.account(account).and_then(|a| a.alias(from));
+        let mut c = self.composers.remove(&id)?;
+        if let Some(al) = &alias {
+            self.apply_alias(&mut c, al);
+        }
+        (c.signature_html, c.signature_parts) = (None, vec![]);
+        (c.to, c.subject, c.body, c.plain_only) = (l.to, l.subject, l.body, true);
+        c.calendar_reply = Some(l.calendar);
+        self.composers.insert(id, c);
+        self.hold(id, None)
     }
 
     /// The original a reply quotes: its raw bytes if synced, else its metadata.
@@ -1082,6 +1100,8 @@ impl ComposeEngine {
         c.thread = s.thread.as_deref().map(ThreadId::new);
         c.reply_thread = s.snapshot.reply_thread.as_deref().map(ThreadId::new);
         c.sig = SigState::Converted;
+        c.calendar_reply = s.snapshot.calendar_reply.clone();
+        c.plain_only = c.calendar_reply.is_some();
         c
     }
 
@@ -1491,6 +1511,7 @@ impl ComposeEngine {
                     Ok(_) => {
                         let s = self.sends.remove(pos);
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
+                        crate::reader::invite::mail_ended(&AccountId::new(s.account.clone()), &s.key, true);
                         self.held.remove(&s.key);
                         self.confirmed.push_back(s.key.clone());
                         if self.confirmed.len() > CONFIRMED_KEPT {

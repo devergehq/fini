@@ -13,6 +13,7 @@ mod compose_ui;
 mod dialog_keys;
 mod drawing;
 mod failed_downloads;
+mod invites;
 mod keymap;
 mod launch;
 mod links;
