@@ -39,6 +39,19 @@ impl Store {
             Ok((rows, audit))
         })?;
         let files_deleted = self.blobs().remove_account(account)?;
-        Ok(WipeReport { account_email: email, revoke, secrets_deleted, rows_deleted: rows, files_deleted, audit_kept_redacted: audit })
+        Ok(WipeReport { account_email: email, revoke, secrets_deleted, rows_deleted: rows, files_deleted, audit_kept_redacted: audit, ..Default::default() })
+    }
+
+    /// Delete what a sync that ended after the wipe still wrote for the
+    /// account. The wipe's report is out by then.
+    pub fn wipe_late(&self, account: &AccountId) -> Result<(), StoreError> {
+        let a = account.clone();
+        self.writer().transaction(move |tx| {
+            for t in ACCOUNT_TABLES {
+                tx.execute(&format!("DELETE FROM {t} WHERE account_id=?1"), params![a.as_str()])?;
+            }
+            Ok(())
+        })?;
+        self.blobs().remove_account(account).map(|_| ())
     }
 }

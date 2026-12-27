@@ -94,12 +94,15 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             if let Some(c) = crate::accounts::production(&boot.writer_lock) {
                 // The store behind the reader (raw cache), the attachment strip and
                 // sync's per-message hook (cache::on_sync), before any window opens.
+                let settings = shared.borrow().settings.clone();
                 if let Some(store) = c.wipe.clone() {
                     let desktop = Arc::new(crate::attachments::desktop::MacDesktop);
-                    crate::storage::Storage::new(store, desktop, crate::storage::downloads_dir()).install(Some(&boot.hub));
+                    let storage = crate::storage::Storage::new(store, desktop, crate::storage::downloads_dir());
+                    storage.install(Some(&boot.hub));
+                    let accounts = settings.accounts.iter().map(|a| a.account_id()).collect();
+                    crate::storage::sweep::later(storage.store, storage.raw, accounts);
                 }
                 let compose = crate::compose::engine(&shared);
-                let settings = shared.borrow().settings.clone();
                 crate::accounts::reconnect_all(&c, &settings, &boot.hub, &compose);
                 crate::accounts::install(c);
             }

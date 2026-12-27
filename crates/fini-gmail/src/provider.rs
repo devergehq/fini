@@ -95,7 +95,7 @@ impl GmailProvider {
     }
 
     pub fn new(http: reqwest::Client, endpoints: GoogleEndpoints, creds: Arc<GoogleCredentials>, address: impl Into<String>) -> Self {
-        let pacer = Arc::new(Pacer::new(endpoints.units_per_sec));
+        let pacer = Arc::new(Pacer::new(endpoints.units_per_min));
         Self {
             http,
             endpoints,
@@ -107,12 +107,12 @@ impl GmailProvider {
         }
     }
 
-    /// The account's token bucket (REQ-PRV-39).
+    /// The account's budget (REQ-PRV-39).
     pub fn pacer(&self) -> &Arc<Pacer> {
         &self.pacer
     }
 
-    /// Replace the token bucket (tests set a budget on the mock, which has none).
+    /// Replace the budget (tests set one on the mock, which has none).
     pub fn with_pacer(mut self, pacer: Arc<Pacer>) -> Self {
         self.pacer = pacer;
         self
@@ -145,9 +145,10 @@ impl GmailProvider {
     ) -> ProviderResult<(StatusCode, String)> {
         let mut retried = false;
         let mut resent = false;
-        let units = crate::pace::units_for(method.as_str(), path);
+        let format = query.iter().find(|(k, _)| *k == "format").map(|(_, v)| v.as_str());
+        let units = crate::pace::units_for(method.as_str(), path, format);
         loop {
-            self.pacer.acquire(units).await;
+            let ticket = self.pacer.acquire(units).await.map_err(held)?;
             let token = self.token().await?;
             let mut req = self.http.request(method.clone(), self.url(path)).bearer_auth(&token).query(query);
             if let Some(b) = &body {
@@ -165,14 +166,10 @@ impl GmailProvider {
                 Err(e) => return Err(ProviderError::Offline(e.to_string())),
             };
             let status = resp.status();
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|s| s * 1000);
+            let retry_after = retry_after_ms(&resp);
             let text = resp.text().await.map_err(|e| ProviderError::Offline(e.to_string()))?;
             if status.is_success() {
+                ticket.worked();
                 return Ok((status, text));
             }
             if status == StatusCode::UNAUTHORIZED {
@@ -184,11 +181,11 @@ impl GmailProvider {
                 return Err(ProviderError::Auth(AuthFailure::InvalidGrant { code: "401".into() }));
             }
             let err = map_api_error(status, &text, retry_after);
-            if let ProviderError::RateLimited { retry_after_ms } = &err {
+            if matches!(err, ProviderError::RateLimited { .. }) {
                 // Every call of this account waits it out, not only this one.
-                self.pacer.hold_for(retry_after_ms.unwrap_or(crate::pace::DEFAULT_HOLD_MS));
-                tracing::warn!(path, retry_after_ms = ?retry_after_ms, "gmail: rate limited; account paused");
+                return Err(refused(ticket, path, retry_after));
             }
+            ticket.worked();
             return Err(err);
         }
     }
@@ -356,6 +353,25 @@ fn token_err(e: TokenError) -> ProviderError {
         TokenError::Offline(s) => ProviderError::Offline(s),
         TokenError::Other { status, body } => ProviderError::Http { status, message: body },
     }
+}
+
+fn held(h: crate::pace::Held) -> ProviderError {
+    ProviderError::RateLimited { retry_after_ms: Some(h.0) }
+}
+
+/// Gmail refused `ticket`'s call for its quota: the account waits, and the error says how
+/// long.
+fn refused(ticket: crate::pace::Ticket<'_>, path: &str, retry_after_ms: Option<u64>) -> ProviderError {
+    let wait_ms = ticket.refused(retry_after_ms);
+    // Only the kind of request: the rest of the path names a message.
+    let kind = path.split('/').next().unwrap_or_default();
+    tracing::warn!(kind, ?retry_after_ms, wait_ms, "gmail: rate limited; account paused");
+    held(crate::pace::Held(wait_ms))
+}
+
+fn retry_after_ms(r: &reqwest::Response) -> Option<u64> {
+    let v = r.headers().get(reqwest::header::RETRY_AFTER)?;
+    v.to_str().ok()?.trim().parse::<u64>().ok().map(|s| s.saturating_mul(1000))
 }
 
 /// Maps a Gmail API error response (REQ-PRV-28: 429 and 403 `rateLimitExceeded`).
@@ -584,6 +600,28 @@ impl Provider for GmailProvider {
         let results: Vec<Option<m::MessageMeta>> =
             stream::iter(ids.iter().cloned()).map(|id| async move { self.look_up(&id).await }).buffered(METADATA_CONCURRENCY).try_collect().await?;
         Ok(results.into_iter().flatten().collect())
+    }
+
+    async fn get_messages_kept(&self, ids: &[String]) -> (Vec<(String, Option<m::MessageMeta>)>, Option<ProviderError>) {
+        let failed = std::sync::Mutex::new(None);
+        let asked = stream::iter(ids.iter().cloned()).map(|id| {
+            let failed = &failed;
+            async move {
+                // Those already on their way are waited for; no more are sent.
+                if failed.lock().unwrap().is_some() {
+                    return None;
+                }
+                match self.look_up(&id).await {
+                    Ok(meta) => Some((id, meta)),
+                    Err(e) => {
+                        failed.lock().unwrap().get_or_insert(e);
+                        None
+                    }
+                }
+            }
+        });
+        let kept = asked.buffered(METADATA_CONCURRENCY).filter_map(|m| async move { m }).collect().await;
+        (kept, failed.into_inner().unwrap())
     }
 
     async fn look_up(&self, id: &str) -> ProviderResult<Option<m::MessageMeta>> {
@@ -959,11 +997,21 @@ impl Provider for GmailProvider {
     ) -> Result<Vec<u8>, m::AttachmentFetchError> {
         use m::AttachmentFetchError as E;
         use std::sync::atomic::Ordering;
-        self.pacer.acquire(5).await;
+        let path = format!("messages/{message_id}/attachments/{attachment_id}");
+        let ticket = self.pacer.acquire(crate::pace::units_for("GET", &path, None)).await.map_err(|h| E::Interrupted(held(h).to_string()))?;
         let token = self.token().await.map_err(|e| E::Failed(e.to_string()))?;
-        let url = self.url(&format!("messages/{message_id}/attachments/{attachment_id}"));
+        let url = self.url(&path);
         let mut resp = self.http.get(url).bearer_auth(token).send().await.map_err(|e| E::Interrupted(e.to_string()))?;
         let status = resp.status();
+        if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN) {
+            let retry_after = retry_after_ms(&resp);
+            let text = resp.text().await.unwrap_or_default();
+            if let ProviderError::RateLimited { .. } = map_api_error(status, &text, retry_after) {
+                return Err(E::Interrupted(refused(ticket, &path, retry_after).to_string()));
+            }
+            return Err(E::Failed(format!("HTTP {}", status.as_u16())));
+        }
+        ticket.worked();
         if status.is_server_error() {
             return Err(E::Interrupted(format!("HTTP {}", status.as_u16())));
         }

@@ -17,14 +17,14 @@ use fini_core::triage::LabelDelta;
 use fini_mime::localauth::{LocalAuthResult, TxtSource};
 use fini_platform::badge::{BadgeController, MailClass as BadgeClass, UnreadCounts};
 use fini_provider::model::LabelOp;
-use fini_provider::Provider;
+use fini_provider::{Provider, ProviderError};
 use fini_sync::auth::{AccountAuth, Clock};
-use fini_sync::{AccountStatus, AccountSync, MemoryRawCache, RawCache, ReauthOutcome, RejectedOp, SharedTxtSource, SyncState, SyncStore};
+use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, RejectedOp, SharedTxtSource, SyncState, SyncStore};
 use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
@@ -117,20 +117,33 @@ pub enum Cmd {
 
 /// The raw-source cache sync and the reader share (REQ-PRV-40). In memory until the
 /// app opens the store and installs the encrypted cache (`Storage::install`).
-pub struct SharedRaw(Mutex<Arc<dyn RawCache>>);
+///
+/// Every source is written through here, so this is where an account that was
+/// removed is refused: a fetch that was under way writes nothing after it.
+pub struct SharedRaw {
+    cache: Mutex<Arc<dyn RawCache>>,
+    closed: RwLock<BTreeSet<AccountId>>,
+}
 
 impl Default for SharedRaw {
     fn default() -> Self {
-        SharedRaw(Mutex::new(Arc::new(MemoryRawCache::new())))
+        SharedRaw { cache: Mutex::new(Arc::new(MemoryRawCache::new())), closed: RwLock::default() }
     }
 }
 
 impl SharedRaw {
     pub fn install(&self, cache: Arc<dyn RawCache>) {
-        *self.0.lock().unwrap() = cache;
+        *self.cache.lock().unwrap() = cache;
     }
     fn current(&self) -> Arc<dyn RawCache> {
-        self.0.lock().unwrap().clone()
+        self.cache.lock().unwrap().clone()
+    }
+    /// Refuse the account's sources from here on. A write under way ends first.
+    fn close(&self, account: &AccountId) {
+        self.closed.write().unwrap().insert(account.clone());
+    }
+    fn open(&self, account: &AccountId) {
+        self.closed.write().unwrap().remove(account);
     }
 }
 
@@ -139,7 +152,13 @@ impl RawCache for SharedRaw {
         self.current().get(account, id)
     }
     fn put(&self, account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
-        self.current().put(account, id, raw)
+        let closed = self.closed.read().unwrap();
+        if !closed.contains(&AccountId::new(account.as_str())) {
+            self.current().put(account, id, raw)
+        }
+    }
+    fn remove(&self, account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        self.current().remove(account, id)
     }
     fn contains(&self, account: &fini_provider::AccountId, id: &str) -> bool {
         self.current().contains(account, id)
@@ -170,6 +189,8 @@ pub struct Hub {
     /// metadata); installed by the app once the store is open.
     pub sync_hook: Mutex<Option<SyncHook>>,
     pub cmds: Mutex<Vec<Cmd>>,
+    /// Told of each `Cmd::FetchBodies`.
+    opened: tokio::sync::Notify,
     /// The outcome of each re-authentication, for the UI and tests.
     pub reauth_log: Mutex<Vec<(AccountId, ReauthOutcome)>>,
     /// Threads to open, from notification clicks (REQ-TRI-42).
@@ -182,6 +203,9 @@ pub struct Hub {
     pub mirrored: std::sync::atomic::AtomicBool,
     /// Accounts removed since launch: the mirror drops them from the shell.
     pub removed: Mutex<BTreeSet<AccountId>>,
+    /// What to do once sync lets go of an account that was removed, for one
+    /// it did not let go of in time.
+    late: Mutex<BTreeMap<AccountId, Box<dyn FnOnce() + Send>>>,
     /// Bumped to have the window mirror and redraw. A change to what
     /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
@@ -240,12 +264,14 @@ impl Hub {
             local_auth: Mutex::default(),
             sync_hook: Mutex::default(),
             cmds: Mutex::default(),
+            opened: Default::default(),
             reauth_log: Mutex::default(),
             open_requests: Mutex::default(),
             adds: Mutex::default(),
             removes: Mutex::default(),
             mirrored: Default::default(),
             removed: Mutex::default(),
+            late: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
             calendars: Mutex::default(),
@@ -268,19 +294,71 @@ impl Hub {
     }
 
     pub fn request(&self, c: Cmd) {
+        let opened = matches!(c, Cmd::FetchBodies(_));
         self.cmds.lock().unwrap().push(c);
+        if opened {
+            self.opened.notify_one();
+        }
+    }
+
+    /// Wait for messages the reader opened, and take them: what `runtime::start` fetches
+    /// beside the sync loop.
+    pub async fn next_opened(&self) -> Vec<(AccountId, MessageId)> {
+        loop {
+            self.opened.notified().await;
+            let mut cmds = self.cmds.lock().unwrap();
+            let (opened, rest): (Vec<Cmd>, Vec<Cmd>) = std::mem::take(&mut *cmds).into_iter().partition(|c| matches!(c, Cmd::FetchBodies(_)));
+            *cmds = rest;
+            let list: Vec<_> = opened.into_iter().flat_map(|c| if let Cmd::FetchBodies(l) = c { l } else { vec![] }).collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
     }
 
     /// Hand a connected account to the sync side (the next `tick` adds it).
     pub fn connect(&self, a: NewAccount) {
+        self.raw.open(&a.info.account.id);
         self.adds.lock().unwrap().push(a);
     }
 
     /// Ask the sync side to drop an account. Its triage state is not written
     /// from here on: the store is about to be wiped.
     pub fn disconnect(&self, id: AccountId) {
+        self.raw.close(&id);
         self.saved.lock().unwrap().remove(&id);
+        self.adds.lock().unwrap().retain(|a| a.info.account.id != id);
         self.removes.lock().unwrap().push(id);
+    }
+
+    /// Wait until sync has let go of a disconnected account, at most `wait`.
+    /// Whether it has.
+    pub async fn let_go(&self, id: &AccountId, wait: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + wait;
+        while !self.removed.lock().unwrap().contains(id) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Run `f` when sync lets go of the account. Not at all if it just has:
+    /// then it writes nothing any more.
+    pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
+        let mut late = self.late.lock().unwrap();
+        if !self.removed.lock().unwrap().contains(id) {
+            late.insert(id.clone(), Box::new(f));
+        }
+    }
+
+    /// Sync let go of the account.
+    fn finish_late(&self, id: &AccountId) {
+        let f = self.late.lock().unwrap().remove(id);
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// Push the Dock badge for the current model (REQ-TRI-29).
@@ -345,6 +423,11 @@ pub struct Linked {
     pending: Vec<Pending>,
     connected: bool,
     own: Vec<String>,
+    /// New and just fetched mail whose source is still to come: it is not in the inbox
+    /// yet, because it would be classified for good without it (REQ-PRV-41).
+    held_new: HashSet<String>,
+    held_arrived: HashSet<String>,
+    owed_records: Vec<OwedRecords>,
 }
 
 impl Linked {
@@ -438,6 +521,7 @@ pub fn health_of(s: &SyncState) -> AccountHealth {
 }
 
 /// One message sync has just fetched for the first time.
+#[derive(Clone)]
 pub struct SyncedMessage {
     pub account: AccountId,
     pub provider: Arc<dyn Provider>,
@@ -448,8 +532,70 @@ pub struct SyncedMessage {
     pub now_ms: i64,
 }
 
-/// See [`Hub::sync_hook`].
-pub type SyncHook = Arc<dyn Fn(SyncedMessage) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+/// See [`Hub::sync_hook`]. `false`: the provider could not be asked now; ask again later.
+pub type SyncHook = Arc<dyn Fn(SyncedMessage) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+/// How often a refused source is asked for before the reader says that it did not come,
+/// and how long that may take. The provider's own pacing sits the waits out.
+const OPENED_TRIES: u32 = 5;
+const OPENED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Fetch the sources the reader asked for, each once, ahead of any sync work
+/// (REQ-PRV-40). It needs nothing of [`Integration`], so a message opened from the list
+/// shows its body while a sync runs (`runtime::start`).
+pub async fn fetch_opened(hub: &Hub, list: Vec<(AccountId, MessageId)>) {
+    let mut seen = HashSet::new();
+    let list = list.into_iter().filter(|k| seen.insert(k.clone()));
+    futures::future::join_all(list.map(|(account, id)| async move {
+        match fetch_one(hub, &account, &id).await {
+            Ok(()) => hub.bodies_arrived.lock().unwrap().push((account, id)),
+            Err(why) => hub.bodies_failed.lock().unwrap().push((account, id, why)),
+        }
+    }))
+    .await;
+}
+
+async fn fetch_one(hub: &Hub, account: &AccountId, id: &MessageId) -> Result<(), crate::reader::fetch::Why> {
+    use crate::reader::fetch::Why;
+    let provider = hub.providers.lock().unwrap().get(account).cloned().ok_or(Why::Other)?;
+    let pid = fini_provider::AccountId::new(account.as_str());
+    if hub.raw.contains(&pid, id.as_str()) {
+        return Ok(());
+    }
+    let fetch = async {
+        let mut tries = 1;
+        loop {
+            match provider.get_raw(id.as_str()).await {
+                Err(ProviderError::RateLimited { .. }) if tries < OPENED_TRIES => tries += 1,
+                got => return got,
+            }
+        }
+    };
+    let raw = match tokio::time::timeout(OPENED_PATIENCE, fetch).await {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(e)) => {
+            tracing::warn!(account = %account.as_str(), error = ?e, "reader: source fetch failed");
+            return Err((&e).into());
+        }
+        Err(_) => {
+            tracing::warn!(account = %account.as_str(), "reader: source fetch took too long");
+            return Err(Why::Connection);
+        }
+    };
+    hub.parts.lock().unwrap().insert(id.clone(), crate::attachments::meta::summary(&raw));
+    hub.raw.put(&pid, id.as_str(), &raw);
+    Ok(())
+}
+
+/// Attachment records the provider was too busy, or not reachable, to give.
+struct OwedRecords {
+    message: SyncedMessage,
+    due_ms: i64,
+    tries: u32,
+}
+
+/// The records are asked for again after 1 s, 2 s, 4 s and so on, this many times.
+const RECORD_TRIES: u32 = 10;
 
 pub struct Integration {
     pub hub: Arc<Hub>,
@@ -512,7 +658,7 @@ impl Integration {
         self.hub.restore_triage(&id, store.clone());
         self.hub.providers.lock().unwrap().insert(id.clone(), provider.clone());
         self.hub.aliases.lock().unwrap().remove(&id);
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own });
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![] });
         self.hub.bump();
     }
 
@@ -524,6 +670,7 @@ impl Integration {
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
         self.hub.triage.lock().unwrap().remove_account(id);
+        self.hub.finish_late(id);
         self.hub.bump();
     }
 
@@ -580,45 +727,15 @@ impl Integration {
         for id in ids {
             let l = self.accounts.get_mut(&id).unwrap();
             l.sync.tick().await;
-            self.after_sync(&id, now_ms).await;
+            with_priority(Priority::Sync, self.after_sync(&id, now_ms)).await;
             self.hub.save_triage();
         }
         self.hub.update_badge();
     }
 
-    /// Fetch the sources the reader asked for, each once, ahead of any sync work
-    /// (REQ-PRV-40): a message opened from the list shows its body without waiting for
-    /// a backfill.
+    /// See [`fetch_opened`].
     pub async fn fetch_bodies(&mut self, list: Vec<(AccountId, MessageId)>) {
-        let mut seen = HashSet::new();
-        let mut arrived = vec![];
-        for (account, id) in list {
-            if !seen.insert((account.clone(), id.clone())) {
-                continue;
-            }
-            let Some(l) = self.accounts.get(&account) else {
-                self.hub.bodies_failed.lock().unwrap().push((account, id, crate::reader::fetch::Why::Other));
-                continue;
-            };
-            let pid = fini_provider::AccountId::new(account.as_str());
-            if !self.hub.raw.contains(&pid, id.as_str()) {
-                match l.provider.get_raw(id.as_str()).await {
-                    Ok(raw) => {
-                        self.hub.parts.lock().unwrap().insert(id.clone(), crate::attachments::meta::summary(&raw));
-                        self.hub.raw.put(&pid, id.as_str(), &raw)
-                    }
-                    Err(e) => {
-                        tracing::warn!(account = %account.as_str(), error = ?e, "reader: source fetch failed");
-                        self.hub.bodies_failed.lock().unwrap().push((account, id, (&e).into()));
-                        continue;
-                    }
-                }
-            }
-            arrived.push((account, id));
-        }
-        if !arrived.is_empty() {
-            self.hub.bodies_arrived.lock().unwrap().extend(arrived);
-        }
+        fetch_opened(&self.hub, list).await;
     }
 
     /// Drain triage's provider queue into sync's outboxes.
@@ -707,9 +824,14 @@ impl Integration {
         fresh.sort_by(|a, b| b.internal_date_ms.cmp(&a.internal_date_ms).then_with(|| a.provider_message_id.cmp(&b.provider_message_id)));
         // Only mail history.list delivered is new: it is screened and may notify. Mail a
         // first sync or a backfill loaded, and mail already held at launch, is not.
-        let new_mail: HashSet<String> = l.sync.take_new_mail().into_iter().collect();
+        let mut new_mail = std::mem::take(&mut l.held_new);
+        new_mail.extend(l.sync.take_new_mail());
         // What sync fetched this session; mail already held at launch is not in it.
-        let arrived: HashSet<String> = l.sync.take_arrivals().into_iter().collect();
+        let mut arrived = std::mem::take(&mut l.held_arrived);
+        arrived.extend(l.sync.take_arrivals());
+        // The provider was too busy for these: they come in with their source.
+        let mut held: Vec<String> = fresh.iter().map(|m| m.provider_message_id.clone()).filter(|id| l.sync.owes_source(id)).collect();
+        fresh.retain(|m| !l.sync.owes_source(&m.provider_message_id));
         let hook = self.hub.sync_hook.lock().unwrap().clone();
         let mut synced = vec![];
         let mut posted: Vec<NotificationRequest> = vec![];
@@ -748,14 +870,17 @@ impl Integration {
                     let fetch = cached.is_none() && inbox && (new_mail.contains(&mid) || unclassified);
                     async move {
                         match (cached, fetch) {
-                            (Some(r), _) => (Some(r), false),
-                            (None, true) => (p.get_raw(&mid).await.ok(), true),
-                            (None, false) => (None, false),
+                            (Some(r), _) => Ok((Some(r), false)),
+                            (None, true) => match p.get_raw(&mid).await {
+                                Err(ProviderError::RateLimited { .. }) => Err(mid),
+                                got => Ok((got.ok(), true)),
+                            },
+                            (None, false) => Ok((None, false)),
                         }
                     }
                 })
                 .collect();
-            let raws: Vec<(Option<Vec<u8>>, bool)> = futures::stream::iter(fetches).buffered(RAW_FETCH_CONCURRENCY).collect().await;
+            let raws: Vec<Result<(Option<Vec<u8>>, bool), String>> = futures::stream::iter(fetches).buffered(RAW_FETCH_CONCURRENCY).collect().await;
             // A Local-only account's classes are in its saved triage state, not on
             // the provider: that mail is hydrated too, with the labels it had.
             let saved_labels: HashSet<String> = {
@@ -763,7 +888,14 @@ impl Integration {
                 chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_labels(id, &MessageId::new(m.as_str()))).cloned().collect()
             };
             let mut items = Vec::with_capacity(chunk.len());
-            for (m, (raw, fetched)) in chunk.iter().zip(raws) {
+            for (m, got) in chunk.iter().zip(raws) {
+                let (raw, fetched) = match got {
+                    Ok(got) => got,
+                    Err(busy) => {
+                        held.push(busy);
+                        continue;
+                    }
+                };
                 if let (Some(r), true) = (&raw, fetched) {
                     raw_cache.put(&pid, &m.provider_message_id, r);
                 }
@@ -841,9 +973,18 @@ impl Integration {
         for n in &posted {
             self.notifier.post(n);
         }
+        l.held_new = held.iter().filter(|id| new_mail.contains(*id)).cloned().collect();
+        l.held_arrived = held.into_iter().filter(|id| arrived.contains(id)).collect();
         if let Some(h) = hook {
-            for s in synced {
-                h(s).await;
+            let (due, later) = std::mem::take(&mut l.owed_records).into_iter().partition(|o: &OwedRecords| o.due_ms <= now_ms);
+            l.owed_records = later;
+            let new = synced.into_iter().map(|message| OwedRecords { message, due_ms: 0, tries: 0 });
+            for mut o in new.chain::<Vec<_>>(due) {
+                if !h(o.message.clone()).await && o.tries < RECORD_TRIES {
+                    o.due_ms = now_ms + (1_000 << o.tries);
+                    o.tries += 1;
+                    l.owed_records.push(o);
+                }
             }
         }
     }

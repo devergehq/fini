@@ -23,6 +23,7 @@ pub mod original;
 pub mod quit;
 pub mod quote;
 pub mod quote_remote;
+pub mod removal;
 pub mod reopen;
 pub mod signature;
 pub mod sig_fetch;
@@ -174,7 +175,7 @@ pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
     let eng = engine(shared);
     let mut e = eng.borrow_mut();
     let s = shared.borrow();
-    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).is_some());
+    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
     ids.into_iter()
         .filter_map(|id| {
             let c = e.get(id)?;
@@ -205,7 +206,7 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     let (resume, released) = {
         let mut e = eng.borrow_mut();
         let s = shared.borrow();
-        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).is_some());
+        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
         drop(s);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
@@ -490,6 +491,11 @@ impl ComposeArea {
             return;
         };
         let mut e = eng.borrow_mut();
+        if e.hosts.get(&host.draft.id).copied().or(self.active.get()).is_some_and(|id| e.has_ended(id)) {
+            drop(e);
+            self.close_host(w);
+            return;
+        }
         let have = self.active.get().filter(|id| e.composers.contains_key(id));
         let id = match have {
             Some(id) => id,

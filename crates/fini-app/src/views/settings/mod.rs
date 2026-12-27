@@ -2364,6 +2364,7 @@ impl SettingsView {
     }
 
     fn remove_confirm(&self, t: &Theme, s: &Settings, id: String, cx: &mut Context<Self>) -> AnyElement {
+        let unsent = crate::compose::engine(&self.shared).borrow().unsent_of(&fini_core::AccountId::new(id.as_str())).line();
         let address = s.account(&id).map(|a| a.address.clone()).unwrap_or_default();
         div()
             .id("remove-confirm")
@@ -2375,6 +2376,7 @@ impl SettingsView {
             .gap(px(SPACING[2]))
             .child(text(t, format!("Remove {address}?"), "text.primary", "font.ui.emphasis"))
             .child(text(t, "Fini revokes its access at Google and deletes this account's mail, drafts and Keychain items from this Mac. Mail in Gmail is not touched.", "text.secondary", "font.ui"))
+            .children(unsent.map(|l| div().debug_selector(|| "remove-unsent".into()).child(text(t, l, "text.primary", "font.ui"))))
             .child(
                 div()
                     .flex()

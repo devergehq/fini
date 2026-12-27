@@ -239,10 +239,17 @@ pub fn google_client_file_candidates() -> Vec<std::path::PathBuf> {
     v
 }
 
-/// An id no configured account uses: `google-1`, `google-2`, …
+/// The id of a new account. It is random, so no account ever gets the id of
+/// one that was here before, with what may still be stored under it.
 pub fn new_account_id(settings: &Settings) -> AccountId {
-    let n = (1..).find(|n| settings.account(&format!("google-{n}")).is_none()).expect("unbounded");
-    AccountId::new(format!("google-{n}"))
+    loop {
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).expect("OS randomness");
+        let id = format!("google-{:016x}", u64::from_be_bytes(b));
+        if settings.account(&id).is_none() {
+            return AccountId::new(id);
+        }
+    }
 }
 
 fn spec(c: &Connector, account: &AccountId, address: &str, calendar_granted: bool) -> Result<GoogleAccountSpec, String> {
@@ -345,34 +352,89 @@ pub fn has_row(mb: &Mailbox, account: &AccountId) -> bool {
     mb.threads.iter().any(|t| &t.account_id == account)
 }
 
+/// How long a removal waits for sync to let go of the account.
+pub const LET_GO: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Remove an account: out of Settings, compose and the integration at once,
-/// then (when the connector has the store) revoke the Google grant and wipe
-/// its mail and Keychain items (REQ-SEC-28). Returns the wipe's future, to
-/// run on the app's runtime.
+/// with the drafts and unsent messages that are only on this Mac. Then (when
+/// the connector has the store) wait until sync has let go of it, revoke the
+/// Google grant and wipe its mail and Keychain items (REQ-SEC-28, REQ-SEC-29).
+/// Returns the wipe's future, to run on the app's runtime.
 pub fn remove(
     account: &AccountId,
     c: &Connector,
     settings: &mut Settings,
-    hub: &Hub,
+    hub: &Arc<Hub>,
     compose: &EngineRef,
 ) -> impl std::future::Future<Output = Removal> + Send + 'static {
+    remove_within(account, c, settings, hub, compose, LET_GO)
+}
+
+/// [`remove`], waiting at most `wait` for sync.
+pub fn remove_within(
+    account: &AccountId,
+    c: &Connector,
+    settings: &mut Settings,
+    hub: &Arc<Hub>,
+    compose: &EngineRef,
+    wait: std::time::Duration,
+) -> impl std::future::Future<Output = Removal> + Send + 'static {
     settings.remove_account(account.as_str());
-    compose.borrow_mut().unregister(account);
+    let texts = compose.borrow_mut().remove_account(account);
     hub.disconnect(account.clone());
     hub.calendars.lock().unwrap().remove(account);
     let others: Vec<_> = settings.accounts.iter().map(|a| a.account_id()).collect();
     crate::reader::invite::forget(account, &others);
     hub.bump();
-    let (store, secrets, origin, account) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone());
+    let (store, secrets, origin, account, hub) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone(), hub.clone());
     async move {
         match store {
-            Some(s) => fini_sync::remove_google_account(&s, secrets.as_ref(), &origin, &account).await.map(Some).map_err(|e| e.to_string()),
+            Some(s) => wipe(&s, &secrets, &origin, &hub, &account, wait).await.map(|mut rep| {
+                rep.drafts_deleted = texts.unsent.drafts;
+                rep.unsent_deleted = texts.unsent.messages;
+                rep.texts_left = !texts.written;
+                Some(rep)
+            }),
             None => {
                 let _ = secrets.delete_account(&account);
                 Ok(None)
             }
         }
     }
+}
+
+async fn wipe(store: &Arc<fini_store::Store>, secrets: &Arc<dyn SecretStore>, origin: &GoogleOrigin, hub: &Arc<Hub>, account: &AccountId, wait: std::time::Duration) -> Result<WipeReport, String> {
+    if !hub.let_go(account, wait).await {
+        // Sync is held up, on the network perhaps. The removal goes on, and
+        // what that pass still writes goes when it ends.
+        tracing::warn!(account = %account.as_str(), "account removal: sync is still busy with it");
+        let (s, a) = (store.clone(), account.clone());
+        hub.when_let_go(account, move || {
+            if let Err(e) = s.wipe_late(&a) {
+                tracing::error!(account = %a.as_str(), error = %e, "account removal: what sync wrote last is still here");
+            }
+        });
+    }
+    let ids = fini_sync::durable::message_ids(store, account);
+    let mut rep = fini_sync::remove_google_account(store, secrets.as_ref(), origin, account).await.map_err(|e| e.to_string())?;
+    // The rows went first. Cut off here, a source has no message any more,
+    // and goes at a later start (`storage::sweep`).
+    let ids = ids.map_err(|e| format!("its message sources are still on this Mac: {e}"))?;
+    let (raw, a) = (hub.raw.clone(), fini_provider::AccountId::new(account.as_str()));
+    let (deleted, left) = tokio::task::spawn_blocking(move || {
+        let (mut deleted, mut left) = (0, 0);
+        for id in &ids {
+            match fini_sync::RawCache::remove(raw.as_ref(), &a, id) {
+                Ok(there) => deleted += there as usize,
+                Err(_) => left += 1,
+            }
+        }
+        (deleted, left)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    (rep.sources_deleted, rep.sources_left) = (deleted, left);
+    Ok(rep)
 }
 
 /// What a removal came to: the wipe's report, or why it did not finish.
@@ -393,6 +455,12 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
         Ok(())
     });
     let Some(wipe) = wipe else { return saved };
+    shared.borrow_mut().mailbox.undo.remove_texts_of(account);
+    // The windows of its drafts close now, not when something next waits.
+    let windows = shared.clone();
+    cx.defer(move |cx| {
+        crate::views::compose::tick_app(cx, &windows);
+    });
     crate::integration::runtime::then(cx, wipe, move |r, cx| {
         done(r.and_then(|rep| saved.map(|_| rep)), cx);
         cx.refresh_windows();
@@ -405,6 +473,7 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
 pub fn removal_line(address: &str, r: &Removal) -> String {
     match r {
         Ok(Some(WipeReport { revoke: Some(RevokeOutcome::Failed(why)), .. })) => format!("Removed {address} from this Mac, but its access could not be revoked: {why}"),
+        Ok(Some(r)) if r.incomplete() => format!("Removed {address}, but some of its files could not be deleted from this Mac."),
         Ok(_) => format!("Removed {address}."),
         Err(e) => format!("Removed {address} from Fini; cleanup failed: {e}"),
     }

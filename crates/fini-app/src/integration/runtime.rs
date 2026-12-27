@@ -275,7 +275,18 @@ fn exchange_sources(hub: &Hub, cx: &mut gpui::App) -> bool {
 
 /// Run the sync loop: one tick a second (each account syncs on its own
 /// 30/60 s schedule inside `tick`; the queue drains every second).
+///
+/// Messages the user opens are fetched beside it: a pass can take seconds, and an opened
+/// message does not wait for it (REQ-PRV-39).
 pub fn start(mut integration: Integration) -> tokio::task::JoinHandle<()> {
+    let hub = integration.hub.clone();
+    spawn(async move {
+        loop {
+            let list = hub.next_opened().await;
+            let hub = hub.clone();
+            tokio::spawn(async move { super::engine::fetch_opened(&hub, list).await });
+        }
+    });
     spawn(async move {
         loop {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);

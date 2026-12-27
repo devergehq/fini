@@ -17,6 +17,7 @@
 pub mod attachments;
 pub mod blob;
 pub mod decrypt;
+mod ids;
 pub mod keys;
 pub mod queue;
 pub mod schema;
@@ -328,19 +329,27 @@ impl Store {
         })
     }
 
-    /// Delete one message, its labels, search entry and attachment rows
+    /// Delete one message, its labels, search entry, attachment rows and
+    /// cached files
     /// (sync saw it deleted at the provider).
     pub fn delete_message(&self, account: &AccountId, id: &MessageId) -> Result<bool, StoreError> {
         let (a, i) = (account.clone(), id.clone());
-        self.writer.transaction(move |tx| {
+        let (there, parts) = self.writer.transaction(move |tx| {
+            // A cached file is found by its part id, which goes with the row.
+            let parts: Vec<String> = tx
+                .prepare("SELECT part_id FROM attachments WHERE account_id=?1 AND message_id=?2")?
+                .query_map(params![a.as_str(), i.as_str()], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
             tx.execute(
                 "DELETE FROM message_fts WHERE rowid=(SELECT rowid FROM messages WHERE account_id=?1 AND id=?2)",
                 params![a.as_str(), i.as_str()],
             )?;
             tx.execute("DELETE FROM attachments WHERE account_id=?1 AND message_id=?2", params![a.as_str(), i.as_str()])?;
             tx.execute("DELETE FROM message_labels WHERE account_id=?1 AND message_id=?2", params![a.as_str(), i.as_str()])?;
-            Ok(tx.execute("DELETE FROM messages WHERE account_id=?1 AND id=?2", params![a.as_str(), i.as_str()])? > 0)
-        })
+            Ok((tx.execute("DELETE FROM messages WHERE account_id=?1 AND id=?2", params![a.as_str(), i.as_str()])? > 0, parts))
+        })?;
+        self.blobs.remove_message(account, id, &parts)?;
+        Ok(there)
     }
 
     /// Apply label deltas (a triage action) atomically.

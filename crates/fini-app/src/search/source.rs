@@ -38,6 +38,8 @@ pub struct Page {
 pub enum ErrorKind {
     Auth,
     Offline,
+    /// The provider asked to be asked later.
+    Busy,
     Other,
 }
 
@@ -53,7 +55,7 @@ impl SearchError {
         match self.kind {
             ErrorKind::Auth => format!("Sign-in failed: {}", self.reason),
             ErrorKind::Offline => format!("Offline: {}", self.reason),
-            ErrorKind::Other => self.reason.clone(),
+            ErrorKind::Busy | ErrorKind::Other => self.reason.clone(),
         }
     }
 }
@@ -106,6 +108,7 @@ pub fn search_error(e: fini_provider::ProviderError) -> SearchError {
     match e {
         P::Auth(f) => SearchError { kind: ErrorKind::Auth, reason: auth_reason(&f) },
         P::Offline(s) => SearchError { kind: ErrorKind::Offline, reason: s },
+        e @ P::RateLimited { .. } => SearchError { kind: ErrorKind::Busy, reason: e.to_string() },
         P::Http { status, .. } => SearchError { kind: ErrorKind::Other, reason: format!("HTTP {status}") },
         other => SearchError { kind: ErrorKind::Other, reason: other.to_string() },
     }
