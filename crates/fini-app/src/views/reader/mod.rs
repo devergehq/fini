@@ -179,6 +179,10 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             };
             s.set_toggle(i, want);
         }
+        // What was typed in the Find bar since.
+        if let (true, Some(id)) = (s.find.as_ref().is_some_and(|f| f.query != w.find.text), &thread) {
+            s.find_open(id.clone(), Some(&w.find.text));
+        }
         s.find_settle();
         find::read_on(&area.state, &mut s, cx);
     }
@@ -308,7 +312,8 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         .flex()
         .flex_col()
         .child(measure)
-        .child(col);
+        .children(find::bar(area, w, &t, cx))
+        .child(find::leave_field(col, w, cx));
     if let Some(p) = panel {
         root = root.child(p);
     }

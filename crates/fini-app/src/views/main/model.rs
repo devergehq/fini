@@ -116,6 +116,8 @@ pub enum Pane {
     Reader,
     Banner,
     Search,
+    /// The field of the reader's Find bar (REQ-SRC-13).
+    Find,
     Compose,
 }
 
@@ -305,6 +307,8 @@ pub struct WindowModel {
     pub stacked_open: bool,
     pub chord: ChordState,
     pub search: TextBuffer,
+    /// What is typed in the reader's Find bar.
+    pub find: TextBuffer,
     /// The list shows results for a query still being typed (D177): no row
     /// is selected, so none is opened or marked read.
     pub search_preview: bool,
@@ -385,6 +389,7 @@ impl WindowModel {
             stacked_open: false,
             chord: ChordState::default(),
             search: TextBuffer::default(),
+            find: TextBuffer::default(),
             search_preview: false,
             nothing_open: false,
             compose: None,
@@ -546,6 +551,15 @@ impl WindowModel {
             }
         }
         self.anchor = rows.get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
+        // A field that is not drawn takes no keys: another conversation has no
+        // Find open, and a narrow window may show its list instead.
+        if self.focus == Pane::Find {
+            if self.mode() == Mode::Stacked && !self.stacked_open {
+                self.focus = Pane::List;
+            } else if !crate::reader::finding(self) {
+                self.focus = Pane::Reader;
+            }
+        }
     }
 
     pub fn none_selected(&self) -> bool {
@@ -602,6 +616,7 @@ impl WindowModel {
         }
         match self.focus {
             Pane::Search => "SearchText".into(),
+            Pane::Find => "FindText".into(),
             Pane::Banner => "Banner".into(),
             Pane::Compose => self.compose.as_ref().map(|c| c.draft.context()).unwrap_or("Compose").into(),
             Pane::Reader => "Reader".into(),
@@ -1006,6 +1021,7 @@ impl WindowModel {
         }
         match self.focus {
             Pane::Search => Some(&self.search),
+            Pane::Find => Some(&self.find),
             Pane::Compose => self.compose.as_ref().and_then(|c| match c.draft.focus {
                 ComposeFocus::Recipients => Some(&c.draft.recipients),
                 ComposeFocus::From => None,
@@ -1023,6 +1039,7 @@ impl WindowModel {
         }
         match self.focus {
             Pane::Search => Some(&mut self.search),
+            Pane::Find => Some(&mut self.find),
             Pane::Compose => self.compose.as_mut().and_then(|c| match c.draft.focus {
                 ComposeFocus::Recipients => Some(&mut c.draft.recipients),
                 ComposeFocus::From => None,
@@ -1257,6 +1274,7 @@ impl WindowModel {
         let recipient = matches!(crate::compose::focused_field(self), Some("to" | "cc" | "bcc"));
         match self.focus {
             Pane::Search => apply(&mut self.search),
+            Pane::Find => apply(&mut self.find),
             Pane::Compose => {
                 if let Some(c) = &mut self.compose {
                     match text {
@@ -1791,6 +1809,13 @@ impl WindowModel {
                     self.search.redo()
                 }
             }
+            Pane::Find => {
+                if undo {
+                    self.find.undo()
+                } else {
+                    self.find.redo()
+                }
+            }
             Pane::Compose => self.compose.as_mut().is_some_and(|c| if undo { c.draft.text_undo() } else { c.draft.text_redo() }),
             _ => false,
         }
@@ -2015,7 +2040,9 @@ impl WindowModel {
 
     fn cycle_pane(&mut self, d: isize) {
         let p = self.visible_panes();
-        let i = p.iter().position(|x| *x == self.focus).unwrap_or(0) as isize;
+        // The Find bar is in the reader.
+        let at = if self.focus == Pane::Find { Pane::Reader } else { self.focus };
+        let i = p.iter().position(|x| *x == at).unwrap_or(0) as isize;
         let n = p.len() as isize;
         self.focus = p[((i + d).rem_euclid(n)) as usize];
     }

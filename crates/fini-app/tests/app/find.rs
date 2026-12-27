@@ -10,6 +10,7 @@ use fini_app::reader::{self, MemorySource};
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
 use fini_app::state::mailbox::Mailbox;
+use fini_app::state::text::TextBuffer;
 use fini_app::views::main::model::{Pane, Shared, SharedRef, WindowModel};
 use fini_app::views::main::MainView;
 use fini_core::class::MailClass;
@@ -594,6 +595,8 @@ fn reads(o: &Opened) -> usize {
 fn src_13_folded_messages_are_read_later_or_when_a_step_needs_them(cx: &mut TestAppContext) {
     let mut o = open_all(cx, &[many(30, |k| k % 10 == 0)]);
     let t = ThreadId::new("t1");
+    // As typed: the reader looks for what its field says.
+    o.view.update(o.vcx, |v, _| v.model.find = TextBuffer::new("escrow"));
     {
         let mut s = o.state.borrow_mut();
         s.find_open(t.clone(), Some("escrow"));
@@ -748,4 +751,233 @@ fn src_13_a_simplified_message_is_found_and_scrolled_to(cx: &mut TestAppContext)
     let at = f32::from(b.top()) + f32::from(b.size.height) * 0.75;
     assert!(o.scroll() > 300.0 && at > f32::from(pane.top()) && at < f32::from(pane.bottom()), "{at} in {pane:?}, scrolled {}", o.scroll());
     assert!(!o.state.borrow().find_bringing());
+}
+
+// ---- the bar ---------------------------------------------------------------
+
+impl Opened<'_> {
+    /// Real keys, whether or not Find is open after them.
+    fn press(&mut self, k: &'static str) {
+        for k in k.split_whitespace() {
+            let k = Keystroke::parse(k).expect("a key");
+            self.vcx.update(|w, cx| w.dispatch_keystroke(k, cx));
+            self.settle();
+        }
+        self.redraw();
+    }
+
+    fn focus(&self) -> Pane {
+        self.view.read_with(self.vcx, |v, _| v.model.focus)
+    }
+
+    fn typed(&self) -> String {
+        self.view.read_with(self.vcx, |v, _| v.model.find.text.clone())
+    }
+
+    fn click(&mut self, what: &'static str) {
+        let b = self.vcx.debug_bounds(what).unwrap_or_else(|| panic!("{what} is not drawn"));
+        self.vcx.simulate_click(b.center(), Modifiers::default());
+        self.redraw();
+    }
+
+    /// In the message, wherever it is scrolled to.
+    fn click_message(&mut self) {
+        let at = self.state.borrow().scroll.bounds().center();
+        self.vcx.simulate_click(at, Modifiers::default());
+        self.redraw();
+    }
+
+    fn drawn(&mut self, what: &'static str) -> bool {
+        self.vcx.debug_bounds(what).is_some()
+    }
+}
+
+/// Three matches in two messages, the older one folded.
+fn three() -> Vec<Vec<u8>> {
+    vec![html("<p>escrow one</p>"), html(&format!("<p>escrow two</p>{}<p>escrow three</p>{}", filler(40), filler(40)))]
+}
+
+#[gpui::test]
+fn src_13_the_bar_opens_with_its_field_and_takes_typing(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    assert!(!o.drawn("find-bar"));
+    o.press("cmd-f");
+    assert!(o.drawn("find-bar") && o.drawn("find-caret"));
+    assert_eq!((o.focus(), o.status().text().as_str()), (Pane::Find, ""));
+    let mail = |o: &Opened| format!("{:?}", o.shared.borrow().mailbox.threads.iter().map(|t| (&t.id, &t.messages)).collect::<Vec<_>>());
+    let before = mail(&o);
+    // Letters that are shortcuts outside a field: E is Done, S is Star, R Reply.
+    o.press("e s c r o w");
+    assert_eq!((o.typed().as_str(), o.count()), ("escrow", (Some(2), 3)));
+    assert_eq!(mail(&o), before);
+    assert!(o.view.read_with(o.vcx, |v, _| v.model.compose.is_none() && v.model.requests.is_empty()));
+    o.press("backspace x");
+    assert_eq!((o.typed().as_str(), o.status().text().as_str()), ("escrox", "No matches"));
+    // ⌘Z takes back typing, not the last thing done to mail.
+    o.press("cmd-z");
+    assert!(o.typed().starts_with("escro") && o.typed() != "escrox", "{}", o.typed());
+}
+
+#[gpui::test]
+fn src_13_return_is_next_and_shift_return_previous(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    o.press("cmd-f e s c r o w");
+    assert_eq!(o.count(), (Some(2), 3));
+    o.press("enter");
+    assert_eq!(o.count(), (Some(3), 3));
+    o.seen(1, "reader-body-1");
+    o.press("enter");
+    assert_eq!(o.count(), (Some(1), 3), "round to the first");
+    assert_eq!(o.open_cards(), [true, true]);
+    o.press("shift-enter");
+    assert_eq!(o.count(), (Some(3), 3), "and back to the last");
+    // The keys Find has in the reader work in its field too.
+    assert_eq!(o.keys("cmd-shift-g").at, Some(2));
+    assert_eq!(o.keys("cmd-g").at, Some(3));
+    assert_eq!((o.focus(), o.typed().as_str()), (Pane::Find, "escrow"), "and the field keeps the keys");
+    assert!(o.view.read_with(o.vcx, |v, _| v.model.compose.is_none()), "Return is Reply only in the message");
+}
+
+#[gpui::test]
+fn src_13_esc_closes_the_bar_and_nothing_else(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    o.press("cmd-f e s c r o w enter");
+    let (top, open) = (o.scroll(), o.open_cards());
+    assert!(top > 100.0);
+    o.press("escape");
+    assert!(!o.drawn("find-bar") && o.state.borrow().find.is_none());
+    assert_eq!((o.focus(), o.scroll(), o.open_cards()), (Pane::Reader, top, open));
+    // Opened again it starts empty.
+    o.press("cmd-f");
+    assert_eq!((o.typed().as_str(), o.status().text().as_str()), ("", ""));
+    // After a click in the message Esc still closes the bar first; the next one goes back to the list.
+    o.press("e s c r o w");
+    o.click_message();
+    assert_eq!(o.focus(), Pane::Reader);
+    assert!(o.drawn("find-bar") && !o.drawn("find-caret"));
+    o.press("escape");
+    assert_eq!((o.drawn("find-bar"), o.focus()), (false, Pane::Reader));
+    o.press("escape");
+    assert_eq!(o.focus(), Pane::List);
+}
+
+#[gpui::test]
+fn src_13_the_bars_buttons(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    o.press("cmd-f z");
+    o.click("find-next");
+    assert_eq!(o.status().text(), "No matches");
+    o.press("backspace e s c r o w");
+    o.click("find-next");
+    assert_eq!((o.count(), o.focus()), ((Some(3), 3), Pane::Find));
+    o.click("find-previous");
+    assert_eq!((o.count(), o.focus()), ((Some(2), 3), Pane::Find));
+    // The field takes the keys back with a click.
+    o.click_message();
+    assert_eq!(o.focus(), Pane::Reader);
+    o.click("find-field");
+    assert_eq!((o.focus(), o.typed().as_str()), (Pane::Find, "escrow"));
+    o.click("find-close");
+    assert_eq!((o.drawn("find-bar"), o.focus()), (false, Pane::Reader));
+}
+
+#[gpui::test]
+fn src_13_find_again_selects_what_is_typed(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    o.press("cmd-f e s c r o w enter cmd-f");
+    assert_eq!((o.typed().as_str(), o.count()), ("escrow", (Some(3), 3)), "nothing moved");
+    o.press("t h r e e");
+    assert_eq!((o.typed().as_str(), o.count()), ("three", (Some(1), 1)));
+}
+
+#[gpui::test]
+fn src_13_another_conversation_has_no_bar(cx: &mut TestAppContext) {
+    let one = || three().into_iter().map(Some).collect::<Vec<_>>();
+    let mut o = open_all(cx, &[one(), one()]);
+    o.press("cmd-f e s c r o w");
+    o.view.update_in(o.vcx, |v, w, cx| {
+        v.model.cursor = 1;
+        v.model.settle_cursor();
+        v.after_change(w, cx);
+    });
+    o.redraw();
+    assert_eq!(o.state.borrow().thread, Some(ThreadId::new("t2")));
+    assert_eq!((o.drawn("find-bar"), o.focus()), (false, Pane::Reader));
+    o.press("cmd-f");
+    assert_eq!((o.drawn("find-bar"), o.typed().as_str()), (true, ""));
+}
+
+/// The bar takes its height from the message, which still scrolls to its
+/// matches below it, also in a narrow window with a long text typed.
+#[gpui::test]
+fn src_13_the_bar_fits_and_covers_no_match(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    let whole = o.state.borrow().scroll.bounds();
+    o.press("cmd-f e s c r o w");
+    for (w, h) in [(1300., 900.), (820., 420.), (520., 320.)] {
+        o.vcx.simulate_resize(size(px(w), px(h)));
+        o.redraw();
+        if !o.drawn("reader") {
+            // Only the list fits: the field that is gone has no keys either.
+            assert_eq!(o.focus(), Pane::List);
+            o.press("enter");
+        }
+        let (bar, pane, reader) = (o.vcx.debug_bounds("find-bar").expect("the bar"), o.state.borrow().scroll.bounds(), o.vcx.debug_bounds("reader").unwrap());
+        assert_eq!((bar.top(), bar.left(), bar.right()), (reader.top(), reader.left(), reader.right()), "{w}");
+        assert_eq!(pane.top(), bar.bottom(), "{w}: the message starts under the bar");
+        assert_eq!(pane.bottom(), reader.bottom(), "{w}");
+        o.click("find-field");
+        o.press("enter enter enter");
+        let y = o.seen(1, "reader-body-1");
+        assert!(y > f32::from(bar.bottom()), "{w}: {y}");
+        // Each part is there, in the bar, and none on another.
+        let parts = ["find-field", "find-count", "find-previous", "find-next", "find-close"].map(|p| (p, o.vcx.debug_bounds(p).unwrap_or_else(|| panic!("{w}: {p}"))));
+        for (i, (p, b)) in parts.iter().enumerate() {
+            assert!(b.left() >= bar.left() && b.right() <= bar.right() && b.top() >= bar.top() && b.bottom() <= bar.bottom(), "{w}: {p} {b:?} in {bar:?}");
+            assert!(b.size.width >= px(24.), "{w}: {p} {b:?}");
+            assert!(parts[..i].iter().all(|(_, o)| !o.intersects(b)), "{w}: {p} is on another");
+        }
+    }
+    let field = o.vcx.debug_bounds("find-field").unwrap();
+    o.view.update_in(o.vcx, |v, w, cx| {
+        v.model.edit(Some(&" and many more words".repeat(20)));
+        v.after_change(w, cx);
+    });
+    o.redraw();
+    assert_eq!(o.vcx.debug_bounds("find-field").unwrap(), field, "a long text stays in the field");
+    let caret = o.vcx.debug_bounds("find-caret").expect("the caret is drawn");
+    assert!(caret.left() > field.left() && caret.right() < field.right(), "{caret:?} in {field:?}");
+    o.vcx.simulate_resize(size(px(1300.), px(900.)));
+    o.press("escape");
+    assert_eq!(o.state.borrow().scroll.bounds(), whole, "closed, the message has the pane again");
+}
+
+/// A window that shows only its list opens the conversation to find in it.
+#[gpui::test]
+fn src_13_find_from_the_list_of_a_narrow_window_opens_the_conversation(cx: &mut TestAppContext) {
+    let mut o = open(cx, &three());
+    o.press("escape");
+    o.vcx.simulate_resize(size(px(520.), px(700.)));
+    o.redraw();
+    assert!(!o.drawn("reader"), "only the list");
+    o.view.update_in(o.vcx, |v, w, cx| v.run("fini.find", None, w, cx));
+    o.redraw();
+    assert!(o.drawn("find-bar"));
+    assert_eq!(o.focus(), Pane::Find);
+}
+
+/// A message that nests deeper than Fini draws is read, counted and shown like
+/// any other.
+#[gpui::test]
+fn src_13_a_deeply_nested_message_is_searched(cx: &mut TestAppContext) {
+    let n = fini_render::nesting::MOST * 3;
+    let deep = html(&format!("<p>escrow above</p>{}<p>escrow inside</p>{}<p>escrow below</p>", "<div>".repeat(n), "</div>".repeat(n)));
+    let mut o = open(cx, &[deep, html("<p>Latest.</p>")]);
+    o.press("cmd-f e s c r o w");
+    assert_eq!(o.count(), (Some(1), 3));
+    for at in [2, 3, 1] {
+        o.press("enter");
+        assert_eq!(o.count(), (Some(at), 3));
+        o.seen(0, "reader-body-0");
+    }
 }

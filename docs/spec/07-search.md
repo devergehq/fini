@@ -206,7 +206,7 @@ This file depends on statements in files being revised elsewhere. They must say 
   Acceptance: In a result list, `J`, `K`, `E`, `S` and `U` behave as in the inbox, and `E` removes `INBOX` from the selected message on Gmail.
 - **REQ-SRC-12** Matched terms are highlighted in result snippets and in the reader when a result is opened.
   Acceptance: Searching `quarterly report` and opening a result highlights both words in the snippet and in the message body.
-- **REQ-SRC-13** `⌘F` in the reader finds text within the open thread, including collapsed messages and quoted text, expanding them to show each match.
+- **REQ-SRC-13** `⌘F` in the reader finds text within the open thread, including collapsed messages and quoted text, expanding them to show each match. A bar across the top of the open conversation holds the field, the count ("3 of 12"), previous, next and close. In the field `Enter` goes to the next match, `Shift-Enter` to the previous one and `Esc` closes the bar.
   Acceptance: In a thread where the term appears only in a collapsed earlier message's quote, `⌘F` finds it and expands that message and quote.
 - **REQ-SRC-14** The local index is FTS5 tables inside the SQLCipher store, holding message content only; labels and flags are store columns joined in the same query.
   Acceptance: Changing a label on 1,000 indexed messages causes zero writes to the FTS tables (FTS row change counter unchanged), and `label:` queries reflect the change immediately.
