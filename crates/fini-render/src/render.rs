@@ -495,6 +495,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
             viewport: Some(viewport(width, scale, req.scheme)),
             net_provider: Some(req.net.clone()),
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), NO_WINDOW.clone()],
+            font_ctx: Some(crate::fonts::copy()),
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(&html, cfg).into_inner();
