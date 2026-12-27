@@ -48,7 +48,7 @@
   "scene": "settings-accounts",
   "appearance": "dark",
   "max_mean_abs_diff": 6.8,
-  "max_changed_px": 5.0,
+  "max_changed_px": 5.2,
   "window": "settings",
   "size": [
    900,

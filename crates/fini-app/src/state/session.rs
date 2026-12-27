@@ -18,6 +18,9 @@ pub struct SavedWindow {
     pub draft_body: Option<String>,
     pub draft_cursor: usize,
     pub draft_account: Option<String>,
+    /// The draft kept on this Mac that this window showed (REQ-CMP-56).
+    #[serde(default)]
+    pub kept: Option<String>,
     /// The account filter, as account ids; empty means all accounts (REQ-TRI-03).
     #[serde(default)]
     pub filter: Vec<String>,
@@ -41,6 +44,32 @@ impl Session {
         std::fs::create_dir_all(dir)?;
         std::fs::write(Self::path_in(dir), serde_json::to_string_pretty(self).expect("session serialise"))
     }
+}
+
+/// There while a launch opens its first conversation: a start that finds it
+/// follows one that ended before that conversation was drawn.
+fn opening_note(dir: &Path) -> std::path::PathBuf {
+    dir.join("opening")
+}
+
+/// The windows to open at a launch, and whether to open them with nothing
+/// selected: the last start ended while it opened its first conversation, and
+/// would again. Notes that this one is opening its own.
+pub fn at_launch(dir: &Path) -> (Session, bool) {
+    let mut s = Session::load(dir);
+    let note = opening_note(dir);
+    if std::fs::remove_file(&note).is_ok() {
+        s.windows.retain(|w| w.kind != WindowKind::Thread);
+        return (s, true);
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(note, "");
+    (s, false)
+}
+
+/// The first conversation is drawn, or the app is quitting as it should.
+pub fn opened(dir: &Path) {
+    let _ = std::fs::remove_file(opening_note(dir));
 }
 
 use super::mailbox::View;

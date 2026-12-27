@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
     fn post(&mut self, n: &NotificationRequest);
+    /// Take a thread's notification off the screen, if it is still there.
+    fn withdraw(&mut self, k: &ThreadKey);
 }
 
 /// The notification's id: the thread it opens when clicked.
@@ -44,7 +46,8 @@ pub fn thread_of_notification(id: &str) -> Option<ThreadKey> {
 
 /// Posts through `fini_platform::PlatformServices::post_notification`:
 /// sender as title, account as subtitle, subject as body; the id names the
-/// thread so a click opens it (REQ-TRI-42).
+/// thread so a click opens it (REQ-TRI-42). With *Show message preview* off
+/// the request holds neither sender nor subject (D189).
 pub struct PlatformNotifier(pub Arc<dyn fini_platform::PlatformServices>);
 
 impl Notifier for PlatformNotifier {
@@ -60,6 +63,9 @@ impl Notifier for PlatformNotifier {
         // Refused (permission off, Focus) is not an error to surface here:
         // Settings › Notifications shows `notification_status`.
         let _ = self.0.post_notification(&u);
+    }
+    fn withdraw(&mut self, k: &ThreadKey) {
+        let _ = self.0.withdraw_notification(&notification_id(k));
     }
 }
 
@@ -87,6 +93,9 @@ impl Notifier for RecordingNotifier {
     fn post(&mut self, n: &NotificationRequest) {
         self.0.lock().unwrap().push(n.clone());
     }
+    fn withdraw(&mut self, k: &ThreadKey) {
+        self.0.lock().unwrap().retain(|n| n.thread != *k);
+    }
 }
 
 /// Requests from the UI to the sync side.
@@ -96,6 +105,8 @@ pub enum Cmd {
     Reauth(AccountId),
     /// Refresh: poll every account now.
     PollNow,
+    /// Poll one account now (`fini.sync_account`).
+    PollAccount(AccountId),
     /// Settings › General › Check for new mail: the poll interval, the same
     /// focused or not (REQ-SET-21); `None` is Manually.
     PollInterval(Option<u64>),
@@ -319,8 +330,9 @@ fn badged_invites(t: &Triage, invites: &BTreeSet<ThreadKey>, classes: &[BadgeCla
     invites.iter().filter(|k| t.inbox.is_unread(k) && t.inbox.thread_messages(k).iter().any(|m| m.in_inbox()) && !counted(k)).count() as u32
 }
 
-/// The badge classes for `general.badge` and the counts to feed them, so the
-/// controller's label equals `Inbox::badge(source)` (REQ-TRI-29, REQ-TRI-40).
+/// The badge classes for `general.badge` and the counts to feed them: the Dock
+/// tile shows their sum (REQ-TRI-29, REQ-TRI-40). It counts by the sidebar's
+/// views, so mail waiting in the Screener is in it only if possibly critical.
 pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
     let c = t.inbox.sidebar_counts(&AccountFilter::All);
     let classes = match t.settings.badge {
@@ -582,8 +594,13 @@ impl Integration {
         let cmds = std::mem::take(&mut *self.hub.cmds.lock().unwrap());
         for c in cmds {
             match c {
-                Cmd::Reauth(a) => self.reauthenticate(&a).await,
+                Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
                 Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
+                Cmd::PollAccount(a) => {
+                    if let Some(l) = self.accounts.get_mut(&a) {
+                        l.sync.poll_now();
+                    }
+                }
                 Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
                 Cmd::FullResync(a) => self.full_resync(&a),
                 Cmd::RefreshSendAs(a) => {
@@ -653,18 +670,34 @@ impl Integration {
 
     /// `fini.reauth_account`: the sync engine's interactive sign-in, after
     /// which queued writes replay at once (REQ-PRV-10).
-    pub async fn reauthenticate(&mut self, account: &AccountId) {
+    pub async fn reauthenticate(&mut self, account: &AccountId, now_ms: i64) {
         let Some(l) = self.accounts.get_mut(account) else { return };
         let outcome = l.sync.reauthenticate().await;
         if let ReauthOutcome::OtherAccount(why) = &outcome {
             self.hub.triage.lock().unwrap().banners.push(why.clone());
         }
         self.hub.reauth_log.lock().unwrap().push((account.clone(), outcome));
-        self.after_sync(account, 0).await;
+        self.after_sync(account, now_ms).await;
     }
 
     async fn after_sync(&mut self, id: &AccountId, now_ms: i64) {
         let l = self.accounts.get_mut(id).unwrap();
+        // 0. Mail deleted for good: before the refused changes, so that one to
+        // a message that is gone is not said to be refused.
+        let removed: BTreeSet<String> = l.sync.take_removed().into_iter().collect();
+        if !removed.is_empty() {
+            let read: Vec<ThreadKey> = {
+                let mut t = self.hub.triage.lock().unwrap();
+                let mut threads = BTreeSet::new();
+                for m in removed {
+                    l.seen.remove(&m);
+                    threads.extend(t.inbox.remove_message(&fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m) }));
+                }
+                // With unread mail left, its notification still leads there.
+                threads.into_iter().filter(|k| !t.inbox.is_unread(k)).collect()
+            };
+            read.iter().for_each(|k| self.notifier.withdraw(k));
+        }
         // 1. Refused changes: revert locally and in the cache, raise a banner.
         let refused: Vec<RejectedOp> = l.sync.take_rejections();
         if !refused.is_empty() {

@@ -16,8 +16,33 @@ pub enum Alert {
     None,
 }
 
+/// A daily range of local minutes, which may wrap midnight. `from` is in it,
+/// `to` is not; the same minute twice is no time at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuietRange {
+    pub from: u32,
+    pub to: u32,
+}
+
+impl QuietRange {
+    pub fn contains(&self, minute: u32) -> bool {
+        if self.from <= self.to {
+            (self.from..self.to).contains(&minute)
+        } else {
+            minute >= self.from || minute < self.to
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotifyPolicy {
+    /// `notify.enabled`: off posts nothing at all.
+    pub enabled: bool,
+    /// Quiet hours, when they are on: only Critical mail notifies.
+    pub quiet: Option<QuietRange>,
+    /// *Show message preview*: off, a notification says only that there is
+    /// new mail and on which account (D189).
+    pub preview: bool,
     pub critical: Alert,
     pub important: Alert,
     pub notification: Alert,
@@ -34,6 +59,9 @@ impl Default for NotifyPolicy {
     /// D37: Critical banner + sound, Important banner, others none.
     fn default() -> Self {
         NotifyPolicy {
+            enabled: true,
+            quiet: None,
+            preview: true,
             critical: Alert::BannerSound,
             important: Alert::Banner,
             notification: Alert::None,
@@ -45,7 +73,12 @@ impl Default for NotifyPolicy {
     }
 }
 
-/// A notification for fini-platform to post.
+/// What stands in the sender's place when the preview is off.
+pub const HIDDEN_TITLE: &str = "New mail";
+
+/// A notification for fini-platform to post. With the preview off, `sender` is
+/// [`HIDDEN_TITLE`] and `subject` is empty: the mail's own words never reach
+/// whatever posts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRequest {
     pub thread: ThreadKey,
@@ -63,6 +96,15 @@ impl NotifyPolicy {
             return a[i];
         }
         [self.critical, self.important, self.notification, self.marketing][i]
+    }
+
+    /// [`decide`](Self::decide) for a message arriving at local `minute` of the
+    /// day, with notifications off and quiet hours applied (REQ-SET-15).
+    pub fn decide_at(&self, minute: u32, account: &AccountId, class: MailClass, in_screener: bool, possibly_critical: bool, rule_notify: bool) -> Option<bool> {
+        if !self.enabled || class != MailClass::Critical && self.quiet.is_some_and(|q| q.contains(minute)) {
+            return None;
+        }
+        self.decide(account, class, in_screener, possibly_critical, rule_notify)
     }
 
     /// Whether an arriving message posts a notification, and with sound.

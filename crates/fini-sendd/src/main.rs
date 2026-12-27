@@ -12,10 +12,11 @@ use fini_sendd::{GoogleTokens, RunOutcome, StoreQueue};
 use fini_store::StorePaths;
 
 fn main() -> ExitCode {
-    let Some(dir) = fini_sendd::store_dir() else {
+    let Some(dirs) = fini_platform::dirs::current() else {
         eprintln!("fini-sendd: no home directory");
         return ExitCode::from(2);
     };
+    let dir = dirs.support;
     // The lock check comes before anything else, so a run while the app is up exits at once
     // and never touches the store (or writes a log).
     match WriterLock::try_acquire(&dir) {
@@ -29,13 +30,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    if let Some(logs) = fini_platform::log::default_dir() {
+    if let Some(logs) = dirs.logs {
         let _ = fini_platform::log::init(&logs.join("sendd"));
     }
-    let Some(cache) = fini_sendd::cache_dir() else {
-        eprintln!("fini-sendd: no home directory");
-        return ExitCode::from(2);
-    };
     let platform = fini_platform::host();
     let secrets = match platform.secret_store() {
         Ok(s) => s,
@@ -52,7 +49,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let provider = fini_sendd::gmail_provider(Arc::new(GoogleTokens::new(secrets.clone())));
-    let paths = StorePaths { data_dir: dir.clone(), cache_dir: cache };
+    let paths = StorePaths { data_dir: dir.clone(), cache_dir: dirs.cache };
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,

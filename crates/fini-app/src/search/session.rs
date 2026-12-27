@@ -496,7 +496,7 @@ impl SearchArea {
             .filter(|c| c.error)
             .map(|c| c.retry.as_ref().and_then(|id| s.mailbox.account(&AccountId::new(id.clone()))).map_or_else(|| c.account.clone(), |a| a.name()))
             .collect();
-        let mut c = if !s.mailbox.online {
+        let mut c = if s.mailbox.unreachable() {
             card(EmptyKind::Offline, "OFFLINE", "You're offline", format!("No mail on this Mac matches “{q}”. Search again when you reconnect to ask the server."))
         } else if !failed.is_empty() {
             let answered = n - failed.len();

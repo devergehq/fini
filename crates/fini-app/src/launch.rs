@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub mod handover;
+pub mod links;
+
 /// Where the mail comes from.
 pub enum MailSource {
     /// Configured Gmail accounts, signed in through Google.
@@ -32,6 +35,9 @@ pub struct FixedClock {
 }
 
 pub struct Launch {
+    /// `writer.lock`, from [`handover::when_free`]: without it nothing in the
+    /// support directory may be read or written.
+    pub lock: fini_platform::lock::WriterLock,
     /// The support directory (settings.json, the store, the outbox).
     pub dir: PathBuf,
     pub mail: MailSource,
@@ -71,8 +77,8 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
         MailSource::Google => crate::integration::runtime::default_integration(),
         MailSource::Offline(_) => offline::integration(),
     };
-    // Boot first: claims HumanCaller, takes writer.lock, starts sync (integration worker).
-    let mut boot = crate::integration::runtime::boot(cx, shared.clone(), integration);
+    // Boot first: claims HumanCaller, keeps writer.lock, starts sync (integration worker).
+    let mut boot = crate::integration::runtime::boot(cx, shared.clone(), integration, l.lock);
     // Compose: the HumanCaller for sends, the on-disk Outbox, the provider driver.
     crate::compose::boot(cx, &shared, boot.human.take());
     match l.mail {
@@ -85,7 +91,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             }
             // Accounts: Google, the Keychain, the browser and the encrypted store
             // under writer.lock; configured accounts reconnect (REQ-PRV-29).
-            if let Some(c) = crate::accounts::production(boot.writer_lock.as_ref()) {
+            if let Some(c) = crate::accounts::production(&boot.writer_lock) {
                 // The store behind the reader (raw cache), the attachment strip and
                 // sync's per-message hook (cache::on_sync), before any window opens.
                 if let Some(store) = c.wipe.clone() {

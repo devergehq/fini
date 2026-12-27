@@ -28,6 +28,10 @@ impl Messages {
         self.0.insert(m.id.clone(), m.clone());
     }
 
+    pub fn remove(&mut self, id: &MessageId) {
+        self.0.remove(id);
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &Message> {
         self.0.values().map(|m| &**m)
     }

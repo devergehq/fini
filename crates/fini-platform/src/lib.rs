@@ -20,7 +20,9 @@ pub mod appevents;
 pub mod badge;
 pub mod capture;
 pub mod clock;
+pub mod contain;
 pub mod credsplit;
+pub mod dirs;
 pub mod fake;
 pub mod identity;
 pub mod ipc;
@@ -29,6 +31,7 @@ pub mod log;
 pub mod login;
 pub mod mailto;
 pub mod notify;
+pub mod process;
 pub mod secrets;
 pub mod sendagent;
 pub mod spelling;
@@ -198,6 +201,14 @@ pub trait IpcListener: Send {
     fn path(&self) -> &Path;
 }
 
+/// The application that opens `mailto:` links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailHandler {
+    /// Its name as the system shows it: "Mail", "Fini".
+    pub name: String,
+    pub is_fini: bool,
+}
+
 /// All OS integration Fini uses (14 "PlatformServices covers").
 pub trait PlatformServices: Send + Sync {
     /// The `SecretStore` implementation: data-protection Keychain / Credential Manager.
@@ -221,7 +232,7 @@ pub trait PlatformServices: Send + Sync {
     fn unregister_send_agent(&self) -> Result<ServiceStatus>;
 
     /// The application currently registered for `mailto:` URLs.
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>>;
+    fn default_mail_handler(&self) -> Result<Option<MailHandler>>;
     /// Asks the OS to make this app the `mailto:` handler. On macOS this shows the system
     /// confirmation; on Windows it registers the protocol and opens Default Apps.
     fn make_default_mail_handler(&self) -> Result<()>;
@@ -241,6 +252,8 @@ pub trait PlatformServices: Send + Sync {
 
     /// Posts a user notification (REQ-TRI-42). On macOS this needs the installed app bundle.
     fn post_notification(&self, n: &UserNotification) -> Result<()>;
+    /// Takes the notification posted with this id out of Notification Centre.
+    fn withdraw_notification(&self, id: &str) -> Result<()>;
     /// Installs the handler clicks are reported to (replacing any earlier one).
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()>;
 

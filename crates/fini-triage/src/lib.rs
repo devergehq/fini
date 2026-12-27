@@ -9,6 +9,7 @@
 //! - [`screener`]: screened-in lists, decisions and seeding.
 //! - [`snooze`], [`notify`], [`counts`], [`nav`], [`state`].
 
+mod changes;
 pub mod counts;
 pub mod engine;
 pub mod model;
@@ -16,6 +17,7 @@ pub mod nav;
 pub mod notify;
 pub mod queue;
 pub mod screener;
+mod senders;
 pub mod snooze;
 pub mod state;
 pub mod view;
@@ -24,7 +26,7 @@ pub use counts::{BadgeSource, SidebarCounts};
 pub use engine::{lane_name, AllowedSender, IngestOutcome, MarkAllConfirm, Toast, Triage, TriageSettings, UiState};
 pub use model::{AccountHealth, AccountInfo, Inbox, MessageKey, ThreadKey};
 pub use nav::GoTo;
-pub use notify::{Alert, NotificationRequest, NotifyPolicy};
+pub use notify::{Alert, NotificationRequest, NotifyPolicy, QuietRange};
 pub use queue::{LabelSink, OpQueue, ProviderError};
 pub use screener::{Decision, ScreenerBook};
 pub use snooze::SnoozePreset;

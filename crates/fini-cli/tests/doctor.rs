@@ -9,7 +9,7 @@ use fini_mcp::status::{self, AccountStatus, StatusReport};
 fn doctor(dir: &std::path::Path, socket: &std::path::Path) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_fini"))
         .arg("doctor")
-        .env("FINI_STORE_DIR", dir)
+        .env("FINI_SUPPORT_DIR", dir)
         .env("FINI_SOCKET", socket)
         .output()
         .unwrap();
@@ -70,15 +70,20 @@ fn plt_23_doctor_exits_0_when_the_app_never_answers() {
     let socket = dir.path().join("mcp.sock");
     let platform = fini_platform::host();
     let listener = fini_mcp::listen(platform.as_ref(), &socket).unwrap();
-    let silent = std::thread::spawn(move || {
+    // The app holds the connection until doctor is done, or for 30 s: a doctor
+    // that waits for it fails here and does not hang.
+    let most = std::time::Duration::from_secs(30);
+    let (done, wait) = std::sync::mpsc::channel();
+    let (tell, gave_up) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let s = listener.accept().unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(6));
+        let first = wait.recv_timeout(most).is_ok();
         drop(s);
+        let _ = tell.send(first);
     });
-    let started = std::time::Instant::now();
     let (ok, out) = doctor(dir.path(), &socket);
+    let _ = done.send(());
     assert!(ok, "{out}");
     assert!(out.contains("not answering"), "{out}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "doctor took {:?}", started.elapsed());
-    silent.join().unwrap();
+    assert_eq!(gave_up.recv_timeout(most), Ok(true), "doctor connects, and gives up by itself");
 }

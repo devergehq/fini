@@ -13,6 +13,7 @@ use crate::state::compose::Draft;
 use crate::state::layout::{Frame, WindowKind};
 use crate::state::session::{SavedWindow, Session};
 use crate::keymap::user::KeymapFile;
+use crate::views::question;
 use crate::views::main::model::{Request, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use fini_platform::appevents::{AppEvent, NativeWindow};
@@ -98,6 +99,17 @@ pub fn init(cx: &mut App, shared: SharedRef) {
         let handled = view.update(cx, |v, cx| {
             // An open context menu takes the keys first (D150).
             let menu_key = v.model.row_menu.is_some() && !stroke.cmd && !stroke.alt && !stroke.ctrl;
+            // Then a question on screen: nothing goes past it.
+            if !menu_key {
+                if is_paste(&stroke) && question::asked(&v.model).is_some_and(|q| q.typing) {
+                    paste(v, &stroke, cx);
+                    v.after_change(window, cx);
+                    return true;
+                }
+                if v.question_key(&stroke, window, cx).is_some() {
+                    return true;
+                }
+            }
             let h = (menu_key && v.model.row_menu_key(&stroke.key)) || paste(v, &stroke, cx) || raw_copy(v, &stroke, cx) || reader_keys(v, &stroke, cx) || v.model.key(stroke, Instant::now());
             reader_keys_end(v, &ev.keystroke);
             v.after_change(window, cx);
@@ -171,10 +183,14 @@ fn reader_keys_end(v: &MainView, k: &gpui::Keystroke) {
     }
 }
 
+fn is_paste(s: &Stroke) -> bool {
+    s.key == "v" && (s.cmd || s.ctrl) && !s.shift && !s.alt
+}
+
 /// ⌘V in a text field: an image on the pasteboard becomes an inline part of
 /// the composer (REQ-CMP-22); text is typed into the field.
 fn paste(v: &mut MainView, s: &Stroke, cx: &mut gpui::Context<MainView>) -> bool {
-    if s.key != "v" || !(s.cmd || s.ctrl) || s.shift || s.alt {
+    if !is_paste(s) {
         return false;
     }
     let ctx = v.model.context();
@@ -248,6 +264,11 @@ pub fn placements() -> Vec<(WindowKind, Bounds<gpui::Pixels>, Option<gpui::Displ
 }
 
 pub fn open(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static, origin: Option<gpui::AnyWindowHandle>) {
+    opening(cx, model, origin).detach_and_log_err(cx);
+}
+
+/// [`open`], for who needs the window.
+pub fn opening(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static, origin: Option<gpui::AnyWindowHandle>) -> gpui::Task<gpui::Result<WindowHandle<MainView>>> {
     let shared = shared(cx);
     let m = model(shared);
     let (w, h) = m.kind.default_size();
@@ -273,7 +294,6 @@ pub fn open(cx: &mut App, model: impl FnOnce(SharedRef) -> WindowModel + 'static
         }
         cx.new(|cx| MainView::new(m, origin, window, cx))
     })
-    .detach_and_log_err(cx);
 }
 
 /// Carry out what a window asked for.
@@ -311,10 +331,22 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
             Request::Minimize => window.minimize_window(),
             Request::Hide => cx.hide(),
             Request::HideOthers => cx.hide_other_apps(),
-            Request::Quit => cx.quit(),
+            Request::Quit => cx.defer(|cx| {
+                crate::compose::quit::quit(cx);
+            }),
             // OAuth runs through fini-sync's AccountSync::reauthenticate once
             // sync is wired in; the request is recorded on the provider meanwhile.
             Request::Settings => cx.defer(|cx| crate::views::settings::open(cx)),
+            Request::AddAccount => cx.defer(|cx| crate::views::settings::open_add_account(cx)),
+            Request::OpenUrl(u) => cx.open_url(&u),
+            Request::CloseAll => cx.defer(close_all),
+            Request::MinimizeAll => cx.defer(|cx| minimise_all(cx, |w| w.minimize_window())),
+            Request::PastePlain => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| plain_text(&c)) {
+                    view.model.edit(Some(&t));
+                }
+            }
+            Request::Accounts => cx.defer(|cx| crate::views::settings::open_accounts(cx)),
             Request::RemoveAccount { account, address } => {
                 let shared = view.model.shared.clone();
                 let s2 = shared.clone();
@@ -330,6 +362,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
                     cx.defer(move |cx| crate::update::check_now(cx, h));
                 }
             }
+            Request::MakeDefaultMail => cx.defer(crate::platform::default_mail::make),
             Request::About => {
                 let _ = window.prompt(gpui::PromptLevel::Info, &about_title(), Some(&about_detail()), &["OK"], cx);
             }
@@ -337,6 +370,43 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
         }
     }
 }
+
+/// The clipboard's text alone.
+fn plain_text(c: &gpui::ClipboardItem) -> Option<String> {
+    c.entries().iter().find_map(|e| match e {
+        gpui::ClipboardEntry::String(t) => Some(t.text().clone()),
+        _ => None,
+    })
+}
+
+/// Window › Minimize All: `minimise` for every open window, Settings and Sync
+/// Activity too (GPUI's test window cannot be minimised).
+pub fn minimise_all(cx: &mut App, minimise: impl Fn(&mut Window)) {
+    for w in cx.windows() {
+        let _ = w.update(cx, |_, window, _| minimise(window));
+    }
+}
+
+/// Window › Close All: each mail window closes as ⌘W closes it, so a draft is
+/// saved first, the front one last, so that it is the one a Dock click opens again.
+fn close_all(cx: &mut App) {
+    let front = cx.window_stack();
+    for w in front_first(front, cx.windows()).into_iter().rev() {
+        let Some(h) = w.downcast::<MainView>() else {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+            continue;
+        };
+        // An open palette, picker or card takes a close of its own.
+        for _ in 0..CLOSES {
+            if h.update(cx, |v, window, cx| v.run("window.close", None, window, cx)).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// The most that ⌘W closes in one window before the window itself.
+const CLOSES: usize = 5;
 
 /// A thread or compose window closing with its action (Done, Send, Discard)
 /// leaves its toast to the window it came from, or else to a main window. A
@@ -443,6 +513,7 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
 
 /// Rebuild the menu bar and Dock menu from a window's state, if changed.
 pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
+    model.shared.borrow_mut().windows_open = cx.windows().len();
     let state = model.menu_state();
     let dynamic = model.dynamic();
     let shared = shared(cx);
@@ -462,6 +533,11 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     let dock: Vec<MenuItem> = menus::dock(&state, &dynamic).iter().map(gpui_item).collect();
     cx.set_dock_menu(dock);
     cx.global_mut::<FiniGlobal>().last_menus = Some(built);
+}
+
+/// Fini came to the front: the default mail app may have changed meanwhile.
+pub fn default_mail_again(cx: &mut App) {
+    cx.defer(crate::platform::default_mail::look);
 }
 
 /// Open a window at its saved frame. `why` is what the log says opened it, if
@@ -495,6 +571,53 @@ fn to_frame(b: Bounds<gpui::Pixels>) -> Frame {
     Frame { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) }
 }
 
+/// The windows of the last quit, or one viewer (REQ-WIN-20). If the last
+/// start ended before its first conversation was drawn, with nothing selected.
+pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
+    let (saved, nothing_open) = crate::state::session::at_launch(dir);
+    if nothing_open {
+        tracing::warn!("the last start ended while opening a conversation: starting with none open");
+    } else {
+        crate::reader::shared().borrow_mut().opening = Some(dir.into());
+    }
+    // Drafts that were open or not saved at the last quit: each in the window
+    // it had, a reply in one of its own (REQ-CMP-56). One the file had and
+    // has no more went on in Gmail: its window would start a second draft.
+    let mut kept = crate::compose::kept_hosts(shared);
+    let read = crate::compose::engine(shared).borrow().kept_read;
+    let mut models: Vec<_> = saved
+        .windows
+        .iter()
+        .filter_map(|w| {
+            let mut m = WindowModel::restore(shared.clone(), w);
+            if let Some(key) = w.kept.as_ref().filter(|_| w.kind == WindowKind::Compose) {
+                match kept.iter().position(|(k, _)| k == key) {
+                    Some(i) => m.compose.as_mut()?.draft = kept.remove(i).1,
+                    None if read => return None,
+                    None => {}
+                }
+            }
+            Some((m, "launch, as at the last quit"))
+        })
+        .collect();
+    if models.is_empty() {
+        models.push((WindowModel::new(shared.clone(), WindowKind::Viewer), "launch"));
+    }
+    let mut opening = vec![];
+    for (mut m, why) in models {
+        m.nothing_open = nothing_open;
+        opening.push(open_main(cx, m, why));
+    }
+    cx.spawn(async move |cx| {
+        futures::future::join_all(opening).await;
+        cx.update(crate::launch::links::ready);
+    })
+    .detach();
+    for (_, d) in kept {
+        open(cx, move |s| WindowModel::compose_window(s, d), None);
+    }
+}
+
 /// Save every open window for relaunch (REQ-WIN-20). With none open, the
 /// last viewer closed is saved, so the next launch opens it where it was.
 pub fn save_session(cx: &mut App) {
@@ -509,7 +632,9 @@ pub fn save_session(cx: &mut App) {
             session.windows.push(last);
         }
     }
-    let _ = session.save(&crate::settings::support_dir());
+    let dir = crate::settings::support_dir();
+    let _ = session.save(&dir);
+    crate::state::session::opened(&dir);
 }
 
 /// A viewer window is closing: keep what reopening it needs (D173).

@@ -17,6 +17,8 @@ use gpui::{
     div, px, uniform_list, AnyElement, AnyWindowHandle, Context, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
     SharedString, Subscription, UniformListScrollHandle, Window, WindowAppearance,
 };
+use crate::keymap::keystroke::Stroke;
+use crate::views::question;
 use model::{Dialog, Overlay, Pane, Placement, WindowModel};
 
 pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<crate::compose::engine::QuitState>);
@@ -42,10 +44,18 @@ pub struct MainView {
     /// The platform is closing this window (its close button): a close it
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
+    /// What the menus were last built from in the reader.
+    menu_facts: Option<(fini_core::ids::ThreadId, usize, usize, bool)>,
     /// What is closing this viewer, for the log.
     pub close_reason: Option<&'static str>,
     /// Minimised to the Dock, as last logged.
     minimised: bool,
+    /// The question the last frame drew, and since when.
+    question: Option<(String, std::time::Instant)>,
+    /// Enter is down: a key held since before a question came must not answer it.
+    enter_down: bool,
+    /// Frames drawn, for tests.
+    pub frames: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -109,8 +119,15 @@ impl MainView {
         // Hints hide when the window loses focus (⌘-Tab must not leave them on).
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.enter_down = false;
                 this.hide_hints(cx);
+                return;
             }
+            app::default_mail_again(cx);
+            // The menu bar is this window's now: which windows are open may have
+            // changed while another had it.
+            let v = cx.entity();
+            cx.defer(move |cx| v.update(cx, |v, cx| app::refresh_menus(cx, &v.model)));
         });
         MainView {
             model,
@@ -125,8 +142,12 @@ impl MainView {
             toast_timed: 0,
             waiting: None,
             platform_closing: false,
+            menu_facts: None,
             close_reason: None,
             minimised: false,
+            question: None,
+            enter_down: false,
+            frames: 0,
             _subs: vec![appearance, bounds, activation],
         }
     }
@@ -230,6 +251,8 @@ impl MainView {
     /// Called after every state change: run requests, retitle, refresh menus.
     pub fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::search::follow(&mut self.model);
+        crate::views::attachments::sheet::follow(&mut self.model, window, cx);
+        crate::compose::typed(&mut self.model);
         self.model.caret_on = true;
         self.model.caret_epoch += 1;
         self.ensure_blink(cx);
@@ -240,7 +263,7 @@ impl MainView {
         window.set_window_title(&self.model.title());
         // The list draws no band rows (they are the band card's lines), so its
         // items start after them.
-        let band = self.model.rows().iter().take_while(|r| r.critical_band).count();
+        let band = self.model.list().iter().take_while(|r| r.critical_band).count();
         if self.model.cursor >= band {
             self.list_scroll.scroll_to_item(self.model.cursor - band, gpui::ScrollStrategy::Top);
         }
@@ -259,6 +282,51 @@ impl MainView {
         let m = &self.model;
         app::refresh_menus(cx, m);
         cx.notify();
+    }
+
+    /// Remember which question this frame drew.
+    fn note_question(&mut self, cx: &mut Context<Self>) {
+        let name = question::asked(&self.model).map(|q| q.name);
+        if name != self.question.as_ref().map(|q| q.0.clone()) {
+            self.model.ring.clear();
+            self.question = name.map(|n| (n, cx.background_executor().now()));
+        }
+    }
+
+    /// Whether the question asked now is the one on screen. An answer is for
+    /// what the person saw, never for one that has just taken its place.
+    pub fn question_drawn(&self) -> bool {
+        question::asked(&self.model).map(|q| q.name) == self.question.as_ref().map(|q| q.0.clone())
+    }
+
+    /// Give a key to the question on screen. `None` when there is none, or the
+    /// key acts on the app itself.
+    pub fn question_key(&mut self, stroke: &Stroke, window: &mut Window, cx: &mut Context<Self>) -> Option<()> {
+        let enter = stroke.key == "enter";
+        let held = enter && self.enter_down;
+        self.enter_down |= enter;
+        let q = question::asked(&self.model)?;
+        if self.model.question_passes(stroke) {
+            return None;
+        }
+        // The rest of a chord begun before the question came is void.
+        self.model.chord.cancel();
+        let since = self.question.as_ref().filter(|d| d.0 == q.name).map(|d| d.1);
+        let new = since.is_none_or(|t| q.by_itself && cx.background_executor().now().duration_since(t) < question::SETTLE);
+        if held || new {
+            cx.notify();
+            return Some(());
+        }
+        match self.model.ring.key(&q, stroke) {
+            question::Press::Button(id) => question::press(self, id, window, cx),
+            question::Press::Type => {
+                self.model.question_types(stroke);
+                self.after_change(window, cx);
+            }
+            question::Press::Moved => cx.notify(),
+            question::Press::Nothing => {}
+        }
+        Some(())
     }
 
     pub fn run(&mut self, cmd: &str, arg: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -327,11 +395,16 @@ fn label(t: &Theme, text: impl Into<SharedString>, token: &str, size: &str) -> g
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frames += 1;
         let t = self.theme();
         window.set_window_title(&self.model.title());
         self.model.refresh_derived();
+        let bar_changed = self.model.follow_shortcut_bar();
         self.ensure_blink(cx);
         self.ensure_toast_ends(cx);
+        if let Some(r) = crate::areas::area_ref::<crate::reader::ReaderArea>(&self.model) {
+            r.asking.set(false);
+        }
         let kind = self.model.kind;
         let mut root = div()
             .id("fini-root")
@@ -347,6 +420,11 @@ impl Render for MainView {
             .text_color(h(&t, "text.primary"))
             .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, a.arg.as_deref(), window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| this.modifiers_changed(e.modifiers, window, cx)))
+            .capture_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, _| {
+                if e.keystroke.key == "enter" {
+                    this.enter_down = false;
+                }
+            }))
             // Any key pressed while ⌘ is down is a ⌘-shortcut: it cancels the
             // reveal (capture phase, so it runs before any handler stops it).
             .capture_key_down(cx.listener(|this, _: &gpui::KeyDownEvent, _, _| {
@@ -418,6 +496,7 @@ impl Render for MainView {
         if let Some(d) = self.dialog(&t, cx) {
             root = root.child(d);
         }
+        self.note_question(cx);
         if let Some(menu) = self.row_menu(&t, window, cx) {
             root = root.child(menu);
         }
@@ -434,6 +513,15 @@ impl Render for MainView {
                         .child(div().id("compose-card").debug_selector(|| "compose-card".into()).w(px(720.)).h(px(560.)).rounded(px(RADIUS_CARD)).bg(h(&t, "bg.raised")).child(self.compose_area(&t, cx))),
                 );
             }
+        }
+        // Drawing opens a conversation in the reader, and a click there changes
+        // it without a command: the menus follow once it has. So does the
+        // shortcut bar's mark when Settings switched it.
+        let facts = crate::reader::menu_facts(&self.model);
+        if (bar_changed || facts != self.menu_facts) && window.is_window_active() {
+            self.menu_facts = facts;
+            let v = cx.entity();
+            cx.defer(move |cx| v.update(cx, |v, cx| app::refresh_menus(cx, &v.model)));
         }
         root
     }
@@ -738,7 +826,7 @@ impl MainView {
             if account && !accounts_started && !rail {
                 accounts_started = true;
                 // ACCOUNTS: "All accounts" clears the account filter.
-                let total = self.model.shared.borrow().mailbox.threads.iter().filter(|t| self.model.shared.borrow().mailbox.in_inbox(&t.id)).count();
+                let total = self.model.shared.borrow().mailbox.inbox_total();
                 col = col.child(div().h(px(24.))).child(heading("Accounts")).child(
                     div()
                         .id("sidebar-all-accounts")
@@ -963,7 +1051,7 @@ impl MainView {
                 None => card,
             };
         }
-        let rows = m.rows();
+        let rows = m.list();
         let n = rows.len();
         // Critical mail is in the band only (P5): band rows are the band
         // card's lines, never list items, and always lead the rows.
@@ -975,7 +1063,7 @@ impl MainView {
             n - nb,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let t = this.theme();
-                let rows = this.model.rows();
+                let rows = this.model.list();
                 let nb = rows.iter().take_while(|r| r.critical_band).count();
                 let range = range.start + nb..range.end + nb;
                 // Search results the mailbox never synced draw from the provider's row.
@@ -989,7 +1077,7 @@ impl MainView {
         .track_scroll(&self.list_scroll)
         .flex_1()
         .min_h_0();
-        let band: Vec<_> = rows.iter().filter(|r| r.critical_band).cloned().collect();
+        let band = &rows[..nb];
         // An empty band collapses to one "No critical mail" line over every
         // inbox view, so the user knows it was checked (REQ-TRI-31). Like the
         // band card it sits outside the uniform list, which sizes every item
@@ -1011,7 +1099,7 @@ impl MainView {
                 n,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let t = this.theme();
-                    let rows = this.model.rows();
+                    let rows = this.model.list();
                     range.filter_map(|i| rows.get(i).cloned().map(|r| (i, r))).map(|(i, r)| this.allowed_row(&t, i, &r, focused_list, cx)).collect::<Vec<_>>()
                 }),
             )
@@ -1041,7 +1129,7 @@ impl MainView {
                     .pt(px(6.))
                     .flex()
                     .flex_col()
-                    .when(!band.is_empty(), |d| d.child(self.critical_band(t, &band, cx)))
+                    .when(!band.is_empty(), |d| d.child(self.critical_band(t, band, cx)))
                     .when(no_critical, |d| d.child(self.no_critical(t)))
                     .child(list),
             )
@@ -1319,12 +1407,18 @@ impl MainView {
             .into_any_element()
     }
 
+    /// The footer's words over a mail list.
+    pub fn footer_counts(&self) -> String {
+        let m = &self.model;
+        let s = m.shared.borrow();
+        let of = |v| s.mailbox.count(&v, &m.filter);
+        format!("{} important · {} other", of(View::Important), of(View::Other))
+    }
+
     /// The line under the list: the inbox split and the count in view.
     fn list_footer(&self, t: &Theme) -> AnyElement {
         let m = &self.model;
         let s = m.shared.borrow();
-        let imp = s.mailbox.count(&View::Important, &m.filter);
-        let other = s.mailbox.count(&View::Other, &m.filter);
         let search = crate::areas::area_ref::<crate::search::SearchArea>(m).and_then(|a| {
             let q = a.query_of(&m.view)?;
             let kinds: Vec<_> = a.merges.get(&q).map(|mg| mg.accounts.keys().filter_map(|id| s.mailbox.account(id).map(|x| x.account.provider)).collect()).unwrap_or_default();
@@ -1345,7 +1439,7 @@ impl MainView {
             .pb(px(12.))
             .border_t_1()
             .border_color(h(t, "border.subtle"))
-            .child(txt(t, search.unwrap_or_else(|| format!("{imp} important · {other} other")), 12.0, 400.0, h(t, "text.tertiary")).probe("list-footer-text"))
+            .child(txt(t, search.unwrap_or_else(|| self.footer_counts()), 12.0, 400.0, h(t, "text.tertiary")).probe("list-footer-text"))
             .into_any_element()
     }
 
@@ -1441,7 +1535,7 @@ impl MainView {
         };
         drop(s);
         let (hl_subject, hl_snippet) = m.row_highlights(i);
-        let cursor = i == m.cursor && !m.search_preview;
+        let cursor = i == m.cursor && !m.none_selected();
         let selected = cursor || m.selection.contains(&r.thread);
         let bg = if selected { Some(t.row_selected(focused_list)) } else { None };
         let metrics = t.metrics();
@@ -1551,7 +1645,7 @@ impl MainView {
         }
         // A hairline between unselected rows, from the text column to the right
         // padding; the selected card and the row just above it draw none.
-        let divider = !selected && (m.cursor != i + 1 || m.search_preview);
+        let divider = !selected && (m.cursor != i + 1 || m.none_selected());
         if !decisions.is_empty() {
             let mut chips = div().debug_selector(|| "screener-actions".into()).flex().flex_wrap().gap(px(8.)).pt(px(6.));
             for (k, key, cmd, text) in decisions {
@@ -1621,7 +1715,7 @@ impl MainView {
                         .top(px(0.))
                         .bottom(px(0.))
                         .w(px(8.))
-                        .tooltip(move |_, cx| cx.new(|_| a11y::Tooltip(format!("{short} · {email}"))).into())
+                        .tooltip(a11y::tooltip(t, format!("{short} · {email}")))
                         .child(
                             div()
                                 .debug_selector(move || format!("account-marker-{i}"))
@@ -2293,7 +2387,8 @@ impl MainView {
     }
 
     fn dialog(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let d = self.model.dialog.as_ref()?;
+        // Not under the quit question: one at a time.
+        let d = self.model.dialog.as_ref().filter(|_| !question::draws(&self.model, "quit-sheet"))?;
         let enabled = d.confirm_enabled();
         let mut sheet = div()
             .id("dialog")
@@ -2323,11 +2418,23 @@ impl MainView {
                 .flex()
                 .justify_end()
                 .gap(px(SPACING[2]))
-                .child(div().id("dialog-cancel").role(Role::Button).aria_label("Cancel").child(label(t, "Cancel", "text.primary", "font.ui")).on_click(cx.listener(|this, _, window, cx| {
-                    this.model.dialog_cancel();
-                    this.after_change(window, cx);
-                })))
-                .child(
+                .child(question::ringed(
+                    t,
+                    &self.model,
+                    "dialog-cancel",
+                    div()
+                        .id("dialog-cancel")
+                        .debug_selector(|| "dialog-cancel".into())
+                        .role(Role::Button)
+                        .aria_label("Cancel")
+                        .px(px(SPACING[2]))
+                        .child(label(t, "Cancel", "text.primary", "font.ui"))
+                        .on_click(cx.listener(|this, _, window, cx| question::press(this, "dialog-cancel", window, cx))),
+                ))
+                .child(question::ringed(
+                    t,
+                    &self.model,
+                    "dialog-confirm",
                     div()
                         .id("dialog-confirm")
                         .debug_selector(|| "dialog-confirm".into())
@@ -2338,11 +2445,8 @@ impl MainView {
                         .rounded(px(RADIUS_INPUT))
                         .bg(if destructive { h(t, "danger.fill") } else { t.accent_hsla(AccentRole::DefaultButton) })
                         .child(label(t, if destructive { "Remove" } else { "OK" }, if destructive { "danger.on" } else { "accent.on" }, "font.ui"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.model.dialog_confirm();
-                            this.after_change(window, cx);
-                        })),
-                ),
+                        .on_click(cx.listener(|this, _, window, cx| question::press(this, "dialog-confirm", window, cx))),
+                )),
         );
         Some(div().absolute().inset_0().bg(t.hsla("bg.overlay.scrim")).flex().items_center().justify_center().child(sheet).into_any_element())
     }

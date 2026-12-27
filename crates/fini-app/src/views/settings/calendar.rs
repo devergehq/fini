@@ -14,6 +14,19 @@ pub struct Asking {
 
 const FOOTNOTE: &str = "Reminders come from Fini on this Mac while Fini is running, including with the window closed. All-day events never remind. Google Calendar's own reminders on your phone are not changed.";
 
+/// Why the reminders below do not come, when Settings › Notifications is why
+/// (D198). It stands beside the heading, so no row moves.
+fn silenced_note(s: &Settings) -> Option<String> {
+    let on: Vec<_> = s.accounts.iter().filter(|a| crate::calendar::calendar_on(s, &a.id)).collect();
+    let off: Vec<_> = on.iter().filter(|a| crate::calendar::silenced(s, &a.id)).collect();
+    match off.as_slice() {
+        [] if s.notify.enabled => None,
+        [one] if on.len() > 1 && s.notify.enabled => Some(format!("Silenced for {} in Notifications", one.name)),
+        some if s.notify.enabled && some.len() < on.len() => Some(format!("Silenced for {} accounts in Notifications", some.len())),
+        _ => Some("Silenced in Notifications".into()),
+    }
+}
+
 fn label(t: &Theme, s: impl Into<SharedString>) -> gpui::Div {
     div().text_size(px(13.)).line_height(px(16.)).font_weight(gpui::FontWeight(400.)).text_color(t.hsla("text.primary")).child(s.into())
 }
@@ -152,7 +165,8 @@ impl SettingsView {
             self.cal_menu(t, key, options)
         });
         let shown = c.value_title(s).unwrap_or_default().to_string();
-        let control = self.cal_box(t, format!("ctl-{key}"), c.label, shown, menu, control_disabled(key, s), cx);
+        let control = self.cal_box(t, format!("ctl-{key}"), c.label, shown, menu, false, cx);
+        let control = if control_disabled(c) { greyed(control, c.row_id()) } else { control };
         self.cal_row(t, id, 39., text, control)
     }
 
@@ -219,7 +233,12 @@ impl SettingsView {
                 _ => {
                     match c.label {
                         "New invite" => col = col.child(head("INVITES")),
-                        "Remind me before meetings" => col = col.child(head("MEETING REMINDERS")),
+                        "Remind me before meetings" => {
+                            let note = silenced_note(s).map(|n| {
+                                div().text_size(px(11.)).line_height(px(13.)).text_color(t.hsla("text.secondary")).whitespace_nowrap().probe("calendar-silenced").child(n)
+                            });
+                            col = col.child(head("MEETING REMINDERS").flex().items_start().justify_between().children(note))
+                        }
                         _ => {}
                     }
                     col = col.child(self.cal_keyed(t, c, s, cx));
@@ -309,19 +328,14 @@ impl SettingsView {
             let a = sh.settings.account(&asking.account)?;
             Who { id: a.account_id(), label: a.name.clone(), address: a.address.clone(), colour: a.color, granted: false }
         };
-        let close = || -> sheet::OnClick {
-            Box::new(cx.listener(|this, _, _, cx| {
-                this.asking = None;
-                cx.notify();
-            }))
-        };
-        let ask = || -> sheet::OnClick { Box::new(cx.listener(|this, _, _, cx| this.ask_google(cx))) };
+        let at = self.question().and_then(|q| self.ring.at(&q));
+        let b = |id: &'static str| sheet::around(t, at == Some(id), id, sheet::button(t, id).on_click(cx.listener(move |this, _, _, cx| this.press(id, cx))));
         let body = match asking.step {
-            Step::Explain => sheet::explain(t, format!("Use {}'s calendar in Fini?", who.label), None, &who, close(), ask()),
-            Step::Waiting => sheet::waiting(t, close()),
+            Step::Explain => sheet::explain(t, format!("Use {}'s calendar in Fini?", who.label), None, &who, b("consent-not-now"), b("consent-continue")),
+            Step::Waiting => sheet::waiting(t, b("consent-cancel")),
             Step::Declined => {
                 let why = asking.why.clone().unwrap_or_else(|| "Turn it on again when you're ready.".into());
-                sheet::declined(t, format!("The calendar is still off. {why}"), close(), ask())
+                sheet::declined(t, format!("The calendar is still off. {why}"), b("consent-open-google"), b("consent-try-again"))
             }
         };
         Some(sheet::over(t, body))

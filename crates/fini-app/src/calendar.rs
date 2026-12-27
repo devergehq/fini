@@ -50,6 +50,15 @@ pub fn is_calendar_notification(id: &str) -> bool {
     id.split(SEP).next().is_some_and(|k| k == INVITE || k == REMINDER)
 }
 
+/// The message an invite's banner is about.
+pub fn thread_of_invite(id: &str) -> Option<ThreadKey> {
+    let p: Vec<&str> = id.split(SEP).collect();
+    match p.as_slice() {
+        [k, account, thread, ..] if *k == INVITE => Some(ThreadKey { account: AccountId::new(*account), thread: ThreadId::new(*thread) }),
+        _ => None,
+    }
+}
+
 /// What new mail posts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Post {
@@ -133,14 +142,32 @@ pub fn keep_badged(a: &AccountId, all: &BTreeSet<ThreadKey>) {
     write(a, "calendar:badged", &all.iter().filter(|k| k.account == *a).map(|k| k.thread.as_str()).collect::<Vec<_>>());
 }
 
+/// Whether Settings › Notifications silences this account: all notifications
+/// off, or its own switch (D198).
+pub fn silenced(s: &Settings, id: &str) -> bool {
+    !s.notify.enabled || s.notify.accounts.get(id) == Some(&false)
+}
+
+/// Whether *Show message preview* is off: a notification then says only what
+/// it is and on which account, with nothing of the mail or the event (D189).
+fn hides(s: &Settings) -> bool {
+    !s.notify_policy().preview
+}
+
 /// The notice that a banner's answer failed. A click on it opens the message.
-pub fn not_sent(thread: &ThreadKey, uid: &str, title: &str, why: String) -> UserNotification {
+pub fn not_sent(s: &Settings, thread: &ThreadKey, uid: &str, title: &str, why: String) -> UserNotification {
     let title = if title.trim().is_empty() { "(No title)" } else { title.trim() };
+    let failed = "Your answer wasn't sent";
+    let (title, subtitle, body) = match hides(s) {
+        // `why` may quote Google, and Google the event.
+        true => (failed.into(), label(s, &thread.account), "Click to see why in the message.".into()),
+        false => (title.into(), failed.into(), why),
+    };
     UserNotification {
         id: [INVITE, thread.account.as_str(), thread.thread.as_str(), uid, "failed"].join(&SEP.to_string()),
-        title: title.into(),
-        subtitle: Some("Your answer wasn't sent".into()),
-        body: why,
+        title,
+        subtitle: Some(subtitle),
+        body,
         sound: None,
         actions: vec![],
     }
@@ -196,7 +223,7 @@ impl Center {
         }
         let lead = i64::from(r.lead_minutes) * MIN;
         let mut out = vec![];
-        for (account, events) in &self.events {
+        for (account, events) in self.events.iter().filter(|(a, _)| !silenced(s, a.as_str())) {
             let done = self.reminded.entry(account.clone()).or_default();
             let before = done.len();
             done.retain(|_, start| *start > now - AHEAD);
@@ -224,7 +251,7 @@ impl Center {
         for z in ready {
             // Moved, cancelled or declined since, or the start reminder has it.
             let current = self.events.get(&z.account).is_some_and(|v| v.iter().any(|e| e.id == z.event.id && e.start_ms == z.event.start_ms && !e.declined));
-            if current && (now < z.event.start_ms || !r.at_start) && now < z.event.end_ms {
+            if current && !silenced(s, z.account.as_str()) && (now < z.event.start_ms || !r.at_start) && now < z.event.end_ms {
                 out.push(reminder(&z.account, &z.event, now, s, zone));
             }
         }
@@ -245,7 +272,7 @@ impl Center {
         let changed = i.cancelled || seen;
         let how = if changed { &s.calendar.notify.changed_invite } else { &s.calendar.notify.new_invite };
         // D185: a stranger's, a blocked sender's or a muted thread's invite waits without a word.
-        if a.quiet || !s.notify.enabled || invite::is_over(&i, now, zone) {
+        if a.quiet || silenced(s, a.account.as_str()) || invite::is_over(&i, now, zone) {
             return Post::Nothing;
         }
         if how == "badge" {
@@ -253,6 +280,11 @@ impl Center {
         }
         if !how.starts_with("banner") {
             return Post::Nothing;
+        }
+        // Quiet hours: as its mail, which notifies only when it is Critical.
+        let policy = s.notify_policy();
+        if policy.quiet.is_some_and(|q| q.contains(minute_of_day(now, zone))) {
+            return mail;
         }
         let id = [INVITE, a.account.as_str(), a.thread.as_str(), &key.uid, &key.instance].join(&SEP.to_string());
         let who = i.organizer.as_ref().map_or("Someone".to_string(), |o| o.display().to_string());
@@ -266,8 +298,15 @@ impl Center {
         };
         let kind = if i.cancelled { "Cancelled" } else if changed { "Updated invite" } else { "Invite" };
         let title = if i.summary.trim().is_empty() { "(No title)".into() } else { i.summary.trim().to_string() };
-        self.invites.insert(id.clone(), (a.account.clone(), a.thread, i));
-        Post::Banner(UserNotification { id, title, subtitle: Some(format!("{kind} · {}", label(s, &a.account))), body: body.join(" · "), sound: None, actions })
+        let account = label(s, &a.account);
+        self.invites.insert(id.clone(), (a.account, a.thread, i));
+        let (title, subtitle, body) = match (policy.preview, kind) {
+            (true, _) => (title, format!("{kind} · {account}"), body.join(" · ")),
+            (false, "Invite") => ("New invite".into(), account, String::new()),
+            (false, "Cancelled") => ("Cancelled invite".into(), account, String::new()),
+            (false, _) => (kind.into(), account, String::new()),
+        };
+        Post::Banner(UserNotification { id, title, subtitle: Some(subtitle), body, sound: None, actions })
     }
 
     /// What a click means.
@@ -311,6 +350,12 @@ fn short(service: &str) -> String {
     service.trim_end_matches(" meeting").to_string()
 }
 
+fn minute_of_day(now: i64, zone: &TimeZone) -> u32 {
+    let t = jiff::Timestamp::from_millisecond(now).unwrap_or_default().to_zoned(zone.clone());
+    t.hour() as u32 * 60 + t.minute() as u32
+}
+
+/// Posted in quiet hours too: a meeting does not wait for them to end.
 fn reminder(account: &AccountId, e: &Upcoming, now: i64, s: &Settings, zone: &TimeZone) -> UserNotification {
     let mins = (e.start_ms - now + MIN - 1).div_euclid(MIN);
     let started = mins <= 0;
@@ -332,12 +377,19 @@ fn reminder(account: &AccountId, e: &Upcoming, now: i64, s: &Settings, zone: &Ti
     if !started {
         actions.push(button("snooze", "Snooze 5 min", false));
     }
+    let account_label = label(s, account);
+    let (title, subtitle, body) = if hides(s) {
+        (format!("Meeting {}", when.to_lowercase()), account_label, String::new())
+    } else {
+        let title = if e.title.trim().is_empty() { "(No title)" } else { e.title.trim() };
+        (title.into(), format!("{when} · {account_label}"), body.join(" · "))
+    };
     UserNotification {
         // One id per meeting: the start reminder takes the earlier one's place.
         id: [REMINDER, account.as_str(), &e.id, &e.start_ms.to_string()].join(&SEP.to_string()),
-        title: if e.title.trim().is_empty() { "(No title)".into() } else { e.title.trim().into() },
-        subtitle: Some(format!("{when} · {}", label(s, account))),
-        body: body.join(" · "),
+        title,
+        subtitle: Some(subtitle),
+        body,
         sound: Some(&s.calendar.reminders.sound).filter(|n| *n != "none").map(|n| Sound::Named(n.clone())),
         actions,
     }

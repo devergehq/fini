@@ -763,11 +763,11 @@ mod keyboard_only {
         scx.simulate_keystrokes("space");
         assert_eq!(shared.borrow().settings.get("privacy.block_trackers"), before, "a disabled toggle stays put");
         scx.simulate_keystrokes("escape");
-        scx.simulate_keystrokes(&keys("restore windows"));
+        scx.simulate_keystrokes(&keys("updates automatically"));
         scx.simulate_keystrokes("tab");
-        let before = shared.borrow().settings.get("general.restore_windows");
+        let before = shared.borrow().settings.get("general.auto_update");
         scx.simulate_keystrokes("space");
-        let after = shared.borrow().settings.get("general.restore_windows");
+        let after = shared.borrow().settings.get("general.auto_update");
         assert_ne!(before, after, "space flips the toggle");
         // A choice control: step it with → and back with ←.
         scx.simulate_keystrokes("escape");
@@ -781,7 +781,7 @@ mod keyboard_only {
         assert_eq!(shared.borrow().settings.get("privacy.remote_content"), v0, "← goes back");
         // The change persisted to disk.
         let back = fini_app::settings::Settings::load(&dir);
-        assert_eq!(back.get("general.restore_windows"), after);
+        assert_eq!(back.get("general.auto_update"), after);
 
         scx.update(|w, _| w.remove_window());
         scx.run_until_parked();
@@ -790,33 +790,10 @@ mod keyboard_only {
     }
 }
 
-// ──────────── REQ-USR-26, 27, 28 (headless part of the manual items) ────────────
+// ──────────── what a local search lists (its time: tests/timed.rs, usr_28) ────────────
 
-mod budgets {
+mod search_rows {
     use super::*;
-    use fini_app::reader::state::ReaderState;
-    use fini_app::views::main::model::Overlay;
-    use fini_core::ids::ThreadId;
-    use std::time::Duration;
-
-    const N: usize = 50_000;
-
-    /// Three accounts, 50,000 cached one-message threads (the acceptance's mailbox).
-    fn big() -> Mailbox {
-        let mut b = Builder::default().account("me", "ME", "me@personal.example").account("dev", "DEV", "patrick@deverge.example").account("cla", "CLA", "patrick@client-a.example");
-        let senders = ["Ann Lee", "Bob Stone", "GitHub", "Vercel", "Linear", "Acme Legal", "Stripe", "Notion"];
-        let accounts = ["me", "dev", "cla"];
-        let classes = [MailClass::Important, MailClass::Important, MailClass::Notification, MailClass::Marketing, MailClass::Critical];
-        for i in 0..N {
-            b = b.thread(accounts[i % 3], &format!("t{i:05}"), senders[i % senders.len()], &format!("Subject {i}"), classes[i % classes.len()].clone(), &[]);
-        }
-        b.build()
-    }
-
-    fn p95(mut v: Vec<Duration>) -> Duration {
-        v.sort();
-        v[(v.len() * 95).div_ceil(100) - 1]
-    }
 
     /// A search lists exactly the threads that match it, newest first, whatever
     /// their class and labels. Some letters change length in lower case.
@@ -859,11 +836,6 @@ mod budgets {
         }
     }
 
-    /// The first, uncached run is the cold one: hold it to the budget too.
-    fn worst(v: &[Duration]) -> Duration {
-        v.iter().copied().max().unwrap()
-    }
-
     /// Cheap stand-in for "random": a fixed LCG, so failures reproduce.
     fn picks(n: usize, k: usize) -> Vec<usize> {
         let mut x: u64 = 0x2545_F491_4F6C_DD1D;
@@ -873,100 +845,5 @@ mod budgets {
                 (x >> 33) as usize % n
             })
             .collect()
-    }
-
-    /// The headless part of REQ-USR-26: from a loaded 50,000-message cache,
-    /// building the window model and its first unified list until Next
-    /// thread is accepted takes well under the 1.0 s launch budget (p95 of
-    /// 20). Process start and the first drawn frame are the manual part.
-    #[test]
-    fn usr_26_unified_list_accepts_next_thread_from_a_50k_cache_within_budget() {
-        let shared = shared_with(big());
-        let mut times = vec![];
-        for _ in 0..20 {
-            let shared = shared.clone();
-            let t0 = Instant::now();
-            let mut m = WindowModel::new(shared, WindowKind::Viewer);
-            m.width = 1300.0;
-            assert!(!m.rows().is_empty());
-            press(&mut m, "j");
-            assert_eq!(m.ran.last().map(String::as_str), Some("fini.next"));
-            times.push(t0.elapsed());
-        }
-        let (p, w) = (p95(times.clone()), worst(&times));
-        eprintln!("usr_26 p95 {p:?}, worst {w:?}");
-        assert!(p <= Duration::from_millis(1000) && w <= Duration::from_millis(1000), "p95 {p:?}, worst {w:?}");
-    }
-
-    /// The headless part of REQ-USR-27: Open thread on 100 random cached
-    /// threads produces the first message body within 100 ms (p95).
-    #[test]
-    fn usr_27_open_thread_shows_first_body_within_100ms_on_50k_cache() {
-        let mb = big();
-        let mut reader = ReaderState::default();
-        let mut times = vec![];
-        for i in picks(N, 100) {
-            let id = ThreadId::new(format!("t{i:05}"));
-            let t0 = Instant::now();
-            let msgs: Vec<_> = mb.thread_messages(&id).into_iter().cloned().collect();
-            assert_eq!(msgs.len(), 1);
-            reader.show(Some(id.clone()), msgs, false, Instant::now());
-            let body = reader.focused().map(|c| c.body_text()).unwrap_or_default();
-            times.push(t0.elapsed());
-            assert!(!body.is_empty(), "{id:?} has a body");
-        }
-        let (p, w) = (p95(times.clone()), worst(&times));
-        eprintln!("usr_27 p95 {p:?}, worst {w:?}");
-        assert!(p <= Duration::from_millis(100), "p95 {p:?}");
-    }
-
-    /// The headless part of REQ-USR-28: on the 50,000-message mailbox the
-    /// palette is open and has taken a typed character within 50 ms (p95 of
-    /// 20), and a local search for a sender's name has first results within
-    /// 200 ms (p95 of 20). Frame timing and the provider leg are manual.
-    #[test]
-    fn usr_28_palette_within_50ms_and_local_search_within_200ms_on_50k_cache() {
-        let mb = big();
-        let mut m = WindowModel::new(shared_with(mb), WindowKind::Viewer);
-        m.width = 1300.0;
-        // The list is drawn before ⌘K can be pressed, as in the app.
-        assert!(!m.rows().is_empty() && m.sidebar_counts().len() == m.sidebar().len());
-        let mut pal = vec![];
-        for _ in 0..20 {
-            let t0 = Instant::now();
-            press(&mut m, "cmd-k");
-            m.palette_type("a");
-            let ok = matches!(&m.overlay, Some(Overlay::Palette(p)) if p.query.text == "a" && !p.results.is_empty());
-            pal.push(t0.elapsed());
-            assert!(ok, "palette open with the typed query ranked");
-            press(&mut m, "escape");
-        }
-        let mut search = vec![];
-        // Another query each time: the mailbox keeps a search's rows until the
-        // mail changes, and a person searches for something new.
-        let queries = [
-            "stripe", "notion", "github", "vercel", "linear", "acme", "legal", "stone", "ann", "lee", "bob", "strip", "tripe", "notio", "otion",
-            "githu", "ithub", "verce", "ercel", "linea",
-        ];
-        for q in queries {
-            press(&mut m, "/");
-            while !m.search.text.is_empty() {
-                press(&mut m, "backspace"); // the field keeps the last query
-            }
-            for c in q.chars() {
-                press(&mut m, &c.to_string());
-            }
-            let t0 = Instant::now();
-            press(&mut m, "enter");
-            let n = m.rows().len();
-            search.push(t0.elapsed());
-            assert!(n > 0, "{q}'s threads found: q {:?} view {:?} focus {:?} overlay {} ran {:?}", m.search.text, m.view, m.focus, m.overlay.is_some(), &m.ran[m.ran.len().saturating_sub(6)..]);
-            press(&mut m, "escape");
-            press(&mut m, "escape");
-        }
-        let (pp, sp, pw, sw) = (p95(pal.clone()), p95(search.clone()), worst(&pal), worst(&search));
-        eprintln!("usr_28 palette p95 {pp:?} worst {pw:?}; local search p95 {sp:?} worst {sw:?}");
-        assert!(pp <= Duration::from_millis(50) && pw <= Duration::from_millis(50), "palette p95 {pp:?}, worst {pw:?}");
-        assert!(sp <= Duration::from_millis(200) && sw <= Duration::from_millis(200), "search p95 {sp:?}, worst {sw:?}");
     }
 }

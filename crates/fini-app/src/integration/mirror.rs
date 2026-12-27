@@ -9,8 +9,11 @@ use fini_core::mail::Thread;
 use fini_sync::SyncState;
 use fini_core::{Account, AccountId};
 use fini_sync::AccountStatus;
-use fini_triage::{AccountHealth, AccountInfo, Triage};
+use fini_core::Message;
+use fini_triage::model::{MessageMeta, ThreadState};
+use fini_triage::{AccountHealth, AccountInfo, MessageKey, ThreadKey, Triage};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// The shell's health for a sync state (10 "States", REQ-USR-14).
 pub fn shell_health(s: &SyncState) -> Health {
@@ -87,7 +90,7 @@ impl ShownAccount {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Shown {
     pub(crate) mail: u64,
-    senders: [u64; 3],
+    senders: ([u64; 3], u64),
     parts: u64,
     accounts: Vec<ShownAccount>,
     status: BTreeMap<AccountId, ShownStatus>,
@@ -121,18 +124,31 @@ impl Shown {
     }
 }
 
-/// Rebuild the mailbox's accounts, threads and messages from the hub.
+/// Make the mailbox's accounts, threads and messages the hub's. Mail that did
+/// not change since the last mirror stays as it is, unless the window wrote to
+/// its copy.
 pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
     // Read before the model: a change made meanwhile bumps it past this.
     mb.generation = Some(hub.generation());
     let t = hub.triage.lock().unwrap();
     let shown = Shown::read(hub, &t);
+    // Asked before anything below writes to the mailbox.
+    let last = mb.untouched().map(|s| (s.mail, s.parts));
+    mb.name_changes();
     for id in &shown.removed {
         mb.accounts.retain(|a| a.id() != id);
         let _ = mb.registry.remove(id);
     }
-    mirror_triage(&t, mb);
-    mirror_parts(hub.parts.lock().unwrap().all(), mb);
+    mirror_changes(&t, mb, last.and_then(|(mail, _)| t.inbox.changed_since(mail)));
+    {
+        // Sync adds to them meanwhile: asked, taken and compared under one lock.
+        let parts = hub.parts.lock().unwrap();
+        if last.is_none_or(|(_, rev)| rev != parts.rev()) {
+            mirror_parts(parts.all(), mb);
+        }
+        #[cfg(debug_assertions)]
+        check_mirrored(&t, parts.all(), mb);
+    }
     mb.notices = shown.notices.clone();
     order_accounts(&shown.order, mb);
     for a in &mut mb.accounts {
@@ -140,7 +156,8 @@ pub fn mirror(hub: &Hub, mb: &mut Mailbox) {
             a.health = s.health.clone();
         }
     }
-    mb.online = !mb.offline_by_choice && (shown.status.is_empty() || shown.status.values().any(|s| !s.offline));
+    mb.network_lost = !shown.status.is_empty() && shown.status.values().all(|s| s.offline);
+    mb.online = !mb.offline_by_choice && !mb.network_lost;
     mb.mirrored(shown);
 }
 
@@ -222,7 +239,7 @@ pub fn order_accounts(order: &[(fini_core::ids::AccountId, u8)], mb: &mut Mailbo
         }
         pos += 1;
     }
-    mb.reindex();
+    mb.arrange_accounts();
 }
 
 /// The list's paperclip and invite icon from each message's parts (REQ-ATT-40).
@@ -243,6 +260,11 @@ pub fn mirror_parts(parts: &std::collections::BTreeMap<fini_core::ids::MessageId
 
 /// The triage half of [`mirror`] (no sync status).
 pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
+    mirror_changes(t, mb, None);
+}
+
+/// [`mirror_triage`], taking only the threads in `changed` if they are known.
+fn mirror_changes(t: &Triage, mb: &mut Mailbox, changed: Option<BTreeSet<ThreadKey>>) {
     for info in t.inbox.accounts.values() {
         let id = &info.account.id;
         if mb.registry.get(id).is_none() {
@@ -273,22 +295,41 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
             }),
         }
     }
-    // Both go through all the mail, and most changes (a Done, say) leave them as they are.
-    let senders = Some(t.senders_rev());
-    if mb.senders_rev != senders {
-        mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All);
+    // Most changes (a Done, say) leave both as they are.
+    let (allowed, waiting) = t.senders_rev();
+    let had = mb.senders_rev.replace((allowed, waiting));
+    if had.is_none_or(|(a, _)| a != allowed) {
+        mb.allowed = t.allowed_senders(&fini_triage::AccountFilter::All).into();
+    }
+    if had.is_none_or(|(_, w)| w != waiting) {
         mb.screener_waiting =
             t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
-        mb.senders_rev = senders;
     }
-    mb.threads.clear();
-    mb.messages.clear();
-    mb.possibly_critical.clear();
-    mb.tags.clear();
-    let mut newest = Vec::new();
-    t.inbox.each_thread_shared(|k, st, msgs| {
-        let Some((latest, _)) = msgs.iter().max_by_key(|(m, _)| m.date_ms) else { return };
-        mb.threads.push(Thread {
+    let took = changed.and_then(|changed| take_threads(t, mb, &changed));
+    let took = took.unwrap_or_else(|| take_all(t, mb));
+    mb.took(took);
+    // The shell keeps no undo of its own while triage owns the loop.
+    mb.redo.clear();
+    mb.arrange_accounts();
+}
+
+type Shared<'a> = (&'a Arc<Message>, Option<&'a MessageMeta>);
+
+/// What the window keeps of a thread beside its messages.
+struct Taken {
+    thread: Thread,
+    possibly_critical: bool,
+    tag: Option<&'static str>,
+}
+
+fn taken<'a>(k: &ThreadKey, st: &ThreadState, msgs: &[Shared<'a>], newest: &mut Vec<Shared<'a>>) -> Option<Taken> {
+    let (latest, _) = msgs.iter().max_by_key(|(m, _)| m.date_ms)?;
+    // The newest message a detector or pack named gives the row its chip.
+    newest.clear();
+    newest.extend_from_slice(msgs);
+    newest.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
+    Some(Taken {
+        thread: Thread {
             id: k.thread.clone(),
             account_id: k.account.clone(),
             subject: latest.subject.clone(),
@@ -296,24 +337,112 @@ pub fn mirror_triage(t: &Triage, mb: &mut Mailbox) {
             class_override: st.class_override,
             // As [`fini_triage::Inbox::sort_time`]: a thread back from snooze sorts at the top.
             last_date_ms: latest.date_ms.max(st.resurfaced_ms.unwrap_or(i64::MIN)),
-        });
+        },
+        possibly_critical: msgs.iter().any(|(m, meta)| m.in_inbox() && meta.is_some_and(|x| !x.possibly_critical.is_empty())),
+        tag: newest.iter().find_map(|(_, meta)| row_tag(&meta.as_ref()?.classification)),
+    })
+}
+
+/// Take all the mail afresh. Returns the number of threads.
+fn take_all(t: &Triage, mb: &mut Mailbox) -> usize {
+    mb.threads.clear();
+    mb.messages.clear();
+    mb.possibly_critical.clear();
+    mb.tags.clear();
+    let mut newest = Vec::new();
+    t.inbox.each_thread_shared(|k, st, msgs| {
+        let Some(x) = taken(k, st, msgs, &mut newest) else { return };
+        mb.threads.push(x.thread);
         for (m, _) in msgs {
             mb.messages.share(m);
         }
-        if msgs.iter().any(|(m, meta)| m.in_inbox() && meta.is_some_and(|x| !x.possibly_critical.is_empty())) {
+        if x.possibly_critical {
             mb.possibly_critical.insert(k.thread.clone());
         }
-        // The newest message a detector or pack named gives the row its chip.
-        newest.clear();
-        newest.extend_from_slice(msgs);
-        newest.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
-        if let Some(tag) = newest.iter().find_map(|(_, meta)| row_tag(&meta.as_ref()?.classification)) {
+        if let Some(tag) = x.tag {
             mb.tags.insert(k.thread.clone(), tag.to_string());
         }
     });
-    // The shell keeps no undo of its own while triage owns the loop.
-    mb.redo.clear();
-    mb.reindex();
+    mb.index_threads();
+    mb.took_everything();
+    mb.threads.len()
+}
+
+/// Take only the threads that changed since the last mirror, into a mailbox
+/// nobody wrote to since. `None` when that can't give what [`take_all`] does;
+/// the mailbox may then be half done.
+fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> Option<usize> {
+    // The window's copy is by id alone, and there the last account wins.
+    if changed.iter().any(|k| t.inbox.id_in_two_accounts(k)) {
+        return None;
+    }
+    // Compose's Draft markers come off; it puts them on again after this.
+    for id in mb.marked() {
+        if let Some(m) = mb.messages.get(&id) {
+            let (of, k) = (ThreadKey { account: m.account_id.clone(), thread: m.thread_id.clone() }, MessageKey { account: m.account_id.clone(), message: id });
+            mb.name(&of);
+            mb.messages.share(t.inbox.message_shared(&k)?);
+        }
+    }
+    let (mut new, mut newest) = (false, Vec::new());
+    for k in changed {
+        let Some((st, msgs)) = t.inbox.thread_shared(k) else {
+            // Named, but in neither.
+            if mb.thread(&k.thread).is_some() {
+                return None;
+            }
+            continue;
+        };
+        let x = taken(k, st, &msgs, &mut newest)?;
+        mb.name(k);
+        // In the model's order: by account, then id.
+        match mb.threads.binary_search_by(|t| (&t.account_id, &t.id).cmp(&(&k.account, &k.thread))) {
+            Ok(i) => {
+                let was = std::mem::replace(&mut mb.threads[i], x.thread);
+                for id in was.messages.iter().filter(|id| !st.messages.contains(id)) {
+                    mb.messages.remove(id);
+                }
+            }
+            Err(i) => {
+                mb.threads.insert(i, x.thread);
+                new = true;
+            }
+        }
+        for (m, _) in &msgs {
+            mb.messages.share(m);
+        }
+        if x.possibly_critical {
+            mb.possibly_critical.insert(k.thread.clone());
+        } else {
+            mb.possibly_critical.remove(&k.thread);
+        }
+        match x.tag {
+            Some(tag) => mb.tags.insert(k.thread.clone(), tag.to_string()),
+            None => mb.tags.remove(&k.thread),
+        };
+    }
+    if new {
+        mb.index_threads();
+    }
+    Some(changed.len())
+}
+
+/// A change to the mail that nobody noted would leave old mail on screen, and
+/// nothing would say so. In a debug build with little mail, compare with
+/// taking everything.
+#[cfg(debug_assertions)]
+fn check_mirrored(t: &Triage, parts: &BTreeMap<fini_core::MessageId, crate::attachments::meta::Summary>, mb: &Mailbox) {
+    if mb.messages.len() > 400 {
+        return;
+    }
+    let mut whole = Mailbox::default();
+    whole.attachments = mb.attachments.clone();
+    whole.invites = mb.invites.clone();
+    take_all(t, &mut whole);
+    mirror_parts(parts, &mut whole);
+    if let Some(what) = mb.mail_differs(&whole) {
+        panic!("the window's {what} are not the model's after a mirror of {} threads: a change was not noted", mb.threads_taken());
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +519,13 @@ mod tests {
         mail(&mut t, "d", "dan@d.example");
         mirror_triage(&t, &mut mb);
         assert_eq!(shown(&mb), (vec!["ann@a.example".to_string()], 2), "new mail");
+
+        let mut m = Message::fixture("ann-2", "ann-2", "me");
+        m.from = Address::new(Some("Ann Lee"), "ann@a.example");
+        m.date_ms = NOW + 1;
+        t.ingest(MailItem::new(m), NOW);
+        mirror_triage(&t, &mut mb);
+        assert_eq!(mb.allowed[0].name.as_deref(), Some("Ann Lee"), "an allowed sender's new name");
     }
 
     /// The mail half of a mirror as it was before it became one pass over
@@ -427,6 +563,35 @@ mod tests {
         mb.reindex();
     }
 
+    /// A few lists by chance, as each mailbox gives them. `afresh` was written
+    /// to past what it keeps, so it works everything out.
+    fn same_lists(kept: &Mailbox, afresh: &Mailbox, ids: &[AccountId], d: &mut Dice, at: &str) {
+        use crate::state::mailbox::View::{self, *};
+        let folder = |f: &str| View::Folder { account: ids[0].clone(), folder: f.into() };
+        let views = [Inbox, Important, Other, Notifications, Marketing, Screener, Starred, Muted, Critical, PossiblyCritical, Drafts, Sent, AllMail, folder("Work"), folder("Drafts"), folder("Trash"), Search("sender".into()), Search("invoice".into()), Allowed];
+        for v in views {
+            // Most of them most times, so that the rest are let go and come back.
+            if d.to(5) == 0 {
+                continue;
+            }
+            for f in [&[][..], &ids[..1], &ids[ids.len() - 1..]] {
+                assert_eq!(kept.rows(&v, f), afresh.rows(&v, f), "{at}: rows of {v:?} for {f:?}");
+                assert_eq!((kept.count(&v, f), kept.unread_in(&v, f)), (afresh.count(&v, f), afresh.unread_in(&v, f)), "{at}: counts of {v:?} for {f:?}");
+                // The cursor stays or moves, now and then onto nothing.
+                for among in [2, 30] {
+                    if among == 30 && d.to(2) == 0 {
+                        continue;
+                    }
+                    let keep = afresh.threads.get(d.to(among)).map(|t| t.id.clone());
+                    let mut want = afresh.rows(&v, f);
+                    want.retain(|r| r.critical_band || afresh.is_unread(&r.thread) || Some(&r.thread) == keep.as_ref());
+                    assert_eq!(*kept.unread_rows(&v, f, keep.as_ref()), want, "{at}: unread rows of {v:?} for {f:?}, keeping {keep:?}");
+                }
+            }
+        }
+        assert_eq!(kept.inbox_total(), afresh.inbox_total(), "{at}");
+    }
+
     struct Dice(u64);
     impl Dice {
         fn to(&mut self, n: usize) -> usize {
@@ -436,8 +601,11 @@ mod tests {
     }
 
     /// Mailboxes made by chance, changed step by step: accounts that come,
-    /// change places and go, ids two accounts share, invites, labels, overrides,
-    /// snoozed threads, Draft markers and the window's own edits.
+    /// change places and go, ids two accounts share, messages that change
+    /// threads, invites, labels, overrides, snoozed threads, Draft markers and
+    /// the window's own edits. A second window mirrors only now and then, so it
+    /// catches up from an older revision than the first. The lists each keeps
+    /// from change to change are what the mail gives worked out afresh.
     #[test]
     fn one_pass_over_shared_messages_mirrors_what_asking_each_thread_did() {
         use crate::state::mailbox::DraftMarks;
@@ -447,8 +615,10 @@ mod tests {
         use fini_triage::{MessageKey, ThreadKey};
         let labels = [Label::Inbox, Label::Unread, Label::Starred, Label::Draft, Label::Sent, Label::Screener, Label::Muted, Label::Trash, Label::User("Work".into())];
         let subjects = ["Lunch", "Invoice 12", "Weekly report", ""];
-        let mut seen = [0usize; 5];
-        for seed in 1..=12u64 {
+        let mut seen = [0usize; 12];
+        for seed in 1..=18u64 {
+            // Ids are shared by accounts in one mailbox of three, message ids in two.
+            let (own_threads, own_messages) = (seed % 3 > 0, seed % 3 == 1);
             let mut d = Dice(seed * 0x9E37_79B9);
             let hub = Hub::new(Triage::with_defaults());
             let mut ids: Vec<AccountId> = vec![];
@@ -459,18 +629,19 @@ mod tests {
                 hub.triage.lock().unwrap().inbox.add_account(AccountInfo::new(a, &format!("A{i}"), "account.1"));
                 ids.push(id);
             }
-            let (mut now, mut before) = (Mailbox::default(), Mailbox::default());
+            let (mut now, mut before, mut late) = (Mailbox::default(), Mailbox::default(), Mailbox::default());
             let mut n = 0;
             for step in 0..60 {
                 for _ in 0..1 + d.to(4) {
                     let mut t = hub.triage.lock().unwrap();
                     let a = ids[d.to(ids.len())].clone();
                     let key = |d: &mut Dice| MessageKey { account: a.clone(), message: MessageId::new(format!("m{}", d.to(n + 1))) };
-                    let thread = ThreadKey { account: a.clone(), thread: ThreadId::new(format!("t{}", d.to(25))) };
-                    match d.to(9) {
+                    let thread_id = |a: &AccountId, i: usize| ThreadId::new(if own_threads { format!("{a}-t{i}") } else { format!("t{i}") });
+                    let thread = ThreadKey { account: a.clone(), thread: thread_id(&a, d.to(25)) };
+                    match d.to(11) {
                         0..=3 => {
                             // Now and then the id and the thread of another account's message.
-                            let id = if d.to(6) == 0 { d.to(n + 1) } else { n };
+                            let id = if !own_messages && d.to(6) == 0 { d.to(n + 1) } else { n };
                             n += 1;
                             let mut m = Message::fixture(&format!("m{id}"), thread.thread.as_str(), a.as_str());
                             m.from = fini_core::Address::new(Some("Sender"), &format!("s{}@mail.example", d.to(12)));
@@ -513,11 +684,36 @@ mod tests {
                                 }
                             }
                         }
+                        // Deleted for good at the provider.
+                        10 => {
+                            let k = key(&mut d);
+                            let more = t.inbox.message(&k).map(|m| t.inbox.thread_messages(&ThreadKey { account: a.clone(), thread: m.thread_id.clone() }).len() > 1);
+                            t.inbox.remove_message(&k);
+                            assert!(t.inbox.message(&k).is_none());
+                            if let Some(more) = more {
+                                seen[if more { 10 } else { 11 }] += 1;
+                            }
+                        }
+                        // The reader marks a thread read in the model and the window at once.
+                        8 if own_messages => {
+                            let was = t.inbox.mail_rev();
+                            let read: Vec<_> = t.inbox.thread_messages(&thread).iter().map(|m| m.id.clone()).collect();
+                            if let Some(message) = read.last() {
+                                t.inbox.apply_delta(&a, &LabelDelta { message: message.clone(), add: [].into(), remove: [Label::Unread].into() });
+                                now.refresh_messages(t.inbox.thread_messages(&thread), was, t.inbox.mail_rev());
+                                seen[5] += 1;
+                            }
+                        }
                         _ => {
                             let s = crate::attachments::meta::Summary { files: d.to(3) as u8, invite: d.to(2) == 0 };
                             hub.parts.lock().unwrap().insert(key(&mut d).message, s);
                         }
                     }
+                }
+                if d.to(6) == 0 {
+                    let a = ids[d.to(ids.len())].clone();
+                    let sender = fini_rules::SenderKey::Address(format!("s{}@mail.example", d.to(12)));
+                    hub.triage.lock().unwrap().screen_in(&a, &sender, MailClass::Important, 1_700_000_000_000);
                 }
                 if d.to(12) == 0 {
                     let mut order: Vec<_> = ids.iter().map(|a| (a.clone(), 1 + d.to(6) as u8)).collect();
@@ -535,25 +731,164 @@ mod tests {
                 mirror(&hub, &mut before);
                 one_thread_at_a_time(&hub.triage.lock().unwrap(), &mut before);
                 assert_eq!(now.all_mirrored(), before.all_mirrored(), "seed {seed}, step {step}");
+                seen[6] += usize::from(now.threads_taken() < now.threads.len());
+                if d.to(5) == 0 {
+                    mirror(&hub, &mut late);
+                    assert_eq!(late.mail_differs(&before), None, "seed {seed}, step {step}: the window that lags");
+                    seen[7] += usize::from(late.threads_taken() < late.threads.len());
+                }
+                // Now and then a list is asked for before the markers are on.
+                if d.to(4) == 0 {
+                    same_lists(&now, &before, &ids, &mut d, &format!("seed {seed}, step {step}, no markers yet"));
+                }
                 let marks = DraftMarks {
                     ended: [MessageId::new(format!("m{}", d.to(n + 1)))].into(),
-                    replies: [(ids[d.to(ids.len())].clone(), ThreadId::new(format!("t{}", d.to(25))))].into(),
+                    replies: [ids[d.to(ids.len())].clone()].map(|a| (a.clone(), ThreadId::new(if own_threads { format!("{a}-t{}", d.to(25)) } else { format!("t{}", d.to(25)) }))).into(),
                 };
+                if late.untouched().is_some() {
+                    late.mark_drafts(marks.clone());
+                }
                 now.mark_drafts(marks.clone());
                 before.mark_drafts(marks);
                 assert_eq!(now.messages, before.messages, "seed {seed}, step {step}: Draft markers");
+                // Not after every step, so that several changes are taken at once.
+                if d.to(3) > 0 {
+                    let looked = now.threads_looked_at();
+                    same_lists(&now, &before, &ids, &mut d, &format!("seed {seed}, step {step}"));
+                    seen[8] += usize::from((1..now.threads.len()).contains(&(now.threads_looked_at() - looked)));
+                }
+                if late.mail_differs(&before).is_none() && late.senders_rev == before.senders_rev {
+                    let looked = late.threads_looked_at();
+                    same_lists(&late, &before, &ids, &mut d, &format!("seed {seed}, step {step}: the window that lags"));
+                    seen[9] += usize::from((1..late.threads.len()).contains(&(late.threads_looked_at() - looked)));
+                }
                 seen[1] += now.tags.len();
                 seen[2] += now.possibly_critical.len();
                 seen[3] += now.invites.len();
                 seen[4] += now.threads.iter().filter(|t| t.messages.len() > 1).count();
                 // The window's own edit goes with the next mirror.
-                if let Some(m) = now.messages.values_mut().nth(d.to(n + 1)) {
-                    m.subject = "edited in the window".into();
-                    m.labels.clear();
+                if d.to(3) == 0 {
+                    let nth = d.to(n + 1);
+                    for mb in [&mut now, &mut before] {
+                        if let Some(m) = mb.messages.values_mut().nth(nth) {
+                            m.subject = "edited in the window".into();
+                            m.labels.clear();
+                        }
+                    }
+                    same_lists(&now, &before, &ids, &mut d, &format!("seed {seed}, step {step}: edited"));
                 }
             }
         }
-        assert!(seen.iter().all(|n| *n > 0), "accounts removed, chips, possibly critical, invites, longer threads: {seen:?}");
+        assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second, one message of several and the last one deleted: {seen:?}");
+    }
+
+    /// A thread that moved twice before anyone looked comes out of the place the
+    /// list still has it in.
+    #[test]
+    fn a_thread_that_moved_twice_unseen_is_still_found() {
+        use crate::state::mailbox::View;
+        let hub = Hub::new(Triage::with_defaults());
+        let mail = |id: &str, thread: &str, date_ms: i64| {
+            let mut m = Message::fixture(id, thread, "me");
+            m.date_ms = date_ms;
+            hub.triage.lock().unwrap().ingest(fini_rules::MailItem::new(m), 0);
+        };
+        (0..40).for_each(|i| mail(&format!("m{i}"), &format!("t{i}"), 1_000 - i));
+        let mut mb = Mailbox::default();
+        mirror(&hub, &mut mb);
+        assert_eq!(mb.rows(&View::AllMail, &[])[30].thread.as_str(), "t30");
+        let looked = mb.threads_looked_at();
+        for (id, date) in [("again", 2_000), ("and again", 3_000)] {
+            mail(id, "t30", date);
+            mirror(&hub, &mut mb);
+        }
+        let rows = mb.rows(&View::AllMail, &[]);
+        assert_eq!((rows[0].thread.as_str(), rows.len(), mb.threads_looked_at() - looked), ("t30", 40, 1));
+    }
+
+    /// Threads the window put in an order of its own are in no place a change
+    /// could be looked up by, so the lists are worked out again.
+    #[test]
+    fn markers_on_threads_in_another_order_are_in_the_lists() {
+        use crate::state::mailbox::{DraftMarks, View};
+        let hub = Hub::new(Triage::with_defaults());
+        for i in 0..5 {
+            hub.triage.lock().unwrap().ingest(fini_rules::MailItem::new(Message::fixture(&format!("m{i}"), &format!("t{i}"), "me")), 0);
+        }
+        let mut mb = Mailbox::default();
+        mirror(&hub, &mut mb);
+        mb.threads.reverse();
+        mb.index_threads();
+        assert_eq!((mb.rows(&View::AllMail, &[]).len(), mb.rows(&View::Drafts, &[]).len()), (5, 0));
+        mb.mark_drafts(DraftMarks { ended: [].into(), replies: ["t0", "t4"].map(|t| (AccountId::new("me"), t.into())).into() });
+        assert_eq!(mb.rows(&View::Drafts, &[]).len(), 2);
+    }
+
+    /// One change takes one thread from the model, whatever the mailbox holds.
+    #[test]
+    fn a_change_takes_only_its_own_thread() {
+        use fini_core::account::{Account, Ownership, ProviderKind};
+        use fini_core::ids::MessageId;
+        use fini_core::{Label, TriageAction};
+        const NOW: i64 = 1_800_000_000_000;
+        let hub = Hub::new(Triage::with_defaults());
+        let mail = |id: &str, thread: &str| {
+            hub.triage.lock().unwrap().ingest(fini_rules::MailItem::new(Message::fixture(id, thread, "me")), NOW);
+        };
+        hub.triage.lock().unwrap().add_account(AccountInfo::new(Account::new(AccountId::new("me"), "me@fini.example", ProviderKind::Gmail, Ownership::Mine), "ME", "account.1"));
+        for i in 0..40 {
+            mail(&format!("m{i}"), &format!("t{i}"));
+        }
+        let mut mb = Mailbox::default();
+        let mut taken = |mb: &mut Mailbox| {
+            mirror(&hub, mb);
+            mb.threads_taken()
+        };
+        let act = |a: TriageAction, threads: &[&str]| {
+            let keys: Vec<_> = threads.iter().map(|t| ThreadKey::new("me", *t)).collect();
+            hub.triage.lock().unwrap().act(a, &keys, NOW);
+        };
+        assert_eq!(taken(&mut mb), 40, "the first time");
+        assert_eq!(taken(&mut mb), 0, "nothing changed");
+        act(TriageAction::Done, &["t7"]);
+        assert_eq!(taken(&mut mb), 1, "a Done");
+        assert!(!mb.in_inbox(&"t7".into()));
+        act(TriageAction::ToggleStar, &["t1", "t2"]);
+        assert_eq!(taken(&mut mb), 2, "a star on two");
+        hub.triage.lock().unwrap().undo(NOW);
+        assert_eq!(taken(&mut mb), 2, "and its undo");
+        mail("new", "t3");
+        assert_eq!(taken(&mut mb), 1, "new mail in a thread");
+        mail("new2", "t100");
+        assert_eq!((taken(&mut mb), mb.threads.len()), (1, 41), "a new thread");
+        assert!(mb.thread(&"t9".into()).is_some_and(|t| t.id.as_str() == "t9"), "found where it is now");
+        // The window's own edit goes, so everything is taken.
+        mb.messages.get_mut(&MessageId::new("m5")).unwrap().labels.insert(Label::Muted);
+        assert_eq!(taken(&mut mb), 41, "after an edit in the window");
+        assert!(!mb.messages[&MessageId::new("m5")].labels.contains(&Label::Muted));
+
+        // Classified again, the row gets its chip and loses it.
+        let k = MessageKey { account: AccountId::new("me"), message: MessageId::new("m6") };
+        let classed = |as_: Classification| {
+            let mut t = hub.triage.lock().unwrap();
+            let (m, mut meta) = (t.inbox.message(&k).unwrap().clone(), t.inbox.meta(&k).unwrap().clone());
+            meta.classification = as_;
+            t.inbox.insert_classified(m, meta);
+        };
+        for (as_, chip) in [(c(Stage::CriticalDetector, Some("DocuSign envelope to sign"), ""), Some("Contract")), (c(Stage::NotificationPack, None, ""), None)] {
+            classed(as_);
+            assert_eq!((taken(&mut mb), mb.tags.get(&"t6".into()).map(String::as_str)), (1, chip));
+        }
+
+        // What the window writes beside the mail goes too.
+        hub.parts.lock().unwrap().insert(MessageId::new("m6"), crate::attachments::meta::Summary { files: 2, invite: true });
+        assert_eq!((taken(&mut mb), mb.attachments.get(&MessageId::new("m6"))), (0, Some(&2)));
+        mb.tags.insert("t8".into(), "Mine".into());
+        assert_eq!((taken(&mut mb), mb.tags.len()), (41, 0), "a chip");
+        mb.attachments.clear();
+        assert_eq!((taken(&mut mb), mb.attachments.len()), (41, 1), "the paperclips");
+        mb.invites.clear();
+        assert_eq!((taken(&mut mb), mb.invites.len()), (41, 1), "the invites");
     }
 
     /// The window and the model share a message until one of them changes it.

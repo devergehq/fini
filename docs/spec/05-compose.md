@@ -170,7 +170,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### D10. `mailto:` opens a prefilled compose window and never sends
 
-**Chosen:** a `mailto:` URL (RFC 6068), delivered by the system once Fini is the default mail app (14 REQ-PLT-10), opens a compose window with To (the path plus any `to=`), Cc, Bcc, Subject and Body filled from the URL, percent-decoded. From is the *Default account for new mail*. `body` becomes plain Markdown text in the body, above the signature. Other header fields (including `in-reply-to` and any attachment-like field) are ignored. Nothing is ever sent without a human pressing Send in that window.
+**Chosen:** a `mailto:` URL (RFC 6068), delivered by the system once Fini is the default mail app (14 REQ-PLT-10), opens a compose window with To (the path plus any `to=`), Cc, Bcc, Subject and Body filled from the URL, percent-decoded. From is the *Default account for new mail*. `body` becomes the text above the signature. It is somebody else's text, so it is sent as the characters themselves: Markdown and HTML in it stay unformatted and load no picture, also after edits around it; what the user types beside it is Markdown as always. Line breaks in To, Cc, Bcc and Subject become spaces, and control characters and characters that reverse the reading order are dropped. A field that is not UTF-8 is left out, and a link over 100 KB is not opened. Other header fields (including `in-reply-to` and any attachment-like field) are ignored. Nothing is ever sent without a human pressing Send in that window.
 
 **Rejected:** *honouring arbitrary headers from the URL.* RFC 6068 warns against it; a web page could set `From` or reply-threading headers.
 
@@ -233,7 +233,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### Reply, reply-all, forward
 
-- **REQ-CMP-05** Replies set `In-Reply-To` and `References` according to RFC 5322 §3.6.4 and the provider thread id, so the sent message joins the original thread in both the sender's and the recipient's clients.
+- **REQ-CMP-05** Replies set `In-Reply-To` and `References` according to RFC 5322 §3.6.4 and the provider thread id, so the sent message joins the original thread in both the sender's and the recipient's clients. If the original conversation was deleted for good meanwhile, the text stays, and the draft and the sent message stand on their own.
   Acceptance: A reply sent from Fini appears in the same thread in Gmail web, and its raw source shows `In-Reply-To` equal to the original `Message-ID`.
 - **REQ-CMP-06** Reply-all sends to `Reply-To` (or else `From`) plus the original `To` and `Cc`, with duplicates removed, and leaves out every address that belongs to any connected account or alias.
   Acceptance: Reply-all to a message sent to two of Patrick's aliases and one colleague addresses only the original sender and the colleague.
@@ -352,6 +352,8 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
   Acceptance: `Cmd-Shift-Delete` on a reply draft removes it from Gmail web Drafts within one sync; `U` in the reader brings it back in Gmail Drafts and reopens the inline composer with the text intact.
 - **REQ-CMP-47** Opening an existing draft resumes it in its surface: a draft that replies into a synced thread opens inline in that thread, any other draft opens in a compose window, and a draft already open is focused rather than opened twice.
   Acceptance: A reply draft created in Gmail web opens inline at the foot of its thread when chosen with `Enter` in Drafts; a new-message draft from Gmail web opens in a compose window; choosing either again focuses the open composer.
+- **REQ-CMP-56** However Fini ends (`Cmd-Q`, the menu, an update, log out, shut down), it first writes every unsaved draft to a file on this Mac, then saves them to Gmail, and waits at most 5 s in all. What Gmail did not take stays in the file, whole: recipients, reply thread, quoted mail, attachments. The saved drafts that are open are in the file too, with the message id Gmail confirmed. At the next start each opens in a compose window, a reply too, still linked to its draft in Gmail; a text Gmail did not have is saved once Gmail answers. A draft that was changed or is gone in Gmail in the meantime is not written over: a text Gmail never got stays open with one line that says why, and becomes a new draft only when the person edits, saves or closes it; the window of a text Gmail had closes, unless something was typed in it. A draft whose question is still open is kept, not saved. Quitting sends nothing, and nothing from the file is sent or put in the Outbox by itself. If a draft can be neither saved nor kept, `Cmd-Q`, the menu and an update say so and Fini stays open (decisions.md D195).
+  Acceptance: Without a network, type in a reply, quit at once, start, quit and start again: the reply is there with its recipients and quote, and once online Gmail has it as one draft. Change that draft on a phone before the last start: Gmail keeps the phone's version, and the line says so. Quit online with a draft open, start and type one letter: Gmail still has one draft, with its recipients and files.
 
 ### Replying to your own message
 
@@ -365,7 +367,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### `mailto:`
 
-- **REQ-CMP-50** A `mailto:` URL (RFC 6068) opens a compose window with To, Cc, Bcc, Subject and Body prefilled and From set to the *Default account for new mail*; other header fields are ignored, and nothing is sent automatically.
+- **REQ-CMP-50** A `mailto:` URL (RFC 6068) opens a compose window with To, Cc, Bcc, Subject and Body prefilled and From set to the *Default account for new mail*; other header fields are ignored, the body is sent as written rather than as Markdown, and nothing is sent automatically. A `mailto:` link clicked in a message opens the same window.
   Acceptance: `open "mailto:a@x.com?subject=Hi&body=Test"` opens a compose window with To `a@x.com`, Subject "Hi" and body "Test", and after 60 s with no input nothing has been sent and no Outbox entry exists; `mailto:a@x.com?from=evil@x.com` leaves From at the default account.
 
 ### Spelling

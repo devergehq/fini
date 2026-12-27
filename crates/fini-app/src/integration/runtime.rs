@@ -91,6 +91,8 @@ pub struct UiLoop {
     /// The time zone invites were last drawn in.
     zone: jiff::tz::TimeZone,
     calendar: Option<CalendarLoop>,
+    /// The UTC offset the triage engine has, for quiet hours.
+    tz: Option<i32>,
 }
 
 pub const UI_TICK: Duration = Duration::from_millis(250);
@@ -102,7 +104,8 @@ impl UiLoop {
             (s.settings.clone(), s.local_day())
         };
         let zone = crate::reader::invite::desk().borrow().zone();
-        UiLoop { hub, shared, seen: 0, applied, day, zone, calendar: None }
+        set_undo_delay(&shared, &applied);
+        UiLoop { hub, shared, seen: 0, applied, day, zone, tz: None, calendar: None }
     }
 
     /// With invite banners and meeting reminders (REQ-SET-28).
@@ -116,8 +119,12 @@ impl UiLoop {
     pub fn pass(&mut self, cx: &mut gpui::App, tz_offset_min: i32) -> bool {
         // Settings changed (the window or the file): re-apply them.
         if self.shared.borrow().settings != self.applied {
-            self.applied = self.shared.borrow().settings.clone();
+            let now = self.shared.borrow().settings.clone();
+            let before = std::mem::replace(&mut self.applied, now);
             apply_settings(&self.hub, &self.applied);
+            if before.compose.undo_send_secs != self.applied.compose.undo_send_secs {
+                set_undo_delay(&self.shared, &self.applied);
+            }
         }
         // Bodies the reader opened without a stored source: fetch them, and
         // show what came or failed (REQ-PRV-40).
@@ -142,6 +149,10 @@ impl UiLoop {
             c.tick(&self.hub, &self.shared, now, cx);
         }
         let zone = crate::reader::invite::desk().borrow().zone();
+        if self.tz != Some(day.1) {
+            self.hub.triage.lock().unwrap().settings.tz_offset_min = day.1;
+            self.tz = Some(day.1);
+        }
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
         let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day || zone != self.zone;
@@ -152,6 +163,12 @@ impl UiLoop {
         }
         redraw
     }
+}
+
+/// Hand *Undo send delay* to the composer: the next send is held for it. One
+/// already held keeps the time it was given.
+fn set_undo_delay(shared: &SharedRef, s: &crate::settings::Settings) {
+    crate::compose::engine(shared).borrow_mut().settings.undo_secs = s.compose.undo_send_secs;
 }
 
 /// Run `fut` on the app's runtime and hand its result to `done` on the UI
@@ -181,7 +198,7 @@ pub struct Boot {
     /// Hand it to the composer: `crate::compose::install_human(boot.human.take())`.
     pub human: Option<HumanCaller>,
     /// `writer.lock` (D85): held while the app runs, so `fini-sendd` stands down.
-    pub writer_lock: Option<fini_platform::lock::WriterLock>,
+    pub writer_lock: fini_platform::lock::WriterLock,
     /// Whether this launch came from the login item (launch hidden).
     pub login_launch: bool,
 }
@@ -193,19 +210,17 @@ pub fn claim_human() -> Option<HumanCaller> {
 }
 
 /// Start the integration: claim `HumanCaller`, run fini-platform's startup
-/// hooks (logging, the writer lock, the Dock badge, the launch mode), start
+/// hooks (logging, the Dock badge, the launch mode), start
 /// the sync loop on the runtime and mirror its model into `shared` on the UI
 /// thread. `integration` carries the accounts; pass
 /// `Integration::new(Triage::with_defaults())` when there are none yet.
-pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> Boot {
+/// `writer_lock` is the proof that no other Fini uses the folder.
+pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration, writer_lock: fini_platform::lock::WriterLock) -> Boot {
     let human = claim_human();
     let platform = fini_platform::host();
     if let Some(dir) = fini_platform::log::default_dir() {
         let _ = fini_platform::log::init(&dir);
     }
-    let store_dir = crate::settings::support_dir();
-    let _ = std::fs::create_dir_all(&store_dir);
-    let writer_lock = fini_platform::lock::WriterLock::try_acquire(&store_dir).ok().flatten();
     let login_launch = matches!(fini_platform::login::launch_mode(platform.as_ref()), fini_platform::login::LaunchMode::Hidden);
     let hub = integration.hub.clone();
     *hub.badge.lock().unwrap() = Some(fini_platform::badge::BadgeController::for_platform(
@@ -214,6 +229,7 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration) -> 
     ));
     hub.update_badge();
     super::engine::route_notification_clicks(fini_platform::host().as_ref(), &hub);
+    hub.triage.lock().unwrap().settings.tz_offset_min = shared.borrow().tz_offset_min;
     apply_settings(&hub, &shared.borrow().settings);
     install(hub.clone());
     crate::search::live::install(cx, std::rc::Rc::new(super::search::HubBackend::new(hub.clone())));
@@ -320,7 +336,7 @@ impl CalendarLoop {
                 Click::Answer { account, thread, invite, answer } => self.answer(shared, account, thread, invite, answer, now, cx),
                 Click::OpenThread(k) => open_threads(cx, &[k]),
                 Click::Stale { thread, uid, answer } => {
-                    self.post(&not_sent(&thread, &uid, "Meeting invite", format!("Fini restarted after this notification, so your {} wasn't sent. Answer in the message.", answer.label())));
+                    self.post(&not_sent(&settings, &thread, &uid, "Meeting invite", format!("Fini restarted after this notification, so your {} wasn't sent. Answer in the message.", answer.label())));
                     open_threads(cx, &[thread]);
                 }
                 Click::Join(url) => cx.open_url(&url),
@@ -394,6 +410,7 @@ impl CalendarLoop {
         use crate::views::reader::invite as card;
         let key = Key::new(&account, &i);
         let who = card::accounts(shared, &account);
+        let settings = shared.borrow().settings.clone();
         let thread = fini_triage::ThreadKey { account, thread };
         let said = answer.label();
         let desk = desk();
@@ -402,7 +419,7 @@ impl CalendarLoop {
         if entry.busy {
             drop(d);
             if !self.answering.iter().any(|w| w.key == key && w.answer == answer) {
-                self.post(&crate::calendar::not_sent(&thread, &key.uid, &i.summary, format!("Fini was still sending your earlier answer, so your {said} wasn't sent. Change it in the message.")));
+                self.post(&crate::calendar::not_sent(&settings, &thread, &key.uid, &i.summary, format!("Fini was still sending your earlier answer, so your {said} wasn't sent. Change it in the message.")));
             }
             return;
         }
@@ -413,7 +430,7 @@ impl CalendarLoop {
             // One question at a time: the open one stays, and is brought back.
             Some(s) if s.key != key => {
                 drop(d);
-                self.post(&crate::calendar::not_sent(&thread, &key.uid, &i.summary, format!("Fini is still asking for permission to use your calendar, so your {said} wasn't sent. Finish that, then answer in the message.")));
+                self.post(&crate::calendar::not_sent(&settings, &thread, &key.uid, &i.summary, format!("Fini is still asking for permission to use your calendar, so your {said} wasn't sent. Finish that, then answer in the message.")));
                 under = None;
             }
             Some(s) => {
@@ -495,7 +512,7 @@ impl CalendarLoop {
                     e.error.clone()
                 }
             };
-            failed.extend(why.map(|why| crate::calendar::not_sent(&w.thread, &w.key.uid, &w.title, why)));
+            failed.extend(why.map(|why| crate::calendar::not_sent(s, &w.thread, &w.key.uid, &w.title, why)));
             false
         });
         for n in failed {
@@ -549,16 +566,14 @@ pub fn default_integration() -> Integration {
 
 /// Push Settings into the running integration, at boot and on every change:
 /// the triage engine's settings (undo depth and toast, notification policy;
-/// REQ-SET-24, REQ-SET-15), the possibly-critical keywords (REQ-TRI-38), each
+/// REQ-SET-24, REQ-SET-15), the Dock badge, the possibly-critical keywords (REQ-TRI-38), each
 /// account's Screener switch and identity (D35), and the poll interval
 /// (REQ-SET-21).
 pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
     {
         let mut t = hub.triage.lock().unwrap();
-        let badge = t.settings.badge;
         let tz = t.settings.tz_offset_min;
         t.settings = s.triage_settings();
-        t.settings.badge = badge;
         t.settings.tz_offset_min = tz;
         t.keywords = s.keyword_list();
         let ids: Vec<_> = t.inbox.accounts.keys().cloned().collect();
@@ -571,9 +586,11 @@ pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
             }
         }
     }
+    hub.update_badge();
     *hub.account_order.lock().unwrap() = s.accounts.iter().map(|a| (a.account_id(), a.color)).collect();
     // The reader's remote-content mode (REQ-SET-26, D167).
     crate::reader::apply_remote_settings(s);
+    crate::reader::apply_mark_read(s.mark_read());
     hub.request(super::engine::Cmd::PollInterval(s.general.poll_interval_ms()));
     hub.bump();
 }

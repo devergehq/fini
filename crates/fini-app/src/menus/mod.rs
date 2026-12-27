@@ -41,6 +41,8 @@ pub struct Dynamic {
     pub original_colours: bool,
     pub full_screen: bool,
     pub undo_title: String,
+    /// "Redo" when there is nothing to redo.
+    pub redo_title: String,
     pub spellcheck: bool,
     pub plain_text: bool,
     pub account_sync_paused: bool,
@@ -340,6 +342,8 @@ pub fn build(state: &MenuState, d: &Dynamic, keymap: &Keymap) -> Vec<BuiltMenu> 
         }
         let title = if si.command.as_deref() == Some("fini.undo") {
             d.undo_title.clone()
+        } else if si.command.as_deref() == Some("fini.redo") && !d.redo_title.is_empty() {
+            d.redo_title.clone()
         } else {
             // The menu-bar frames keep a title's parenthetical ("Save As…
             // (.eml or PDF)"), so only context menus drop it (D152).
@@ -375,7 +379,7 @@ pub fn dock(state: &MenuState, d: &Dynamic) -> Vec<BuiltItem> {
     let mut out = Vec::new();
     for (item, cmd) in model::dock_items() {
         let Some(cmd) = cmd else { continue };
-        if item == "—" {
+        if item == "—" || UNSHIPPED.contains(&cmd.as_str()) {
             continue;
         }
         if item.starts_with("*one line per account") {
@@ -464,7 +468,7 @@ pub fn message_row_menu(keymap: &Keymap, count: usize, screener_sender: bool, bl
             } else if blocked_sender {
                 v.insert(1, ("Unblock Sender", "fini.screener.unblock"));
             }
-            let sub = v.into_iter().map(|(t, c)| ContextItem::new(t, Some(c.into()), row_hint(keymap, c))).collect();
+            let sub = v.into_iter().filter(|(_, c)| !UNSHIPPED.contains(c)).map(|(t, c)| ContextItem::new(t, Some(c.into()), row_hint(keymap, c))).collect();
             out.push(Some(ContextItem { submenu: sub, ..ContextItem::new("From Sender", None, None) }));
             continue;
         }
@@ -477,6 +481,9 @@ pub fn message_row_menu(keymap: &Keymap, count: usize, screener_sender: bool, bl
             continue;
         }
         let cmd = cmds.first().cloned();
+        if cmd.as_deref().is_some_and(|c| UNSHIPPED.contains(&c)) {
+            continue;
+        }
         let picker = item.contains(" ▸");
         let mut title = clean_item(item.split(" ▸").next().unwrap_or(item));
         // Move to and Label open their pickers: "…", as the frame's "Label…".
@@ -576,5 +583,17 @@ pub fn platform_name(p: Platform) -> &'static str {
     match p {
         Platform::Mac => "macOS",
         Platform::Windows => "Windows",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame's "⌫ / #", tested here while its row is hidden (REQ-MNU-08).
+    #[test]
+    fn a_row_with_two_listed_keys_shows_both() {
+        let km = Keymap::defaults(Platform::Mac, crate::keymap::Preset::Fini);
+        assert_eq!(item_hint(&km, "fini.agent_draft.discard", "`⌫` / `#`").as_deref(), Some("⌫ / #"));
     }
 }

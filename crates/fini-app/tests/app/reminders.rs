@@ -193,6 +193,89 @@ fn set_28_a_quiet_invite_posts_no_banner_and_no_badge() {
     assert!(matches!(quiet(0, &s), Post::AsMail(_)));
 }
 
+/// *Show message preview* off: what it is and the account, with the buttons,
+/// and no word of the event in anything that is shown.
+#[test]
+fn set_28_with_the_preview_off_nothing_of_the_event_is_shown() {
+    let (mut s, zone, now) = (settings(), dc::melbourne(), clock("09:00"));
+    s.set("notify.preview", "never".into()).unwrap();
+    // The second mail about an invite is known by what was stored at the first.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    let store = fini_store::Store::open(paths, &fini_core::secret::MemorySecretStore::new()).unwrap();
+    store.upsert_account(&fini_core::Account::new(AccountId::new("client"), "patrick@client.example", fini_core::ProviderKind::Gmail, fini_core::Ownership::Client)).unwrap();
+    fini_app::storage::Storage::new(Arc::new(store), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), dir.path().join("dl")).install(None);
+    let words = |n: &UserNotification| (n.title.clone(), n.subtitle.clone().unwrap(), n.body.clone());
+    let own = |a: &str, b: &str| (a.to_string(), b.to_string(), String::new());
+    let mut c = Center::default();
+    let mut invite = |n: usize| match c.arrived(arrived(n), &s, now, &zone) {
+        Post::Banner(b) => b,
+        p => panic!("{p:?}"),
+    };
+    let b = invite(0);
+    assert_eq!(words(&b), own("New invite", "Client"));
+    assert_eq!(b.actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Yes", "Maybe", "No", "Open in Fini"]);
+    assert_eq!(words(&invite(0)), own("Updated invite", "Client"));
+    assert_eq!(words(&invite(2)), own("Cancelled invite", "Client"));
+
+    let r = run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "12:00");
+    assert_eq!(r.iter().map(|x| words(&x.1)).collect::<Vec<_>>(), [own("Meeting in 15 min", "Client"), own("Meeting starting now", "Client")]);
+    assert_eq!(r[0].1.actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Join Google Meet", "Snooze 5 min"]);
+
+    let thread = fini_triage::ThreadKey { account: AccountId::new("client"), thread: ThreadId::new("t-invite") };
+    let failed = |s: &Settings| words(&fini_app::calendar::not_sent(s, &thread, "u", "Quarterly numbers", "Ava's calendar said no".into()));
+    assert_eq!(failed(&s), ("Your answer wasn't sent".into(), "Client".into(), "Click to see why in the message.".into()));
+    s.set("notify.preview", "always".into()).unwrap();
+    assert_eq!(failed(&s), ("Quarterly numbers".into(), "Your answer wasn't sent".into(), "Ava's calendar said no".into()));
+    fini_app::storage::uninstall();
+}
+
+/// Notifications off, for all or for one account, holds for its calendar too
+/// (D198). Turned on again, what is still ahead reminds.
+#[test]
+fn set_28_notifications_off_silences_invites_and_reminders() {
+    let (zone, now) = (dc::melbourne(), clock("09:00"));
+    let all = |s: &mut Settings, on: bool| s.notify.enabled = on;
+    let one = |s: &mut Settings, on: bool| { s.notify.accounts.insert("client".into(), on); };
+    for set in [&all as &dyn Fn(&mut Settings, bool), &one] {
+        let mut s = settings();
+        let mut c = center(vec![meeting("m", "10:30")], &s);
+        let lead = run(&mut c, &s, "10:15", "10:15");
+        c.click(&lead[0].1.id, Some("snooze"), clock("10:16"));
+        set(&mut s, false);
+        assert!(run(&mut c, &s, "10:16", "12:00").is_empty(), "the snoozed one too");
+        assert!(run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "12:00").is_empty());
+        for n in [0, 2] {
+            assert_eq!(Center::default().arrived(arrived(n), &s, now, &zone), Post::Nothing);
+        }
+        s.calendar.notify.new_invite = "badge".into();
+        assert_eq!(Center::default().arrived(arrived(0), &s, now, &zone), Post::Nothing);
+        let mut c = center(vec![meeting("m", "10:30")], &s);
+        assert!(run(&mut c, &s, "10:15", "10:19").is_empty());
+        set(&mut s, true);
+        assert_eq!(times(&run(&mut c, &s, "10:20", "10:30")), ["10:20", "10:30"]);
+    }
+    let mut s = settings();
+    s.notify.accounts.insert("personal".into(), false);
+    assert_eq!(run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "12:00").len(), 2, "another account's switch");
+}
+
+/// Quiet hours: an invite is its mail, which notifies only when it is
+/// Critical; the Dock count and meeting reminders do not wait.
+#[test]
+fn set_28_quiet_hours_hold_back_invites_and_not_reminders() {
+    let (mut s, zone, now) = (settings(), dc::melbourne(), clock("09:00"));
+    s.set("notify.quiet_hours.enabled", true.into()).unwrap();
+    let post = |s: &Settings, a: Arrived| Center::default().arrived(a, s, now, &zone);
+    assert!(matches!(post(&s, arrived(0)), Post::Banner(_)), "09:00 is outside 22:00 to 07:00");
+    (s.notify.quiet_hours.from, s.notify.quiet_hours.to) = ("08:30".into(), "11:00".into());
+    assert_eq!(post(&s, Arrived { mail: None, ..arrived(0) }), Post::Nothing);
+    assert!(matches!(post(&s, arrived(0)), Post::AsMail(_)), "Critical mail still notifies");
+    assert_eq!(times(&run(&mut center(vec![meeting("m", "10:30")], &s), &s, "09:00", "12:00")), ["10:15", "10:30"]);
+    s.calendar.notify.new_invite = "badge".into();
+    assert!(matches!(post(&s, Arrived { mail: None, ..arrived(0) }), Post::Badge(_)));
+}
+
 #[test]
 fn set_28_the_sound_setting_names_the_sound() {
     let mut s = settings();

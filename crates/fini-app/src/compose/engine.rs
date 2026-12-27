@@ -4,7 +4,7 @@
 //! [`Job`]s and run by [`pump`], so the engine itself is synchronous and
 //! testable step by step.
 
-use super::composer::{Composer, ComposerId, Conflict, Field, Kind, SigState};
+use super::composer::{AsWritten, Composer, ComposerId, Conflict, Field, Kind, SigState};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
@@ -13,6 +13,7 @@ use crate::state::mailbox::DraftMarks;
 use crate::state::toast::Toast;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::{HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
+use fini_platform::mailto::Mailto;
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
 use fini_provider::{Provider, ProviderError};
 use std::cell::RefCell;
@@ -72,6 +73,9 @@ pub enum Job {
     Send { key: String, account: AccountId, msg: OutgoingMessage, again: bool },
     ListSendAs { account: AccountId },
     ListDrafts { account: AccountId },
+    /// The draft in Gmail a kept text belongs to: by its id, or, when a save
+    /// got no answer, by the Message-ID.
+    CheckKept { composer: ComposerId, account: AccountId, draft: Option<String>, message_id: String },
 }
 
 #[derive(Debug)]
@@ -81,6 +85,7 @@ pub enum Done {
     Sent { key: String, result: Result<SendReceipt, SendError> },
     SendAs { account: AccountId, result: Result<Vec<SendAsAlias>, ProviderError> },
     Drafts { account: AccountId, result: Result<Vec<(ProviderDraft, Vec<u8>)>, ProviderError> },
+    KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
 }
 
 /// A draft known at the provider, for the Drafts view and remote edits (REQ-CMP-10/47).
@@ -143,6 +148,18 @@ pub struct ComposeEngine {
     /// Draft messages that are no more (replaced, sent or deleted here): the
     /// synced copy loses its Draft marker before the provider says so.
     gone_drafts: std::collections::HashSet<String>,
+    /// Drafts from the last quit's file that Gmail does not have yet
+    /// (REQ-CMP-56), and that file.
+    pub(super) kept: HashMap<ComposerId, super::kept::Kept>,
+    pub(super) kept_file: Option<std::path::PathBuf>,
+    /// The file was read at the start, or there was none.
+    pub kept_read: bool,
+    /// The drafts the file has now.
+    pub(super) filed: HashSet<ComposerId>,
+    /// The drafts a window shows, as the quit found them.
+    pub(super) open: HashSet<ComposerId>,
+    /// The text of each save that is under way ([`super::kept::of_composer`]).
+    pub(super) out: HashMap<ComposerId, String>,
     pub settings: ComposeSettings,
     /// False only while the user chose Go Offline: then nothing is sent. A
     /// failed send never changes it (REQ-CMP-31).
@@ -154,6 +171,9 @@ pub struct ComposeEngine {
     removed: HashSet<AccountId>,
     pub picker: Option<Picker>,
     pub quit: Option<QuitState>,
+    /// Overdue sends whose question was put aside with Escape. They wait in
+    /// the Outbox; the next launch asks again.
+    aside: HashSet<String>,
     pub jobs: Vec<Job>,
     /// A compose window to bring forward instead of opening a second copy.
     pub focus_requests: Vec<ComposerId>,
@@ -202,6 +222,7 @@ fn snapshot(c: &Composer) -> Snapshot {
         bcc: c.bcc.clone(),
         subject: c.subject.clone(),
         body: c.body.clone(),
+        as_written: c.as_written.clone(),
         reply_thread: c.reply_thread.as_ref().map(|t| t.to_string()),
         calendar_reply: c.calendar_reply.clone(),
     }
@@ -233,12 +254,19 @@ impl ComposeEngine {
             discarded: HashMap::new(),
             known_drafts: vec![],
             gone_drafts: Default::default(),
+            kept: HashMap::new(),
+            kept_file: None,
+            kept_read: true,
+            filed: HashSet::new(),
+            open: HashSet::new(),
+            out: HashMap::new(),
             settings: ComposeSettings::default(),
             online: true,
             unreachable: HashSet::new(),
             removed: HashSet::new(),
             picker: None,
             quit: None,
+            aside: HashSet::new(),
             jobs: vec![],
             focus_requests: vec![],
             notices: vec![],
@@ -270,7 +298,7 @@ impl ComposeEngine {
     /// true, whether or not any composer is drawn (D168). An overdue send
     /// waits on the person, not on time, and does not keep it ticking.
     pub fn busy(&self) -> bool {
-        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty()) || self.quit.is_some() || !self.recovered
+        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty() && !self.waits_for_person(c.id)) || self.looks() || self.quit.is_some() || !self.recovered
     }
 
     /// Ask the app to tick while the engine is busy (D168).
@@ -353,7 +381,7 @@ impl ComposeEngine {
 
     // ------------------------------------------------------------ composers
 
-    fn alloc(&mut self) -> ComposerId {
+    pub(super) fn alloc(&mut self) -> ComposerId {
         let id = ComposerId(self.next_id);
         self.next_id += 1;
         id
@@ -536,6 +564,8 @@ impl ComposeEngine {
         let now = self.now();
         let Some(c) = self.composers.get_mut(&id) else { return };
         c.touch(now);
+        self.person_saves(id);
+        let c = &self.composers[&id];
         if c.draft_id.is_none() && !c.saving && c.has_content() {
             self.save_now(id);
         }
@@ -547,8 +577,13 @@ impl ComposeEngine {
     pub fn set_from(&mut self, id: ComposerId, email: &str) -> bool {
         let Some((acc, alias)) = self.identities.owner(email).map(|(a, al)| (a.clone(), al)) else { return false };
         let now = self.now();
+        let acc_id = acc.account.clone();
         let (sig, parts) = self.signature_with_parts(&alias.email);
         let from_name = self.name_for(&alias);
+        self.person_saves(id);
+        if self.composers.get(&id).is_some_and(|c| c.account != acc_id) {
+            self.kept_moved(id);
+        }
         let Some(c) = self.composers.get_mut(&id) else { return false };
         c.from = alias.email.clone();
         c.from_name = from_name;
@@ -589,16 +624,18 @@ impl ComposeEngine {
         if c.saving || !c.dirty() {
             return;
         }
-        if !self.backends.contains_key(&c.account) {
+        if !self.backends.contains_key(&c.account) || self.kept.get(&id).is_some_and(|k| k.check != super::kept::Check::Clear) {
             return;
         }
         c.saving = true;
+        self.out.insert(id, super::kept::of_composer(c));
         let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content: Self::content(c, now), rev: c.rev };
         self.jobs.push(job);
     }
 
     /// Debounced autosave: 2 s after typing stops (REQ-CMP-09).
     pub fn autosave(&mut self) {
+        self.check_kept();
         let now = self.now();
         let due: Vec<ComposerId> = self
             .composers
@@ -640,7 +677,7 @@ impl ComposeEngine {
         }
     }
 
-    fn apply_remote(c: &mut Composer, raw: &[u8]) {
+    pub fn apply_remote(c: &mut Composer, raw: &[u8]) {
         let (mut body, subject, to) = remote_fields(raw);
         if let Some(sig) = c.live_signature().map(super::signature::html_to_text) {
             if let Some(b) = body.trim_end().strip_suffix(sig.trim_end()) {
@@ -648,6 +685,10 @@ impl ComposeEngine {
             }
         }
         c.body = body;
+        // The text part does not say which text was to stay as written: a
+        // picture the draft's own HTML did not have must not appear.
+        let html = fini_mime::ParsedMessage::parse(raw).html_bodies;
+        c.as_written = if super::markdown::adds_picture(&c.body, html.first().map_or("", |h| h)) { AsWritten::all(&c.body) } else { None };
         c.subject = subject;
         c.to = to;
         c.cursor = c.cursor.min(c.body.chars().count());
@@ -671,7 +712,13 @@ impl ComposeEngine {
     /// Discard (REQ-CMP-46): the provider draft is deleted; the composer is
     /// kept while its undo entry lives. Returns the undo key.
     pub fn discard(&mut self, id: ComposerId) -> Option<String> {
-        let c = self.composers.remove(&id)?;
+        let unchecked = self.unchecked(id);
+        let mut c = self.composers.remove(&id)?;
+        self.kept_done(id);
+        if unchecked {
+            // Gmail's draft may be another one by now: it stays.
+            c.draft_id = None;
+        }
         self.parked.retain(|_, v| *v != id);
         self.hosts.retain(|_, v| *v != id);
         if let Some(d) = &c.draft_id {
@@ -754,6 +801,12 @@ impl ComposeEngine {
     /// Why Send cannot go ahead, or must ask first (REQ-CMP-07/23/24/26).
     /// `Err(msg)` blocks; `Ok(Some(msg))` asks once; `Ok(None)` sends.
     pub fn preflight(&mut self, id: ComposerId) -> Result<Option<String>, String> {
+        if self.needs_from(id) {
+            return Err("Choose a From address before sending.".into());
+        }
+        if self.unchecked(id) && self.composers.get(&id).is_some_and(|c| c.draft_id.is_some()) {
+            return Err("Fini has not looked at this draft in Gmail yet. Send it when you are online.".into());
+        }
         let c = self.composers.get_mut(&id).ok_or("no composer")?;
         if c.has_invalid_recipient() {
             return Err("Fix the address shown in red before sending.".into());
@@ -833,6 +886,7 @@ impl ComposeEngine {
         self.confirmed.retain(|k| *k != key);
         self.sends.push(entry);
         self.persist();
+        self.kept_done(id);
         self.held.insert(key.clone(), c);
         Some((key, release))
     }
@@ -858,6 +912,7 @@ impl ComposeEngine {
         c.bcc = s.snapshot.bcc.clone();
         c.subject = s.snapshot.subject.clone();
         c.body = s.snapshot.body.clone();
+        c.as_written = s.snapshot.as_written.clone();
         c.cursor = c.body.chars().count();
         c.draft_id = s.draft.clone();
         c.thread = s.thread.as_deref().map(ThreadId::new);
@@ -986,6 +1041,16 @@ impl ComposeEngine {
         resume
     }
 
+    /// The overdue send the user is asked about now.
+    pub fn overdue_asked(&self) -> Option<&StoredSend> {
+        self.sends.iter().find(|s| s.state == SendState::Overdue && !self.aside.contains(&s.key))
+    }
+
+    /// Escape on that question: nothing is sent or dropped.
+    pub fn put_aside(&mut self, key: &str) {
+        self.aside.insert(key.to_string());
+    }
+
     /// The overdue prompt's answers.
     pub fn overdue(&mut self, key: &str, choice: &str) -> Option<ComposerId> {
         if !self.sends.iter().any(|s| s.key == key && s.state == SendState::Overdue) {
@@ -1001,6 +1066,7 @@ impl ComposeEngine {
     /// in Drafts. The caller drops the key's undo entry.
     pub fn outbox_action(&mut self, key: &str, choice: &str) -> Option<ComposerId> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state != SendState::Sending)?;
+        self.aside.remove(key);
         match choice {
             "send_now" => {
                 let now = self.now();
@@ -1139,6 +1205,7 @@ impl ComposeEngine {
         match done {
             Done::DraftSaved { composer, account, rev, result } => {
                 let now = self.now();
+                self.out.remove(&composer);
                 let Some(c) = self.composers.get_mut(&composer) else {
                     // Sent or discarded meanwhile: a draft created now is orphaned.
                     if let Ok(d) = result {
@@ -1168,6 +1235,11 @@ impl ComposeEngine {
                         self.forget_known(&known.draft);
                         self.gone_drafts.remove(&known.message);
                         self.known_drafts.push(known);
+                        if !self.composers[&id].dirty() {
+                            self.kept_done(id);
+                        } else if self.kept.contains_key(&id) {
+                            self.keep_kept();
+                        }
                         if self.composers[&id].dirty() {
                             let c = self.composers.get_mut(&id).unwrap();
                             c.edited_at_ms = c.edited_at_ms.or(Some(now));
@@ -1184,6 +1256,7 @@ impl ComposeEngine {
                     Err(e) => self.notices.push(format!("Draft not saved: {e}")),
                 }
             }
+            Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
             Done::DraftDeleted { draft, result, .. } => {
                 self.forget_known(&draft);
                 if let Err(e) = result {
@@ -1282,40 +1355,27 @@ impl ComposeEngine {
 
     // ------------------------------------------------------------- mailto
 
-    /// A `mailto:` URL (RFC 6068, REQ-CMP-50): To, Cc, Bcc, Subject and Body
+    /// A `mailto:` link (RFC 6068, REQ-CMP-50): To, Cc, Bcc, Subject and Body
     /// only; From is the default account for new mail; nothing is sent.
     pub fn mailto(&mut self, url: &str, default_account: &AccountId) -> Option<ComposerId> {
-        let rest = url.strip_prefix("mailto:").or_else(|| url.strip_prefix("MAILTO:"))?;
-        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let m = match Mailto::read(url) {
+            Ok((m, _)) => m,
+            Err(e) => {
+                tracing::info!(reason = ?e, "mailto link not opened");
+                return None;
+            }
+        };
         let id = self.new_message(default_account);
         let c = self.composers.get_mut(&id).unwrap();
-        let mut to: Vec<String> = vec![];
-        let p = pct_decode(path);
-        if !p.is_empty() {
-            to.push(p);
-        }
-        for kv in query.split('&').filter(|s| !s.is_empty()) {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            let v = pct_decode(v);
-            match k.to_ascii_lowercase().as_str() {
-                "to" => to.push(v),
-                "cc" => {
-                    c.cc = v;
-                    c.show_cc = true;
-                }
-                "bcc" => {
-                    c.bcc = v;
-                    c.show_bcc = true;
-                }
-                "subject" => c.subject = v,
-                "body" => {
-                    c.body = v.replace("\r\n", "\n");
-                    c.cursor = 0;
-                }
-                _ => {} // from, in-reply-to, attachments …: ignored (05 D10)
-            }
-        }
-        c.to = to.join(", ");
+        c.to = m.to.join(", ");
+        c.cc = m.cc.join(", ");
+        c.show_cc = !c.cc.is_empty();
+        c.bcc = m.bcc.join(", ");
+        c.show_bcc = !c.bcc.is_empty();
+        c.subject = m.subject.unwrap_or_default();
+        c.body = m.body.unwrap_or_default();
+        c.cursor = 0;
+        c.as_written = AsWritten::all(&c.body);
         Some(id)
     }
 
@@ -1371,24 +1431,6 @@ pub fn size_line(bytes: u64) -> String {
     format!("{mb} MB of {} MB limit", GMAIL_LIMIT / (1024 * 1024))
 }
 
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Body text, subject and To of a raw draft.
 /// The text a person wrote, without what compose adds when it builds the
 /// plain part: the `-- ` signature block, a forward header block, a reply
@@ -1428,6 +1470,13 @@ pub fn human() -> Option<&'static HumanCaller> {
     HUMAN.get()
 }
 
+async fn save_draft(b: &Backend, draft: Option<&str>, content: &DraftContent) -> Result<fini_provider::model::Draft, ProviderError> {
+    match draft {
+        Some(d) => b.drafts.update_draft(d, content).await,
+        None => b.drafts.create_draft(content).await,
+    }
+}
+
 /// Whether an earlier try reached the provider: its reply can be lost after
 /// the message was accepted (REQ-CMP-31). When that cannot be found out, the
 /// send waits for its next try.
@@ -1440,15 +1489,42 @@ async fn already_sent(b: &Backend, msg: &OutgoingMessage) -> Result<Option<SendR
     }
 }
 
+/// The draft in Gmail a kept text belongs to, as it is now. One Fini has the
+/// id of is asked for by it, and only Gmail's "not found" about that draft
+/// means it is gone: a list can lack it for a while. A text whose first save
+/// got no answer has no id; the list is searched for its Message-ID.
+async fn find_kept(b: &Backend, draft: Option<&str>, message_id: &str) -> Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> {
+    if let Some(id) = draft {
+        return match b.drafts.get_draft(id).await {
+            Err(ProviderError::NotFound) => Ok(None),
+            r => r.map(Some),
+        };
+    }
+    for d in b.drafts.list_drafts().await? {
+        let raw = match b.drafts.get_raw(&d.provider_message_id).await {
+            Err(ProviderError::NotFound) => continue,
+            r => r?,
+        };
+        if super::kept::message_id(&raw).as_deref() == Some(message_id) {
+            return Ok(Some((d, raw)));
+        }
+    }
+    Ok(None)
+}
+
 async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Done> {
     let missing = || ProviderError::Protocol("account has no provider".into());
     Some(match job {
         Job::SaveDraft { composer, account, draft, content, rev } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
-                Some(b) => match &draft {
-                    Some(d) => b.drafts.update_draft(d, &content).await,
-                    None => b.drafts.create_draft(&content).await,
+                Some(b) => match save_draft(b, draft.as_deref(), &content).await {
+                    // The conversation it answers may have been deleted for
+                    // good since: then it is a draft on its own.
+                    Err(ProviderError::NotFound | ProviderError::Http { status: 400, .. }) if content.thread_id.is_some() => {
+                        save_draft(b, draft.as_deref(), &DraftContent { thread_id: None, ..content }).await
+                    }
+                    r => r,
                 },
             };
             Done::DraftSaved { composer, account, rev, result }
@@ -1498,6 +1574,13 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
             };
             Done::SendAs { account, result }
         }
+        Job::CheckKept { composer, account, draft, message_id } => {
+            let result = match backends.get(&account) {
+                None => Err(missing()),
+                Some(b) => find_kept(b, draft.as_deref(), &message_id).await,
+            };
+            Done::KeptChecked { composer, account, result }
+        }
         Job::ListDrafts { account } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
@@ -1529,8 +1612,13 @@ pub type JobFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Option<D
 pub fn job_futures(engine: &EngineRef) -> Vec<JobFuture> {
     let (jobs, backends) = {
         let mut e = engine.borrow_mut();
-        (e.take_jobs(), Arc::new(e.backends.clone()))
+        (e.take_jobs(), e.backends.clone())
     };
+    futures_of(jobs, backends)
+}
+
+pub(super) fn futures_of(jobs: Vec<Job>, backends: HashMap<AccountId, Backend>) -> Vec<JobFuture> {
+    let backends = Arc::new(backends);
     jobs.into_iter()
         .map(|j| {
             let b = backends.clone();

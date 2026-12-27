@@ -57,6 +57,26 @@ pub struct GmailProvider {
     migrated: tokio::sync::Mutex<bool>,
 }
 
+/// The server closed or reset the connection instead of answering: a connection
+/// kept from an earlier request may be closed by the time the next one uses it.
+/// Not a timeout, and not a connection that never came about.
+fn closed_before_answer(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    if e.is_timeout() || e.is_connect() {
+        return false;
+    }
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        if s.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message())
+            || s.downcast_ref::<std::io::Error>().is_some_and(|i| matches!(i.kind(), ConnectionReset | ConnectionAborted | BrokenPipe))
+        {
+            return true;
+        }
+        source = s.source();
+    }
+    false
+}
+
 impl GmailProvider {
     /// Label operations as `batchModify` calls (up to 1,000 ids each).
     async fn batch_modify(&self, ops: &[m::LabelOp]) -> ProviderResult<()> {
@@ -114,7 +134,8 @@ impl GmailProvider {
         self.creds.access_token(&self.http, &self.endpoints).await.map_err(token_err)
     }
 
-    /// Sends one request, refreshing once on `401`.
+    /// Sends one request, refreshing once on `401`. A read whose connection closed
+    /// before the answer is sent once more; a write never is, as Gmail may have done it.
     async fn call(
         &self,
         method: Method,
@@ -123,6 +144,7 @@ impl GmailProvider {
         body: Option<serde_json::Value>,
     ) -> ProviderResult<(StatusCode, String)> {
         let mut retried = false;
+        let mut resent = false;
         let units = crate::pace::units_for(method.as_str(), path);
         loop {
             self.pacer.acquire(units).await;
@@ -131,7 +153,17 @@ impl GmailProvider {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(|e| ProviderError::Offline(e.to_string()))?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if method == Method::GET && !resent && closed_before_answer(&e) => {
+                    resent = true;
+                    // Only the kind of request: the rest of the path names a message.
+                    let kind = path.split('/').next().unwrap_or_default();
+                    tracing::info!(kind, "gmail: connection closed before the answer; reading once more");
+                    continue;
+                }
+                Err(e) => return Err(ProviderError::Offline(e.to_string())),
+            };
             let status = resp.status();
             let retry_after = resp
                 .headers()
@@ -489,6 +521,11 @@ pub fn plan_batch_modify(ops: &[m::LabelOp]) -> Vec<BatchModifyRequest> {
     out
 }
 
+fn message_page(r: ListMessagesResponse) -> m::Page<m::MessageRef> {
+    let items = r.messages.into_iter().map(|x| m::MessageRef { provider_message_id: x.id, provider_thread_id: x.thread_id }).collect();
+    m::Page { items, next_page_token: r.next_page_token }
+}
+
 #[async_trait]
 impl Provider for GmailProvider {
     fn kind(&self) -> m::ProviderKind {
@@ -517,14 +554,7 @@ impl Provider for GmailProvider {
             q.push(("pageToken", t.to_string()));
         }
         let r: ListMessagesResponse = self.get_json("messages", &q).await?;
-        Ok(m::Page {
-            items: r
-                .messages
-                .into_iter()
-                .map(|x| m::MessageRef { provider_message_id: x.id, provider_thread_id: x.thread_id })
-                .collect(),
-            next_page_token: r.next_page_token,
-        })
+        Ok(message_page(r))
     }
 
     async fn list_messages_matching(&self, query: Option<&str>, page_token: Option<&str>, page_size: u32) -> ProviderResult<m::Page<m::MessageRef>> {
@@ -536,14 +566,7 @@ impl Provider for GmailProvider {
             q.push(("pageToken", t.to_string()));
         }
         let r: ListMessagesResponse = self.get_json("messages", &q).await?;
-        Ok(m::Page {
-            items: r
-                .messages
-                .into_iter()
-                .map(|x| m::MessageRef { provider_message_id: x.id, provider_thread_id: x.thread_id })
-                .collect(),
-            next_page_token: r.next_page_token,
-        })
+        Ok(message_page(r))
     }
 
     async fn message_total(&self) -> ProviderResult<Option<u64>> {
@@ -557,28 +580,34 @@ impl Provider for GmailProvider {
     }
 
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<m::MessageMeta>> {
-        let results: Vec<Option<m::MessageMeta>> = stream::iter(ids.iter().cloned())
-            .map(|id| async move {
-                let q = [
-                    ("format", "metadata".to_string()),
-                    ("metadataHeaders", "From".into()),
-                    ("metadataHeaders", "To".into()),
-                    ("metadataHeaders", "Cc".into()),
-                    ("metadataHeaders", "Subject".into()),
-                    ("metadataHeaders", "Message-ID".into()),
-                    ("metadataHeaders", "Delivered-To".into()),
-                ];
-                match self.get_json::<Message>(&format!("messages/{id}"), &q).await {
-                    Ok(msg) => message_meta(&msg).map(Some),
-                    // Deleted between listing and fetching: skip.
-                    Err(ProviderError::NotFound) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            })
-            .buffered(METADATA_CONCURRENCY)
-            .try_collect()
-            .await?;
+        // Deleted between listing and fetching: skip.
+        let results: Vec<Option<m::MessageMeta>> =
+            stream::iter(ids.iter().cloned()).map(|id| async move { self.look_up(&id).await }).buffered(METADATA_CONCURRENCY).try_collect().await?;
         Ok(results.into_iter().flatten().collect())
+    }
+
+    async fn look_up(&self, id: &str) -> ProviderResult<Option<m::MessageMeta>> {
+        let q = [
+            ("format", "metadata".to_string()),
+            ("metadataHeaders", "From".into()),
+            ("metadataHeaders", "To".into()),
+            ("metadataHeaders", "Cc".into()),
+            ("metadataHeaders", "Subject".into()),
+            ("metadataHeaders", "Message-ID".into()),
+            ("metadataHeaders", "Delivered-To".into()),
+        ];
+        match self.get_json::<Message>(&format!("messages/{id}"), &q).await {
+            Ok(msg) => message_meta(&msg).map(Some),
+            Err(ProviderError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn list_labelled(&self, label: &str, page_token: Option<&str>) -> ProviderResult<m::Page<m::MessageRef>> {
+        let mut q = vec![("maxResults", LIST_PAGE_SIZE.to_string()), ("labelIds", label.to_string()), ("includeSpamTrash", "true".into())];
+        q.extend(page_token.map(|t| ("pageToken", t.to_string())));
+        let r: ListMessagesResponse = self.get_json("messages", &q).await?;
+        Ok(message_page(r))
     }
 
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
@@ -746,6 +775,12 @@ impl Provider for GmailProvider {
     async fn delete_draft(&self, draft_id: &str) -> ProviderResult<()> {
         self.call(Method::DELETE, &format!("drafts/{draft_id}"), &[], None).await?;
         Ok(())
+    }
+
+    async fn get_draft(&self, draft_id: &str) -> ProviderResult<(m::Draft, Vec<u8>)> {
+        let d: Draft = self.get_json(&format!("drafts/{draft_id}"), &[("format", "raw".into())]).await?;
+        let raw = decode_b64url(d.message.raw.as_deref().ok_or_else(|| ProviderError::Protocol("no raw".into()))?)?;
+        Ok((draft_model(&d), raw))
     }
 
     async fn list_send_as(&self) -> ProviderResult<Vec<m::SendAsAlias>> {

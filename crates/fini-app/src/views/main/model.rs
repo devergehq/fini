@@ -38,13 +38,16 @@ pub struct Shared {
     pub system_accent: SystemAccent,
     pub reduce_motion: bool,
     pub high_contrast: bool,
-    pub default_mailto: bool,
+    /// What opens `mailto:` links. `None`: nothing, or not known.
+    pub default_mail: Option<fini_platform::MailHandler>,
     /// Milliseconds since the epoch, for frecency, and for list times
     /// when `live_clock` is off (tests and design captures).
     pub now_ms: i64,
     /// Read the system clock for list times; off by default so tests and
     /// design captures are deterministic.
     pub live_clock: bool,
+    /// Windows of any kind that are open, counted when the menus are built.
+    pub windows_open: usize,
     /// Minutes east of UTC, for list times.
     pub tz_offset_min: i32,
     /// The self-updater (REQ-PLT-14).
@@ -52,6 +55,11 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Fini opens `mailto:` links.
+    pub fn is_default_mail(&self) -> bool {
+        self.default_mail.as_ref().is_some_and(|m| m.is_fini)
+    }
+
     pub fn new(mailbox: Mailbox, keymap: Keymap) -> Shared {
         Shared {
             mailbox,
@@ -63,9 +71,10 @@ impl Shared {
             system_accent: SystemAccent::Blue,
             reduce_motion: false,
             high_contrast: false,
-            default_mailto: false,
+            default_mail: None,
             now_ms: 1_800_000_000_000,
             live_clock: false,
+            windows_open: 1,
             tz_offset_min: 0,
             update: crate::update::UpdateState::default(),
         }
@@ -137,6 +146,17 @@ pub enum Request {
     /// "Revoke Access and Remove…", confirmed with the typed address.
     RemoveAccount { account: AccountId, address: String },
     Settings,
+    /// Settings › Accounts, where the user picks which account is meant.
+    Accounts,
+    /// Settings › Accounts with the add-account sheet open.
+    AddAccount,
+    /// Hand a web address to the default browser.
+    OpenUrl(String),
+    /// Close every window, each as its own close does.
+    CloseAll,
+    MinimizeAll,
+    /// The clipboard's text, without a picture beside it, at the caret.
+    PastePlain,
     ToggleFullScreen,
     Minimize,
     Hide,
@@ -147,6 +167,8 @@ pub enum Request {
     SyncActivity,
     /// "Check for Updates…" (REQ-PLT-14).
     CheckForUpdates,
+    /// "Make Fini the Default Mail App" (REQ-PLT-10).
+    MakeDefaultMail,
     /// About Fini: name and version, as a native alert.
     About,
     /// Put text on the clipboard.
@@ -275,6 +297,8 @@ pub struct WindowModel {
     anchor: Option<(usize, ThreadId)>,
     pub selection: BTreeSet<ThreadId>,
     pub layout: Layout,
+    /// "Show shortcut bar" in Settings as this window last followed it.
+    footer_setting: bool,
     pub width: f32,
     pub height: f32,
     /// Stacked mode with the thread open full width.
@@ -284,6 +308,8 @@ pub struct WindowModel {
     /// The list shows results for a query still being typed (D177): no row
     /// is selected, so none is opened or marked read.
     pub search_preview: bool,
+    /// No row is selected until the user picks one (`app::open_windows`).
+    pub nothing_open: bool,
     pub compose: Option<ComposeHost>,
     pub back: Vec<View>,
     pub forward: Vec<View>,
@@ -293,12 +319,14 @@ pub struct WindowModel {
     pub zoom: Zoom,
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
+    /// The focus ring of the question on screen ([`crate::views::question`]).
+    pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
     /// The send whose toast this window shows, or will again once a newer
     /// toast ends, by its Outbox key.
     pub following: Option<String>,
     pub requests: Vec<Request>,
-    /// Every command run, in order (the audit trail tests read).
+    /// Every command asked for, in order, refused ones too (tests read it).
     pub ran: Vec<String>,
     /// Search terms the list and the reader highlight for the current view
     /// (REQ-SRC-12); refreshed before each frame.
@@ -351,12 +379,14 @@ impl WindowModel {
             cursor: 0,
             selection: BTreeSet::new(),
             layout: Layout { footer_visible: footer, ..Layout::default() },
+            footer_setting: footer,
             width: w,
             height: h,
             stacked_open: false,
             chord: ChordState::default(),
             search: TextBuffer::default(),
             search_preview: false,
+            nothing_open: false,
             compose: None,
             back: vec![],
             forward: vec![],
@@ -365,6 +395,7 @@ impl WindowModel {
             zoom: Zoom::default(),
             full_screen: false,
             dialog: None,
+            ring: Default::default(),
             toast: None,
             following: None,
             requests: vec![],
@@ -409,6 +440,7 @@ impl WindowModel {
             draft_body: draft.map(|d| d.body.text.clone()),
             draft_cursor: draft.map(|d| d.body.cursor).unwrap_or(0),
             draft_account: draft.map(|d| d.account.to_string()),
+            kept: draft.and_then(|d| crate::compose::kept_key(&self.shared, d)),
             filter: self.filter.iter().map(|a| a.to_string()).collect(),
         }
     }
@@ -435,7 +467,7 @@ impl WindowModel {
         // saved: at launch the accounts may not be mirrored in yet.
         m.filter = w.filter.iter().map(|a| AccountId::new(a.as_str())).collect();
         if let Some(sel) = &w.selection {
-            if let Some(i) = m.rows().iter().position(|r| r.thread.as_str() == sel) {
+            if let Some(i) = m.list().iter().position(|r| r.thread.as_str() == sel) {
                 m.put_cursor(i);
             }
         }
@@ -458,16 +490,14 @@ impl WindowModel {
             return Rc::new(rows);
         }
         let s = self.shared.borrow();
-        let rows = s.mailbox.rows_shared(&self.view, &self.filter);
         if self.unread_only && self.view.has_read_filter() {
             // Unread cuts the list to its unread threads; the band above
             // stays (D169). The thread under the cursor stays too, though
             // opening it marked it read, so the reader never loses it; it
             // leaves once the cursor does.
-            let keep = self.anchor.as_ref().map(|(_, id)| id);
-            return Rc::new(rows.iter().filter(|r| r.critical_band || s.mailbox.is_unread(&r.thread) || Some(&r.thread) == keep).cloned().collect());
+            return s.mailbox.unread_rows(&self.view, &self.filter, self.anchor.as_ref().map(|(_, id)| id));
         }
-        rows
+        s.mailbox.rows_shared(&self.view, &self.filter)
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -476,24 +506,28 @@ impl WindowModel {
 
     /// Where the cursor's row is now: the anchored thread's position while
     /// the cursor has not been moved since, else the cursor itself.
+    /// Never past the last row, as after Done.
     fn cursor_in(&self, rows: &[Row]) -> usize {
-        match &self.anchor {
+        let at = match &self.anchor {
             Some((at, id)) if *at == self.cursor && rows.get(*at).map(|r| &r.thread) != Some(id) => {
                 rows.iter().position(|r| &r.thread == id).unwrap_or(self.cursor)
             }
             _ => self.cursor,
-        }
+        };
+        at.min(rows.len().saturating_sub(1))
     }
 
     /// Put the cursor on row `i` of the list as it is now, and anchor it to
     /// that row's thread. Use this, not `cursor = i`, when placing it.
     pub fn put_cursor(&mut self, i: usize) {
+        self.nothing_open = false;
         self.cursor = i;
         self.anchor = self.list().get(i).map(|r| (i, r.thread.clone()));
     }
 
     /// Put the cursor at `i`, anchored to `thread` wherever it is now.
     pub fn place_cursor(&mut self, i: usize, thread: Option<ThreadId>) {
+        self.nothing_open = false;
         self.cursor = i;
         self.anchor = thread.map(|t| (i, t));
     }
@@ -514,13 +548,17 @@ impl WindowModel {
         self.anchor = rows.get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
     }
 
+    pub fn none_selected(&self) -> bool {
+        self.search_preview || self.nothing_open
+    }
+
     /// The thread the reader shows and R / A / F answer: the cursor's row
     /// in [`list`](Self::list), by thread id (D162).
     pub fn focused_thread(&self) -> Option<ThreadId> {
         if let Some(t) = &self.thread {
             return Some(t.clone());
         }
-        if self.search_preview {
+        if self.none_selected() {
             return None;
         }
         let rows = self.list();
@@ -588,7 +626,10 @@ impl WindowModel {
         if let Some(n) = s.mailbox.notices.last() {
             out.push(Banner { account: None, text: n.clone(), critical: false });
         }
-        if !s.mailbox.online {
+        if s.mailbox.offline_by_choice {
+            out.push(Banner { account: None, text: "Sending is paused. Messages wait in the Outbox until you choose Go Online.".into(), critical: false });
+        }
+        if s.mailbox.unreachable() {
             out.push(Banner { account: None, text: "You're offline. Changes are queued and sent when you reconnect.".into(), critical: false });
         }
         for a in &s.mailbox.accounts {
@@ -705,6 +746,7 @@ impl WindowModel {
         let s = self.shared.borrow();
         let chain = Contexts::get().chain(&ctx);
         cmds.iter()
+            .filter(|c| !UNSHIPPED.contains(c))
             .filter_map(|c| {
                 // The binding the key press would reach: the most specific
                 // context in the chain ("a" in Mail before ⇧⌘R in Global).
@@ -724,14 +766,21 @@ impl WindowModel {
         }
         let s = self.shared.borrow();
         let conts = s.keymap.continuations(&self.context(), self.chord.prefix());
-        Some(conts.iter().map(|(k, c)| format!("{} {}", k.display(s.keymap.platform), short_title(c))).collect::<Vec<_>>().join("  "))
+        Some(conts.iter().filter(|(_, c)| !UNSHIPPED.contains(&c.as_str())).map(|(k, c)| format!("{} {}", k.display(s.keymap.platform), short_title(c))).collect::<Vec<_>>().join("  "))
     }
 
     /// Footer right side: sync state, offline badge, last agent action.
     pub fn footer_status(&self) -> String {
         let s = self.shared.borrow();
         let mut parts = Vec::new();
-        if !s.mailbox.online {
+        if s.mailbox.offline_by_choice {
+            // Go Offline holds only what is sent; mail still arrives.
+            parts.push(match self.outbox_len() {
+                0 => "Sending paused".into(),
+                n => format!("Sending paused · {n} in Outbox"),
+            });
+        }
+        if s.mailbox.unreachable() {
             parts.push(format!("Offline · {} queued", s.mailbox.queue.len()));
         } else {
             let n = s.mailbox.accounts.iter().filter(|a| a.last_sync.is_some()).count();
@@ -756,7 +805,7 @@ impl WindowModel {
 
     /// 03's empty state lines (REQ-WIN-19), or none when the view has rows.
     pub fn empty_state(&self) -> Option<Vec<String>> {
-        if !self.rows().is_empty() || self.kind != WindowKind::Viewer {
+        if !self.list().is_empty() || self.kind != WindowKind::Viewer {
             return None;
         }
         let s = self.shared.borrow();
@@ -843,7 +892,7 @@ impl WindowModel {
         let ctx = self.context();
         let compose = self.compose.is_some() && self.focus == Pane::Compose;
         let text_ctx = Contexts::get().in_text(&ctx);
-        let rows = self.rows();
+        let rows = self.list();
         let selected_account = focused.as_ref().and_then(|t| mb.thread(t)).map(|t| t.account_id.clone()).or_else(|| self.filter.first().cloned());
         let acc = selected_account.as_ref().and_then(|a| mb.account(a));
         let mut st = MenuState {
@@ -853,15 +902,15 @@ impl WindowModel {
             compose_inline: compose && self.compose.as_ref().is_some_and(|c| c.placement == Placement::Inline),
             reader,
             reader_focus: self.focus == Pane::Reader,
-            online: mb.online,
+            online: !mb.unreachable(),
             list_focus: self.focus == Pane::List,
             in_inbox_or_other: matches!(self.view, View::Inbox | View::Important | View::Other | View::Notifications | View::Marketing),
             main_window: self.kind == WindowKind::Viewer,
             window_key: self.key_window,
             thread_window_key: self.kind == WindowKind::Thread,
-            windows_open: 1,
+            windows_open: s.windows_open,
             mcp_enabled: mb.mcp_enabled,
-            gmail_account: acc.is_some(),
+            gmail_account: acc.is_some_and(|a| a.account.provider == fini_core::account::ProviderKind::Gmail),
             thread_messages: focused.as_ref().map(|t| mb.thread_messages(t).len()).unwrap_or(0),
             attachments: focused.as_ref().map(|t| mb.attachment_count(t) as usize).unwrap_or(0),
             dark_mode: s.theme().dark(),
@@ -873,7 +922,7 @@ impl WindowModel {
             zoom_not_100: self.zoom != Zoom::default(),
             accounts: mb.accounts.len(),
             selected_account: acc.is_some(),
-            selected_account_online: mb.online && acc.is_some_and(|a| a.health == Health::Ok),
+            selected_account_online: !mb.unreachable() && acc.is_some_and(|a| a.health == Health::Ok),
             banner_account: mb.accounts.iter().any(|a| a.needs_reauth()),
             trash_not_empty: acc.is_some_and(|a| a.trash > 0),
             spam_not_empty: acc.is_some_and(|a| a.spam > 0),
@@ -884,7 +933,7 @@ impl WindowModel {
             saved_searches: mb.saved_searches.len(),
             screener_on: true,
             possibly_critical: !mb.possibly_critical.is_empty(),
-            default_mailto: s.default_mailto,
+            default_mailto: s.is_default_mail(),
             at_top: self.scroll_top == 0,
             list_has_more: rows.len() > self.scroll_top + LIST_PAGE,
             history_back: !self.back.is_empty(),
@@ -898,7 +947,7 @@ impl WindowModel {
             draft_has_recipient: self.compose.as_ref().is_some_and(|c| !c.draft.recipients.is_empty()),
             undo: crate::inbox::newest_undo(self).is_some(),
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
-            redo: !mb.redo.is_empty(),
+            redo: crate::inbox::redo_title(self).is_some(),
             text_selection: false,
             editable_focus: text_ctx,
             quoted_lines_selected: false,
@@ -924,12 +973,13 @@ impl WindowModel {
             unread: f.as_ref().is_some_and(|t| mb.is_unread(t)),
             muted: f.as_ref().is_some_and(|t| mb.is_muted(t)),
             agents_paused: mb.agents_paused,
-            offline: !mb.online,
-            original_colours: false,
+            offline: mb.offline_by_choice,
+            original_colours: self.focused_message().is_some_and(|m| crate::reader::shows_original(self.original.is_original(m.as_str()))),
             full_screen: self.full_screen,
             undo_title: crate::inbox::undo_title(self),
+            redo_title: crate::inbox::redo_title(self).unwrap_or("Redo".into()),
             spellcheck: self.spellcheck,
-            plain_text: false,
+            plain_text: crate::compose::plain_only(self),
             account_sync_paused: false,
             accounts: mb
                 .accounts
@@ -980,6 +1030,19 @@ impl WindowModel {
             }),
             _ => None,
         }
+    }
+
+    /// Show or hide the shortcut bar when its setting changed since this window
+    /// last looked. Until then the window keeps what its own command chose.
+    /// Whether it changed.
+    pub fn follow_shortcut_bar(&mut self) -> bool {
+        let on = self.shared.borrow().settings.footer;
+        let changed = on != self.footer_setting;
+        if changed {
+            self.footer_setting = on;
+            self.layout.footer_visible = on;
+        }
+        changed
     }
 
     /// Refresh what the frame draws from the areas: search highlight terms
@@ -1066,6 +1129,11 @@ impl WindowModel {
         };
         match outcome {
             KeyOutcome::Run { command, keys, .. } => {
+                // ⇧R is one slip from R (Reply): it opens nothing by surprise (REQ-KEY-30).
+                if command == "fini.reauth_account" && !self.sign_in_expired() {
+                    self.toast = Some("No account needs to sign in again".into());
+                    return true;
+                }
                 let arg = if command == "fini.account.n" { keys.last().map(|s| s.key.clone()) } else { None };
                 self.run_arg(&command, arg.as_deref());
                 true
@@ -1073,6 +1141,19 @@ impl WindowModel {
             KeyOutcome::Pending | KeyOutcome::Swallowed => true,
             KeyOutcome::Unhandled => self.unhandled(&stroke),
         }
+    }
+
+    /// A key while a question is up. The keys that act on the app itself (Quit,
+    /// Hide, Minimise) are not the question's.
+    pub fn question_passes(&self, stroke: &Stroke) -> bool {
+        const PASS: [&str; 5] = ["app.quit", "app.hide", "app.hide_others", "window.minimize", "window.minimize_all"];
+        let s = self.shared.borrow();
+        matches!(s.keymap.resolve("Global", std::slice::from_ref(stroke)), crate::keymap::Resolution::Command { command, .. } if PASS.contains(&command.as_str()))
+    }
+
+    /// Typing in the question's text field.
+    pub fn question_types(&mut self, stroke: &Stroke) {
+        self.unhandled(stroke);
     }
 
     /// Typing and editing keys in text contexts; arrow navigation that 09
@@ -1204,6 +1285,38 @@ impl WindowModel {
 
     // ---- commands ------------------------------------------------------
 
+    /// The one account this window shows: the filter's, or the only one there is.
+    pub fn shown_account(&self) -> Option<AccountId> {
+        let s = self.shared.borrow();
+        match (self.filter.as_slice(), s.mailbox.accounts.as_slice()) {
+            ([a], _) => s.mailbox.account(a).map(|a| a.id().clone()),
+            ([], [a]) => Some(a.id().clone()),
+            _ => None,
+        }
+    }
+
+    /// Has the sign-in of an account this window shows expired?
+    fn sign_in_expired(&self) -> bool {
+        let s = self.shared.borrow();
+        s.mailbox.accounts.iter().any(|a| a.needs_reauth() && (self.filter.is_empty() || self.filter.contains(a.id())))
+    }
+
+    /// Whom Re-authenticate means (09 "Re-authentication"): the account named
+    /// by `arg`, else the one shown, else one that needs it: the focused
+    /// thread's before the first in the sidebar. `None`: Fini cannot tell.
+    pub fn reauth_target(&self, arg: Option<&str>) -> Option<AccountId> {
+        let known = |id: &AccountId| self.shared.borrow().mailbox.account(id).map(|a| a.id().clone());
+        if let Some(a) = arg {
+            return known(&AccountId::new(a));
+        }
+        if let Some(a) = self.shown_account() {
+            return Some(a);
+        }
+        let needing: Vec<AccountId> = self.banners().into_iter().filter(|b| b.critical).filter_map(|b| b.account).collect();
+        let focused = self.focused_thread().and_then(|t| self.shared.borrow().mailbox.thread(&t).map(|t| t.account_id.clone()));
+        focused.filter(|f| needing.contains(f)).or_else(|| needing.first().cloned())
+    }
+
     pub fn run(&mut self, cmd: &str) -> bool {
         self.run_arg(cmd, None)
     }
@@ -1211,18 +1324,21 @@ impl WindowModel {
     /// Run a command by id. Unknown ids are refused; unshipped ones too
     /// (REQ-MNU-08).
     pub fn run_arg(&mut self, cmd: &str, arg: Option<&str>) -> bool {
+        self.ran.push(cmd.to_string());
         if UNSHIPPED.contains(&cmd) {
             return false;
         }
-        self.ran.push(cmd.to_string());
         self.settle_cursor();
+        // Compose's tick runs by itself: it is nobody's next command.
+        if cmd != "fini.compose.tick" {
+            self.hint = None;
+        }
         let mut areas = std::mem::take(&mut self.areas);
         let handled = areas.iter_mut().any(|a| a.run(self, cmd, arg));
         self.areas = areas;
         if handled {
             return true;
         }
-        self.hint = None;
         let targets = self.targets();
         match cmd {
             "fini.palette" => self.open_palette(),
@@ -1238,7 +1354,7 @@ impl WindowModel {
             "fini.previous" => self.move_cursor(-1),
             "fini.first" => self.set_cursor(0),
             "fini.last" => {
-                let n = self.rows().len();
+                let n = self.list().len();
                 self.set_cursor(n.saturating_sub(1))
             }
             "fini.select" => {
@@ -1373,23 +1489,46 @@ impl WindowModel {
                 self.focus = Pane::List;
             }
             "fini.view.sidebar" => self.layout.sidebar_hidden = !self.layout.sidebar_hidden,
-            "fini.view.shortcut_bar" => self.layout.footer_visible = !self.layout.footer_visible,
+            "fini.view.shortcut_bar" => {
+                self.follow_shortcut_bar();
+                self.layout.footer_visible = !self.layout.footer_visible;
+            }
             "fini.view.reader_position" => {
                 self.layout.reader = match arg {
                     Some("Below") => ReaderPosition::Below,
                     Some("Off") => ReaderPosition::Off,
-                    _ => ReaderPosition::Right,
+                    Some(_) => ReaderPosition::Right,
+                    // The palette gives no choice: the next one.
+                    None => match self.layout.reader {
+                        ReaderPosition::Right => ReaderPosition::Below,
+                        ReaderPosition::Below => ReaderPosition::Off,
+                        ReaderPosition::Off => ReaderPosition::Right,
+                    },
+                };
+                if arg.is_none() {
+                    self.toast = Some(format!("Reader: {}", self.layout.reader.title()).into());
                 }
             }
             "fini.view.density" => {
-                let d = Density::ALL.into_iter().find(|d| Some(d.title()) == arg).unwrap_or(Density::Comfortable);
+                let now = self.shared.borrow().settings.density;
+                let i = Density::ALL.iter().position(|d| *d == now).unwrap_or(0);
+                let next = Density::ALL[(i + 1) % Density::ALL.len()];
+                let d = Density::ALL.into_iter().find(|d| Some(d.title()) == arg).unwrap_or(next);
                 self.shared.borrow_mut().settings.density = d;
+                if arg.is_none() {
+                    self.toast = Some(format!("Density: {}", d.title()).into());
+                }
             }
             "fini.view.theme" => {
-                self.shared.borrow_mut().settings.theme = match arg {
-                    Some("Light") => ThemeMode::Light,
-                    Some("Dark") => ThemeMode::Dark,
-                    _ => ThemeMode::System,
+                let now = self.shared.borrow().settings.theme;
+                let (theme, name) = match (arg, now) {
+                    (Some("Light"), _) | (None, ThemeMode::System) => (ThemeMode::Light, "Light"),
+                    (Some("Dark"), _) | (None, ThemeMode::Light) => (ThemeMode::Dark, "Dark"),
+                    _ => (ThemeMode::System, "System"),
+                };
+                self.shared.borrow_mut().settings.theme = theme;
+                if arg.is_none() {
+                    self.toast = Some(format!("Appearance: {name}").into());
                 }
             }
             "fini.view.zoom_in" => self.zoom = self.zoom.bigger(),
@@ -1483,19 +1622,62 @@ impl WindowModel {
                 }
             }
             "fini.reauth_account" => {
-                let account = {
-                    let s = self.shared.borrow();
-                    let banner_acc = self.banners().into_iter().find(|b| b.critical).and_then(|b| b.account);
-                    banner_acc.or_else(|| s.mailbox.accounts.iter().find(|a| a.needs_reauth()).map(|a| a.id().clone()))
-                };
-                if let Some(a) = account {
-                    self.shared.borrow_mut().mailbox.provider.reauthenticate(&a);
-                    self.requests.push(Request::OAuth(a));
+                match self.reauth_target(arg) {
+                    Some(a) => {
+                        self.shared.borrow_mut().mailbox.provider.reauthenticate(&a);
+                        self.requests.push(Request::OAuth(a));
+                    }
+                    None => self.requests.push(Request::Accounts),
                 }
             }
             "agents.toggle_pause" => {
                 let mut s = self.shared.borrow_mut();
                 s.mailbox.agents_paused = !s.mailbox.agents_paused;
+            }
+            "fini.settings.accounts" => self.requests.push(Request::Accounts),
+            "fini.account.add" => self.requests.push(Request::AddAccount),
+            "fini.sync_status" => self.requests.push(Request::SyncActivity),
+            // The account the menu names, else the one this window shows.
+            "fini.sync_account" => {
+                let named = arg.and_then(|a| self.shared.borrow().mailbox.account(&AccountId::new(a)).map(|a| a.id().clone()));
+                match named.or_else(|| self.shown_account().filter(|_| arg.is_none())) {
+                    Some(a) => {
+                        if let Some(h) = crate::integration::runtime::hub() {
+                            h.request(crate::integration::engine::Cmd::PollAccount(a));
+                        }
+                    }
+                    None => self.toast = Some("Show one account first, then sync it".into()),
+                }
+            }
+            "fini.copy_gmail_link" | "fini.open_in_gmail" => {
+                let open = cmd == "fini.open_in_gmail";
+                let links = super::copy::gmail_links(self, &targets);
+                match links.as_slice() {
+                    [] if targets.is_empty() => {}
+                    [] => self.toast = Some("Only conversations in a Gmail account have a link".into()),
+                    [one] if open => self.requests.push(Request::OpenUrl(one.clone())),
+                    _ if open => self.toast = Some("Select one conversation to open it in Gmail".into()),
+                    _ => self.requests.push(Request::Copy(links.join("\n"))),
+                }
+            }
+            "fini.copy_sender" => {
+                let senders = super::copy::senders(self, &targets);
+                if !senders.is_empty() {
+                    self.requests.push(Request::Copy(senders.join("\n")));
+                }
+            }
+            "fini.copy_message_id" => match targets.as_slice() {
+                [] => {}
+                [t] => match super::copy::message_id(self, t) {
+                    Some(id) => self.requests.push(Request::Copy(id)),
+                    None => self.toast = Some("This message has no Message-ID".into()),
+                },
+                _ => self.toast = Some("Select one conversation to copy its Message-ID".into()),
+            },
+            "text.paste_plain" => {
+                if self.focus == Pane::Compose && self.compose.is_some() {
+                    self.requests.push(Request::PastePlain);
+                }
             }
             // Sync all accounts now (Retry on the offline card, D149).
             "fini.sync_now" => {
@@ -1505,8 +1687,8 @@ impl WindowModel {
             }
             "fini.toggle_offline" => {
                 let mut s = self.shared.borrow_mut();
-                let on = s.mailbox.online;
-                s.mailbox.set_online(!on);
+                let online = s.mailbox.offline_by_choice;
+                s.mailbox.set_online(online);
             }
             "fini.done_all_in_view" => {
                 let rows = self.rows();
@@ -1532,12 +1714,14 @@ impl WindowModel {
                 }
             }
             "fini.account.remove" => {
-                let s = self.shared.borrow();
-                let a = arg.and_then(|a| s.mailbox.account(&AccountId::new(a))).or_else(|| s.mailbox.accounts.first());
-                if let Some(a) = a {
-                    let d = Dialog::Revoke { account: a.id().clone(), address: a.account.email.clone(), typed: String::new() };
-                    drop(s);
-                    self.dialog = Some(d);
+                let account = match arg {
+                    Some(a) => Some(AccountId::new(a)),
+                    None => self.shown_account(),
+                };
+                let address = account.as_ref().and_then(|a| self.shared.borrow().mailbox.account(a).map(|e| e.account.email.clone()));
+                match (account, address) {
+                    (Some(account), Some(address)) => self.dialog = Some(Dialog::Revoke { account, address, typed: String::new() }),
+                    _ => self.requests.push(Request::Accounts),
                 }
             }
             "fini.window.new_viewer" => self.requests.push(Request::OpenViewer),
@@ -1550,12 +1734,15 @@ impl WindowModel {
             }
             "fini.settings" => self.requests.push(Request::Settings),
             "fini.check_updates" => self.requests.push(Request::CheckForUpdates),
+            "fini.make_default_mail_app" => self.requests.push(Request::MakeDefaultMail),
             "fini.about" => self.requests.push(Request::About),
             "window.full_screen" => {
                 self.full_screen = !self.full_screen;
                 self.requests.push(Request::ToggleFullScreen);
             }
             "window.minimize" => self.requests.push(Request::Minimize),
+            "window.minimize_all" => self.requests.push(Request::MinimizeAll),
+            "window.close_all" => self.requests.push(Request::CloseAll),
             "app.hide" => self.requests.push(Request::Hide),
             "app.hide_others" => self.requests.push(Request::HideOthers),
             "app.quit" => self.requests.push(Request::Quit),
@@ -1576,8 +1763,13 @@ impl WindowModel {
         self.filter.first().cloned().or_else(|| s.mailbox.registry.default_compose_account().map(|a| a.id.clone()))
     }
 
+    /// The message the reader has in focus, or the newest while the reader
+    /// does not show the thread.
     fn focused_message(&self) -> Option<MessageId> {
         let t = self.focused_thread()?;
+        if let Some(m) = crate::reader::focused_in(self, &t) {
+            return Some(m);
+        }
         self.shared.borrow().mailbox.latest(&t).map(|m| m.id.clone())
     }
 
@@ -1695,9 +1887,7 @@ impl WindowModel {
             return;
         }
         self.selection.clear();
-        if self.kind == WindowKind::Thread && removes {
-            self.requests.push(Request::Close);
-            self.requests.push(Request::FocusOrigin);
+        if removes && self.thread_taken() {
             return;
         }
         self.clamp_cursor();
@@ -1707,14 +1897,28 @@ impl WindowModel {
         }
     }
 
+    /// Done, Mute, Block, Delete or Spam took the open thread away: a thread
+    /// window closes, and the window it came from has the focus again
+    /// (REQ-WIN-10). Every path that runs one of these comes here. Returns
+    /// whether the window closes.
+    pub fn thread_taken(&mut self) -> bool {
+        if self.kind != WindowKind::Thread {
+            return false;
+        }
+        self.requests.push(Request::Close);
+        self.requests.push(Request::FocusOrigin);
+        true
+    }
+
     fn clamp_cursor(&mut self) {
-        let n = self.rows().len();
+        let n = self.list().len();
         if self.cursor >= n {
             self.cursor = n.saturating_sub(1);
         }
     }
 
     fn set_cursor(&mut self, i: usize) {
+        self.nothing_open = false;
         self.cursor = i;
         self.clamp_cursor();
         self.anchor = self.list().get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
@@ -1729,7 +1933,7 @@ impl WindowModel {
         if self.focus == Pane::Sidebar {
             return;
         }
-        let n = self.rows().len() as isize;
+        let n = self.list().len() as isize;
         if n == 0 {
             return;
         }
@@ -1763,6 +1967,7 @@ impl WindowModel {
     }
 
     pub fn go(&mut self, v: View) {
+        self.nothing_open = false;
         if v != self.view {
             // Each list opens on All (D169).
             self.unread_only = false;
@@ -1832,7 +2037,7 @@ impl WindowModel {
     /// Clicking a row selects only it (unless ⌘-clicking) and focuses it.
     pub fn click_row(&mut self, i: usize, toggle: bool) {
         if toggle {
-            if let Some(r) = self.rows().get(i) {
+            if let Some(r) = self.list().get(i) {
                 if !self.selection.remove(&r.thread) {
                     self.selection.insert(r.thread.clone());
                 }
@@ -1935,7 +2140,7 @@ impl WindowModel {
 
     /// Right-click: select the clicked row first if it was not selected (REQ-MNU-10).
     pub fn context_click_row(&mut self, i: usize) -> Vec<Option<crate::menus::ContextItem>> {
-        let Some(r) = self.rows().get(i).cloned() else { return vec![] };
+        let Some(r) = self.list().get(i).cloned() else { return vec![] };
         if !self.selection.contains(&r.thread) {
             self.selection.clear();
         }
@@ -2366,6 +2571,9 @@ fn unavailable_reason(id: &str, st: &MenuState) -> Option<String> {
     if needs_sel && st.selection == 0 {
         return Some("Needs a selected thread".into());
     }
+    if id == "fini.make_default_mail_app" && st.default_mailto {
+        return Some("Fini is the default mail app".into());
+    }
     None
 }
 
@@ -2496,7 +2704,7 @@ impl WindowModel {
                 footer,
             });
         }
-        if !s.mailbox.online {
+        if s.mailbox.unreachable() {
             let q = s.mailbox.queue.len();
             drop(s);
             let body = match q {

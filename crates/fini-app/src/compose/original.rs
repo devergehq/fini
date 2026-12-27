@@ -10,10 +10,11 @@ use fini_mime::message::InlinePart;
 use fini_mime::ParsedMessage;
 
 /// An attachment carried by a forward, or added in compose.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
     pub name: String,
     pub mime: String,
+    #[serde(with = "super::kept::b64")]
     pub bytes: Vec<u8>,
     /// `Some(cid)` for an inline image (pasted, REQ-CMP-22).
     pub inline_cid: Option<String>,

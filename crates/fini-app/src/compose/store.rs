@@ -34,6 +34,8 @@ pub struct Snapshot {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_written: Option<super::composer::AsWritten>,
     pub reply_thread: Option<String>,
     /// "Email my answer" (D182): its calendar part, so Undo knows it after a relaunch.
     pub calendar_reply: Option<String>,
@@ -92,10 +94,4 @@ impl SendStore for JsonFileStore {
         std::fs::write(&tmp, serde_json::to_vec(all).map_err(std::io::Error::other)?)?;
         std::fs::rename(tmp, &self.path)
     }
-}
-
-/// Default location: `~/Library/Application Support/Fini/outbox.json`.
-pub fn default_path() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Application Support/Fini/outbox.json")
 }

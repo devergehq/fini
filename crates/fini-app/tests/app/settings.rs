@@ -158,7 +158,7 @@ fn set_03_first_launch_shows_every_default() {
         ("notify.notifications", "None"),
         ("notify.marketing", "None"),
         ("notify.screener", "Badge only"),
-        ("notify.preview", "When unlocked"),
+        ("notify.preview", "Always"),
         ("privacy.remote_content", "Ask"),
         ("privacy.lock_after", "Never"),
         ("advanced.log_level", "Info"),
@@ -463,6 +463,26 @@ fn set_15_one_row_per_class_and_quiet_hours() {
     assert_eq!(p.decide(&AccountId::new("a"), MailClass::Critical, false, false, false), Some(true));
 }
 
+/// Every choice offered is one the app acts on, not the default by accident.
+#[test]
+fn set_09_set_21_every_choice_offered_is_acted_on() {
+    use fini_render::readstate::MarkRead;
+    use fini_triage::BadgeSource;
+    let mut s = Settings::default();
+    let mut read = vec![];
+    for (v, _) in schema::control("inbox.mark_read").unwrap().options() {
+        s.set("inbox.mark_read", v).unwrap();
+        read.push(s.mark_read());
+    }
+    assert_eq!(read, [MarkRead::WhenOpened, MarkRead::After2s, MarkRead::Manually]);
+    let mut badge = vec![];
+    for (v, _) in schema::control("general.badge").unwrap().options() {
+        s.set("general.badge", v).unwrap();
+        badge.push(s.triage_settings().badge);
+    }
+    assert_eq!(badge, [BadgeSource::CriticalOnly, BadgeSource::CriticalAndImportant, BadgeSource::AllInbox, BadgeSource::None]);
+}
+
 // ---------------------------------------------------------------- SET-16
 
 #[test]
@@ -755,4 +775,106 @@ fn set_26_remote_content_ask_always_never_persists() {
         std::fs::write(Settings::path_in(&d), serde_json::to_string(&tree).unwrap()).unwrap();
         assert_eq!(Settings::load(&d).get("privacy.remote_content"), Some(json!(new)), "{old} reads as {new}");
     }
+}
+
+// ---------------------------------------------------------------- every control is read or greyed
+
+/// Where Fini reads each setting it offers: a file under `src/` and the text
+/// that reads it there. The Settings window and the model do not count.
+const READ_BY: &[(&str, &str, &str)] = &[
+    ("general.badge", "integration/runtime.rs", "s.triage_settings()"),
+    ("general.sync_interval_secs", "integration/runtime.rs", "s.general.poll_interval_ms()"),
+    ("general.downloads_dir", "views/reader/mod.rs", "settings.general.downloads_dir"),
+    ("general.auto_update", "update.rs", "settings.general.auto_update"),
+    ("inbox.done_action", "inbox/mod.rs", "settings.done_action()"),
+    ("inbox.undo_toast_secs", "views/main/toast.rs", "settings.inbox.undo_toast_secs"),
+    ("inbox.mark_read", "integration/runtime.rs", "s.mark_read()"),
+    ("keyboard.preset", "app.rs", "settings.keyboard_preset"),
+    ("view.footer", "views/main/model.rs", "settings.footer"),
+    ("appearance.theme", "views/main/model.rs", "settings.theme.resolve("),
+    ("appearance.accent", "views/main/model.rs", "settings.accent.resolve("),
+    ("appearance.density", "views/main/model.rs", "self.settings.density"),
+    ("appearance.font_size", "views/main/model.rs", "self.settings.font_size"),
+    ("compose.undo_send_secs", "integration/runtime.rs", "s.compose.undo_send_secs"),
+    ("notify.critical", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.important", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.notifications", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.marketing", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.possibly_critical_screener", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.preview", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.quiet_hours.enabled", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.sound", "integration/runtime.rs", "s.triage_settings()"),
+    ("calendar.notify.new_invite", "calendar.rs", "s.calendar.notify.new_invite"),
+    ("calendar.notify.changed_invite", "calendar.rs", "s.calendar.notify.changed_invite"),
+    ("calendar.reminders.enabled", "calendar.rs", "s.calendar.reminders.enabled"),
+    ("calendar.reminders.lead_minutes", "calendar.rs", "r.lead_minutes"),
+    ("calendar.reminders.at_start", "calendar.rs", "r.at_start"),
+    ("calendar.reminders.scope", "calendar.rs", "r.scope"),
+    ("calendar.reminders.sound", "calendar.rs", "s.calendar.reminders.sound"),
+    ("privacy.remote_content", "reader/mod.rs", "s.remote_mode()"),
+];
+
+/// Not greyed, and nothing reads them: each says why.
+const NOT_READ: &[(&str, &str)] = &[
+    ("privacy.block_trackers", "fixed: trackers are blocked in every mode (D167), and its switch does not move"),
+];
+
+/// Live rows without a key: the pane edits them, or they only tell something.
+const LIVE_ROWS: &[&str] = &[
+    "Default mail app", "Description", "Short label", "Colour", "Ownership", "Send-as addresses", "Name", "Screen first-time senders", "OAuth client", "Status",
+    "Re-authenticate…", "Full Resync…", "Revoke Access and Remove…", "Screener", "Possibly-critical keywords", "Shortcuts", "Conflicts", "Restore Preset Shortcuts",
+    "Signatures", "Allow notifications", "Per-account", "Remote content exceptions", "Encrypt local mail cache", "Usage analytics", "Data folder", "Settings file",
+    "Time zone", "Accounts", "Calendar permission",
+];
+
+fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            sources(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push((p.to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&p).unwrap()));
+        }
+    }
+}
+
+/// A setting Fini offers is acted on, or greyed. A new control fails here
+/// until it is one or the other, and so does a greyed one that code reads.
+#[test]
+fn set_03_every_control_is_read_or_greyed() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![];
+    sources(&src, &mut files);
+    files.retain(|(p, _)| !p.contains("/src/settings/") && !p.contains("/views/settings/"));
+    assert!(files.len() > 40, "sources found: {}", files.len());
+    let mut wrong = vec![];
+    for c in schema::CONTROLS {
+        let Some(key) = c.key else {
+            if c.not_yet == LIVE_ROWS.contains(&c.label) {
+                wrong.push(format!("{}: grey it, or name it in LIVE_ROWS once it does something", c.label));
+            }
+            continue;
+        };
+        let read = READ_BY.iter().find(|r| r.0 == key);
+        let excused = NOT_READ.iter().any(|r| r.0 == key);
+        match (c.not_yet, read) {
+            (false, None) if !excused => wrong.push(format!("{key}: nothing reads it, and it is not greyed")),
+            (_, Some(_)) if excused => wrong.push(format!("{key}: read, so it needs no excuse")),
+            (true, Some(_)) => wrong.push(format!("{key}: read, but still greyed")),
+            (false, Some((_, file, text))) if !files.iter().any(|(p, s)| p.ends_with(&format!("/src/{file}")) && s.contains(text)) => {
+                wrong.push(format!("{key}: {file} no longer has \"{text}\""));
+            }
+            _ => {}
+        }
+        // `general.browser` read as `settings.general.browser` or `s.general.browser`.
+        if c.not_yet {
+            for (p, _) in files.iter().filter(|(_, s)| ["settings", "s"].iter().any(|v| s.contains(&format!("{v}.{key}")))) {
+                wrong.push(format!("{key}: greyed, but {p} reads it"));
+            }
+        }
+    }
+    for k in READ_BY.iter().map(|r| r.0).chain(NOT_READ.iter().map(|r| r.0)) {
+        assert!(schema::control(k).is_some(), "{k} is not a control");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

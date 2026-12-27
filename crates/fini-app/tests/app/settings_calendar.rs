@@ -4,6 +4,7 @@
 use fini_app::design_capture as dc;
 use fini_app::integration::offline::OfflineCalendar;
 use fini_app::settings::schema::{self, Pane};
+use fini_app::settings::Settings;
 use fini_app::views::main::model::SharedRef;
 use fini_app::views::settings::{self as sv, SettingsView};
 use fini_core::ids::AccountId;
@@ -51,6 +52,13 @@ impl Rig {
     fn click(&mut self, sel: &'static str) {
         let b = self.vcx.debug_bounds(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
         self.vcx.simulate_click(b.center(), Modifiers::none());
+        self.settle();
+    }
+    fn key(&mut self, k: &str) {
+        self.vcx.simulate_keystrokes(k);
+        self.settle();
+    }
+    fn settle(&mut self) {
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(5));
             self.vcx.executor().advance_clock(Duration::from_millis(60));
@@ -107,6 +115,50 @@ fn set_27_not_now_or_a_refusal_leaves_it_off(cx: &mut TestAppContext) {
     r.vcx.simulate_keystrokes("escape");
     r.vcx.run_until_parked();
     assert!(!r.drawn("consent-declined"));
+}
+
+/// Reminders that Settings › Notifications silences say so beside their
+/// heading, and no row moves for it (D198).
+#[gpui::test]
+fn set_27_silenced_reminders_say_so(cx: &mut TestAppContext) {
+    let mut r = open(cx, "silenced", OfflineCalendar::new(false, vec![]));
+    let row = |r: &mut Rig| r.vcx.debug_bounds("ctl-calendar.reminders.lead_minutes").unwrap();
+    assert!(!r.drawn("calendar-silenced"));
+    let before = row(&mut r);
+    let set = |r: &mut Rig, f: &dyn Fn(&mut Settings)| {
+        f(&mut r.shared.borrow_mut().settings);
+        TestAppContext::update(&mut r.vcx, |cx| cx.refresh_windows());
+        r.vcx.run_until_parked();
+    };
+    set(&mut r, &|s| s.notify.enabled = false);
+    assert!(r.drawn("calendar-silenced") && row(&mut r) == before);
+    set(&mut r, &|s| s.notify.enabled = true);
+    assert!(!r.drawn("calendar-silenced"));
+    // An account whose calendar is off has nothing to silence.
+    set(&mut r, &|s| { s.notify.accounts.insert("client".into(), false); });
+    assert!(!r.drawn("calendar-silenced"));
+    set(&mut r, &|s| { s.notify.accounts.insert("personal".into(), false); });
+    assert!(r.drawn("calendar-silenced") && row(&mut r) == before);
+}
+
+/// The sheet in Settings answers to the keys as in a mail window: no button is
+/// chosen for the user, Tab goes round them, Escape is Not now (D197).
+#[gpui::test]
+fn set_27_the_sheet_answers_to_enter_escape_and_tab(cx: &mut TestAppContext) {
+    let mut r = open(cx, "keys", OfflineCalendar::new(false, vec![]));
+    r.click("calendar-on-client");
+    r.key("enter");
+    assert!(r.drawn("calendar-consent") && r.calls().is_empty(), "Enter asks Google nothing by itself");
+    assert!(!r.drawn("ring-consent-not-now") && !r.drawn("ring-consent-continue"));
+    r.key("escape");
+    assert!(!r.drawn("calendar-consent") && !r.on("client") && r.calls().is_empty());
+    r.click("calendar-on-client");
+    r.key("tab");
+    assert!(r.drawn("ring-consent-not-now"));
+    r.key("tab");
+    assert!(r.drawn("ring-consent-continue"));
+    r.key("enter");
+    assert!(r.calls() == ["consent"] && r.on("client"));
 }
 
 #[gpui::test]
