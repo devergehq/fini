@@ -24,8 +24,9 @@ fn tint(t: &Theme, now: bool) -> Hsla {
     t.hsla("warning.text").opacity(if now { 0.6 } else { 0.25 })
 }
 
-/// The bar's height in one row, its line under it included.
-const BAR: f32 = 44.0;
+/// The bar's height in one row, its line under it included: that line meets
+/// the one under the list's tabs.
+const BAR: f32 = 46.0;
 /// The widest the field gets.
 const FIELD: f32 = 320.0;
 /// In a pane narrower than this the field has a row of its own.
