@@ -304,6 +304,10 @@ async fn prv_13_an_error_removes_nothing_and_is_asked_again_after_the_next_sync(
         assert!(h.held(&ids[0]), "{status}: kept");
         assert_eq!(h.asked(&ids[0]), 1, "{status}: not asked over and over");
         assert_eq!(h.sync.status().state, SyncState::Ok, "{status}: the account is well");
+        if status == 429 {
+            // The wait after a refusal runs on tokio's clock, not on this test's.
+            tokio::time::sleep(std::time::Duration::from_millis(1_050)).await;
+        }
         h.run(15).await;
         assert!(!h.held(&ids[0]), "{status}: asked again");
     }

@@ -52,6 +52,18 @@ pub trait Provider: Send + Sync {
     async fn list_messages(&self, page_token: Option<&str>) -> ProviderResult<Page<MessageRef>>;
     /// Metadata for the given messages (batched by the implementation).
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<MessageMeta>>;
+    /// Metadata for the given messages, keeping what had arrived when one failed
+    /// (REQ-PRV-28): each message answered for (`None`: the provider no longer has it),
+    /// and the first error. The rest is to be asked for again.
+    async fn get_messages_kept(&self, ids: &[String]) -> (Vec<(String, Option<MessageMeta>)>, Option<ProviderError>) {
+        match self.get_messages(ids).await {
+            Ok(metas) => {
+                let mut by_id: std::collections::HashMap<String, MessageMeta> = metas.into_iter().map(|m| (m.provider_message_id.clone(), m)).collect();
+                (ids.iter().map(|id| (id.clone(), by_id.remove(id))).collect(), None)
+            }
+            Err(e) => (vec![], Some(e)),
+        }
+    }
     /// One message's metadata now. `Ok(None)` only when the provider says that this
     /// message does not exist: Fini then removes it.
     async fn look_up(&self, _id: &str) -> ProviderResult<Option<MessageMeta>> {
