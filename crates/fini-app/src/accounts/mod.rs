@@ -464,6 +464,10 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
     let before = shared.borrow().settings.clone();
     let mut address = String::new();
     let saved = crate::views::settings::change(cx, shared, |s| {
+        // Pictures downloaded since the last look: their files are known now.
+        for r in &mut s.compose.signatures {
+            r.html = crate::compose::sig_fetch::localise(&r.html).unwrap_or_else(|| std::mem::take(&mut r.html));
+        }
         address = s.remove_account(account.as_str()).ok_or("it is not in Settings")?.address;
         Ok(())
     });
@@ -473,9 +477,13 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
     }
     let wipe = remove(account, &address, &c, &hub, &compose);
     shared.borrow_mut().mailbox.undo.remove_texts_of(account);
-    // The windows of its drafts close now, not when something next waits.
-    let windows = shared.clone();
+    // The windows of its drafts close now, not when something next waits, and
+    // so does the editor of its signature. After that its pictures can go.
+    let (windows, id) = (shared.clone(), account.clone());
     cx.defer(move |cx| {
+        crate::compose::sync_signatures(&windows, &crate::compose::engine(&windows));
+        let open = crate::views::settings::editor_pictures(cx, Some(id.as_str()));
+        leaving::pictures(&windows, &open);
         crate::views::compose::tick_app(cx, &windows);
     });
     crate::integration::runtime::then(cx, wipe, move |r, cx| {
@@ -486,11 +494,15 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
     Ok(())
 }
 
+fn files_left(address: &str) -> String {
+    format!("Removed {address}, but some of its files could not be deleted from this Mac.")
+}
+
 /// One line for a finished removal, for the main window's banner.
 pub fn removal_line(address: &str, r: &Removal) -> String {
     match r {
         Ok(Some(WipeReport { revoke: Some(RevokeOutcome::Failed(why)), .. })) => format!("Removed {address} from this Mac, but its access could not be revoked: {why}"),
-        Ok(Some(r)) if r.incomplete() => format!("Removed {address}, but some of its files could not be deleted from this Mac."),
+        Ok(Some(r)) if r.incomplete() => files_left(address),
         Ok(_) => format!("Removed {address}."),
         Err(e) => format!("Removed {address} from Fini; cleanup failed: {e}"),
     }

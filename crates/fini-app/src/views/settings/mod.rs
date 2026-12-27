@@ -315,6 +315,19 @@ fn keep_signature_images(cx: &mut App, shared: &SharedRef, store: &Rc<RefCell<Se
     }
 }
 
+/// The stored pictures of an open signature editor. The editor of `removed`,
+/// an account that is no longer here, closes instead.
+pub fn editor_pictures(cx: &mut App, removed: Option<&str>) -> Vec<String> {
+    let Some(h) = cx.try_global::<SettingsGlobal>().and_then(|g| g.window) else { return vec![] };
+    h.update(cx, |v, window, cx| {
+        if v.sig_editor.as_ref().is_some_and(|e| Some(e.account.as_str()) == removed) {
+            v.cancel_signature(window, cx);
+        }
+        v.sig_editor.as_ref().map(|e| e.pictures()).unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
 /// Use a different preview source (the app's store and pipeline; tests' fixtures).
 pub fn set_preview_source(cx: &mut App, source: PreviewSource) {
     cx.global_mut::<SettingsGlobal>().preview = source;
@@ -2400,6 +2413,7 @@ impl SettingsView {
             .child(text(t, format!("Remove {address}?"), "text.primary", "font.ui.emphasis"))
             .child(text(t, "Fini revokes its access at Google and deletes this account's mail, drafts and Keychain items from this Mac. Mail in Gmail is not touched.", "text.secondary", "font.ui"))
             .children(unsent.map(|l| div().debug_selector(|| "remove-unsent".into()).child(text(t, l, "text.primary", "font.ui"))))
+            .children(s.signatures_line(&id).map(|l| div().debug_selector(|| "remove-signatures".into()).child(text(t, l, "text.primary", "font.ui"))))
             .child(
                 div()
                     .flex()

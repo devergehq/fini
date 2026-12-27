@@ -4,7 +4,8 @@
 //! after the last of it is gone. Only a mark starts this: an account that is
 //! merely not in Settings may be there because the file was damaged.
 
-use super::{removal_line, wipe, AccountId, Connector};
+use super::{files_left, removal_line, wipe, AccountId, Connector};
+use crate::compose::sig_images::is_name;
 use crate::integration::engine::Hub;
 use crate::integration::runtime::then;
 use crate::settings::Settings;
@@ -74,8 +75,48 @@ pub fn finish(cx: &gpui::App, shared: &SharedRef, c: &Connector, hub: &Arc<Hub>,
         for (id, _) in &marks {
             crate::reader::invite::forget(id, &hub.others(id));
         }
+        let open = crate::views::settings::editor_pictures(cx, None);
+        pictures(&shared, &open);
         then(cx, async move { finish_all(&c, &hub, marks, &left).await }, move |lines, _| lines.into_iter().for_each(|l| notice(&shared, l)));
     });
+}
+
+/// Delete the pictures of the signatures that went with an account (D203),
+/// but not one that another signature shows. One in `open`, the signature
+/// editor, or one that could not be deleted keeps the mark and is looked at
+/// again at the next start. Messages carry their pictures with them: no draft
+/// and nothing in the Outbox reads these files when it is sent.
+pub fn pictures(shared: &SharedRef, open: &[String]) {
+    let Some(files) = crate::compose::engine(shared).borrow().signature_images.clone() else { return };
+    let (mut deleted, mut failed) = (vec![], vec![]);
+    {
+        let mut s = shared.borrow_mut();
+        let used = crate::settings::accounts::pictures_of(&s.settings.compose.signatures);
+        for r in &mut s.settings.removing {
+            let before = failed.len();
+            r.pictures.retain(|n| {
+                // Not a name Fini gives: not Fini's to delete.
+                if !is_name(n) || used.contains(n) {
+                    return false;
+                }
+                if open.contains(n) {
+                    return true;
+                }
+                match files.delete(n) {
+                    Ok(()) => deleted.push(n.clone()),
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "account removal: a signature's picture could not be deleted");
+                        failed.push(r.address.clone());
+                        return true;
+                    }
+                }
+                false
+            });
+            failed.truncate(before + 1);
+        }
+        crate::compose::sig_fetch::forget(&deleted, s.settings.compose.signatures.iter().map(|r| r.html.as_str()));
+    }
+    failed.iter().for_each(|a| notice(shared, files_left(a)));
 }
 
 /// One account after the other; what the person has to know.
@@ -104,8 +145,8 @@ pub async fn finish_all(c: &Connector, hub: &Arc<Hub>, marks: Vec<(AccountId, St
     lines
 }
 
-/// Take the marks of the accounts of which nothing is left. A message still
-/// on its way, or a line the person has not read, keeps the mark.
+/// Take the marks of the accounts of which nothing is left. A picture that
+/// waits, a message still on its way, or a line the person has not read, keeps the mark.
 pub fn settle(hub: &Hub, shared: &SharedRef) {
     let mut wiped = hub.wiped.lock().unwrap();
     if wiped.is_empty() {
@@ -115,7 +156,7 @@ pub fn settle(hub: &Hub, shared: &SharedRef) {
     let (Ok(e), Ok(mut s)) = (compose.try_borrow(), shared.try_borrow_mut()) else { return };
     s.settings.removing.retain(|r| {
         let id = AccountId::new(r.id.as_str());
-        r.unconfirmed || !wiped.contains(&id) || e.has_sends(&id)
+        r.unconfirmed || !r.pictures.is_empty() || !wiped.contains(&id) || e.has_sends(&id)
     });
     wiped.retain(|id| s.settings.removing.iter().any(|r| r.id == id.as_str()));
 }
