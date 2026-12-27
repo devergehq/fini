@@ -38,6 +38,7 @@ mod settings_ui;
 mod settings;
 mod shell;
 mod small_commands;
+mod sweep;
 mod text_rendering;
 mod text_keys;
 mod theme;

@@ -138,7 +138,7 @@ pub fn over(w: &WindowModel) -> Option<Question> {
             false => ("overdue-sheet", ["overdue-discard", "overdue-edit", "overdue-send"]),
         };
         let mut q = Question::new(format!("{sheet} {}", s.key), &buttons, None, "overdue-later");
-        if e.account_removed(s) {
+        if e.cannot_go(s) {
             // Nothing can send it.
             q.buttons.pop();
         }

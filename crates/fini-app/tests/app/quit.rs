@@ -57,6 +57,14 @@ impl World {
         let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
         let mut cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, text);
         let shared = fini_app::design_capture::shared("reading", false);
+        {
+            // Every account here is this Gmail's: Settings knows its address.
+            let own = fini_provider::model::SendAsAlias { email: "pat@example.com".into(), display_name: None, reply_to: None, signature_html: None, is_primary: true, is_default: true, verified: true };
+            let settings = &mut shared.borrow_mut().settings;
+            for id in settings.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+                settings.apply_send_as(&id, std::slice::from_ref(&own));
+            }
+        }
         let eng = compose::engine(&shared);
         {
             let mut e = eng.borrow_mut();

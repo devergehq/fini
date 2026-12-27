@@ -183,8 +183,8 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
     let wipe = accounts::remove(&account, &e.connector, &mut settings, &integ.hub, &compose);
     assert!(settings.account(account.as_str()).is_none());
     assert!(!compose.borrow().backends.contains_key(&account));
-    let report = wipe.await.unwrap().expect("store wiped");
-    integ.tick(1_765_400_000_000).await;
+    let (report, ()) = tokio::join!(wipe, integ.tick(1_765_400_000_000));
+    let report = report.unwrap().expect("store wiped");
     runtime::mirror_if_changed(&integ.hub, &shared, 0);
     assert!(!integ.accounts.contains_key(&account));
     assert!(!w.rows().iter().any(|r| r.account == account), "its rows are gone");
@@ -274,4 +274,180 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+// ---- what a removal takes along (REQ-SEC-29) ------------------------------
+
+/// The env with its store behind sync, and one account signed in and synced.
+struct Synced {
+    e: Env,
+    shared: SharedRef,
+    settings: Settings,
+    integ: Integration,
+    storage: fini_app::storage::Storage,
+    account: AccountId,
+}
+
+async fn synced() -> Synced {
+    let e = env().await;
+    let (shared, _w) = window();
+    let mut settings = Settings::default();
+    let mut integ = Integration::new(fini_triage::Triage::with_defaults());
+    let desktop = Arc::new(fini_app::attachments::desktop::RecordingDesktop::default());
+    let storage = fini_app::storage::Storage::new(e.store.clone(), desktop, e._dir.path().join("Downloads"));
+    storage.install(Some(&integ.hub));
+    runtime::install(integ.hub.clone());
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let mut flow = AddAccount::new();
+    let account = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings);
+    let form = flow.form_mut().unwrap().clone();
+    accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &fini_app::compose::engine(&shared)).unwrap();
+    tick_until(&mut integ, &shared, |_| fini_sync::durable::fully_synced(&e.store, &account).unwrap()).await;
+    Synced { e, shared, settings, integ, storage, account }
+}
+
+impl Synced {
+    fn remove(&mut self, wait: std::time::Duration) -> impl std::future::Future<Output = accounts::Removal> + Send + 'static {
+        accounts::remove_within(&self.account, &self.e.connector, &mut self.settings, &self.integ.hub, &fini_app::compose::engine(&self.shared), wait)
+    }
+    fn sources(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.storage.raw.files().unwrap().into_iter().map(|f| f.message_id).collect();
+        v.sort();
+        v
+    }
+    fn metas(&self) -> Vec<fini_provider::model::MessageMeta> {
+        self.e.store.messages(&self.account)
+    }
+    fn rows(&self) -> usize {
+        self.metas().len() + self.e.store.message_ids(&self.account, "sync.msg:").unwrap().len()
+    }
+}
+
+impl Drop for Synced {
+    fn drop(&mut self) {
+        runtime::uninstall();
+        fini_app::storage::uninstall();
+    }
+}
+
+const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[tokio::test]
+async fn sec_29_a_removal_deletes_the_message_sources() {
+    let mut s = synced().await;
+    let held = s.sources();
+    assert!(held.len() > 1, "{held:?}");
+    // Another account has a message with the same id.
+    let shared_id = held[0].clone();
+    let meta = s.metas().into_iter().find(|m| m.provider_message_id == shared_id).unwrap();
+    s.e.store.put_message(&"google-9".into(), meta);
+    let wipe = s.remove(LONG);
+    let (r, ()) = tokio::join!(wipe, s.integ.tick(1_765_400_000_000));
+    let r = r.unwrap().unwrap();
+    assert_eq!(s.sources(), [shared_id], "only the other account's is left");
+    assert_eq!((r.sources_deleted, r.sources_left), (held.len() - 1, 0));
+    assert!(r.to_text().contains(&format!("Message sources deleted: {}\n", held.len() - 1)), "{}", r.to_text());
+    assert_eq!(accounts::removal_line("pat@example.com", &Ok(Some(r))), "Removed pat@example.com.");
+    // A fetch that was under way when the account went writes nothing.
+    fini_sync::RawCache::put(s.integ.hub.raw.as_ref(), &s.account, "late", b"late");
+    assert!(!s.sources().contains(&"late".to_string()));
+}
+
+#[tokio::test]
+async fn sec_30_the_report_counts_sources_it_could_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = synced().await;
+    let n = s.sources().len();
+    let dir = s.e.store.paths().cache_dir.join("raw");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let wipe = s.remove(LONG);
+    let (r, ()) = tokio::join!(wipe, s.integ.tick(1_765_400_000_000));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let r = r.unwrap().unwrap();
+    assert_eq!((r.sources_deleted, r.sources_left), (0, n));
+    assert!(r.to_text().contains(&format!("Message sources that could not be deleted: {n}\n")));
+    assert_eq!(accounts::removal_line("pat@example.com", &Ok(Some(r))), "Removed pat@example.com, but some of its files could not be deleted from this Mac.");
+}
+
+/// The wipe waits for the sync pass that still has the account: what that
+/// pass writes goes with the rest.
+#[tokio::test]
+async fn sec_29_a_removal_waits_until_sync_has_let_go() {
+    let mut s = synced().await;
+    let meta = s.metas()[0].clone();
+    let wipe = s.remove(LONG);
+    let (store, account) = (s.e.store.clone(), s.account.clone());
+    let late = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        store.put_message(&account, meta);
+        s.integ.tick(1_765_400_000_000).await;
+    };
+    let (r, ()) = tokio::join!(wipe, late);
+    assert!(r.unwrap().is_some());
+    assert_eq!(s.rows(), 0, "what sync wrote last is still here");
+}
+
+/// Sync is held up: the removal ends all the same, and what sync still wrote
+/// goes once it lets go.
+#[tokio::test]
+async fn sec_29_a_removal_ends_though_sync_is_held_up() {
+    let mut s = synced().await;
+    let meta = s.metas()[0].clone();
+    let r = s.remove(std::time::Duration::from_millis(50)).await.unwrap().unwrap();
+    assert!(r.sources_deleted > 0);
+    assert!(!s.e.mock.has_grant(MOCK_CLIENT_ID), "revoked");
+    assert_eq!((s.rows(), s.sources().len()), (0, 0));
+    s.e.store.put_message(&s.account, meta);
+    s.integ.tick(1_765_400_000_000).await;
+    assert_eq!(s.rows(), 0, "what sync wrote last is still here");
+}
+
+/// No account gets the id of one that was here before: not the next one, nor
+/// the same address added again. What is still stored under the old id shows
+/// in neither.
+#[tokio::test]
+async fn prv_29_an_account_id_is_never_used_twice() {
+    let mut s = synced().await;
+    let left = s.metas()[0].clone();
+    let wipe = s.remove(LONG);
+    let (r, ()) = tokio::join!(wipe, s.integ.tick(1_765_400_000_000));
+    r.unwrap();
+    // As after a removal that was cut short.
+    s.e.store.put_message(&s.account, left);
+    let mut seen = std::collections::HashSet::from([s.account.clone()]);
+    for _ in 0..1_000 {
+        let id = accounts::new_account_id(&s.settings);
+        assert!(id.as_str().strip_prefix("google-").is_some_and(|x| x.len() == 16 && x.bytes().all(|b| b.is_ascii_hexdigit())), "{id:?}");
+        assert!(s.e.store.messages(&id).is_empty());
+        assert!(seen.insert(id), "given out twice");
+    }
+}
+
+/// The calendar goes before the wipe starts, also when sync is still busy with
+/// the account and the wipe goes on without it: an answer that comes while it
+/// waits, or after it, leaves no row.
+#[tokio::test]
+async fn sec_29_the_calendar_goes_before_the_wipe_also_when_sync_is_busy() {
+    use fini_app::reader::invite::{self, desk, Done, Key};
+    use fini_mime::invite::Answer;
+    let mut s = synced().await;
+    let (id, store) = (s.account.clone(), s.e.store.clone());
+    let rows = || store.state_with_prefix(&id, "invite").unwrap().len();
+    let answered = || {
+        let key = Key { account: id.clone(), uid: "u-1".into(), instance: String::new() };
+        let event = fini_provider::calendar::CalendarEvent { id: "e-1".into(), ical_uid: "u-1".into(), cancelled: false, me: None, mine: false, link: None, imported: false, original_start_ms: None };
+        desk().borrow_mut().done(Done::Answered { key, answer: Answer::Yes, start: String::new(), result: Ok(event) }, |_| String::new(), 0);
+    };
+    answered();
+    assert_eq!(rows(), 1, "kept while the account is here");
+    let wipe = s.remove(std::time::Duration::from_millis(50));
+    assert!(invite::is_gone(&id) && !s.integ.hub.calendars.lock().unwrap().contains_key(&id), "before the wipe has started");
+    // Sync never runs here, so the wipe gives up waiting for it.
+    let (r, ()) = tokio::join!(wipe, async { answered() });
+    r.unwrap().unwrap();
+    assert_eq!(rows(), 0, "nor from the answer that came meanwhile");
+    answered();
+    s.integ.tick(1_765_400_000_000).await;
+    assert_eq!(rows(), 0, "nor from one after it");
 }

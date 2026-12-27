@@ -125,6 +125,11 @@ impl<X> UndoStack<X> {
         let i = self.entries.iter().position(|(e, _, _)| matches!(e, UndoEntry::SendHold { draft: d, .. } if d == draft))?;
         self.entries.remove(i).map(|(e, _, _)| e)
     }
+
+    /// The account is removed: its held sends and discarded drafts are gone.
+    pub fn remove_texts_of(&mut self, account: &AccountId) {
+        self.entries.retain(|(e, _, _)| !matches!(e, UndoEntry::SendHold { account: a, .. } | UndoEntry::DiscardedDraft { account: a, .. } if a == account));
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +151,20 @@ mod tests {
             UndoEntry::Triage { deltas, .. } => assert_eq!(deltas[0].0, AccountId::new("a59")),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn a_removed_account_takes_its_texts_out_of_undo() {
+        let mut s: UndoStack = UndoStack::default();
+        let triage = UndoEntry::Triage { action: TriageAction::Done, deltas: vec![] };
+        s.push(triage.clone());
+        for a in ["a", "b"] {
+            s.push(UndoEntry::DiscardedDraft { account: a.into(), draft: "d".into() });
+            s.push(UndoEntry::SendHold { account: a.into(), draft: "d".into(), release_at_ms: 0 });
+        }
+        s.remove_texts_of(&"b".into());
+        assert_eq!(s.len(), 3);
+        assert!(matches!(s.pop().unwrap(), UndoEntry::SendHold { account, .. } if account.as_str() == "a"));
     }
 
     #[test]

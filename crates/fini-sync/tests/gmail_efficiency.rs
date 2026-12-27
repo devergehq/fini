@@ -8,6 +8,7 @@ use fini_gmail::mock::MockGmail;
 use fini_gmail::oauth::BrowserOpener;
 use fini_gmail::GoogleOAuthClient;
 use fini_provider::AccountId;
+use fini_sync::engine::FETCH_PER_CYCLE;
 use fini_sync::store::SyncStore;
 use fini_sync::*;
 use std::sync::Arc;
@@ -97,7 +98,7 @@ fn now_ms() -> i64 {
 }
 
 /// The first sync of a 5,000-message mailbox (200 in the inbox, one an hour back from
-/// now) shows inbox rows after its first cycle: at most N = 106 Gmail calls. N is
+/// now) shows its first 50 inbox rows after at most N = 106 Gmail calls. N is
 /// labels.list + profile (cursor) + profile (total) + one messages.list page of 50 inbox
 /// messages + 50 metadata gets + 50 source gets (the DKIM check, REQ-SEC-14) + sendAs:
 /// 1 + 2 + 1 + 50 + 50 + 1 = 105, plus one for slack. Before, the first cycle listed and
@@ -109,8 +110,11 @@ async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_106_calls() {
     let mut h = harness(mock).await;
     h.mock.clear_requests();
     h.tick().await;
+    assert_eq!(h.cached_inbox(), FETCH_PER_CYCLE as usize, "the first cycle already shows rows");
+    while h.cached_inbox() < 50 {
+        h.tick().await;
+    }
     let calls = h.api_calls();
-    assert!(h.cached_inbox() >= 50, "inbox rows after the first cycle: {}", h.cached_inbox());
     assert!(calls <= 106, "{calls} Gmail calls before the first inbox rows");
     // Newest first: the newest message is among the first loaded.
     assert!(h.store.message(&h.account(), &ids[0]).is_some());
@@ -241,4 +245,33 @@ async fn prv_42_first_sync_saved_before_phases_resumes_and_keeps_a_cursor() {
     h.clock.advance(FOCUSED_POLL_MS);
     h.sync.tick().await;
     assert_eq!(h.metadata_gets(), 0, "started the first sync over");
+}
+
+/// REQ-PRV-12: a message deleted at the provider takes its source along,
+/// whether the history says so or, after the history expired, a look-up.
+#[tokio::test]
+async fn prv_12_a_deleted_message_takes_its_source() {
+    for expired in [false, true] {
+        let mock = MockGmail::start_empty().await;
+        mock.add_mailbox(20, 10, now_ms() - 3_600_000);
+        let mut h = harness(mock).await;
+        for _ in 0..20 {
+            h.tick().await;
+        }
+        let a = h.account();
+        assert!(h.store.full_sync(&a).is_none(), "the first sync is done");
+        let inbox: Vec<String> = h.store.messages(&a).iter().filter(|m| m.mailboxes.contains("INBOX")).map(|m| m.provider_message_id.clone()).collect();
+        assert!(inbox.iter().all(|id| h.raw.contains(&a, id)));
+        h.mock.external_delete(&inbox[0]);
+        if expired {
+            h.mock.expire_history();
+        }
+        h.clock.advance(FOCUSED_POLL_MS);
+        for _ in 0..20 {
+            h.tick().await;
+        }
+        assert!(h.store.message(&a, &inbox[0]).is_none(), "gone (expired: {expired})");
+        assert!(!h.raw.contains(&a, &inbox[0]), "its source is still here (expired: {expired})");
+        assert!(inbox[1..].iter().all(|id| h.raw.contains(&a, id)), "the others stay");
+    }
 }

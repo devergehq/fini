@@ -899,6 +899,56 @@ fn shots_draft_kept() {
     }
 }
 
+/// Both questions before an account is removed, with and without text that is
+/// only on this Mac (REQ-SEC-29), offscreen for the PR (fixture data only).
+#[test]
+fn shots_remove_account() {
+    let unsent = |shared: &fini_app::views::main::model::SharedRef, account: &str| {
+        let eng = fini_app::compose::engine(shared);
+        let mut e = eng.borrow_mut();
+        for body in ["One", "Two"] {
+            let id = e.new_message(&account.into());
+            e.get_mut(id).unwrap().body = body.into();
+            e.edited(id);
+        }
+    };
+    for (name, dark, with) in [("dark", true, true), ("light", false, true), ("none", false, false)] {
+        settings_shot(&format!("remove-settings-{name}"), dark, 1000., 760., |v| {
+            v.pane = fini_app::settings::schema::Pane::Accounts;
+            let id = v.shared.borrow().settings.accounts[0].id.clone();
+            if with {
+                unsent(&v.shared, &id);
+            }
+            v.removing = Some(id);
+        });
+        let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+            Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+        });
+        let shared = fini_app::design_capture::shared("reading", dark);
+        let s2 = shared.clone();
+        cx.update(|cx| fini_app::app::init(cx, s2));
+        fini_app::design_capture::prepare_reader("reading");
+        let mut model = fini_app::design_capture::scene_model(shared.clone(), "reading");
+        let account = shared.borrow().mailbox.accounts[0].account.id.to_string();
+        if with {
+            unsent(&shared, &account);
+        }
+        model.run_arg("fini.account.remove", Some(&account));
+        let handle: gpui::AnyWindowHandle = cx.open_window(size(px(1000.), px(640.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        let img = cx.capture_screenshot(handle).expect("headless render");
+        cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+        cx.run_until_parked();
+        fini_app::integration::runtime::uninstall();
+        let out = root().join("target/design-diff/shots");
+        std::fs::create_dir_all(&out).unwrap();
+        img.save(out.join(format!("remove-window-{name}.png"))).unwrap();
+    }
+}
+
 /// Text selected in an HTML email, light and dark, narrow and wide (the same
 /// email with nothing selected is `shots_reader_table`), offscreen for the PR.
 /// The tint must change only pixels in the reader's body (REQ-RDR-37).

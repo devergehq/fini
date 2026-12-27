@@ -93,6 +93,10 @@ struct FakeGmail {
     raw_order: Mutex<Vec<String>>,
     raw_probe: Mutex<Option<Arc<Hub>>>,
     raw_model_sizes: Mutex<Vec<usize>>,
+    /// How many more times a source is refused with a 429.
+    raw_refuse: Mutex<HashMap<String, usize>>,
+    /// While set, only this source comes; the others keep the caller waiting.
+    raw_only: Mutex<Option<String>>,
     /// Every label operation Gmail accepted, in order.
     accepted: Mutex<Vec<LabelOp>>,
 }
@@ -197,6 +201,13 @@ impl Provider for FakeGmail {
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
         self.check()?;
         self.raw_order.lock().unwrap().push(id.to_string());
+        if let Some(n) = self.raw_refuse.lock().unwrap().get_mut(id).filter(|n| **n > 0) {
+            *n -= 1;
+            return Err(ProviderError::RateLimited { retry_after_ms: Some(10) });
+        }
+        while self.raw_only.lock().unwrap().as_deref().is_some_and(|only| only != id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if let Some(hub) = self.raw_probe.lock().unwrap().clone() {
             let n = hub.triage.lock().unwrap().inbox.message_count();
             self.raw_model_sizes.lock().unwrap().push(n);
@@ -479,6 +490,18 @@ impl World {
         self.rt.block_on(self.integ.tick(now));
     }
 
+    /// Ticks until every account's first sync is finished: a tick fetches a few messages.
+    fn tick_until_synced(&mut self) {
+        use fini_sync::SyncStore as _;
+        for _ in 0..100 {
+            self.tick();
+            if self.accts.iter().all(|a| a.store.full_sync(&a.id).is_none() && a.store.cursor(&a.id).is_some()) {
+                return;
+            }
+        }
+        panic!("the first sync never finished");
+    }
+
     fn clock_ms(&self) -> i64 {
         use fini_sync::auth::Clock;
         self.clock.now_ms() as i64
@@ -727,7 +750,7 @@ fn usr_01_two_hundred_mixed_messages_each_one_class_and_counts_sum_to_total() {
     for i in 0..200 {
         world.deliver("dev", &format!("m{i}"), MailClass::ALL[i % 4]);
     }
-    world.tick();
+    world.tick_until_synced();
     let hub = world.hub();
     let w = viewer(&hub);
     let mb_total = {
@@ -848,7 +871,7 @@ fn usr_08_done_reflects_within_one_frame_with_500ms_latency(cx: &mut TestAppCont
     for i in 0..50 {
         world.deliver("dev", &format!("m{i}"), MailClass::Important);
     }
-    world.tick();
+    world.tick_until_synced();
     world.gmail("dev").latency_ms.store(500, Ordering::SeqCst);
     let hub = world.hub();
     let (view, vcx) = window(cx, &hub);
@@ -1408,9 +1431,7 @@ fn win_15_prv_40_each_source_fetched_once_a_few_at_a_time() {
     let hub = world.hub();
     let g = world.gmail("dev");
     g.raw_latency_ms.store(2, Ordering::SeqCst);
-    for _ in 0..8 {
-        world.tick();
-    }
+    world.tick_until_synced();
     let g = world.gmail("dev");
     let order = g.raw_order.lock().unwrap().clone();
     let unique: BTreeSet<&String> = order.iter().collect();
@@ -1427,6 +1448,109 @@ fn win_15_prv_40_each_source_fetched_once_a_few_at_a_time() {
     integration::runtime::uninstall();
 }
 
+/// Gmail is too busy to give the source of new mail: the message is not classified
+/// without it, for good, but comes in with it a little later, once and as what it is.
+#[test]
+fn prv_28_new_mail_waits_for_a_refused_source() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "first", MailClass::Marketing);
+    world.tick_until_synced();
+    let hub = world.hub();
+    world.gmail("dev").raw_refuse.lock().unwrap().insert("alert".into(), 1);
+    world.deliver("dev", "alert", MailClass::Critical);
+    world.tick();
+    let class = || {
+        let k = fini_triage::MessageKey { account: AccountId::new("dev"), message: fini_core::ids::MessageId::new("alert") };
+        hub.triage.lock().unwrap().inbox.message(&k).map(|m| fini_core::class::class_of(&m.labels))
+    };
+    assert_eq!(class(), None, "in the inbox without its source");
+    assert!(world.notes.0.lock().unwrap().is_empty());
+    for _ in 0..3 {
+        world.tick();
+    }
+    assert_eq!(class(), Some(Some(MailClass::Critical)));
+    assert_eq!(world.notes.0.lock().unwrap().len(), 1, "it is still new mail");
+    let asked = world.gmail("dev").raw_order.lock().unwrap().iter().filter(|id| *id == "alert").count();
+    assert_eq!(asked, 2, "refused once, then fetched once");
+    integration::runtime::uninstall();
+}
+
+/// A sync pass is in the middle of its sources: a message the user opens is fetched
+/// beside it, not after it (REQ-PRV-39).
+#[test]
+fn prv_39_an_opened_message_does_not_wait_for_the_sync_pass() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    for i in 0..20 {
+        world.deliver("dev", &format!("m{i}"), MailClass::Important);
+    }
+    world.deliver("dev", "opened", MailClass::Important);
+    let gmail = world.accts[0].gmail.clone();
+    gmail.s.lock().unwrap().messages.get_mut("opened").unwrap().labels.remove("INBOX");
+    *gmail.raw_only.lock().unwrap() = Some("opened".into());
+    let hub = world.hub();
+    let within = |what: &str, done: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let sync = integration::runtime::start(std::mem::replace(&mut world.integ, Integration::new(Triage::with_defaults())));
+    within("the pass never asked for a source", &|| !gmail.raw_order.lock().unwrap().is_empty());
+    let key = (fini_core::ids::AccountId::new("dev"), fini_core::ids::MessageId::new("opened"));
+    hub.request(integration::Cmd::FetchBodies(vec![key.clone()]));
+    within("the opened message waits for the pass", &|| hub.bodies_arrived.lock().unwrap().contains(&key));
+    assert!(gmail.raw_only.lock().unwrap().is_some(), "the pass is still waiting");
+    sync.abort();
+}
+
+/// An opened message Gmail refuses is asked for again, and only when that goes on does
+/// the reader hear that it did not come.
+#[test]
+fn prv_28_an_opened_message_is_asked_for_again_after_a_refusal() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    for id in ["twice", "always"] {
+        world.deliver("dev", id, MailClass::Important);
+    }
+    let g = world.gmail("dev");
+    g.raw_refuse.lock().unwrap().extend([("twice".to_string(), 2), ("always".to_string(), 99)]);
+    let key = |id: &str| (fini_core::ids::AccountId::new("dev"), fini_core::ids::MessageId::new(id));
+    world.rt.block_on(world.integ.fetch_bodies(vec![key("twice"), key("always")]));
+    let hub = world.hub();
+    assert_eq!(*hub.bodies_arrived.lock().unwrap(), [key("twice")]);
+    let failed: Vec<_> = hub.bodies_failed.lock().unwrap().iter().map(|f| f.1.clone()).collect();
+    assert_eq!(failed, [key("always").1]);
+    let order = world.gmail("dev").raw_order.lock().unwrap().clone();
+    let asked = |id: &str| order.iter().filter(|x| *x == id).count();
+    assert_eq!((asked("twice"), asked("always")), (3, 5));
+}
+
+/// Attachment records Gmail was too busy for are asked for again, until they came.
+#[test]
+fn prv_28_attachment_records_are_asked_for_again_after_a_refusal() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    let asked = Arc::new(Mutex::new(vec![]));
+    let log = asked.clone();
+    *world.hub().sync_hook.lock().unwrap() = Some(Arc::new(move |m| {
+        let mut log = log.lock().unwrap();
+        log.push(m.message.clone());
+        let ok = m.message != "busy" || log.iter().filter(|x| *x == "busy").count() == 3;
+        Box::pin(async move { ok })
+    }));
+    world.deliver("dev", "busy", MailClass::Important);
+    world.deliver("dev", "fine", MailClass::Important);
+    for _ in 0..8 {
+        world.tick();
+    }
+    let asked = asked.lock().unwrap();
+    let times = |id: &str| asked.iter().filter(|x| *x == id).count();
+    assert_eq!((times("busy"), times("fine")), (3, 1));
+}
+
 /// A second launch over a populated store builds the inbox from the store: no
 /// `messages.get` of any format, no label writes, no notifications, and every message
 /// keeps the class it was given on arrival even though the sender memory that decided
@@ -1439,9 +1563,8 @@ fn prv_41_relaunch_over_populated_store_makes_no_message_calls_and_keeps_classes
     for i in 0..40 {
         world.deliver("dev", &format!("r{i:02}"), classes[i % 4]);
     }
-    for _ in 0..4 {
-        world.tick();
-    }
+    world.tick_until_synced();
+    world.tick(); // the last classes are written to Gmail
     let before: BTreeMap<String, Option<MailClass>> = {
         let hub = world.hub();
         let t = hub.triage.lock().unwrap();

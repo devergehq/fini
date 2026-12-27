@@ -16,6 +16,9 @@ pub trait RawCache: Send + Sync {
     fn contains(&self, account: &AccountId, id: &str) -> bool {
         self.get(account, id).is_some()
     }
+    /// The message is gone from `account`: delete its source, unless another
+    /// account has a message with this id. Whether one was deleted.
+    fn remove(&self, account: &AccountId, id: &str) -> std::io::Result<bool>;
 }
 
 /// Raw sources held in memory.
@@ -45,5 +48,8 @@ impl RawCache for MemoryRawCache {
     }
     fn contains(&self, account: &AccountId, id: &str) -> bool {
         self.data.lock().unwrap().contains_key(&(account.clone(), id.to_string()))
+    }
+    fn remove(&self, account: &AccountId, id: &str) -> std::io::Result<bool> {
+        Ok(self.data.lock().unwrap().remove(&(account.clone(), id.to_string())).is_some())
     }
 }

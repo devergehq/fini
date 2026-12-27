@@ -136,6 +136,21 @@ impl BlobCache {
         self.rel_path(account, message, kind).0.exists()
     }
 
+    /// Delete the blobs of one message; `parts` are its attachments' part
+    /// ids. Tries them all, then returns the first error.
+    pub fn remove_message(&self, account: &AccountId, message: &MessageId, parts: &[String]) -> Result<usize, StoreError> {
+        let kinds = [BlobKind::Body, BlobKind::RawSource, BlobKind::RenderedHtml].into_iter().chain(parts.iter().cloned().map(BlobKind::Attachment));
+        let (mut n, mut failed) = (0, None);
+        for k in kinds {
+            match fs::remove_file(self.rel_path(account, message, &k).0) {
+                Ok(()) => n += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        failed.map_or(Ok(n), |e| Err(e.into()))
+    }
+
     /// Delete every blob of an account. Returns the number of files removed.
     pub fn remove_account(&self, account: &AccountId) -> Result<usize, StoreError> {
         let dir = self.account_dir(account);

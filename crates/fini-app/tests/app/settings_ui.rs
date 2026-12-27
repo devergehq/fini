@@ -502,8 +502,8 @@ mod add_account {
         click(&mut vcx, "add-ownership-client");
         click(&mut vcx, "add-confirm");
         assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap(), "the sheet closes on Confirm");
-        let account = fini_core::AccountId::new("google-1");
-        let a = h.shared.borrow().settings.account("google-1").cloned().expect("in Settings");
+        let account = h.shared.borrow().settings.accounts[0].account_id();
+        let a = h.shared.borrow().settings.account(account.as_str()).cloned().expect("in Settings");
         assert_eq!((a.address.as_str(), a.ownership()), ("pat@example.com", Ownership::Client));
         assert_eq!(file(&h)["accounts"][0]["address"], json!("pat@example.com"), "written to settings.json");
 
@@ -534,7 +534,7 @@ mod add_account {
         click(&mut vcx, "account-remove");
         assert!(has(&mut vcx, "remove-confirm"));
         click(&mut vcx, "remove-confirm-button");
-        assert!(h.shared.borrow().settings.account("google-1").is_none());
+        assert!(h.shared.borrow().settings.account(account.as_str()).is_none());
         runtime::runtime().block_on(integ.tick(1_765_400_000_000));
         runtime::mirror_if_changed(&integ.hub, &h.shared, 0);
         assert!(!integ.accounts.contains_key(&account));
@@ -1165,4 +1165,32 @@ fn a_new_rule_is_previewed_with_enter_and_dropped_with_escape(cx: &mut TestAppCo
     assert!(sh.update(&mut vcx, |v, _, _| v.preview.is_some()).unwrap(), "previewed");
     keys(&mut vcx, "escape");
     assert!(sh.update(&mut vcx, |v, _, _| v.rule.is_none() && v.preview.is_none()).unwrap());
+}
+
+/// The question before a removal says what is only on this Mac, and only
+/// then. Enter is Cancel.
+#[gpui::test]
+fn sec_29_remove_account_names_unsent_text(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-unsent", accounts);
+    let n = h.shared.borrow().settings.accounts.len();
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-remove");
+    assert!(!has(&mut vcx, "remove-unsent"));
+    keys(&mut vcx, "escape");
+    let eng = fini_app::compose::engine(&h.shared);
+    {
+        let mut e = eng.borrow_mut();
+        for a in ["a", "b"] {
+            let id = e.new_message(&a.into());
+            e.get_mut(id).unwrap().body = "Only here".into();
+            e.edited(id);
+        }
+    }
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-unsent"));
+    keys(&mut vcx, "enter");
+    assert!(!has(&mut vcx, "remove-confirm"));
+    assert_eq!(h.shared.borrow().settings.accounts.len(), n);
+    assert_eq!(eng.borrow().composers.len(), 2);
 }

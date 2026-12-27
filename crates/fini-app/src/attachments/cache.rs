@@ -4,6 +4,7 @@
 //! (REQ-ATT-03).
 
 use super::risk::{self, sniff};
+use crate::search::source::{ErrorKind, SearchError};
 use fini_store::attachments::{AttachmentRecord, AttachmentState, Risk};
 use fini_store::{BlobKind, Store, StoreError};
 use sha2::{Digest, Sha256};
@@ -140,12 +141,12 @@ pub async fn background(src: &dyn super::download::AttachmentSource, cache: &Cac
 /// Sync-time attachment work for one message: record every attachment's
 /// metadata from the message structure (REQ-ATT-01) and its cloud links
 /// (REQ-ATT-20), then download what the background policy allows (REQ-ATT-02).
-pub async fn on_sync(src: &dyn super::download::AttachmentSource, cache: &Cache, account: &fini_core::ids::AccountId, message: &str, now_ms: i64) -> Result<Vec<AttachmentRecord>, String> {
-    let m = src.message_parts(message).await.map_err(|e| e.reason)?;
+pub async fn on_sync(src: &dyn super::download::AttachmentSource, cache: &Cache, account: &fini_core::ids::AccountId, message: &str, now_ms: i64) -> Result<Vec<AttachmentRecord>, SearchError> {
+    let m = src.message_parts(message).await?;
     let mut records = super::meta::from_parts(account, &m);
     records.extend(super::meta::cloud_records(account, &m));
     for r in &records {
-        cache.store.upsert_attachment(r).map_err(|e| e.to_string())?;
+        cache.store.upsert_attachment(r).map_err(|e| SearchError { kind: ErrorKind::Other, reason: e.to_string() })?;
     }
     background(src, cache, &mut records, now_ms).await;
     Ok(records)

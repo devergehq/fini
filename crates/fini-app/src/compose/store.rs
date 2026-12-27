@@ -95,7 +95,7 @@ impl SendStore for MemoryStore {
     }
 }
 
-/// A JSON file, written atomically (temp file then rename).
+/// A JSON file for this user only, written atomically (temp file then rename).
 pub struct JsonFileStore {
     pub path: PathBuf,
 }
@@ -109,7 +109,7 @@ impl SendStore for JsonFileStore {
             std::fs::create_dir_all(d)?;
         }
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(all).map_err(std::io::Error::other)?)?;
+        super::kept::write_private(&tmp, &serde_json::to_vec(all).map_err(std::io::Error::other)?)?;
         std::fs::rename(tmp, &self.path)
     }
 }
