@@ -369,7 +369,7 @@ fn refused(ticket: crate::pace::Ticket<'_>, path: &str, retry_after_ms: Option<u
     held(crate::pace::Held(wait_ms))
 }
 
-fn retry_after_ms(r: &reqwest::Response) -> Option<u64> {
+pub(crate) fn retry_after_ms(r: &reqwest::Response) -> Option<u64> {
     let v = r.headers().get(reqwest::header::RETRY_AFTER)?;
     v.to_str().ok()?.trim().parse::<u64>().ok().map(|s| s.saturating_mul(1000))
 }

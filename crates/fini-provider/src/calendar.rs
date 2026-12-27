@@ -109,6 +109,9 @@ pub enum CalendarError {
     ApiDisabled,
     #[error("offline: {0}")]
     Offline(String),
+    /// Google asks for fewer calls. The permission is as it was.
+    #[error("Google Calendar asks Fini to wait")]
+    Busy { retry_after_ms: Option<u64> },
     #[error("{0}")]
     Other(String),
 }

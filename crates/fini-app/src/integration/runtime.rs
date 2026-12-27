@@ -288,9 +288,9 @@ struct ShowSheet {
 pub struct CalendarLoop {
     center: crate::calendar::Center,
     platform: Arc<dyn fini_platform::PlatformServices>,
-    /// Reads that finished; `None` when Google says the permission is gone.
+    /// Reads that finished.
     #[allow(clippy::type_complexity)]
-    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Option<Vec<fini_provider::calendar::Upcoming>>)>>>,
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Result<Vec<fini_provider::calendar::Upcoming>, fini_provider::calendar::CalendarError>)>>>,
     answering: Vec<Waiting>,
     show: Option<ShowSheet>,
     /// The accounts whose badged invites were read back since the launch.
@@ -305,12 +305,17 @@ impl CalendarLoop {
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
         use crate::calendar::{not_sent, Click, Post};
+        use fini_provider::calendar::CalendarError;
+        // First, so that a read ending now finds no place for a calendar that is off.
+        self.put_away(hub, shared);
         let zone = crate::reader::invite::desk().borrow().zone();
         let loaded = std::mem::take(&mut *self.loaded.lock().unwrap());
-        for (account, events) in loaded {
-            match events {
-                Some(events) => self.center.loaded(&account, events),
-                None => self.permission_gone(hub, shared, account, cx),
+        for (account, read) in loaded {
+            match read {
+                Ok(events) => self.center.loaded(&account, events),
+                Err(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
+                Err(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
+                Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
             }
         }
         let settings = shared.borrow().settings.clone();
@@ -329,11 +334,8 @@ impl CalendarLoop {
             let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
             let slot = self.loaded.clone();
             spawn(async move {
-                match api.upcoming(from, to).await {
-                    Ok(e) => slot.lock().unwrap().push((account, Some(e))),
-                    Err(fini_provider::calendar::CalendarError::NotGranted) => slot.lock().unwrap().push((account, None)),
-                    Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
-                }
+                let read = api.upcoming(from, to).await;
+                slot.lock().unwrap().push((account, read));
             });
         }
         let arrived = std::mem::take(&mut *hub.invites_arrived.lock().unwrap());
@@ -366,6 +368,22 @@ impl CalendarLoop {
         }
         self.show_sheet(now, cx);
         self.settle(&settings, now, cx);
+    }
+
+    /// A calendar turned off, or whose permission was removed, leaves nothing
+    /// behind: no events, no marks, no banners (REQ-SET-28).
+    fn put_away(&mut self, hub: &Hub, shared: &SharedRef) {
+        let lost = crate::reader::invite::desk().borrow().lost.clone();
+        let gone = self.center.put_away(&shared.borrow().settings, &lost);
+        for id in &gone.banners {
+            if let Err(e) = self.platform.withdraw_notification(id) {
+                tracing::warn!(error = %e, "calendar: notification not withdrawn");
+            }
+        }
+        if !gone.unbadge.is_empty() {
+            hub.badged_invites.lock().unwrap().retain(|k| !gone.unbadge.contains(&k.account));
+            hub.update_badge();
+        }
     }
 
     /// Google took the permission away: Settings stops saying Connected, as

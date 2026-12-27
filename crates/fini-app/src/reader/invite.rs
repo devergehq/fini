@@ -565,6 +565,7 @@ pub fn trouble(e: &CalendarError) -> String {
         CalendarError::NotGranted => "Fini doesn't have calendar permission on this account.".into(),
         CalendarError::ApiDisabled => "The Google Calendar API is off in your Google Cloud project. Turn it on there, then try again.".into(),
         CalendarError::Offline(_) => "Couldn't reach Google Calendar.".into(),
+        CalendarError::Busy { .. } => "Google Calendar is busy. Try again in a few minutes.".into(),
         CalendarError::Other(m) => m.clone(),
     }
 }

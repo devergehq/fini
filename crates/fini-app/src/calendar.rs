@@ -28,6 +28,13 @@ const AHEAD: i64 = 24 * 60 * MIN;
 /// How late a start reminder may still be posted (the Mac was asleep).
 const LATE: i64 = 2 * MIN;
 const SNOOZE: i64 = 5 * MIN;
+/// The wait after each refusal in a row; the last one repeats.
+const WAITS: [i64; 4] = [REFRESH, 10 * MIN, 20 * MIN, 60 * MIN];
+/// What is stored of an account's calendar. The invites' rows (`invite:`,
+/// `invite-seen:`) are not here: they come from its mail and the user's answers.
+const EVENTS: &str = "calendar:upcoming";
+const REMINDED: &str = "calendar:reminded";
+const BADGED: &str = "calendar:badged";
 
 /// New mail that holds a `text/calendar` part, as sync found it.
 #[derive(Clone, Debug)]
@@ -90,11 +97,31 @@ struct Snooze {
     at: i64,
 }
 
+/// Google refused a read for a while.
+struct Held {
+    refusals: usize,
+    since: i64,
+    wait: i64,
+}
+
+/// What [`Center::put_away`] leaves to the loop.
+#[derive(Debug, Default, PartialEq)]
+pub struct PutAway {
+    /// Notifications to take off the screen, by id.
+    pub banners: Vec<String>,
+    /// Accounts whose invites the Dock stops counting.
+    pub unbadge: Vec<AccountId>,
+}
+
 #[derive(Default)]
 pub struct Center {
     events: BTreeMap<AccountId, Vec<Upcoming>>,
-    /// When each account's events were last asked for.
-    asked: BTreeMap<AccountId, i64>,
+    /// The accounts being read, and when each was last asked: `None` before
+    /// the first time.
+    asked: BTreeMap<AccountId, Option<i64>>,
+    held: BTreeMap<AccountId, Held>,
+    /// Whether each account's calendar was on at the last pass.
+    was_on: BTreeMap<AccountId, bool>,
     /// Reminders already posted, with the event's start.
     reminded: BTreeMap<AccountId, BTreeMap<String, i64>>,
     snoozed: Vec<Snooze>,
@@ -125,6 +152,27 @@ fn write<T: serde::Serialize>(a: &AccountId, key: &str, v: &T) {
     }
 }
 
+/// Delete those of `rows` that are there. One that stays is tried again at the
+/// next launch.
+fn delete(store: &fini_store::Store, a: &AccountId, rows: &[&str]) {
+    let there = store.state_with_prefix(a, "calendar:").map(|v| v.into_iter().filter(|(k, _)| rows.contains(&k.as_str())).map(|(k, _)| (k, None)).collect::<Vec<_>>());
+    let done = there.and_then(|v| if v.is_empty() { Ok(()) } else { store.put_states(a, v) });
+    if let Err(e) = done {
+        tracing::warn!(account = %a.as_str(), error = %e, "calendar: off, but its stored events were not deleted");
+    }
+}
+
+/// One id per meeting: the start reminder takes the earlier one's place.
+fn reminder_id(account: &AccountId, event: &str, start: &str) -> String {
+    [REMINDER, account.as_str(), event, start].join(&SEP.to_string())
+}
+
+/// The banner of a mark in `reminded`: `kind|event|start`.
+fn reminder_of(account: &AccountId, mark: &str) -> Option<String> {
+    let (event, start) = mark.split_once('|')?.1.rsplit_once('|')?;
+    Some(reminder_id(account, event, start))
+}
+
 fn label(s: &Settings, id: &AccountId) -> String {
     s.account(id.as_str()).map_or_else(|| id.to_string(), |a| a.name.clone())
 }
@@ -138,11 +186,11 @@ pub fn withdrawn(s: &Settings, id: &AccountId) -> String {
 
 /// The invites "Badge only" counts on the Dock, kept for the next launch.
 pub fn badged(a: &AccountId) -> BTreeSet<ThreadKey> {
-    read::<Vec<String>>(a, "calendar:badged").into_iter().map(|t| ThreadKey { account: a.clone(), thread: ThreadId::new(t) }).collect()
+    read::<Vec<String>>(a, BADGED).into_iter().map(|t| ThreadKey { account: a.clone(), thread: ThreadId::new(t) }).collect()
 }
 
 pub fn keep_badged(a: &AccountId, all: &BTreeSet<ThreadKey>) {
-    write(a, "calendar:badged", &all.iter().filter(|k| k.account == *a).map(|k| k.thread.as_str()).collect::<Vec<_>>());
+    write(a, BADGED, &all.iter().filter(|k| k.account == *a).map(|k| k.thread.as_str()).collect::<Vec<_>>());
 }
 
 /// Whether Settings › Notifications silences this account: all notifications
@@ -181,6 +229,63 @@ fn button(id: &'static str, label: impl Into<String>, opens_app: bool) -> Notifi
 }
 
 impl Center {
+    /// Forget the calendars that are off, once when each goes off and once at
+    /// the launch: the events, what was reminded and the banners. Call it
+    /// before [`Self::loaded`], so that a read still out finds no place.
+    ///
+    /// `lost` are the accounts whose permission Google took away: what was
+    /// read of them still reminds. Invites arrive as mail, on accounts that
+    /// never had the permission too, so their marks and banners go only when
+    /// the user turned the calendar off or removed the permission.
+    pub fn put_away(&mut self, s: &Settings, lost: &BTreeSet<AccountId>) -> PutAway {
+        self.was_on.retain(|a, _| s.account(a.as_str()).is_some());
+        self.held.retain(|a, _| s.account(a.as_str()).is_some());
+        let mut out = PutAway::default();
+        for a in s.accounts.iter().map(|a| a.account_id()) {
+            let turned_off = s.calendar.accounts.get(a.as_str()) == Some(&false);
+            let before = self.was_on.get(&a).copied();
+            if calendar_on(s, a.as_str()) || lost.contains(&a) && !turned_off {
+                self.was_on.insert(a, true);
+                continue;
+            }
+            if before == Some(false) {
+                continue;
+            }
+            let mut reminded: BTreeMap<String, i64> = read(&a, REMINDED);
+            reminded.extend(self.reminded.remove(&a).unwrap_or_default());
+            out.banners.extend(reminded.keys().filter_map(|k| reminder_of(&a, k)));
+            self.events.remove(&a);
+            self.asked.remove(&a);
+            self.snoozed.retain(|z| z.account != a);
+            let mut rows = vec![EVENTS, REMINDED];
+            if turned_off || before == Some(true) {
+                rows.push(BADGED);
+                // The invites stay known: a click made just before still counts.
+                out.banners.extend(self.invites.iter().filter(|(_, i)| i.0 == a).map(|(id, _)| id.clone()));
+                out.unbadge.push(a.clone());
+            }
+            // The store may open after the first pass: then this comes again.
+            if let Some(storage) = crate::storage::installed() {
+                delete(&storage.store, &a, &rows);
+                self.was_on.insert(a, false);
+            }
+        }
+        out.banners.sort();
+        out.banners.dedup();
+        out
+    }
+
+    /// Google refused a read: the account's next one waits, longer each time,
+    /// and at least as long as Google said. The events already read still
+    /// remind, and what the user clicks does not come here.
+    pub fn refused(&mut self, account: &AccountId, now: i64, retry_after_ms: Option<u64>) {
+        let h = self.held.entry(account.clone()).or_insert(Held { refusals: 0, since: now, wait: 0 });
+        let said = retry_after_ms.map_or(0, |ms| i64::try_from(ms).unwrap_or(AHEAD).min(AHEAD));
+        (h.since, h.wait) = (now, WAITS[h.refusals.min(WAITS.len() - 1)].max(said));
+        h.refusals += 1;
+        tracing::warn!(account = %account.as_str(), wait_ms = h.wait, "calendar: Google asks to wait");
+    }
+
     /// The accounts whose events should be read now, marked as asked.
     pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, i64, i64)> {
         let on: BTreeSet<AccountId> = s.accounts.iter().filter(|a| s.calendar.reminders.enabled && calendar_on(s, &a.id)).map(|a| a.account_id()).collect();
@@ -193,16 +298,18 @@ impl Center {
         self.asked.retain(|a, _| on.contains(a));
         let mut out = vec![];
         for a in on {
-            // A clock set back must not stop the reads.
-            if self.asked.get(&a).is_some_and(|t| (0..REFRESH).contains(&(now - t))) {
-                continue;
-            }
             if !self.asked.contains_key(&a) {
                 // The last read, so a launch without a connection still reminds.
-                self.events.insert(a.clone(), read(&a, "calendar:upcoming"));
-                self.reminded.insert(a.clone(), read(&a, "calendar:reminded"));
+                self.events.insert(a.clone(), read(&a, EVENTS));
+                self.reminded.insert(a.clone(), read(&a, REMINDED));
+                self.asked.insert(a.clone(), None);
             }
-            self.asked.insert(a.clone(), now);
+            // A clock set back must not stop the reads.
+            let within = |since: i64, wait: i64| (0..wait).contains(&(now - since));
+            if self.asked[&a].is_some_and(|t| within(t, REFRESH)) || self.held.get(&a).is_some_and(|h| within(h.since, h.wait)) {
+                continue;
+            }
+            self.asked.insert(a.clone(), Some(now));
             out.push((a, now - LATE, now + AHEAD));
         }
         out
@@ -214,7 +321,8 @@ impl Center {
         if !self.asked.contains_key(account) {
             return;
         }
-        write(account, "calendar:upcoming", &events);
+        self.held.remove(account);
+        write(account, EVENTS, &events);
         self.events.insert(account.clone(), events);
     }
 
@@ -246,7 +354,7 @@ impl Center {
                 }
             }
             if changed {
-                write(account, "calendar:reminded", done);
+                write(account, REMINDED, done);
             }
         }
         let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snoozed).into_iter().partition(|z| z.at <= now);
@@ -336,7 +444,7 @@ impl Center {
             }
             [k, account, event, start] if *k == REMINDER => {
                 let account = AccountId::new(*account);
-                let known = self.events.get(&account).cloned().unwrap_or_else(|| read(&account, "calendar:upcoming"));
+                let known = self.events.get(&account).cloned().unwrap_or_else(|| read(&account, EVENTS));
                 let Some(e) = known.into_iter().find(|e| e.id == *event && e.start_ms.to_string() == *start) else { return Click::OpenFini };
                 match (action, &e.join) {
                     (Some("join"), Some((_, url))) => Click::Join(url.clone()),
@@ -392,8 +500,7 @@ fn reminder(account: &AccountId, e: &Upcoming, now: i64, s: &Settings, zone: &Ti
         (title.into(), format!("{when} · {account_label}"), body.join(" · "))
     };
     UserNotification {
-        // One id per meeting: the start reminder takes the earlier one's place.
-        id: [REMINDER, account.as_str(), &e.id, &e.start_ms.to_string()].join(&SEP.to_string()),
+        id: reminder_id(account, &e.id, &e.start_ms.to_string()),
         title,
         subtitle: Some(subtitle),
         body,
