@@ -1,7 +1,7 @@
 //! The Calendar view (REQ-WIN-27 to REQ-WIN-32) by keys and clicks, over the
 //! frames' fixture and over in-memory calendars: no network, no account.
 
-use fini_app::calendar::area::{CalendarArea, Page, Panel, NARROW};
+use fini_app::calendar::area::{CalendarArea, Page, Panel};
 use fini_app::calendar::live;
 use fini_app::design_capture as dc;
 use fini_app::integration::offline::OfflineCalendar;
@@ -169,8 +169,7 @@ fn win_27_without_a_calendar_there_is_no_section_and_no_view(cx: &mut TestAppCon
         w.draw();
         assert_eq!(w.shown(), View::Inbox, "{off}");
         assert!(!w.has("sidebar-item-calendar") && !w.has("sidebar-heading-calendar") && !w.has("sidebar-next-meeting") && !w.has("calendar"), "{off}");
-        w.keys("escape");
-        assert_eq!(w.shown(), View::Inbox, "{off}: Back does not lead there");
+        assert!(!w.view.read_with(w.vcx, |v, _| v.model.back.contains(&View::Calendar)), "{off}: Back does not lead there");
         w.shared.borrow_mut().settings = was;
         w.draw();
         w.click("sidebar-item-calendar");
@@ -239,6 +238,15 @@ fn win_28_the_days_go_from_today_to_the_thirtieth(cx: &mut TestAppContext) {
     assert_eq!(w.on(), ("Team dinner".into(), 2));
     w.keys("t");
     assert_eq!(w.on(), ("Design review: onboarding".into(), 0));
+    // The event chosen on one day is not chosen on the next.
+    w.keys("down right");
+    assert_eq!(w.on(), ("Standup".into(), 1));
+    // That day passes before new days are made: today's grid, not a past one.
+    let was = w.shared.borrow().now_ms;
+    w.clock(was + 48 * HOUR);
+    assert_eq!(w.on().1, 2);
+    w.clock(was);
+    w.keys("t");
     let scope = |w: &Win| w.view.read_with(w.vcx, |v, _| area(v).is_month());
     w.keys("right right right right right right right");
     assert!(!scope(&w));
@@ -322,19 +330,19 @@ fn win_31_below_900_points_the_agenda_has_the_pane(cx: &mut TestAppContext) {
         }
         assert_eq!(w.at("calendar").unwrap().size.width, px(pane));
     };
-    wide(&mut w, NARROW);
+    wide(&mut w, 900.);
     assert!(w.has("cal-grid") && w.has("cal-ask-1") && w.has("cal-next"));
     w.click("cal-line-14");
     let scrolled = w.on();
-    wide(&mut w, NARROW - 1.);
+    wide(&mut w, 899.);
     assert!(!w.has("cal-grid") && !w.has("cal-band") && w.has("cal-view-menu"));
-    assert_eq!(w.at("cal-list").unwrap().size.width, px(NARROW - 1.));
+    assert_eq!(w.at("cal-list").unwrap().size.width, px(899.));
     // One invite, and the rest on asking, one under the other.
     assert!(w.has("cal-ask-0") && !w.has("cal-ask-1"));
     w.click("cal-more");
     let (a, b) = (w.at("cal-ask-0").unwrap(), w.at("cal-ask-1").unwrap());
     assert!(b.top() > a.bottom() && !w.has("cal-more"));
-    wide(&mut w, NARROW);
+    wide(&mut w, 900.);
     assert!(w.has("cal-grid"));
     assert_eq!(w.on(), scrolled);
 }
@@ -569,6 +577,15 @@ fn win_28_the_days_are_made_once_and_the_minute_redraws(cx: &mut TestAppContext)
     }
     w.keys("down up");
     assert!(Rc::ptr_eq(&drawn, &w.page().drawn), "an arrow key works nothing out again");
+    // A minute later the line moves by itself, though nothing was read.
+    let drew = |w: &mut Win| {
+        fini_app::views::probe::clear();
+        w.pass();
+        fini_app::views::probe::text_style("cal-now").is_some()
+    };
+    assert!(!drew(&mut w));
+    w.shared.borrow_mut().now_ms += MIN;
+    assert!(drew(&mut w) && !drew(&mut w));
     // The same events read again: nothing new.
     w.clock(dc::CALENDAR_NOW + 6 * MIN);
     w.settle();

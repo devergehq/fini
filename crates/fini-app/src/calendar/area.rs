@@ -348,6 +348,7 @@ impl Area for CalendarArea {
     }
 
     /// No mail: nothing is focused, and no mail command finds anything to do.
+    /// Said here, so that no frame looks through the mailbox for it.
     fn rows(&self, view: &View, _w: &WindowModel) -> Option<Vec<Row>> {
         (*view == View::Calendar).then(Vec::new)
     }
