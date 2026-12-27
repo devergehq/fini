@@ -299,6 +299,7 @@ fn mirror_changes(t: &Triage, mb: &mut Mailbox, changed: Option<BTreeSet<ThreadK
         mb.screener_waiting =
             t.inbox.accounts.keys().map(|a| (a.clone(), t.inbox.screener_senders(&fini_triage::AccountFilter::one(a.clone())))).collect();
     }
+    mb.sent_rev = Some(t.inbox.sent_rev());
     let took = changed.and_then(|changed| take_threads(t, mb, &changed));
     let took = took.unwrap_or_else(|| take_all(t, mb));
     mb.took(took);

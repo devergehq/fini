@@ -1076,19 +1076,37 @@ fn the_quit_sheet_answers_to_enter_escape_and_tab() {
         assert!(!drawn(&mut m, "quit-sheet") && eng.borrow().quit.is_none(), "Escape: Fini stays");
         assert!(drawn(&mut m, "dialog"), "the other question waited");
         keys(&mut m, "escape");
-        // Tab to Cancel.
+        // Enter and the ring are on Cancel (D197).
+        let lift = |m: &mut VisualTestContext| m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
         keys(&mut m, "cmd-q");
-        assert!(drawn(&mut m, "ring-quit-send-now"), "Send Now and Quit is the default (D76)");
+        assert!(drawn(&mut m, "ring-quit-cancel"), "Cancel is the default");
+        assert!(!drawn(&mut m, "ring-quit-send-now"));
+        keys(&mut m, "enter");
+        lift(&mut m);
+        assert!(!drawn(&mut m, "quit-sheet") && eng.borrow().quit.is_none(), "Enter: Fini stays");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now") + ran(&v, &mut m, "fini.quit.later"), 0);
+        assert_eq!(eng.borrow().sends[0].state, fini_app::compose::store::SendState::Held, "still held, so Undo still works");
+        // Tab reaches the other two, in the order drawn.
+        keys(&mut m, "cmd-q");
         keys(&mut m, "tab");
-        assert!(drawn(&mut m, "ring-quit-cancel"));
+        assert!(drawn(&mut m, "ring-quit-later"));
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-quit-send-now"));
         keys(&mut m, "enter");
-        assert!(eng.borrow().quit.is_none());
-        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 0);
-        m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1, "chosen with Tab, Enter sends it now");
+    });
+}
+
+/// Send Now and Quit by mouse.
+#[test]
+fn a_click_on_send_now_and_quit_sends() {
+    real_text(|cx| {
+        let (main, _) = send_from_compose_window(cx, "hi there mate");
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
         keys(&mut m, "cmd-q");
-        assert!(drawn(&mut m, "quit-sheet"));
-        keys(&mut m, "enter");
-        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1, "Enter sends it now, as D76 says");
+        click(&mut m, "quit-send-now");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1);
     });
 }
 

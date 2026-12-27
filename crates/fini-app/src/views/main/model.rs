@@ -183,6 +183,8 @@ pub enum Dialog {
     EmptySpam { account: AccountId, label: String, count: u32 },
     MarkAllDone { critical: Vec<ThreadId>, others: Vec<ThreadId>, include_critical: bool },
     Revoke { account: AccountId, address: String, typed: String },
+    /// Reply to a sender the provider could not confirm (REQ-SEC-15).
+    ReplyAnyway { question: String, message: MessageId, all: bool, arg: Option<String> },
 }
 
 impl Dialog {
@@ -194,6 +196,7 @@ impl Dialog {
                 let n = others.len() + if *include_critical { critical.len() } else { 0 };
                 format!("Mark {n} threads done?")
             }
+            Dialog::ReplyAnyway { question, .. } => question.clone(),
             Dialog::Revoke { address, .. } => format!("Revoke access and remove {address}? Type the address to confirm."),
         }
     }
@@ -323,6 +326,8 @@ pub struct WindowModel {
     pub zoom: Zoom,
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
+    /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
+    pub reply_anyway: Option<MessageId>,
     /// The focus ring of the question on screen ([`crate::views::question`]).
     pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
@@ -400,6 +405,7 @@ impl WindowModel {
             zoom: Zoom::default(),
             full_screen: false,
             dialog: None,
+            reply_anyway: None,
             ring: Default::default(),
             toast: None,
             following: None,
@@ -2347,6 +2353,11 @@ impl WindowModel {
                 }
             }
             Dialog::Revoke { account, address, .. } => self.requests.push(Request::RemoveAccount { account, address }),
+            Dialog::ReplyAnyway { message, all, arg, .. } => {
+                self.reply_anyway = Some(message);
+                self.run_arg(if all { "fini.reply_all" } else { "fini.reply" }, arg.as_deref());
+                self.reply_anyway = None;
+            }
         }
         true
     }

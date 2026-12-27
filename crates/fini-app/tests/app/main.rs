@@ -30,6 +30,7 @@ mod search_live;
 mod search_ui;
 mod search_ux;
 mod selection;
+mod sender_lines;
 mod settings_ui;
 mod settings;
 mod shell;
