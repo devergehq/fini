@@ -3979,3 +3979,52 @@ fn cmp_56_a_kept_draft_is_saved_only_in_its_own_account() {
         assert_eq!((c.body.contains("words-kept"), e.needs_from(c.id)), (true, !own), "{from}");
     }
 }
+
+/// A message carries its signature's pictures from the moment it has them:
+/// an open draft, one kept over a restart and a waiting message read no file
+/// when they are sent. So a removal may delete a picture that no signature in
+/// Settings shows any more (D203).
+#[test]
+fn sec_29_messages_carry_their_pictures_whatever_becomes_of_the_files() {
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, name) = logo_signature(&env, dir.path());
+    let cid = format!("{name}@sig.fini");
+    let logo = |raw: &[u8]| parse(raw).inline_part(&cid).map(|p| p.bytes.clone());
+    let me = fini_core::ids::AccountId::new("me");
+    // Begun in the other account, then moved here: the signature follows From.
+    let mut w = env.window();
+    w.run("fini.compose.tick");
+    let draft = |body: &str| {
+        let mut e = env.eng.borrow_mut();
+        let id = e.new_message(&"dev".into());
+        assert!(e.set_from(id, "pat@example.com"));
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.subject, c.body) = ("kate@client.example".into(), body.into(), body.into());
+        assert_eq!((&c.account, c.signature_parts.len()), (&me, 1));
+        e.edited(id);
+        id
+    };
+    let (open, waits) = (draft("Open"), draft("Waits"));
+    env.eng.borrow_mut().hold(waits, None).unwrap();
+    let file = dir.path().join("drafts.json");
+    env.eng.borrow_mut().keep_drafts_in(file.clone());
+    env.eng.borrow_mut().keep_unsaved().unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+
+    std::fs::remove_dir_all(dir.path().join("signature-images")).unwrap();
+    // Another account goes meanwhile.
+    env.eng.borrow_mut().remove_account(&"dev".into());
+    let parts = &kept["drafts"][0]["composer"]["signature_parts"];
+    assert_eq!(parts[0]["name"], name.as_str(), "the file has the picture itself: {parts}");
+    assert!(parts[0]["bytes"].as_str().unwrap().len() > LOGO.len());
+    env.eng.borrow_mut().hold(open, None).unwrap();
+    env.advance(10_001);
+    w.run("fini.compose.tick");
+    env.pump();
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 2);
+    for raw in &sent {
+        assert_eq!(logo(raw).as_deref(), Some(LOGO));
+    }
+}

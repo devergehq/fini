@@ -878,3 +878,65 @@ fn set_03_every_control_is_read_or_greyed() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+// ---- signatures go with their account (D203) -------------------------------
+
+/// Two accounts, `a` and `b`, that both send from `team@example.com`.
+fn two_with_a_shared_alias() -> Settings {
+    use fini_provider::model::SendAsAlias;
+    let from = |email: &str, sig: &str| SendAsAlias { email: email.into(), display_name: None, reply_to: None, signature_html: Some(sig.into()), is_primary: false, is_default: false, verified: true };
+    let mut s = Settings::default();
+    s.add_account("a", ProviderKind::Gmail, "a@example.com", "A", Ownership::Mine);
+    s.add_account("b", ProviderKind::Gmail, "b@example.com", "B", Ownership::Mine);
+    s.apply_send_as("a", &[from("a@example.com", "Ann"), from("a2@example.com", "Ann two"), from("empty@example.com", ""), from("team@example.com", "The team")]);
+    s.apply_send_as("b", &[from("b@example.com", "Bob"), from("Team@example.com", "Not taken: it has one")]);
+    s
+}
+
+fn rows(s: &Settings) -> Vec<(&str, &str, &str)> {
+    s.compose.signatures.iter().map(|r| (r.account.as_str(), r.address.as_str(), r.html.as_str())).collect()
+}
+
+#[test]
+fn sec_29_signatures_go_with_the_account_but_not_one_another_account_sends_from() {
+    // The one that wrote the shared row first is removed, then the other.
+    let mut s = two_with_a_shared_alias();
+    s.remove_account("a").unwrap();
+    assert_eq!(rows(&s), [("b", "team@example.com", "The team"), ("b", "b@example.com", "Bob")]);
+    s.remove_account("b").unwrap();
+    assert_eq!(rows(&s), []);
+    // The other way round.
+    let mut s = two_with_a_shared_alias();
+    s.remove_account("b").unwrap();
+    assert_eq!(rows(&s), [("a", "a@example.com", "Ann"), ("a", "a2@example.com", "Ann two"), ("a", "empty@example.com", ""), ("a", "team@example.com", "The team")]);
+    // A row last edited for an account that no longer sends from the address,
+    // and one of an address its account no longer has.
+    let mut s = two_with_a_shared_alias();
+    s.compose.signatures.iter_mut().find(|r| r.address == "a2@example.com").unwrap().account = "b".into();
+    s.account_mut("a").unwrap().send_as.retain(|x| x.address != "empty@example.com");
+    s.remove_account("a").unwrap();
+    assert_eq!(rows(&s), [("b", "team@example.com", "The team"), ("b", "b@example.com", "Bob")]);
+}
+
+#[test]
+fn sec_29_the_question_counts_the_signatures_that_go() {
+    let mut s = two_with_a_shared_alias();
+    // Not the empty one, and not the one that stays with b.
+    assert_eq!(s.signatures_line("a").unwrap(), "Its 2 signatures will be deleted too.");
+    assert_eq!(s.signatures_line("b").unwrap(), "Its signature will be deleted too.");
+    s.set_signature("b", "b@example.com", "").unwrap();
+    assert_eq!(s.signatures_line("b"), None);
+    s.remove_account("a").unwrap();
+    assert_eq!(s.signatures_line("b").unwrap(), "Its signature will be deleted too.", "the shared one goes with the last account");
+    assert_eq!(s.signatures_line("a"), None);
+}
+
+#[test]
+fn sec_29_an_account_added_again_starts_from_gmails_signature() {
+    let mut s = two_with_a_shared_alias();
+    s.remove_account("a").unwrap();
+    let list = fini_provider::model::SendAsAlias { email: "a@example.com".into(), display_name: None, reply_to: None, signature_html: Some("Ann, new in Gmail".into()), is_primary: true, is_default: true, verified: true };
+    s.add_account("a9", ProviderKind::Gmail, "a@example.com", "A", Ownership::Mine);
+    assert!(s.apply_send_as("a9", &[list]));
+    assert_eq!(s.signature_for("a@example.com").unwrap(), "Ann, new in Gmail");
+}

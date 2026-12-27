@@ -1194,3 +1194,21 @@ fn sec_29_remove_account_names_unsent_text(cx: &mut TestAppContext) {
     assert_eq!(h.shared.borrow().settings.accounts.len(), n);
     assert_eq!(eng.borrow().composers.len(), 2);
 }
+
+/// So does it for a signature with content, and only then (D203).
+#[gpui::test]
+fn sec_29_remove_account_names_its_signature(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-signature", accounts);
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-confirm") && !has(&mut vcx, "remove-signatures"), "an empty one is not named");
+    keys(&mut vcx, "escape");
+    h.shared.borrow_mut().settings.set_signature("a", "pat@example.com", "<b>Pat</b>").unwrap();
+    let before = h.shared.borrow().settings.clone();
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-signatures"));
+    keys(&mut vcx, "enter");
+    assert!(!has(&mut vcx, "remove-confirm"));
+    assert_eq!(h.shared.borrow().settings, before);
+}
