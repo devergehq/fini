@@ -32,6 +32,7 @@ Related: triage semantics in `03-inbox-triage.md` (TRI), compose behaviour in `0
 | `AgentDrafts` | `List` | no | the Agent Drafts queue is shown in the list |
 | `AgentDraftEdit` | `Global` | yes | an agent draft is being edited in place in the queue (`I`); it is not a composer and has no Send binding |
 | `AttachmentLibrary` | `List` | no | the attachment library view (ATT) is shown in the list |
+| `Calendar` | `Mail` | no | the Calendar view is shown (WIN REQ-WIN-28) |
 | `Reader` | `Mail` | no | the reading pane has focus |
 | `AttachmentStrip` | `Reader` | no | an attachment chip in a message card has focus (ATT) |
 | `Banner` | `Global` | no | an account banner (for example "sign-in expired") has keyboard focus |
@@ -185,6 +186,13 @@ One row per keystroke. **W** is the Windows rule: `=` the Windows key is the mec
 | AttachmentLibrary | `fini.attachment.save` | Save the selection | `cmd-s` | `ctrl-s` | = | ATT |
 | AttachmentLibrary | `fini.attachment.copy` | Copy the selected files to the pasteboard | `cmd-c` | `ctrl-c` | = | ATT |
 | AttachmentLibrary | `fini.attachment.show_duplicates` | List the messages a de-duplicated file appears in | `i` | `i` | = | ATT |
+| Calendar | `fini.calendar.today` | Today | `t` | `t` | = | WIN |
+| Calendar | `fini.calendar.previous_day` | Previous day | `left` | `left` | = | WIN |
+| Calendar | `fini.calendar.next_day` | Next day | `right` | `right` | = | WIN |
+| Calendar | `fini.calendar.open` | Open event | `enter` | `enter` | = | WIN |
+| Calendar | `fini.calendar.yes` | Yes | `y` | `y` | = | WIN |
+| Calendar | `fini.calendar.maybe` | Maybe | `m` | `m` | = | WIN |
+| Calendar | `fini.calendar.no` | No | `n` | `n` | = | WIN |
 | Reader | `fini.next_message` | Next message in thread | `n` | `n` | = | SH |
 | Reader | `fini.previous_message` | Previous message in thread | `p` | `p` | = | SH |
 | Reader | `fini.page_down` | Scroll down a page | `space` | `space` | = | macOS |

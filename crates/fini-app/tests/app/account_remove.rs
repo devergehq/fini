@@ -1000,7 +1000,7 @@ fn sec_29_the_calendar_of_a_removed_account_goes_with_it(cx: &mut TestAppContext
     let mut r = rig(cx);
     let id = r.account.clone();
     assert!(r.integ.hub.calendars.lock().unwrap().contains_key(&id), "connected with its mail");
-    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:reminded", "calendar:badged"] {
+    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:list", "calendar:events|near|primary", "calendar:events|later|primary", "calendar:reminded", "calendar:badged"] {
         r.store.put_state(&id, k, b"[]").unwrap();
     }
     r.remove(ADDRESS);
@@ -1348,6 +1348,15 @@ fn inbox_reply<'a>(cx: &'a mut TestAppContext) -> (Rig<'a>, Idle, ThreadId, Thre
 }
 
 impl Rig<'_> {
+    /// A click on the sidebar's Calendar row, with an account's calendar on.
+    fn to_calendar(&mut self) {
+        self.shared.borrow_mut().settings.accounts[0].calendar_access = true;
+        self.view.update(self.vcx, |_, cx| cx.notify());
+        self.vcx.run_until_parked();
+        let row = self.vcx.debug_bounds("sidebar-item-calendar").expect("the Calendar row");
+        self.vcx.simulate_click(row.center(), Modifiers::none());
+        self.vcx.run_until_parked();
+    }
     fn typed(&mut self, text: &str) {
         self.view.update(self.vcx, |v, _| v.model.compose.as_mut().expect("a composer").draft.focus = ComposeFocus::Body);
         self.vcx.simulate_input(text);
@@ -1473,13 +1482,17 @@ fn cmp_05_a_reply_goes_into_its_own_conversation_after_a_sync_took_that_away(cx:
 /// its conversation, once.
 #[gpui::test]
 fn cmp_04_going_to_another_conversation_closes_the_reply_and_keeps_it(cx: &mut TestAppContext) {
-    for how in ["click", "next", "view", "search"] {
+    for how in ["click", "next", "view", "calendar", "search"] {
         let cx = &mut cx.new_app();
         let (mut r, mut ui, t, next) = inbox_reply(cx);
         match how {
             "click" => r.click(&next),
             "next" => r.run("fini.next", None),
             "view" => r.run("fini.go_to.sent", None),
+            "calendar" => {
+                r.to_calendar();
+                assert_eq!(r.view.update(r.vcx, |v, _| v.model.view.clone()), View::Calendar);
+            }
             _ => {
                 r.run("fini.search", None);
                 r.vcx.simulate_input("subject:report");
@@ -1585,11 +1598,12 @@ fn cmp_04_a_reply_that_cannot_be_saved_stays_with_its_conversation(cx: &mut Test
         c.formatted = Some(Box::new(fini_app::compose::composer::Formatted { opened: c.clone(), raw: vec![], unsaved: false }));
         c.rev = c.saved_rev + 1;
     }
-    for how in ["next", "click", "done", "view"] {
+    for how in ["next", "click", "done", "calendar", "view"] {
         match how {
             "next" => r.run("fini.next", None),
             "click" => r.click(&next),
             "done" => r.run("fini.done", None),
+            "calendar" => r.to_calendar(),
             _ => r.run("fini.go_to.sent", None),
         }
         assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())), "{how}");

@@ -212,9 +212,9 @@ Added with the calendar stages (D178 to D180), between Signatures & Compose and 
 
 | Control | Type | Default | Key / notes |
 |---|---|---|---|
-| Show Calendar in the sidebar | Toggle | on | `calendar.show_in_sidebar`. This row, Week starts on and Show events you declined only shape the calendar view, so they are drawn dimmed and cannot be changed until that view ships (stage 4) |
-| Week starts on | Popup: Monday / Sunday / Saturday | Monday (from macOS) | `calendar.week_start`; used by Week and Month when they ship |
-| Show events you declined | Toggle | off | `calendar.show_declined` |
+| Show Calendar in the sidebar | Toggle | on | `calendar.show_in_sidebar`. Off, the CALENDAR section is not there and an open Calendar view goes back to the Inbox; reminders and invites carry on (REQ-WIN-27) |
+| Week starts on | Popup: Monday / Sunday / Saturday | Monday (from macOS) | `calendar.week_start`; only Week and Month use it, so it is drawn dimmed and cannot be changed until they ship (Stage 4b) |
+| Show events you declined | Toggle | off | `calendar.show_declined`; on, they are in the Calendar view, marked Declined |
 | Time zone | Info | the Mac's zone | events are shown in it; the original zone appears in the detail when it differs |
 | Accounts | One row per Google account: colour dot, "primary calendar" (its shared and subscribed calendars come with it, D182), state (Connected, or Asks Google when turned on), Toggle | on for accounts already granted, off otherwise | `calendar.accounts[]`; turning one on asks for the calendar scopes after the explanation sheet, unless an invite answer already did (D179, D182). Turned off, Fini deletes what it read of that calendar (REQ-SET-28) |
 | Calendar permission | Popup: Remove for an account… | none | lists the accounts that have it. Fini stops using the calendar at once and turns it off, then signs that account in again in the browser for mail alone (REQ-PRV-31) |

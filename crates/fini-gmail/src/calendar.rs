@@ -6,7 +6,7 @@ use crate::credentials::GoogleCredentials;
 use crate::oauth::{self, AuthFlowError, AuthRequestOptions, BrowserOpener, GoogleEndpoints, TokenError};
 use async_trait::async_trait;
 use fini_core::HumanCaller;
-use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, EventTime, NewEvent, Response, Upcoming};
+use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, CalendarInfo, Consent, Event, EventTime, Guest, NewEvent, Person, Response, When};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -37,35 +37,76 @@ fn event(v: &Value) -> Option<CalendarEvent> {
             .and_then(|a| a.iter().find(|a| a["self"] == true))
             .and_then(|a| Some((s(&a["email"])?, Response::parse(a["responseStatus"].as_str().unwrap_or_default())))),
         mine: v["organizer"]["self"] == true || v["attendees"].as_array().is_some_and(|a| a.iter().any(|a| a["self"] == true && a["organizer"] == true)),
-        // Only Google's own https page is ever opened from here.
-        link: s(&v["htmlLink"]).filter(|l| url::Url::parse(l).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| h == "google.com" || h.ends_with(".google.com")))),
+        link: google_link(&v["htmlLink"]),
         imported: v["extendedProperties"]["private"][IMPORTED] == "1",
         original_start_ms: v["originalStartTime"]["dateTime"].as_str().and_then(rfc3339_ms),
     })
 }
 
-/// `None` for an all-day or cancelled event.
-fn upcoming(v: &Value) -> Option<Upcoming> {
-    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    if v["status"] == "cancelled" {
+/// Only Google's own https page is ever opened from here.
+fn google_link(v: &Value) -> Option<String> {
+    let own = |u: url::Url| u.scheme() == "https" && u.host_str().is_some_and(|h| h == "google.com" || h.ends_with(".google.com"));
+    v.as_str().filter(|l| url::Url::parse(l).is_ok_and(own)).map(str::to_string)
+}
+
+/// `None` for a calendar Fini does not read.
+fn listed(v: &Value) -> Option<CalendarInfo> {
+    let role = v["accessRole"].as_str()?;
+    let (primary, owned, ticked) = (v["primary"] == true, role == "owner", v["selected"] == true);
+    if role == "freeBusyReader" || !(owned || ticked) {
         return None;
     }
+    let name = [&v["summaryOverride"], &v["summary"]].into_iter().filter_map(Value::as_str).map(one_line).find(|n| !n.is_empty()).unwrap_or_default();
+    Some(CalendarInfo { id: v["id"].as_str()?.into(), name, primary, owned, shown: primary || ticked })
+}
+
+fn when(v: &Value) -> Option<When> {
+    let day = |k: &str| v[k]["date"].as_str().filter(|d| rfc3339_ms(&format!("{d}T00:00:00Z")).is_some()).map(str::to_string);
+    if let (Some(from), Some(to)) = (day("start"), day("end")) {
+        return Some(When::Days { from, to });
+    }
     let time = |k: &str| v[k]["dateTime"].as_str().and_then(rfc3339_ms);
-    let guests = v["attendees"].as_array();
-    let me = guests.and_then(|a| a.iter().find(|a| a["self"] == true)).and_then(|a| a["responseStatus"].as_str());
+    Some(When::At { start_ms: time("start")?, end_ms: time("end")?, zone: v["start"]["timeZone"].as_str().map(str::to_string) })
+}
+
+/// Google sends the description as plain text or as HTML, where a line break
+/// may be either's.
+fn description(s: &str) -> String {
+    let html = s.contains("</") || s.contains("<br") || s.contains("<p>");
+    let text = if html { fini_mime::text::html_to_text(&s.replace('\n', "<br>")) } else { s.to_string() };
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect::<String>().trim().to_string()
+}
+
+/// `None` for a cancelled event, and for a working location.
+fn agenda_event(v: &Value) -> Option<Event> {
+    if v["status"] == "cancelled" || v["eventType"] == "workingLocation" {
+        return None;
+    }
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let person = |v: &Value| Person { name: one_line(&s(&v["displayName"])), address: one_line(&s(&v["email"])) };
+    let guests = v["attendees"].as_array().into_iter().flatten().filter(|g| g["resource"] != true).map(|g| Guest {
+        person: person(g),
+        answer: Response::parse(g["responseStatus"].as_str().unwrap_or_default()),
+        organizer: g["organizer"] == true,
+        optional: g["optional"] == true,
+        me: g["self"] == true,
+    });
+    let guests: Vec<Guest> = guests.collect();
     let video = v["conferenceData"]["entryPoints"].as_array().and_then(|e| e.iter().find(|e| e["entryPointType"] == "video")).map(|e| s(&e["uri"])).unwrap_or_default();
-    let organizer = [&v["organizer"]["displayName"], &v["organizer"]["email"]].into_iter().map(s).find(|x| !x.is_empty()).unwrap_or_default();
-    Some(Upcoming {
+    Some(Event {
         id: s(&v["id"]),
+        ical_uid: s(&v["iCalUID"]),
+        series: v["recurringEventId"].as_str().map(str::to_string),
+        when: when(v)?,
         title: one_line(&s(&v["summary"])),
-        start_ms: time("start")?,
-        end_ms: time("end")?,
-        organizer: one_line(&organizer),
-        guests: guests.map_or(0, Vec::len),
         location: one_line(&s(&v["location"])),
-        declined: me == Some("declined"),
-        accepted: me.map_or(true, |r| r == "accepted"),
+        description: description(&s(&v["description"])),
+        organizer: person(&v["organizer"]),
+        mine: v["organizer"]["self"] == true || guests.iter().any(|g| g.me && g.organizer),
+        guests,
+        guests_omitted: v["attendeesOmitted"] == true,
         join: join_link(&[&s(&v["hangoutLink"]), &video, &s(&v["location"]), &s(&v["description"])]).map(|j| (j.service.to_string(), j.url)),
+        link: google_link(&v["htmlLink"]),
     })
 }
 
@@ -85,7 +126,7 @@ fn rfc3339(ms: i64) -> String {
 }
 
 /// `2026-12-22T15:00:00+11:00` or `…Z` as Unix ms.
-fn rfc3339_ms(s: &str) -> Option<i64> {
+pub(crate) fn rfc3339_ms(s: &str) -> Option<i64> {
     let n = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     // Days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -184,6 +225,8 @@ impl GoogleCalendar {
             self.creds.set_calendar_granted(false);
             return CalendarError::NotGranted;
         }
+        // The status alone: the message may hold a calendar's id, an address.
+        tracing::warn!(status = status.as_u16(), "calendar: refused");
         CalendarError::Other(format!("Google Calendar answered {}: {}", status.as_u16(), v["error"]["message"].as_str().unwrap_or("no reason given")))
     }
 }
@@ -231,19 +274,14 @@ impl CalendarApi for GoogleCalendar {
         Ok(v["items"].as_array().map(|a| a.iter().filter_map(event).collect()).unwrap_or_default())
     }
 
-    async fn upcoming(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Upcoming>, CalendarError> {
+    async fn calendars(&self) -> Result<Vec<CalendarInfo>, CalendarError> {
+        Ok(self.all(&["users", "me", "calendarList"], &[("minAccessRole", "reader")]).await?.iter().filter_map(listed).collect())
+    }
+
+    async fn events(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, CalendarError> {
         let (from, to) = (rfc3339(from_ms), rfc3339(to_ms));
-        let owned = self.all(&["users", "me", "calendarList"], &[("minAccessRole", "owner")]).await?;
-        let mut out: Vec<Upcoming> = vec![];
-        for c in owned.iter().filter(|c| c["accessRole"] == "owner") {
-            let Some(id) = c["id"].as_str() else { continue };
-            let q = [("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
-            out.extend(self.all(&["calendars", id, "events"], &q).await?.iter().filter_map(upcoming));
-        }
-        out.sort_by(|a, b| (a.start_ms, &a.id).cmp(&(b.start_ms, &b.id)));
-        // One meeting on two of the user's calendars reminds once.
-        out.dedup_by(|a, b| a.id == b.id && a.start_ms == b.start_ms);
-        Ok(out)
+        let q = [("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
+        Ok(self.all(&["calendars", calendar, "events"], &q).await?.iter().filter_map(agenda_event).collect())
     }
 
     async fn answer(&self, _human: &HumanCaller, id: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError> {

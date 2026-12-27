@@ -217,16 +217,18 @@ fn set_27_lead_time_menu_saves_and_restore_defaults_returns_to_15(cx: &mut TestA
     assert!(lead(&r) == 15 && r.shared.borrow().settings.calendar.reminders.at_start);
 }
 
-/// The calendar view is stage 4: what only shapes it is drawn, not settable.
+/// The two switches of the Calendar view work; the week's first day waits for
+/// the week view (Stage 4b) and is drawn, not settable.
 #[gpui::test]
-fn set_27_calendar_view_rows_are_dimmed_until_the_view_exists(cx: &mut TestAppContext) {
+fn set_27_the_views_switches_work_and_week_start_is_dimmed(cx: &mut TestAppContext) {
     let mut r = open(cx, "dimmed", OfflineCalendar::new(false, vec![]));
     let before = r.shared.borrow().settings.calendar.clone();
     r.click("ctl-calendar.show_in_sidebar");
     r.click("ctl-calendar.week_start");
     assert!(!r.drawn("popup-calendar.week_start"));
     r.click("ctl-calendar.show_declined");
-    assert_eq!(r.shared.borrow().settings.calendar, before);
+    let want = fini_app::settings::model::Calendar { show_in_sidebar: false, show_declined: true, ..before };
+    assert_eq!(r.shared.borrow().settings.calendar, want);
 }
 
 /// Every keyed control of the pane reads and writes a real setting, and each

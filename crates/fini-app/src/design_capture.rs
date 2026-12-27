@@ -924,6 +924,13 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
     if let Some(step) = scene.strip_prefix("consent") {
         ask_consent(&mut model, step);
     }
+    if scene.starts_with("calendar") {
+        show_calendar(&model.shared, calendar_agendas());
+        model.view = crate::state::mailbox::View::Calendar;
+    }
+    if scene == "calendar-detail" {
+        open_event(&mut model);
+    }
     if scene == "search" {
         search_results(&mut model);
     }
@@ -1069,4 +1076,163 @@ fn capture_after(cx: &mut App, req: CaptureRequest, metadata: bool) {
         });
     })
     .detach();
+}
+
+/// 10:05 on Tuesday 22 December 2026 in Melbourne: the calendar frames' time.
+pub const CALENDAR_NOW: i64 = 1_797_894_300_000;
+
+/// The events the calendar frames draw, by account.
+pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
+    use crate::calendar::agenda::{Agenda, Outcome, Part, Range, Read};
+    use fini_provider::calendar::{CalendarInfo, Event, Guest, Person, Response, When};
+    use Response::*;
+    let at = |s: &str| format!("2026-12-{s}:00+11:00").parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+    let guest = |name: &str, answer, organizer, me| Guest { person: Person { name: name.into(), address: format!("{}@example.test", name.to_lowercase().replace(' ', ".")) }, answer, organizer, optional: false, me };
+    // (title, from, to, place, join, organiser and the user's answer, guests)
+    type Row<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<(&'a str, Response)>, usize);
+    let event = |(title, from, to, place, join, by, guests): Row| Event {
+        id: format!("{title} {from}"),
+        ical_uid: format!("{title}@example.test"),
+        series: None,
+        when: match from.len() {
+            2 => When::Days { from: format!("2026-12-{from}"), to: format!("2026-12-{to}") },
+            _ => When::At { start_ms: at(from), end_ms: at(to), zone: None },
+        },
+        title: title.into(),
+        location: place.into(),
+        description: String::new(),
+        organizer: by.map_or(Person::default(), |(n, _)| guest(n, Accepted, true, false).person),
+        mine: by.is_none(),
+        guests: match by {
+            Some((n, answer)) => vec![guest(n, Accepted, true, false), guest("Patrick", answer, false, true)],
+            None => (0..guests).map(|n| guest(&format!("Guest {n}"), Accepted, false, n == 0)).collect(),
+        },
+        guests_omitted: false,
+        join: (!join.is_empty()).then(|| (join.into(), "https://meet.example.test/room".into())),
+        link: None,
+    };
+    let calendar = |id: &str, primary: bool| CalendarInfo { id: id.into(), name: id.into(), primary, owned: primary, shown: true };
+    let agenda = |own: &[Row], team: &[Row]| {
+        let part = |id: &str, rows: &[Row]| Part::new(Range::Near, id, Read { read_ms: CALENDAR_NOW - 7 * 60_000, to_ms: i64::MAX, events: std::sync::Arc::new(rows.iter().map(|r| event(*r)).map(|mut e| { if e.title.starts_with("Design review") { design_review(&mut e) } e }).collect()) }, None);
+        let mut a = Agenda::default();
+        a.take(Outcome { calendars: Some(vec![calendar("primary", true), calendar("team", false)]), reads: vec![part("primary", own), part("team", team)], failed: None }, CALENDAR_NOW);
+        a
+    };
+    vec![
+        ("personal", agenda(&[("Lunch with Mia", "22T13:00", "22T14:00", "Brunswick St", "", None, 0), ("Dentist", "22T16:30", "22T17:00", "Carlton Dental", "", None, 0)], &[])),
+        (
+            "deverge",
+            agenda(
+                &[
+                    ("Standup", "22T09:00", "22T09:30", "", "Google Meet", None, 6),
+                    ("Design review: onboarding", "22T10:30", "22T11:30", "", "Google Meet", Some(("Kenji Abe", Accepted)), 0),
+                    ("Standup", "23T09:00", "23T09:30", "", "Google Meet", None, 0),
+                    ("Team dinner", "24T19:00", "24T21:30", "Lygon St", "", Some(("Theo Marsh", NeedsAction)), 0),
+                ],
+                &[("Sam Ortiz — annual leave", "22", "23", "", "", None, 0), ("Office closed", "24", "25", "", "", None, 0)],
+            ),
+        ),
+        (
+            "client",
+            agenda(
+                &[
+                    ("Northwind weekly sync", "22T11:00", "22T11:45", "", "Teams meeting", None, 0),
+                    ("Quarterly numbers review", "22T15:00", "22T15:30", "", "Teams meeting", Some(("Ava Lindqvist", NeedsAction)), 0),
+                    ("Contract walkthrough", "23T14:00", "23T15:00", "", "Zoom", Some(("Lena Okoye", Tentative)), 0),
+                ],
+                &[],
+            ),
+        ),
+    ]
+}
+
+/// The frame "Calendar — Event Detail": the next event, open.
+fn open_event(m: &mut crate::views::main::model::WindowModel) {
+    use crate::calendar::{answers, detail};
+    use fini_mime::invite::Answer;
+    m.run("fini.calendar.open");
+    let account = fini_core::AccountId::new("deverge");
+    let uid = "Design review: onboarding@example.test";
+    let key = crate::reader::invite::Key { account: account.clone(), uid: uid.into(), instance: String::new() };
+    answers::forget(&account);
+    crate::reader::invite::desk().borrow_mut().entry(&key).remembered.set(Answer::Yes, CALENDAR_NOW - 24 * 60 * 60_000, true);
+    detail::take_wanted();
+    detail::looked((account, uid.into()), Some(fini_core::ids::ThreadId::new("invite")));
+}
+
+/// The frames' event with all that the detail shows.
+fn design_review(e: &mut fini_provider::calendar::Event) {
+    use fini_provider::calendar::{Guest, Person, Response::*, When};
+    let person = |name: &str, address: &str| Person { name: name.into(), address: address.into() };
+    let kenji = person("Kenji Abe", "kenji@studio-abe.example");
+    let guest = |person: Person, answer, me: bool| Guest { organizer: person.name == "Kenji Abe", person, answer, optional: false, me };
+    let other = |name: &str, answer| guest(person(name, &format!("{}@example.test", name.to_lowercase().replace(' ', "."))), answer, false);
+    e.guests = vec![guest(kenji.clone(), Accepted, false), guest(person("Patrick", "patrick@example.test"), Accepted, true), other("Sam Ortiz", Declined), other("Lena Okoye", Tentative), other("Priya Natarajan", Accepted), other("Theo Marsh", NeedsAction)];
+    e.organizer = kenji;
+    e.location = "Level 3, 12 Example Lane, Fitzroy".into();
+    e.join = Some(("Google Meet".into(), "https://meet.google.com/abc-defg-hij".into()));
+    e.description = "Walk through the new onboarding flow end to end: sign-up, first sync, the empty inbox. Bring questions on the consent screens. Notes doc is linked in the invite.".into();
+    if let When::At { zone, .. } = &mut e.when {
+        *zone = Some("Asia/Tokyo".into());
+    }
+}
+
+/// Put `agendas` on screen as the calendar loop does, at the frames' time.
+pub fn show_calendar(shared: &SharedRef, agendas: Vec<(&'static str, crate::calendar::agenda::Agenda)>) {
+    use crate::calendar::{book, live};
+    let mut s = shared.borrow_mut();
+    (s.now_ms, s.live_clock) = (CALENDAR_NOW, false);
+    for a in &mut s.settings.accounts {
+        a.calendar_access = true;
+    }
+    crate::reader::invite::desk().borrow_mut().set_zone(melbourne());
+    let of = |a: &fini_core::AccountId| agendas.iter().find(|(id, _)| *id == a.as_str()).map(|(_, x)| x.clone());
+    let with = live::accounts(&s.settings).into_iter().map(|a| (a.clone(), of(&a.id).unwrap_or_default())).collect();
+    live::publish(std::sync::Arc::new(book::Book::new(with, melbourne(), book::date(CALENDAR_NOW, &melbourne()), s.settings.calendar.show_declined)));
+    live::set_status(live::states(&s.settings, |a| of(a)?.read_at(), |_| 0, |_| None, |_| Default::default()));
+}
+
+/// The frame "Calendar — States": the view's own panels and its narrow pane,
+/// at the frame's places.
+pub struct CalendarBoard {
+    main: gpui::Entity<crate::views::main::MainView>,
+}
+
+impl CalendarBoard {
+    pub fn new(shared: &SharedRef, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> CalendarBoard {
+        use gpui::AppContext;
+        let shared = shared.clone();
+        CalendarBoard { main: cx.new(|cx| crate::views::main::MainView::new(scene_model(shared, "calendar"), None, window, cx)) }
+    }
+}
+
+impl gpui::Render for CalendarBoard {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::calendar::area::Panel;
+        use crate::views::{calendar, probe::Probe, reader::tx};
+        use gpui::{div, px, InteractiveElement, IntoElement, ParentElement, Styled};
+        let t = self.main.read(cx).model.shared.borrow().theme();
+        let names = |n: &[&str]| n.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let panels = [
+            Panel::Empty { names: names(&["Personal", "Deverge", "Client"]), month: false },
+            Panel::Loading { name: "Deverge".into(), fetched: 42, others: true },
+            Panel::Offline { as_of: Some(CALENDAR_NOW - 7 * 60_000), waiting: 1, attempt: Default::default() },
+            Panel::Connect { account: fini_core::AccountId::new("client"), name: "Client".into(), connected: names(&["Personal", "Deverge"]) },
+        ];
+        let line = t.hsla("border.subtle");
+        let put = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).overflow_hidden().rounded(px(10.)).border_1().border_color(line);
+        let (panels, pane) = self.main.update(cx, |v, cx| (panels.map(|p| calendar::panel(&t, &p, CALENDAR_NOW, cx)), calendar::pane(v, &t, 460., cx)));
+        let mut out = vec![];
+        for (n, p) in panels.into_iter().enumerate() {
+            // Each kind of panel by itself, for the selectors.
+            let sel = ["empty", "loading", "offline", "connect"][n];
+            let at = put([48., 490.][n % 2], [96., 479.][n / 2], 418., 359.);
+            out.push(at.bg(t.hsla("bg.sidebar")).debug_selector(move || format!("cal-state-{sel}")).child(p).into_any_element());
+        }
+        let bar = div().h(px(39.)).flex_none().bg(t.hsla("bg.sidebar")).border_b_1().border_color(line).pl(px(70.)).flex().items_center();
+        let bar = bar.child(tx("  Calendar", 13., 16., 600., t.hsla("text.primary"), false));
+        out.push(put(932., 96., 460., 742.).bg(t.hsla("bg.window")).flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(pane)).into_any_element());
+        let title = tx("Calendar states", 20., 24., 600., t.hsla("text.primary"), false).probe("cal-states-title");
+        div().relative().size_full().bg(t.hsla("bg.window")).child(div().absolute().left(px(48.)).top(px(48.)).child(title)).children(out)
+    }
 }

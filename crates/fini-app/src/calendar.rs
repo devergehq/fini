@@ -5,7 +5,15 @@
 //! Nothing here answers an invite: a click on a banner's Yes, Maybe or No
 //! goes to the invite card's own `Desk`, which needs the human caller.
 
+pub mod agenda;
+pub mod answers;
+pub mod area;
+pub mod book;
+pub mod detail;
+pub mod live;
+
 use crate::reader::invite;
+use agenda::{Agenda, Outcome};
 use crate::settings::Settings;
 use fini_core::ids::{AccountId, ThreadId};
 use fini_mime::invite::{Answer, Invite};
@@ -23,16 +31,16 @@ const REMINDER: &str = "fini-reminder";
 const MIN: i64 = 60_000;
 /// How often the events ahead are read again.
 const REFRESH: i64 = 5 * MIN;
-/// The events kept: enough to remind through a day without a connection.
+/// How long a reminder's mark is kept, and the longest wait Google may ask for.
 const AHEAD: i64 = 24 * 60 * MIN;
 /// How late a start reminder may still be posted (the Mac was asleep).
 const LATE: i64 = 2 * MIN;
 const SNOOZE: i64 = 5 * MIN;
 /// The wait after each refusal in a row; the last one repeats.
 const WAITS: [i64; 4] = [REFRESH, 10 * MIN, 20 * MIN, 60 * MIN];
-/// What is stored of an account's calendar. The invites' rows (`invite:`,
-/// `invite-seen:`) are not here: they come from its mail and the user's answers.
-const EVENTS: &str = "calendar:upcoming";
+/// The marks kept beside the events ([`agenda`]). The invites' rows
+/// (`invite:`, `invite-seen:`) are not the calendar's: they come from its mail
+/// and the user's answers.
 const REMINDED: &str = "calendar:reminded";
 const BADGED: &str = "calendar:badged";
 
@@ -115,6 +123,8 @@ pub struct PutAway {
 
 #[derive(Default)]
 pub struct Center {
+    agendas: BTreeMap<AccountId, Agenda>,
+    /// Those of them that may remind.
     events: BTreeMap<AccountId, Vec<Upcoming>>,
     /// The accounts being read, and when each was last asked: `None` before
     /// the first time.
@@ -130,6 +140,8 @@ pub struct Center {
     /// Accounts whose permission Google took away: nothing more is read, and
     /// the events already read still remind.
     pub lost: BTreeSet<AccountId>,
+    /// Goes up when events come, change or go.
+    pub changes: u64,
 }
 
 /// Whether the account's calendar is on (12 §7a): permission given, and not turned off.
@@ -152,11 +164,11 @@ fn write<T: serde::Serialize>(a: &AccountId, key: &str, v: &T) {
     }
 }
 
-/// Delete those of `rows` that are there. One that stays is tried again at the
-/// next launch.
-fn delete(store: &fini_store::Store, a: &AccountId, rows: &[&str]) {
-    let there = store.state_with_prefix(a, "calendar:").map(|v| v.into_iter().filter(|(k, _)| rows.contains(&k.as_str())).map(|(k, _)| (k, None)).collect::<Vec<_>>());
-    let done = there.and_then(|v| if v.is_empty() { Ok(()) } else { store.put_states(a, v) });
+/// Delete all that is stored of a calendar, except the invites on the Dock
+/// when `badged` says so. What stays is tried again at the next launch.
+fn delete(store: &fini_store::Store, a: &AccountId, badged: bool) {
+    agenda::stop_storing(a);
+    let done = store.delete_states(a, "calendar:", Some(BADGED).filter(|_| !badged));
     if let Err(e) = done {
         tracing::warn!(account = %a.as_str(), error = %e, "calendar: off, but its stored events were not deleted");
     }
@@ -254,19 +266,21 @@ impl Center {
             let mut reminded: BTreeMap<String, i64> = read(&a, REMINDED);
             reminded.extend(self.reminded.remove(&a).unwrap_or_default());
             out.banners.extend(reminded.keys().filter_map(|k| reminder_of(&a, k)));
+            self.agendas.remove(&a);
+            answers::forget(&a);
+            self.changes += 1;
             self.events.remove(&a);
             self.asked.remove(&a);
             self.snoozed.retain(|z| z.account != a);
-            let mut rows = vec![EVENTS, REMINDED];
-            if turned_off || before == Some(true) {
-                rows.push(BADGED);
+            let badged = turned_off || before == Some(true);
+            if badged {
                 // The invites stay known: a click made just before still counts.
                 out.banners.extend(self.invites.iter().filter(|(_, i)| i.0 == a).map(|(id, _)| id.clone()));
                 out.unbadge.push(a.clone());
             }
             // The store may open after the first pass: then this comes again.
             if let Some(storage) = crate::storage::installed() {
-                delete(&storage.store, &a, &rows);
+                delete(&storage.store, &a, badged);
                 self.was_on.insert(a, false);
             }
         }
@@ -286,21 +300,24 @@ impl Center {
         tracing::warn!(account = %account.as_str(), wait_ms = h.wait, "calendar: Google asks to wait");
     }
 
-    /// The accounts whose events should be read now, marked as asked.
-    pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, i64, i64)> {
-        let on: BTreeSet<AccountId> = s.accounts.iter().filter(|a| s.calendar.reminders.enabled && calendar_on(s, &a.id)).map(|a| a.account_id()).collect();
+    /// The accounts whose events should be read now, marked as asked, with
+    /// what is known of each. `None`: look in the store first, away from the
+    /// window's thread, and hand it to [`Self::stored`].
+    pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, Option<Agenda>)> {
+        let on: BTreeSet<AccountId> = s.accounts.iter().filter(|a| calendar_on(s, &a.id)).map(|a| a.account_id()).collect();
         let kept = |a: &AccountId| {
             let lost = self.lost.contains(a) && s.account(a.as_str()).is_some() && s.calendar.accounts.get(a.as_str()) != Some(&false);
-            on.contains(a) || s.calendar.reminders.enabled && lost
+            on.contains(a) || lost
         };
+        let had = self.agendas.len();
+        self.agendas.retain(|a, _| kept(a));
+        self.changes += u64::from(self.agendas.len() != had);
         self.events.retain(|a, _| kept(a));
         self.snoozed.retain(|z| kept(&z.account));
         self.asked.retain(|a, _| on.contains(a));
         let mut out = vec![];
         for a in on {
             if !self.asked.contains_key(&a) {
-                // The last read, so a launch without a connection still reminds.
-                self.events.insert(a.clone(), read(&a, EVENTS));
                 self.reminded.insert(a.clone(), read(&a, REMINDED));
                 self.asked.insert(a.clone(), None);
             }
@@ -310,19 +327,89 @@ impl Center {
                 continue;
             }
             self.asked.insert(a.clone(), Some(now));
-            out.push((a, now - LATE, now + AHEAD));
+            let have = self.agendas.get(&a).cloned();
+            out.push((a, have));
         }
         out
     }
 
-    /// A read finished. One that failed leaves the events as they were.
+    /// Read the accounts again at the next [`Self::refresh`] that were last
+    /// asked longer than `older_ms` ago. One that Google asked to wait waits.
+    pub fn read_again(&mut self, now: i64, older_ms: i64, except: impl Fn(&AccountId) -> bool) {
+        for (_, t) in self.asked.iter_mut().filter(|(a, t)| !except(a) && t.is_some_and(|t| !(0..older_ms).contains(&(now - t)))) {
+            *t = None;
+        }
+    }
+
+    /// When an account that Google asked to wait is read next.
+    pub fn waits_until(&self, a: &AccountId, now: i64) -> Option<i64> {
+        let h = self.held.get(a).filter(|h| (0..h.wait).contains(&(now - h.since)))?;
+        let due = self.asked.get(a).copied().flatten().map_or(0, |t| t + REFRESH);
+        Some(due.max(h.since + h.wait))
+    }
+
+    pub fn agenda(&self, account: &AccountId) -> Option<&Agenda> {
+        self.agendas.get(account)
+    }
+
+    /// What the store holds, so that a launch without a connection reminds.
+    pub fn stored(&mut self, account: &AccountId, stored: Agenda) {
+        // Turned off since, or read already.
+        if !self.asked.contains_key(account) || self.agendas.contains_key(account) {
+            return;
+        }
+        self.events.insert(account.clone(), stored.upcoming());
+        self.agendas.insert(account.clone(), stored);
+        self.changes += 1;
+    }
+
+    /// Google took an answer: the days and the reminders know it at once, and
+    /// a series' dates are read again.
+    pub fn answered(&mut self, account: &AccountId, id: &str, to: fini_provider::calendar::Response, now: i64) {
+        let Some(agenda) = self.agendas.get_mut(account) else { return };
+        let row = agenda.answered(id, to, now);
+        let one = agenda.has(id);
+        self.events.insert(account.clone(), agenda.upcoming());
+        self.changes += 1;
+        if !one {
+            if let Some(t) = self.asked.get_mut(account) {
+                *t = None;
+            }
+        }
+        if let Some(s) = crate::storage::installed().filter(|_| !invite::is_gone(account)) {
+            agenda::store(&s.store, account, vec![row]);
+        }
+    }
+
+    /// A read finished. What failed of it leaves the events as they were.
+    pub fn read_ended(&mut self, account: &AccountId, read: Outcome, now: i64) {
+        // Turned off while the read was out.
+        if !self.asked.contains_key(account) {
+            return;
+        }
+        let whole = read.failed.is_none() && !read.reads.is_empty();
+        let agenda = self.agendas.entry(account.clone()).or_default();
+        let (before, said) = (agenda.calendars().to_vec(), agenda.has_said());
+        let rows = agenda.take(read, now);
+        self.changes += u64::from(rows.iter().any(agenda::Row::holds_events) || agenda.calendars() != before || said);
+        let events = agenda.upcoming();
+        if let Some(s) = crate::storage::installed().filter(|_| !rows.is_empty() && !invite::is_gone(account)) {
+            agenda::store(&s.store, account, rows);
+        }
+        if whole {
+            self.loaded(account, events);
+        } else {
+            self.events.insert(account.clone(), events);
+        }
+    }
+
+    /// The events that may remind, after a read that worked.
     pub fn loaded(&mut self, account: &AccountId, events: Vec<Upcoming>) {
         // Turned off while the read was out.
         if !self.asked.contains_key(account) {
             return;
         }
         self.held.remove(account);
-        write(account, EVENTS, &events);
         self.events.insert(account.clone(), events);
     }
 
@@ -444,7 +531,10 @@ impl Center {
             }
             [k, account, event, start] if *k == REMINDER => {
                 let account = AccountId::new(*account);
-                let known = self.events.get(&account).cloned().unwrap_or_else(|| read(&account, EVENTS));
+                // The click that started Fini comes before the stored events:
+                // it waits for them here, so that Join joins.
+                let stored = || crate::storage::installed().map(|s| Agenda::stored(&s.store, &account).upcoming()).unwrap_or_default();
+                let known = self.events.get(&account).cloned().unwrap_or_else(stored);
                 let Some(e) = known.into_iter().find(|e| e.id == *event && e.start_ms.to_string() == *start) else { return Click::OpenFini };
                 match (action, &e.join) {
                     (Some("join"), Some((_, url))) => Click::Join(url.clone()),

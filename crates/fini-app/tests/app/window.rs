@@ -977,7 +977,7 @@ impl fini_app::areas::Area for SendCatcher {
 
 #[test]
 fn areas_get_commands_before_the_shell() {
-    assert_eq!(fini_app::areas::all().iter().map(|a| a.name()).collect::<Vec<_>>(), ["compose", "search", "attachments", "settings", "reader", "inbox", "help"]);
+    assert_eq!(fini_app::areas::all().iter().map(|a| a.name()).collect::<Vec<_>>(), ["compose", "search", "attachments", "settings", "reader", "inbox", "help", "calendar"]);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut m = viewer(important(2));
     // First in line: compose now handles fini.reply/send itself, so a later catcher sees nothing.

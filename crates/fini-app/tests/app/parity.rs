@@ -129,6 +129,11 @@ fn run(cx: &mut TestAppContext, frame: &str) {
             let handle = cx.add_window(move |_, _| fini_app::design_capture::InviteBoard::new(dark));
             VisualTestContext::from_window(handle.into(), cx)
         }
+        "calendar-states" => {
+            let s3 = shared.clone();
+            let handle = cx.add_window(move |window, cx| fini_app::design_capture::CalendarBoard::new(&s3, window, cx));
+            VisualTestContext::from_window(handle.into(), cx)
+        }
         "compose" => {
             let s3 = shared.clone();
             let handle = cx.add_window(move |window, cx| MainView::new(fini_app::design_capture::compose_window(&s3), None, window, cx));
@@ -272,6 +277,36 @@ fn parity_settings_calendar_light() {
 #[test]
 fn parity_settings_calendar_dark() {
     real_text("settings-calendar-dark");
+}
+
+#[test]
+fn parity_calendar_event_detail_light() {
+    real_text("calendar-event-detail-light");
+}
+
+#[test]
+fn parity_calendar_event_detail_dark() {
+    real_text("calendar-event-detail-dark");
+}
+
+#[test]
+fn parity_calendar_agenda_light() {
+    real_text("calendar-agenda-light");
+}
+
+#[test]
+fn parity_calendar_agenda_dark() {
+    real_text("calendar-agenda-dark");
+}
+
+#[test]
+fn parity_calendar_states_light() {
+    real_text("calendar-states-light");
+}
+
+#[test]
+fn parity_calendar_states_dark() {
+    real_text("calendar-states-dark");
 }
 
 /// Lays the frame out with the macOS text system, so every text run has

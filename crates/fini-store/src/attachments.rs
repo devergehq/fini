@@ -174,6 +174,15 @@ impl Store {
         self.read(move |c| query(c, "WHERE account_id=?1 AND message_id=?2 ORDER BY part_id, id", &[&a.as_str(), &m.as_str()]))
     }
 
+    /// The messages with a calendar file, newest first, as far back as an
+    /// invite still matters.
+    pub fn invites(&self, account: &AccountId) -> Result<Vec<(MessageId, ThreadId)>, StoreError> {
+        let a = account.clone();
+        const ONES: &str = "WHERE account_id=?1 AND (declared_type IN ('text/calendar', 'application/ics') OR filename LIKE '%.ics') ORDER BY date_ms DESC, id LIMIT 1000";
+        let all = self.read(move |c| query(c, ONES, &[&a.as_str()]))?;
+        Ok(all.into_iter().map(|r| (r.message, r.thread)).collect())
+    }
+
     /// Every attachment record, newest message first (the library).
     pub fn attachments(&self) -> Result<Vec<AttachmentRecord>, StoreError> {
         self.read(|c| query(c, "ORDER BY date_ms DESC, id", &[]))

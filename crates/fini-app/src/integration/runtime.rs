@@ -294,33 +294,93 @@ pub struct CalendarLoop {
     center: crate::calendar::Center,
     platform: Arc<dyn fini_platform::PlatformServices>,
     /// Reads that finished.
-    #[allow(clippy::type_complexity)]
-    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Result<Vec<fini_provider::calendar::Upcoming>, fini_provider::calendar::CalendarError>)>>>,
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, crate::calendar::agenda::Came)>>>,
     answering: Vec<Waiting>,
     show: Option<ShowSheet>,
     /// The accounts whose badged invites were read back since the launch.
     badges_read: std::collections::BTreeSet<fini_core::AccountId>,
+    /// The accounts being read, and how many events have come.
+    reading: std::collections::BTreeMap<fini_core::AccountId, Arc<std::sync::atomic::AtomicUsize>>,
+    /// Why each account's last read ended early.
+    failed: std::collections::BTreeMap<fini_core::AccountId, fini_provider::calendar::CalendarError>,
+    /// When the mail of a failed account had last come through by then.
+    mail_was: std::collections::BTreeMap<fini_core::AccountId, Option<u64>>,
+    /// Failed accounts whose Retry has not ended, and when it did.
+    retrying: std::collections::BTreeSet<fini_core::AccountId>,
+    tried: std::collections::BTreeMap<fini_core::AccountId, i64>,
+    days: Days,
+    /// The mails of opened events, as they are found.
+    mails: Mails,
+}
+
+type Mails = Arc<std::sync::Mutex<Vec<((fini_core::AccountId, String), Option<fini_core::ids::ThreadId>)>>>;
+
+/// Makes the Calendar view's days, beside the window.
+#[derive(Default)]
+struct Days {
+    /// What the last ones were made of.
+    of: Option<crate::calendar::live::Made>,
+    making: bool,
+    made: Arc<std::sync::Mutex<Option<crate::calendar::book::Book>>>,
+    /// Ones a window may still hold. The last to let go frees them, and that
+    /// takes time too.
+    old: Vec<Arc<crate::calendar::book::Book>>,
+    /// The minute the windows were last drawn for: the now line moves, and
+    /// "in 25 min" changes.
+    minute: i64,
 }
 
 impl CalendarLoop {
     pub fn new(hub: &Hub, platform: Arc<dyn fini_platform::PlatformServices>) -> CalendarLoop {
         hub.wants_invites.store(true, std::sync::atomic::Ordering::SeqCst);
-        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default() }
+        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), mail_was: Default::default(), retrying: Default::default(), tried: Default::default(), days: Default::default(), mails: Default::default() }
     }
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
-        use crate::calendar::{not_sent, Click, Post};
+        use crate::calendar::agenda::{self, Agenda, Came};
+        use crate::calendar::{answers, not_sent, Click, Post};
         use fini_provider::calendar::CalendarError;
         // First, so that a read ending now finds no place for a calendar that is off.
         self.put_away(hub, shared);
         let zone = crate::reader::invite::desk().borrow().zone();
         let loaded = std::mem::take(&mut *self.loaded.lock().unwrap());
-        for (account, read) in loaded {
-            match read {
-                Ok(events) => self.center.loaded(&account, events),
-                Err(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
-                Err(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
-                Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
+        for (account, came) in loaded {
+            let read = match came {
+                Came::Stored(a) => {
+                    self.center.stored(&account, a);
+                    continue;
+                }
+                Came::Read(r) => r,
+            };
+            self.reading.remove(&account);
+            let failed = read.failed.clone();
+            let nothing = read.reads.is_empty();
+            self.center.read_ended(&account, read, now);
+            match &failed {
+                Some(e) => drop(self.failed.insert(account.clone(), e.clone())),
+                // Each of its calendars was refused.
+                None if nothing => drop(self.failed.insert(account.clone(), CalendarError::Other("Google Calendar didn't give any of this account's calendars.".into()))),
+                None => drop(self.failed.remove(&account)),
+            }
+            match self.failed.contains_key(&account) {
+                true => {
+                    let ok = hub.status.lock().unwrap().get(&account).and_then(|s| s.last_ok_ms);
+                    self.mail_was.insert(account.clone(), ok);
+                    answers::unreached(&account);
+                }
+                false => answers::reached(&account),
+            }
+            let retried = self.retrying.remove(&account);
+            if !self.failed.contains_key(&account) {
+                self.tried.remove(&account);
+            } else if retried {
+                self.tried.insert(account.clone(), now);
+            }
+            match failed {
+                None => {}
+                Some(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
+                Some(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
+                Some(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
             }
         }
         let settings = shared.borrow().settings.clone();
@@ -335,14 +395,62 @@ impl CalendarLoop {
                 crate::views::main::model::notice(shared, crate::calendar::withdrawn(&settings, &a));
             }
         }
-        for (account, from, to) in self.center.refresh(now, &settings) {
-            let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
-            let slot = self.loaded.clone();
+        if crate::calendar::live::take_retry() {
+            self.retrying.extend(self.failed.keys().cloned());
+        }
+        if let Some(older) = crate::calendar::live::take_ask() {
+            self.center.read_again(now, older, |a| self.reading.contains_key(a));
+        }
+        // The mail came through again: so will the calendar.
+        for (a, s) in hub.status.lock().unwrap().iter() {
+            let back = matches!(self.failed.get(a), Some(CalendarError::Offline(_))) && self.mail_was.get(a).is_some_and(|was| *was != s.last_ok_ms);
+            if back {
+                self.center.read_again(now, 0, |x| x != a || self.reading.contains_key(x));
+            }
+        }
+        answers::load(crate::calendar::live::accounts(&settings).into_iter().map(|a| a.id));
+        {
+            let desk = crate::reader::invite::desk();
+            let mut desk = desk.borrow_mut();
+            let answered = desk.take_answered();
+            desk.send_waiting(now);
+            let mut news = desk.take_news();
+            drop(desk);
+            for a in answered {
+                self.center.answered(&a.account, &a.event, a.to, now);
+                // It leaves the view, so where it went is said.
+                if let Some(t) = a.title.filter(|_| a.to == fini_provider::calendar::Response::Declined && !settings.calendar.show_declined) {
+                    news.push(format!("You said No to “{t}”. Settings › Calendar can show events you declined."));
+                }
+            }
+            news.into_iter().for_each(|n| crate::views::main::model::notice(shared, n));
+        }
+        crate::views::reader::invite::kick(shared, cx);
+        for (account, have) in self.center.refresh(now, &settings) {
+            let api = hub.calendars.lock().unwrap().get(&account).cloned();
+            let store = crate::storage::installed().map(|s| s.store);
+            let (slot, zone) = (self.loaded.clone(), zone.clone());
+            let fetched: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+            if api.is_some() {
+                self.reading.insert(account.clone(), fetched.clone());
+            }
             spawn(async move {
-                let read = api.upcoming(from, to).await;
-                slot.lock().unwrap().push((account, read));
+                let have = match have {
+                    Some(a) => a,
+                    None => {
+                        let a = store.map(|s| Agenda::stored(&s, &account)).unwrap_or_default();
+                        slot.lock().unwrap().push((account.clone(), Came::Stored(a.clone())));
+                        a
+                    }
+                };
+                if let Some(api) = api {
+                    let read = agenda::read(api.as_ref(), &have, now, &zone, &fetched).await;
+                    slot.lock().unwrap().push((account, Came::Read(read)));
+                }
             });
         }
+        self.find_mails(&zone, cx);
+        self.show_days(&settings, &zone, now, cx);
         let arrived = std::mem::take(&mut *hub.invites_arrived.lock().unwrap());
         let mut badge = vec![];
         for a in arrived {
@@ -373,6 +481,71 @@ impl CalendarLoop {
         }
         self.show_sheet(now, cx);
         self.settle(&settings, now, cx);
+    }
+
+    /// Look for the mails of the events that were opened.
+    fn find_mails(&mut self, zone: &jiff::tz::TimeZone, cx: &mut gpui::App) {
+        use crate::calendar::detail;
+        let found = std::mem::take(&mut *self.mails.lock().unwrap());
+        if !found.is_empty() {
+            found.into_iter().for_each(|(e, t)| detail::looked(e, t));
+            cx.refresh_windows();
+        }
+        let wanted = detail::take_wanted();
+        let Some(s) = crate::storage::installed().filter(|_| !wanted.is_empty()) else { return };
+        let (slot, zone) = (self.mails.clone(), zone.clone());
+        spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                for e in wanted {
+                    let t = detail::find(&s.store, &s.raw, &e, &zone);
+                    slot.lock().unwrap().push((e, t));
+                }
+            })
+            .await;
+        });
+    }
+
+    /// Keep the Calendar view's days and each account's state up to date, and
+    /// redraw when they changed or a minute has passed.
+    fn show_days(&mut self, settings: &crate::settings::Settings, zone: &jiff::tz::TimeZone, now: i64, cx: &mut gpui::App) {
+        use crate::calendar::{book, live};
+        let (center, reading, failed, tried) = (&self.center, &self.reading, &self.failed, &self.tried);
+        let states = live::states(
+            settings,
+            |a| center.agenda(a)?.read_at(),
+            |a| reading.get(a).map_or(0, |n| n.load(std::sync::atomic::Ordering::SeqCst)),
+            |a| failed.get(a).cloned(),
+            |a| live::Attempt { trying: reading.contains_key(a), tried: tried.get(a).copied(), next: center.waits_until(a, now) },
+        );
+        let mut redraw = live::set_status(states);
+        let d = &mut self.days;
+        let came = d.made.lock().unwrap().take();
+        if let Some(b) = came {
+            d.making = false;
+            d.old.push(live::publish(Arc::new(b)));
+            redraw = true;
+        }
+        let (free, held) = std::mem::take(&mut d.old).into_iter().partition::<Vec<_>, _>(|b| Arc::strong_count(b) == 1);
+        d.old = held;
+        if !free.is_empty() {
+            spawn(async move { drop(tokio::task::spawn_blocking(move || drop(free)).await) });
+        }
+        let of = live::Made { changes: self.center.changes, accounts: live::accounts(settings), zone: zone.clone(), today: book::date(now, zone), declined: settings.calendar.show_declined };
+        if !d.making && d.of.as_ref() != Some(&of) {
+            let with: Vec<_> = of.accounts.iter().map(|a| (a.clone(), self.center.agenda(&a.id).cloned().unwrap_or_default())).collect();
+            let (slot, zone, today, declined) = (d.made.clone(), of.zone.clone(), of.today, of.declined);
+            (d.making, d.of) = (true, Some(of));
+            spawn(async move {
+                let b = tokio::task::spawn_blocking(move || book::Book::new(with, zone, today, declined)).await;
+                // One that cannot be made shows nothing, and the next change tries again.
+                *slot.lock().unwrap() = Some(b.unwrap_or_default());
+            });
+        }
+        let minute = now.div_euclid(60_000);
+        redraw |= std::mem::replace(&mut d.minute, minute) != minute && live::offered(settings);
+        if redraw {
+            cx.refresh_windows();
+        }
     }
 
     /// A calendar turned off, or whose permission was removed, leaves nothing
@@ -474,7 +647,7 @@ impl CalendarLoop {
         let mut under = Some(thread.clone());
         match d.sheet.as_mut().filter(|_| asks) {
             // One question at a time: the open one stays, and is brought back.
-            Some(s) if s.key != key => {
+            Some(s) if !s.is_for(&key) => {
                 drop(d);
                 self.post(&crate::calendar::not_sent(&settings, &thread, &key.uid, &i.summary, format!("Fini is still asking for permission to use your calendar, so your {said} wasn't sent. Finish that, then answer in the message.")));
                 under = None;
@@ -539,7 +712,7 @@ impl CalendarLoop {
         self.answering.retain(|w| {
             let mut d = desk.borrow_mut();
             let said = w.answer.label();
-            let why = match d.sheet.as_ref().filter(|x| x.key == w.key) {
+            let why = match d.sheet.as_ref().filter(|x| x.is_for(&w.key)) {
                 Some(x) if s.account(x.calendar.as_str()).is_none() => {
                     d.consent_close();
                     Some(format!("This account is no longer in Fini, so your {said} wasn't sent."))

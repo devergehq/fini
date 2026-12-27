@@ -3,6 +3,7 @@
 
 pub mod activity;
 pub mod attachments;
+pub mod calendar;
 pub mod compose;
 pub mod main;
 pub mod probe;
