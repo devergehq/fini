@@ -26,6 +26,8 @@ pub const LIST_TOP: f32 = 8.;
 /// A state panel at the head of the list. Every one has this height, so that
 /// where each line is stays known.
 pub const PANEL: f32 = 270.;
+/// The most that all-day events take from the grid below them.
+const BANDS: f32 = 91.;
 /// Under this the day grid is hidden (REQ-WIN-31).
 pub const NARROW: f32 = 900.;
 
@@ -215,7 +217,7 @@ impl CalendarArea {
         let (e, day) = (&p.book.entries[i.entry], p.book.days[at.0].date);
         self.pick = Some(Pick { day, uid: uid(e.copy(p.shown).event()).into(), start_ms: e.start_ms });
         self.look_at(&p, at.0);
-        self.bring_into_sight(w);
+        self.bring_into_sight(w, at.0 != p.day);
     }
 
     /// An event of the sidebar's row was clicked: position in the book's entries.
@@ -273,7 +275,7 @@ impl CalendarArea {
     }
 
     /// Scroll the list and the grid just as far as the chosen event needs.
-    fn bring_into_sight(&self, w: &WindowModel) {
+    fn bring_into_sight(&self, w: &WindowModel, new_day: bool) {
         let Some(p) = self.page(w) else { return };
         let Some(at) = p.selected else { return };
         let list = &p.drawn.list;
@@ -281,13 +283,14 @@ impl CalendarArea {
             // Its day's name stays in sight with a day's first event.
             let above = if n > 0 && matches!(list.lines[n - 1], Line::Day(_)) { list.lines[n - 1].height() } else { 0. };
             let top = p.lead() + list.tops[n];
-            reveal(&self.list, top - above, top + list.lines[n].height());
+            reveal(&self.list, 0., top - above, top + list.lines[n].height());
         }
         self.place(&p);
         let (d, i) = (&p.book.days[at.0], &p.book.days[at.0].items[at.1]);
         if !p.book.entries[i.entry].band {
             let y = |ms| GRID_TOP + book::offset(d, ms, HOUR);
-            reveal(&self.grid, y(i.start_ms) - GRID_TOP, y(i.end_ms.max(i.start_ms + book::SHORTEST)));
+            // Another day may have more all-day events than the one drawn last.
+            reveal(&self.grid, if new_day { BANDS } else { 0. }, y(i.start_ms) - GRID_TOP, y(i.end_ms.max(i.start_ms + book::SHORTEST)));
         }
     }
 
@@ -316,10 +319,12 @@ fn uid(e: &fini_provider::calendar::Event) -> &str {
     if e.ical_uid.is_empty() { &e.id } else { &e.ical_uid }
 }
 
-fn reveal(s: &ScrollHandle, from: f32, to: f32) {
+/// Scroll so that `from` to `to` is in sight, in what was drawn last `less` the
+/// points that may be gone.
+fn reveal(s: &ScrollHandle, less: f32, from: f32, to: f32) {
     let (at, seen) = (-f32::from(s.offset().y), f32::from(s.bounds().size.height));
     // Not drawn yet.
-    let seen = if seen > 0. { seen } else { 500. };
+    let seen = if seen > 0. { (seen - less).max(0.) } else { 500. };
     let to = if from < at { from } else if to > at + seen { (to - seen).min(from) } else { return };
     s.set_offset(point(px(0.), px(-to.max(0.))));
 }

@@ -1,0 +1,607 @@
+//! The Calendar view (REQ-WIN-27 to REQ-WIN-32) by keys and clicks, over the
+//! frames' fixture and over in-memory calendars: no network, no account.
+
+use fini_app::calendar::area::{CalendarArea, Page, Panel, NARROW};
+use fini_app::calendar::live;
+use fini_app::design_capture as dc;
+use fini_app::integration::offline::OfflineCalendar;
+use fini_app::integration::runtime::{CalendarLoop, UiLoop};
+use fini_app::state::mailbox::View;
+use fini_app::views::calendar::next_row;
+use fini_app::views::main::model::SharedRef;
+use fini_app::views::main::MainView;
+use fini_core::ids::AccountId;
+use fini_core::HumanCaller;
+use fini_platform::fake::FakePlatform;
+use fini_provider::calendar::{CalendarError, Consent, Event, Response, When};
+use gpui::{point, px, size, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The account's own calendar, in the in-memory one.
+const PRIMARY: &str = "primary";
+const MIN: i64 = 60_000;
+const HOUR: i64 = 60 * MIN;
+
+struct Win {
+    vcx: &'static mut VisualTestContext,
+    shared: SharedRef,
+    view: gpui::Entity<MainView>,
+    ui: Option<UiLoop>,
+}
+
+/// The frames' window: three accounts at 10:05 on 22 December.
+fn open(cx: &mut TestAppContext) -> Win {
+    fini_app::compose::install_human(HumanCaller::for_tests());
+    window(cx, dc::shared("calendar", false), "calendar")
+}
+
+fn window(cx: &mut TestAppContext, shared: SharedRef, scene: &'static str) -> Win {
+    let (s2, s3) = (shared.clone(), shared.clone());
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    let w = cx.add_window(move |window, cx| MainView::new(dc::scene_model(s3, scene), None, window, cx));
+    let view = w.root(cx).unwrap();
+    let vcx = Box::leak(Box::new(VisualTestContext::from_window(w.into(), cx)));
+    vcx.simulate_resize(size(px(1440.), px(944.)));
+    vcx.run_until_parked();
+    Win { vcx, shared, view, ui: None }
+}
+
+impl Win {
+    fn at(&mut self, sel: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.vcx.debug_bounds(Box::leak(sel.to_string().into_boxed_str()))
+    }
+    fn has(&mut self, sel: &str) -> bool {
+        self.at(sel).is_some()
+    }
+    fn click(&mut self, sel: &str) {
+        let b = self.at(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
+        self.vcx.simulate_click(b.center(), Modifiers::none());
+        self.settle();
+    }
+    fn keys(&mut self, k: &str) {
+        self.vcx.simulate_keystrokes(k);
+        self.settle();
+    }
+    fn draw(&mut self) {
+        self.view.update(self.vcx, |_, cx| cx.notify());
+        self.vcx.run_until_parked();
+    }
+    /// Passes of the loop, if there is one, and what they draw.
+    fn settle(&mut self) {
+        self.vcx.run_until_parked();
+        if self.ui.is_some() {
+            for _ in 0..10 {
+                self.pass();
+                std::thread::sleep(Duration::from_millis(5));
+                self.vcx.executor().advance_clock(Duration::from_millis(60));
+                self.vcx.run_until_parked();
+            }
+        }
+    }
+    fn pass(&mut self) -> bool {
+        let ui = self.ui.as_mut().unwrap();
+        let drew = TestAppContext::update(self.vcx, |cx| ui.pass(cx, 660));
+        self.vcx.run_until_parked();
+        drew
+    }
+    fn shown(&self) -> View {
+        self.view.read_with(self.vcx, |v, _| v.model.view.clone())
+    }
+    fn page(&self) -> Page {
+        self.view.read_with(self.vcx, |v, _| area(v).page(&v.model)).expect("the days are made")
+    }
+    fn panel(&self) -> Option<Panel> {
+        self.view.read_with(self.vcx, |v, _| match area(v).page(&v.model) {
+            Some(p) => p.panel,
+            None => area(v).first(&v.model),
+        })
+    }
+    /// The chosen or marked event, and the day of the grid.
+    fn on(&self) -> (String, usize) {
+        let p = self.page();
+        (p.selected.map(|s| p.entry(s).title.to_string()).unwrap_or_default(), p.day)
+    }
+    fn listed(&self) -> Vec<String> {
+        let p = self.page();
+        p.drawn.list.lines.iter().filter_map(|l| l.item()).map(|i| p.entry(i).title.to_string()).collect()
+    }
+    fn gridded(&self) -> Vec<String> {
+        let p = self.page();
+        p.drawn.blocks.iter().map(|b| p.entry((p.day, b.item)).title.to_string()).collect()
+    }
+    fn clock(&mut self, ms: i64) {
+        self.shared.borrow_mut().now_ms = ms;
+        self.draw();
+    }
+}
+
+fn area(v: &MainView) -> &CalendarArea {
+    fini_app::areas::area_ref::<CalendarArea>(&v.model).expect("the calendar's area")
+}
+
+#[gpui::test]
+fn win_27_the_sidebar_counts_invites_and_names_the_next_meeting(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let count = |w: &Win| w.view.read_with(w.vcx, |v, _| {
+        let at = v.model.sidebar().iter().position(|(_, x)| *x == Some(View::Calendar)).expect("the row");
+        v.model.sidebar_counts()[at]
+    });
+    assert_eq!(count(&w), Some(2));
+    let row = |w: &Win| next_row(w.shared.borrow().clock_ms()).map(|(_, a, b)| (a, b));
+    assert_eq!(row(&w), Some(("Next · 10:30 Design review".into(), "in 25 min · Google Meet".into())));
+    assert!(w.has("sidebar-heading-calendar") && w.has("sidebar-next-meeting"));
+    w.clock(dc::CALENDAR_NOW + 6 * MIN);
+    assert_eq!(row(&w).unwrap().1, "in 19 min · Google Meet");
+    // Begun: the one after it.
+    w.clock(dc::CALENDAR_NOW + 26 * MIN);
+    assert_eq!(row(&w).unwrap().0, "Next · 11:00 Northwind weekly sync");
+
+    // The row opens the view, its meeting opens the view on that meeting.
+    w.clock(dc::CALENDAR_NOW);
+    w.click("sidebar-item-inbox");
+    assert_eq!(w.shown(), View::Inbox);
+    assert!(!w.has("calendar"));
+    w.click("sidebar-item-calendar");
+    assert_eq!(w.shown(), View::Calendar);
+    w.keys("right");
+    w.click("sidebar-item-inbox");
+    w.click("sidebar-next-meeting");
+    assert_eq!((w.shown(), w.on()), (View::Calendar, ("Design review: onboarding".into(), 0)));
+}
+
+/// Every account's calendar off, or the switch in Settings: no section, and
+/// the view that was open leaves.
+#[gpui::test]
+fn win_27_without_a_calendar_there_is_no_section_and_no_view(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    for off in ["switch", "accounts", "permission"] {
+        let was = w.shared.borrow().settings.clone();
+        {
+            let s = &mut w.shared.borrow_mut().settings;
+            match off {
+                "switch" => s.calendar.show_in_sidebar = false,
+                "accounts" => s.calendar.accounts = s.accounts.iter().map(|a| (a.id.clone(), false)).collect(),
+                _ => s.accounts.iter_mut().for_each(|a| a.calendar_access = false),
+            }
+        }
+        w.draw();
+        assert_eq!(w.shown(), View::Inbox, "{off}");
+        assert!(!w.has("sidebar-item-calendar") && !w.has("sidebar-heading-calendar") && !w.has("sidebar-next-meeting") && !w.has("calendar"), "{off}");
+        w.keys("escape");
+        assert_eq!(w.shown(), View::Inbox, "{off}: Back does not lead there");
+        w.shared.borrow_mut().settings = was;
+        w.draw();
+        w.click("sidebar-item-calendar");
+        assert_eq!(w.shown(), View::Calendar);
+    }
+}
+
+#[gpui::test]
+fn win_28_an_accounts_chip_hides_its_events_in_list_grid_and_strip(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let all = w.listed();
+    assert!(w.has("cal-band-0"));
+    // Deverge: the all-day event, Standup, Design review, Office closed, Team dinner.
+    w.click("cal-chip-1");
+    assert_eq!(w.listed(), ["Northwind weekly sync", "Lunch with Mia", "Quarterly numbers review", "Dentist", "Contract walkthrough"]);
+    assert_eq!(w.gridded(), ["Northwind weekly sync", "Lunch with Mia", "Quarterly numbers review", "Dentist"]);
+    let p = w.page();
+    assert!(p.drawn.blocks.iter().all(|b| b.columns == 1), "nothing overlaps any more");
+    assert_eq!(p.drawn.asks.len(), 1);
+    assert!(!w.has("cal-band-0"));
+    w.click("cal-chip-1");
+    assert_eq!(w.listed(), all);
+    // The sidebar's account filter holds here too, and leaves its chip alone.
+    w.view.update(w.vcx, |v, cx| {
+        v.model.filter = [AccountId::new("personal")].into();
+        cx.notify();
+    });
+    w.vcx.run_until_parked();
+    assert_eq!(w.listed(), ["Lunch with Mia", "Dentist"]);
+    assert!(w.has("cal-chip-0") && !w.has("cal-chip-1"));
+}
+
+#[gpui::test]
+fn win_28_overlapping_events_share_the_width(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let (a, b) = (w.at("cal-block-2").unwrap(), w.at("cal-block-3").unwrap());
+    assert!(a.right() < b.left() && b.top() < a.bottom(), "side by side at the same time");
+    assert!((f32::from(a.size.width) - f32::from(b.size.width)).abs() < 1.);
+    let alone = w.at("cal-block-4").unwrap();
+    assert!(alone.size.width > a.size.width * 1.9);
+}
+
+#[gpui::test]
+fn win_28_week_and_month_cannot_be_selected(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let was = (w.listed(), w.on());
+    for v in ["cal-view-week", "cal-view-month", "cal-view-agenda"] {
+        w.click(v);
+        assert_eq!((w.listed(), w.on()), was, "{v}");
+    }
+}
+
+#[gpui::test]
+fn win_28_the_days_go_from_today_to_the_thirtieth(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    w.click("cal-previous");
+    w.keys("left");
+    assert_eq!(w.on(), ("Design review: onboarding".into(), 0), "no days before today");
+    w.click("cal-next");
+    assert_eq!(w.on(), ("Standup".into(), 1));
+    assert!(!w.has("cal-grid-now") && w.has("cal-now"), "the now line is today's");
+    w.keys("right right");
+    // A day without events: an empty grid, and no event marked.
+    assert_eq!(w.on(), (String::new(), 3));
+    w.keys("left");
+    assert_eq!(w.on(), ("Team dinner".into(), 2));
+    w.keys("t");
+    assert_eq!(w.on(), ("Design review: onboarding".into(), 0));
+    let scope = |w: &Win| w.view.read_with(w.vcx, |v, _| area(v).is_month());
+    w.keys("right right right right right right right");
+    assert!(!scope(&w));
+    w.keys("right");
+    assert!(scope(&w) && w.on().1 == 8, "past the seventh day the list goes on");
+    for _ in 0..40 {
+        w.vcx.simulate_keystrokes("right");
+    }
+    assert_eq!(w.on().1, 30);
+    w.click("cal-next");
+    assert_eq!(w.on().1, 30);
+    w.click("cal-today");
+    assert_eq!(w.on().1, 0);
+}
+
+#[gpui::test]
+fn win_29_arrow_keys_choose_events_and_keep_the_grid(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    w.keys("down");
+    assert_eq!(w.on(), ("Northwind weekly sync".into(), 0));
+    w.keys("down down down");
+    assert_eq!(w.on(), ("Dentist".into(), 0));
+    w.keys("down");
+    assert_eq!(w.on(), ("Standup".into(), 1), "on into the next day, the grid with it");
+    assert!(w.has("cal-grid"));
+    w.keys("up");
+    assert_eq!(w.on(), ("Dentist".into(), 0));
+    for _ in 0..20 {
+        w.vcx.simulate_keystrokes("up");
+    }
+    assert_eq!(w.on(), ("Sam Ortiz — annual leave".into(), 0), "all-day events are in the row of events");
+    for _ in 0..20 {
+        w.vcx.simulate_keystrokes("down");
+    }
+    assert_eq!(w.on(), ("Team dinner".into(), 2));
+    // Clicks: in the list, in the grid, in the all-day band.
+    w.click("cal-line-1");
+    assert_eq!(w.on(), ("Sam Ortiz — annual leave".into(), 0));
+    w.click("cal-block-3");
+    assert_eq!(w.on().0, "Northwind weekly sync");
+    w.click("cal-band-0");
+    assert_eq!(w.on().0, "Sam Ortiz — annual leave");
+    // Its join mark opens the meeting and chooses nothing.
+    w.click("cal-line-4-join");
+    assert_eq!(w.vcx.opened_url().as_deref(), Some("https://meet.example.test/room"));
+    assert_eq!(w.on().0, "Sam Ortiz — annual leave");
+}
+
+/// The chosen event stays in sight, in a list and a grid that both scroll.
+#[gpui::test]
+fn win_29_the_chosen_event_is_scrolled_into_sight(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    w.vcx.simulate_resize(size(px(1440.), px(500.)));
+    w.draw();
+    for (key, n) in [("down", 14), ("up", 14)] {
+        for _ in 0..n {
+            w.keys(key);
+            let p = w.page();
+            let at = p.selected.unwrap();
+            let line = p.drawn.list.lines.iter().position(|l| l.item() == Some(at)).unwrap();
+            let (list, row) = (w.at("cal-list").unwrap(), w.at(&format!("cal-line-{line}")).unwrap());
+            assert!(row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5), "{key} {line}: {row:?} in {list:?}");
+            if !p.entry(at).band {
+                let (grid, block) = (w.at("cal-grid").unwrap(), w.at(&format!("cal-block-{}", at.1)).unwrap());
+                assert!(block.top() >= grid.top() - px(0.5) && block.bottom() <= grid.bottom() + px(0.5), "{key} {line}: {block:?} in {grid:?}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn win_31_below_900_points_the_agenda_has_the_pane(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let wide = |w: &mut Win, pane: f32| {
+        // The sidebar's width depends on the window's: again with what it has now.
+        let mut window = pane + 60.;
+        for _ in 0..3 {
+            w.vcx.simulate_resize(size(px(window), px(944.)));
+            w.draw();
+            window += pane - f32::from(w.at("calendar").unwrap().size.width);
+        }
+        assert_eq!(w.at("calendar").unwrap().size.width, px(pane));
+    };
+    wide(&mut w, NARROW);
+    assert!(w.has("cal-grid") && w.has("cal-ask-1") && w.has("cal-next"));
+    w.click("cal-line-14");
+    let scrolled = w.on();
+    wide(&mut w, NARROW - 1.);
+    assert!(!w.has("cal-grid") && !w.has("cal-band") && w.has("cal-view-menu"));
+    assert_eq!(w.at("cal-list").unwrap().size.width, px(NARROW - 1.));
+    // One invite, and the rest on asking, one under the other.
+    assert!(w.has("cal-ask-0") && !w.has("cal-ask-1"));
+    w.click("cal-more");
+    let (a, b) = (w.at("cal-ask-0").unwrap(), w.at("cal-ask-1").unwrap());
+    assert!(b.top() > a.bottom() && !w.has("cal-more"));
+    wide(&mut w, NARROW);
+    assert!(w.has("cal-grid"));
+    assert_eq!(w.on(), scrolled);
+}
+
+/// REQ-WIN-32: the day grid makes nothing, whatever the mouse does on it.
+#[gpui::test]
+fn win_32_dragging_and_double_clicking_the_grid_do_nothing(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let cal = Arc::new(OfflineCalendar::new(true, vec![]));
+    let hub = fini_app::integration::hub().unwrap();
+    for a in ["personal", "deverge", "client"] {
+        hub.calendars.lock().unwrap().insert(AccountId::new(a), cal.clone());
+    }
+    let book = live::book();
+    let was = (w.listed(), w.gridded(), w.on());
+    // 2 pm, where nothing is; and the block of 1 pm.
+    let grid = w.at("cal-grid").unwrap();
+    let empty = point(grid.center().x, w.at("cal-hour-line-13").unwrap().top() + px(20.));
+    let none = Modifiers::none();
+    for n in 1..=2 {
+        w.vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: empty, modifiers: none, click_count: n, first_mouse: false });
+        w.vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: empty, modifiers: none, click_count: n });
+    }
+    let block = w.at("cal-block-4").unwrap().center();
+    for from in [empty, block] {
+        let to = from + point(px(0.), px(120.));
+        w.vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: from, modifiers: none, click_count: 1, first_mouse: false });
+        w.vcx.simulate_event(MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), modifiers: none });
+        w.vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: to, modifiers: none, click_count: 1 });
+    }
+    w.settle();
+    assert_eq!((w.listed(), w.gridded(), w.on()), was);
+    assert!(Arc::ptr_eq(&book, &live::book()));
+    assert!(cal.calls.lock().unwrap().is_empty() && cal.background.lock().unwrap().is_empty());
+    // No command makes or changes an event either.
+    for c in fini_app::commands::registry().values().filter(|c| c.id.contains("calendar") || c.id.contains("event")) {
+        let known = ["today", "previous_day", "next_day", "open", "yes", "maybe", "no"];
+        assert!(known.iter().any(|k| c.id == format!("fini.calendar.{k}")), "{}", c.id);
+    }
+}
+
+/// The view shows no mail, so no mail command finds a conversation.
+#[gpui::test]
+fn win_28_no_conversation_is_focused(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    let mail = |w: &Win| w.shared.borrow().mailbox.threads.iter().map(|t| format!("{t:?}")).collect::<Vec<_>>();
+    let was = mail(&w);
+    assert!(!was.is_empty());
+    for k in ["e", "s", "m", "shift-u", "enter", "y", "n"] {
+        w.keys(k);
+        assert_eq!(w.shown(), View::Calendar, "{k}");
+        assert_eq!(mail(&w), was, "{k}");
+        assert!(w.view.read_with(w.vcx, |v, _| v.model.focused_thread().is_none() && v.model.compose.is_none()), "{k}");
+    }
+}
+
+/// Client's calendar in the app's own loop; the other accounts' are off.
+fn looped(cx: &mut TestAppContext, granted: bool, events: Vec<Event>) -> (Win, Arc<OfflineCalendar>) {
+    fini_app::compose::install_human(HumanCaller::for_tests());
+    let shared = dc::shared("calendar", false);
+    let cal = Arc::new(OfflineCalendar::new(granted, vec![]));
+    cal.agenda.lock().unwrap().insert(PRIMARY.into(), events);
+    let hub = fini_app::integration::hub().unwrap();
+    hub.calendars.lock().unwrap().insert(AccountId::new("client"), cal.clone());
+    {
+        let mut s = shared.borrow_mut();
+        for a in &mut s.settings.accounts {
+            a.calendar_access = granted && a.id == "client";
+        }
+        for id in ["personal", "deverge"] {
+            s.settings.calendar.accounts.insert(id.into(), false);
+        }
+    }
+    let mut w = window(cx, shared.clone(), "inbox");
+    {
+        let mut s = shared.borrow_mut();
+        (s.now_ms, s.live_clock) = (dc::CALENDAR_NOW, false);
+    }
+    let platform = Arc::new(FakePlatform::default());
+    w.ui = Some(UiLoop::new(hub.clone(), shared).with_calendar(CalendarLoop::new(&hub, platform)));
+    (w, cal)
+}
+
+fn event(id: &str, from: i64) -> Event {
+    Event {
+        id: id.into(),
+        ical_uid: format!("{id}@example.test"),
+        series: None,
+        when: When::At { start_ms: from, end_ms: from + HOUR, zone: None },
+        title: id.into(),
+        location: String::new(),
+        description: String::new(),
+        organizer: Default::default(),
+        mine: true,
+        guests: vec![],
+        guests_omitted: false,
+        join: None,
+        link: None,
+    }
+}
+
+fn calendar(w: &mut Win) {
+    w.view.update(w.vcx, |v, cx| {
+        v.model.go(View::Calendar);
+        cx.notify();
+    });
+    w.settle();
+}
+
+const LATER: i64 = dc::CALENDAR_NOW + 2 * HOUR;
+
+/// REQ-WIN-30: offline what was read stays, with its time, and Retry reads.
+#[gpui::test]
+fn win_30_offline_keeps_the_events_and_retry_reads_again(cx: &mut TestAppContext) {
+    let (mut w, cal) = looped(cx, true, vec![event("Review", LATER)]);
+    w.settle();
+    calendar(&mut w);
+    assert_eq!((w.listed(), w.panel()), (vec!["Review".to_string()], None));
+    let read = dc::CALENDAR_NOW;
+    *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into()));
+    w.clock(read + 6 * MIN);
+    w.settle();
+    assert_eq!(w.panel(), Some(Panel::Offline { as_of: Some(read), waiting: 0 }));
+    assert_eq!(w.listed(), ["Review"]);
+    assert!(w.has("cal-panel") && w.has("cal-line-2"), "the panel and the events");
+    // Back online: nothing by itself for a while, at once on Retry.
+    *cal.failing.lock().unwrap() = None;
+    cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap().push(event("New", LATER + 2 * HOUR));
+    let calls = || cal.calls.lock().unwrap().len();
+    let before = calls();
+    w.pass();
+    assert_eq!(calls(), before);
+    w.click("cal-retry");
+    assert!(calls() > before);
+    assert_eq!((w.listed(), w.panel()), (vec!["Review".to_string(), "New".to_string()], None));
+}
+
+/// Nothing read yet, and an answer that is not events, each say what is wrong.
+#[gpui::test]
+fn win_30_with_nothing_read_the_panel_is_alone(cx: &mut TestAppContext) {
+    let (mut w, cal) = looped(cx, true, vec![]);
+    *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into()));
+    w.settle();
+    calendar(&mut w);
+    assert_eq!(w.panel(), Some(Panel::Offline { as_of: None, waiting: 0 }));
+    assert!(w.has("cal-panel") && !w.has("cal-list"));
+    *cal.failing.lock().unwrap() = None;
+    w.click("cal-retry");
+    assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: false }));
+    // 30 days instead of 7.
+    w.click("cal-thirty");
+    assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: true }));
+    assert!(!w.has("cal-thirty"));
+}
+
+/// Connect: Fini's sheet, Google's question, then the events. Client is the
+/// one account to connect, with Personal's calendar on so that the view is there.
+#[gpui::test]
+fn win_30_connect_asks_and_then_shows_the_events(cx: &mut TestAppContext) {
+    let (mut w, cal) = looped(cx, false, vec![event("Review", LATER)]);
+    let mine = Arc::new(OfflineCalendar::new(true, vec![]));
+    fini_app::integration::hub().unwrap().calendars.lock().unwrap().insert(AccountId::new("personal"), mine);
+    {
+        let s = &mut w.shared.borrow_mut().settings;
+        s.calendar.accounts.remove("personal");
+        s.accounts.iter_mut().for_each(|a| a.calendar_access = a.id == "personal");
+    }
+    w.settle();
+    calendar(&mut w);
+    let ask = Panel::Connect { account: AccountId::new("client"), name: "Client".into(), connected: vec!["Personal".into()] };
+    assert_eq!(w.panel(), Some(ask.clone()));
+    // Closed without an answer: nothing was asked of Google.
+    w.click("cal-connect");
+    assert!(sheet_open() && w.has("consent-continue"));
+    assert!(cal.calls.lock().unwrap().is_empty());
+    w.keys("escape");
+    assert!(!sheet_open());
+    assert_eq!((w.shown(), w.panel()), (View::Calendar, Some(ask.clone())));
+    // Declined at Google: the sheet says so, and nothing is on.
+    *cal.consent.lock().unwrap() = Consent::Declined;
+    w.click("cal-connect");
+    w.click("consent-continue");
+    assert!(sheet_open());
+    assert!(!w.shared.borrow().settings.accounts.iter().any(|a| a.id == "client" && a.calendar_access));
+    w.keys("escape");
+    *cal.consent.lock().unwrap() = Consent::Granted;
+    w.click("cal-connect");
+    w.click("consent-continue");
+    assert!(!sheet_open());
+    assert_eq!((w.listed(), w.panel()), (vec!["Review".to_string()], None));
+    // It asked for the permission and read: no invite was looked up or answered.
+    assert!(cal.calls.lock().unwrap().iter().all(|c| c == "consent" || c == "upcoming"), "{:?}", cal.calls);
+}
+
+fn sheet_open() -> bool {
+    fini_app::reader::invite::desk().borrow().sheet.is_some()
+}
+
+/// Hide turns the account's calendar off in Settings, and the question goes.
+#[gpui::test]
+fn win_30_hide_is_the_accounts_switch_in_settings(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    w.shared.borrow_mut().settings.accounts.iter_mut().for_each(|a| a.calendar_access = a.id != "client");
+    let again = |w: &Win| {
+        let s = &w.shared.borrow().settings;
+        live::set_status(live::states(s, |a| dc::calendar_agendas().into_iter().find(|(id, _)| *id == a.as_str()).map(|x| x.1), |_| 0, |_| None));
+    };
+    again(&w);
+    w.draw();
+    assert!(w.has("cal-hide-note"), "it says where to turn it on again");
+    w.click("cal-hide");
+    assert_eq!(w.shared.borrow().settings.calendar.accounts.get("client"), Some(&false));
+    again(&w);
+    w.draw();
+    assert!(!w.has("cal-panel"));
+    w.shared.borrow_mut().settings.calendar.accounts.remove("client");
+    again(&w);
+    w.draw();
+    assert!(w.has("cal-hide"));
+}
+
+/// The days are made again only when something in them changed, beside the
+/// window, and an idle view is drawn once a minute.
+#[gpui::test]
+fn win_28_the_days_are_made_once_and_the_minute_redraws(cx: &mut TestAppContext) {
+    let (mut w, cal) = looped(cx, true, vec![event("Review", LATER)]);
+    w.settle();
+    calendar(&mut w);
+    let (book, drawn) = (live::book(), w.page().drawn);
+    for _ in 0..5 {
+        assert!(!w.pass(), "an idle window is left alone");
+    }
+    w.keys("down up");
+    assert!(Rc::ptr_eq(&drawn, &w.page().drawn), "an arrow key works nothing out again");
+    // The same events read again: nothing new.
+    w.clock(dc::CALENDAR_NOW + 6 * MIN);
+    w.settle();
+    assert!(Arc::ptr_eq(&book, &live::book()));
+    assert!(!Rc::ptr_eq(&drawn, &w.page().drawn), "the now line moved");
+    let row = next_row(w.shared.borrow().clock_ms()).unwrap().2;
+    assert_eq!(row, "in 1 h 54 min");
+    // A change makes new days.
+    cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap()[0].title = "Moved review".into();
+    w.clock(dc::CALENDAR_NOW + 12 * MIN);
+    w.settle();
+    assert_eq!(w.listed(), ["Moved review"]);
+    assert!(!Arc::ptr_eq(&book, &live::book()));
+    // So does midnight.
+    let today = live::book().days[0].date;
+    w.clock(dc::CALENDAR_NOW + 14 * HOUR);
+    w.settle();
+    assert_eq!(live::book().days[0].date, today.tomorrow().unwrap());
+}
+
+/// Show events you declined, in Settings › Calendar.
+#[gpui::test]
+fn win_28_declined_events_show_when_settings_says_so(cx: &mut TestAppContext) {
+    use fini_provider::calendar::{Guest, Person};
+    let mut no = event("Not going", LATER);
+    no.mine = false;
+    no.guests = vec![Guest { person: Person::default(), answer: Response::Declined, organizer: false, optional: false, me: true }];
+    let (mut w, _cal) = looped(cx, true, vec![no, event("Review", LATER)]);
+    w.settle();
+    calendar(&mut w);
+    assert_eq!(w.listed(), ["Review"]);
+    w.shared.borrow_mut().settings.calendar.show_declined = true;
+    w.settle();
+    assert_eq!(w.listed().len(), 2);
+    assert!(w.has("cal-line-1-tag") != w.has("cal-line-2-tag"), "one is marked Declined");
+}

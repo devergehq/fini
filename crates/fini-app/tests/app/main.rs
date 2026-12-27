@@ -8,6 +8,7 @@ mod account_remove;
 mod accounts;
 mod activity;
 mod attachments;
+mod calendar_view;
 mod compose;
 mod compose_ui;
 mod dialog_keys;

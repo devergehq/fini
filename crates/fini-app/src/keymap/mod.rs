@@ -455,9 +455,9 @@ mod tests {
 
     #[test]
     fn counts_match_check_summary() {
-        // 09's check-summary: bindings mac/fini=221, win/fini=208.
-        assert_eq!(Keymap::defaults(Platform::Mac, Preset::Fini).len(), 221);
-        assert_eq!(Keymap::defaults(Platform::Windows, Preset::Fini).len(), 208);
+        // 09's check-summary: bindings mac/fini=228, win/fini=215.
+        assert_eq!(Keymap::defaults(Platform::Mac, Preset::Fini).len(), 228);
+        assert_eq!(Keymap::defaults(Platform::Windows, Preset::Fini).len(), 215);
     }
 }
 

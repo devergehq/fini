@@ -309,9 +309,11 @@ impl Draw<'_> {
 
     fn list(&self, w: f32, tall: f32, cx: &mut Context<MainView>) -> AnyElement {
         let (p, l) = (self.p, &self.p.drawn.list);
-        // Only the lines in sight, and some on each side.
-        let from = -f32::from(self.a.list.offset().y) - p.lead();
-        let seen = l.within(from - 200., from + tall + 200.);
+        // Only the lines in sight, and some on each side. A scroll past the
+        // end is put right after this is drawn, so its lines are drawn too.
+        let high = p.lead() + l.height + LIST_TOP;
+        let at = -f32::from(self.a.list.offset().y);
+        let seen = l.within(at.min(high - tall) - p.lead() - 200., at - p.lead() + tall + 200.);
         let lines: Vec<_> = seen.map(|n| div().absolute().left_0().w_full().top(px(p.lead() + l.tops[n])).h(px(l.lines[n].height())).child(self.line(n, l.lines[n], cx))).collect();
         let head = p.panel.as_ref().map(|x| div().absolute().left_0().top(px(LIST_TOP)).w_full().h(px(PANEL)).px(px(16.)).pb(px(8.)).child(panel(self.t, x, cx)));
         div()
@@ -325,7 +327,7 @@ impl Draw<'_> {
             .when(!self.narrow, |d| d.border_r_1().border_color(self.c("border.subtle")))
             .overflow_y_scroll()
             .track_scroll(&self.a.list)
-            .child(div().relative().w_full().h(px(p.lead() + l.height + LIST_TOP)).children(head).children(lines))
+            .child(div().relative().w_full().h(px(high)).children(head).children(lines))
             .into_any_element()
     }
 
