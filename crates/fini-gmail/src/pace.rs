@@ -102,42 +102,35 @@ pub fn current_priority() -> Priority {
 /// Gmail's quota cost of one request. `path` is relative to `/gmail/v1/users/me/`;
 /// `format` is the request's `format`, which since 1 May 2026 decides what a message costs.
 ///
-/// Source: <https://developers.google.com/workspace/gmail/api/guides/quotas>, as quoted by
-/// web search on 2026-12-27; the page itself was not read. Google's release notes of
-/// 1 May 2026 list the methods whose cost changed: `drafts.get`,
-/// `messages.attachments.get`, `messages.get`, `messages.trash`, `threads.get` and
-/// `threads.trash`. Marks below:
-/// - (a) quoted from Google's current page;
-/// - (b) from Google's page before May 2026, and not among the changed methods;
-/// - (c) from third parties only;
-/// - (d) not confirmed.
+/// Source: <https://developers.google.com/workspace/gmail/api/guides/quotas>, read on
+/// 2026-12-27 (page last updated 2026-12-12).
 pub fn units_for(method: &str, path: &str, format: Option<&str>) -> u32 {
     let parts: Vec<&str> = path.split('/').collect();
     // `full` is Gmail's default.
     let whole = !matches!(format, Some("metadata" | "minimal"));
     match (method, parts.as_slice()) {
-        ("GET", ["profile"]) => 1,                                                         // (d)
-        ("GET", ["labels", ..]) => 1,                                                      // (d)
-        ("POST", ["labels"]) | ("PUT" | "PATCH" | "DELETE", ["labels", _]) => 5,           // (d)
-        ("GET", ["messages"]) => 5,                                                        // (a)
-        ("POST", ["messages", "batchModify" | "batchDelete"]) => 50,                       // (b)
-        ("POST", ["messages"]) | ("POST", ["messages", "import"]) => 25,                   // (a)
-        ("POST", ["messages", "send"]) => 100,                                             // (a)
-        ("GET", ["messages", _]) => if whole { 60 } else { 20 },                           // (a)
-        ("GET", ["messages", _, "attachments", _]) => 20,                                  // (a)
-        ("POST", ["messages", _, "trash"]) => 20,                                          // (a)
-        ("POST", ["messages", _, "modify" | "untrash"]) => 5,                              // (a)
-        ("GET", ["history"]) => 2,                                                         // (a)
-        ("GET", ["threads"]) => 10,                                                        // (d)
-        ("GET", ["threads", _]) => if whole { 120 } else { 40 },                           // (c)
-        ("GET", ["drafts"]) => 5,                                                          // (d)
-        ("GET", ["drafts", _]) => if whole { 60 } else { 20 },                             // (a)
-        ("POST", ["drafts"]) => 10,                                                        // (a)
-        ("DELETE", ["drafts", _]) => 10,                                                   // (d)
-        ("PUT", ["drafts", _]) => 15,                                                      // (b)
-        ("POST", ["drafts", "send"]) => 100,                                               // (d)
-        ("GET", ["settings", ..]) => 1,                                                    // (b)
-        _ => 5,                                                                            // (d)
+        ("GET", ["profile"]) => 1,
+        ("GET", ["labels", ..]) => 1,
+        ("POST", ["labels"]) | ("PUT" | "PATCH" | "DELETE", ["labels", _]) => 5,
+        ("GET", ["messages"]) => 5,
+        ("POST", ["messages", "batchModify" | "batchDelete"]) => 50,
+        ("POST", ["messages"]) | ("POST", ["messages", "import"]) => 25,
+        ("POST", ["messages", "send"]) => 100,
+        ("GET", ["messages", _]) => if whole { 60 } else { 20 },
+        ("GET", ["messages", _, "attachments", _]) => 20,
+        ("POST", ["messages", _, "trash"]) => 20,
+        ("POST", ["messages", _, "modify" | "untrash"]) => 5,
+        ("GET", ["history"]) => 2,
+        ("GET", ["threads"]) => 10,
+        ("GET", ["threads", _]) => if whole { 120 } else { 40 },
+        ("GET", ["drafts"]) => 5,
+        ("GET", ["drafts", _]) => if whole { 60 } else { 20 },
+        ("POST", ["drafts"]) => 10,
+        ("DELETE", ["drafts", _]) => 10,
+        ("PUT", ["drafts", _]) => 15,
+        ("POST", ["drafts", "send"]) => 100,
+        ("GET", ["settings", ..]) => 1,
+        _ => 5,
     }
 }
 
