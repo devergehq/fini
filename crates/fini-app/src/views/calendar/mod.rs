@@ -87,6 +87,23 @@ pub fn pane(v: &MainView, t: &Theme, w: f32, cx: &mut Context<MainView>) -> AnyE
     base.child(if narrow { d.narrow_header(cx) } else { d.header(m, cx) }).children(d.strip(cx)).child(body).into_any_element()
 }
 
+/// `Today`, `Tomorrow`, or `None` for the other days.
+fn near(p: &Page, day: usize) -> Option<&'static str> {
+    [Some("Today"), Some("Tomorrow")].get(day - p.today).copied().flatten()
+}
+
+/// Under the date: `Today · 7 events · next: Design review in 25 min`.
+pub fn subtitle(p: &Page) -> String {
+    let b = &p.book;
+    let n = b.days[p.day].items.iter().filter(|i| b.is_shown(i, p.shown)).count();
+    // Before the first read Fini cannot say that there are none.
+    let unread = p.alone() && matches!(p.panel, Some(Panel::Loading { .. } | Panel::Offline { as_of: None, .. } | Panel::Failed { as_of: None, .. }));
+    let count = (!unread).then(|| plural(n, "event"));
+    let next = p.drawn.next.map(|n| &b.entries[n]).filter(|e| p.day == p.today && b.day_of(e.start_ms) == Some(p.today));
+    let next = next.map(|e| format!("next: {} {}", brief(&e.title), book::how_soon(e.start_ms, p.now, &b.zone)));
+    [near(p, p.day).map(str::to_string), count, next].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
 struct Draw<'a> {
     t: &'a Theme,
     p: &'a Page,
@@ -107,17 +124,8 @@ impl Draw<'_> {
         self.t.accent_hsla(r)
     }
 
-    /// `Today`, `Tomorrow`, or `None` for the other days.
     fn near(&self, day: usize) -> Option<&'static str> {
-        [Some("Today"), Some("Tomorrow")].get(day - self.p.today).copied().flatten()
-    }
-
-    fn subtitle(&self) -> String {
-        let (p, b) = (self.p, &self.p.book);
-        let n = b.days[p.day].items.iter().filter(|i| b.is_shown(i, p.shown)).count();
-        let next = p.drawn.next.map(|n| &b.entries[n]).filter(|e| p.day == p.today && b.day_of(e.start_ms) == Some(p.today));
-        let next = next.map(|e| format!("next: {} {}", brief(&e.title), book::how_soon(e.start_ms, p.now, &b.zone)));
-        [self.near(p.day).map(str::to_string), Some(plural(n, "event")), next].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        near(self.p, day)
     }
 
     fn today_button(&self, bg: &str, cx: &mut Context<MainView>) -> Stateful<Div> {
@@ -192,7 +200,7 @@ impl Draw<'_> {
             .flex_col()
             .gap(px(4.))
             .child(cut(text(b.days[p.day].date.strftime("%A %-d %B").to_string(), 22., 600., self.c("text.primary"))).probe("cal-title"))
-            .child(cut(text(self.subtitle(), 12., 400., self.c("text.tertiary"))).probe("cal-subtitle"));
+            .child(cut(text(subtitle(p), 12., 400., self.c("text.tertiary"))).probe("cal-subtitle"));
         div()
             .debug_selector(|| "cal-header".into())
             .flex_none()

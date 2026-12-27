@@ -294,15 +294,15 @@ impl CalendarArea {
         }
     }
 
-    /// A day's grid opens at 8 am, or earlier for an early event, and where
-    /// the time is when that is late in the day.
+    /// A day's grid opens at 8 am, or where its first event is in sight, and
+    /// where the time is when that is late in the day.
     pub fn place(&self, p: &Page) {
         let d = &p.book.days[p.day];
         if self.placed.replace(Some(d.date)) == Some(d.date) {
             return;
         }
         let first = p.drawn.blocks.first().map(|b| book::offset(d, d.items[b.item].start_ms, 1.).floor());
-        let mut hour = first.map_or(8., |f| f.min(8.));
+        let mut hour = first.map_or(8., |f| f.min((f - 5.).max(8.)));
         if p.day == p.today {
             hour = hour.max(book::offset(d, p.now, 1.).floor() - 8.);
         }

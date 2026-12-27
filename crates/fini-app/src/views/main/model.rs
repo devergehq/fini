@@ -803,9 +803,21 @@ impl WindowModel {
     }
 
     /// Footer right side: sync state, offline badge, last agent action.
+    /// The colour of the footer's dot: whether what it tells of is well.
+    pub fn footer_healthy(&self) -> bool {
+        match self.shows_calendar() {
+            true => crate::calendar::live::healthy(),
+            false => self.shared.borrow().mailbox.online,
+        }
+    }
+
+    fn shows_calendar(&self) -> bool {
+        self.view == View::Calendar && self.kind == WindowKind::Viewer
+    }
+
     pub fn footer_status(&self) -> String {
         let s = self.shared.borrow();
-        if self.view == View::Calendar && self.kind == WindowKind::Viewer {
+        if self.shows_calendar() {
             return crate::calendar::live::footer(&s.settings);
         }
         let mut parts = Vec::new();

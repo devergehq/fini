@@ -121,6 +121,11 @@ pub fn accounts(s: &Settings) -> Vec<Account> {
     s.accounts.iter().filter(|a| calendar_on(s, &a.id)).map(account).collect()
 }
 
+/// Whether every calendar that is on was read when it was last tried.
+pub fn healthy() -> bool {
+    LIVE.with_borrow(|l| !l.status.iter().any(|x| matches!(x.state, State::Failed(_) | State::Shown { failed: Some(_), .. })))
+}
+
 /// The footer's right side in the Calendar view.
 pub fn footer(s: &Settings) -> String {
     let n = LIVE.with_borrow(|l| l.status.iter().filter(|x| matches!(x.state, State::Shown { failed: None, .. })).count());

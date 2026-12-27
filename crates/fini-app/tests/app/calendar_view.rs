@@ -7,7 +7,7 @@ use fini_app::design_capture as dc;
 use fini_app::integration::offline::OfflineCalendar;
 use fini_app::integration::runtime::{CalendarLoop, UiLoop};
 use fini_app::state::mailbox::View;
-use fini_app::views::calendar::next_row;
+use fini_app::views::calendar::{next_row, subtitle};
 use fini_app::views::main::model::SharedRef;
 use fini_app::views::main::MainView;
 use fini_core::ids::AccountId;
@@ -110,6 +110,9 @@ impl Win {
     fn gridded(&self) -> Vec<String> {
         let p = self.page();
         p.drawn.blocks.iter().map(|b| p.entry((p.day, b.item)).title.to_string()).collect()
+    }
+    fn footer(&self) -> (String, bool) {
+        self.view.read_with(self.vcx, |v, _| (v.model.footer_status(), v.model.footer_healthy()))
     }
     fn clock(&mut self, ms: i64) {
         self.shared.borrow_mut().now_ms = ms;
@@ -236,6 +239,9 @@ fn win_28_the_days_go_from_today_to_the_thirtieth(cx: &mut TestAppContext) {
     assert_eq!(w.on(), (String::new(), 3));
     w.keys("left");
     assert_eq!(w.on(), ("Team dinner".into(), 2));
+    // Its one timed event is in the evening: the grid opens where it shows.
+    let (grid, dinner) = (w.at("cal-grid").unwrap(), w.at("cal-block-1").unwrap());
+    assert!(dinner.top() >= grid.top() && dinner.bottom() <= grid.bottom(), "{dinner:?} in {grid:?}");
     w.keys("t");
     assert_eq!(w.on(), ("Design review: onboarding".into(), 0));
     // The event chosen on one day is not chosen on the next.
@@ -461,12 +467,15 @@ fn win_30_offline_keeps_the_events_and_retry_reads_again(cx: &mut TestAppContext
     w.settle();
     calendar(&mut w);
     assert_eq!((w.listed(), w.panel()), (vec!["Review".to_string()], None));
+    assert_eq!(w.footer(), ("1 calendar synced · reminders 15 min before".into(), true));
     let read = dc::CALENDAR_NOW;
     *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into()));
     w.clock(read + 6 * MIN);
     w.settle();
     assert_eq!(w.panel(), Some(Panel::Offline { as_of: Some(read), waiting: 0 }));
     assert_eq!(w.listed(), ["Review"]);
+    assert_eq!(w.footer(), ("0 calendars synced · reminders 15 min before".into(), false));
+    assert_eq!(subtitle(&w.page()), "Today · 1 event · next: Review in 1 h 54 min");
     assert!(w.has("cal-panel") && w.has("cal-line-2"), "the panel and the events");
     // Back online: nothing by itself for a while, at once on Retry.
     *cal.failing.lock().unwrap() = None;
@@ -489,9 +498,11 @@ fn win_30_with_nothing_read_the_panel_is_alone(cx: &mut TestAppContext) {
     calendar(&mut w);
     assert_eq!(w.panel(), Some(Panel::Offline { as_of: None, waiting: 0 }));
     assert!(w.has("cal-panel") && !w.has("cal-list"));
+    assert_eq!(subtitle(&w.page()), "Today", "not that there are no events");
     *cal.failing.lock().unwrap() = None;
     w.click("cal-retry");
     assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: false }));
+    assert_eq!(subtitle(&w.page()), "Today · No events");
     // 30 days instead of 7.
     w.click("cal-thirty");
     assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: true }));

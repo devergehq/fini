@@ -2081,7 +2081,7 @@ impl MainView {
             }
         }
         let hint = m.hint.clone();
-        let healthy = m.shared.borrow().mailbox.online;
+        let healthy = m.footer_healthy();
         div()
             .id("footer")
             .debug_selector(|| "footer".into())
