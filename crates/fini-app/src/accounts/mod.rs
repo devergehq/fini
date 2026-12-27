@@ -414,19 +414,21 @@ impl BrowserOpener for DesktopOpener {
     }
 }
 
+/// Where the running app's store and its cache are.
+pub fn store_paths() -> fini_store::StorePaths {
+    let data_dir = crate::settings::support_dir();
+    let cache_dir = fini_platform::dirs::current().map_or_else(|| data_dir.join("cache"), |d| d.cache);
+    fini_store::StorePaths { data_dir, cache_dir }
+}
+
 /// The running app's connector: Google's endpoints, the Keychain, the
 /// system browser and the encrypted store opened under `writer.lock`.
 /// `None` when the Keychain or the store is unavailable (an unsigned build
 /// without the access group); Settings then says accounts cannot be added.
-pub fn production(lock: Option<&fini_platform::lock::WriterLock>) -> Option<Connector> {
+pub fn production(lock: &fini_platform::lock::WriterLock) -> Option<Connector> {
     let secrets = fini_platform::host().secret_store().ok()?;
-    let data_dir = crate::settings::support_dir();
-    let cache_dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Caches/Fini")).unwrap_or_else(|| data_dir.join("cache"));
-    let paths = fini_store::StorePaths { data_dir, cache_dir };
-    let store = Arc::new(match lock {
-        Some(l) => fini_store::Store::open_under_lock(paths, secrets.as_ref(), l).ok()?,
-        None => fini_store::Store::open(paths, secrets.as_ref()).ok()?,
-    });
+    let paths = store_paths();
+    let store = Arc::new(fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).ok()?);
     Some(Connector {
         origin: GoogleOrigin::Google,
         secrets,

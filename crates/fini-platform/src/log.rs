@@ -31,9 +31,9 @@ pub const SENSITIVE_FIELDS: [&str; 9] = [
     "body", "html", "text", "token", "access_token", "refresh_token", "password", "secret", "raw",
 ];
 
-/// `~/Library/Logs/Fini`.
+/// `~/Library/Logs/Fini`, or `logs` in `FINI_SUPPORT_DIR` ([`crate::dirs`]).
 pub fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/Fini"))
+    crate::dirs::current()?.logs
 }
 
 fn patterns() -> &'static [(Regex, &'static str)] {

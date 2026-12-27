@@ -66,11 +66,19 @@ fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 
-/// Triage's toast, tied to the entry its action pushed on the undo stack.
-/// `before` is the newest entry's id from before the action.
-fn toast_naming(t: &Triage, before: Option<u64>, toast: fini_triage::Toast) -> Toast {
-    let pushed = t.peek_undo_id().filter(|id| Some(*id) > before);
-    Toast::new(toast.text, pushed.map(Undoes::Entry))
+/// Triage's toast, tied to the entry its action pushed on the undo stack;
+/// `None` when it pushed none, because it changed nothing. `before` is the
+/// newest entry's id from before the action.
+fn toast_naming(t: &Triage, before: Option<u64>, toast: fini_triage::Toast) -> Option<Toast> {
+    let pushed = t.peek_undo_id().filter(|id| Some(*id) > before)?;
+    Some(Toast::new(toast.text, Some(Undoes::Entry(pushed))))
+}
+
+/// Whether triage's newest action changed mail in thread `k`.
+fn newest_changed(t: &Triage, k: &ThreadKey) -> bool {
+    matches!(t.peek_undo(), Some(fini_core::UndoEntry::Triage { deltas, .. }) if deltas.iter().any(|(a, d)| {
+        a == &k.account && t.inbox.message(&MessageKey { account: a.clone(), message: d.message.clone() }).is_some_and(|m| m.thread_id == k.thread)
+    }))
 }
 
 /// The newest entries of the two undo stacks a window has on live mail:
@@ -103,6 +111,15 @@ pub fn undo_title(w: &WindowModel) -> String {
     w.shared.borrow().mailbox.undo_title()
 }
 
+/// The Edit menu's Redo title: what Redo does again, `None` when nothing. On
+/// live mail that is triage's to say, as it is triage that redoes.
+pub fn redo_title(w: &WindowModel) -> Option<String> {
+    match live_hub() {
+        Some(hub) => hub.triage.lock().unwrap().peek_redo().map(crate::state::mailbox::redo_title_of),
+        None => w.shared.borrow().mailbox.redo.last().map(crate::state::mailbox::redo_title_of),
+    }
+}
+
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
@@ -118,6 +135,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
         "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
     ];
+    const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam", "fini.screener.block"];
     if ON_THREADS.contains(&cmd) && keys.is_empty() {
         return Some(true);
     }
@@ -160,8 +178,10 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // On a blocked thread, Allow is Unblock: screen_in replaces the
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
-            let Some(k) = keys.first() else { return Some(true) };
-            let Some(sender) = sender_of(&t, k) else { return Some(true) };
+            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
+            if senders.is_empty() {
+                return Some(true);
+            }
             if cmd != "fini.screener.block" {
                 // The lane: P and M pick Notifications and Marketing (D138).
                 let lane = match cmd {
@@ -170,9 +190,9 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(t.screen_in(&k.account, &sender, class, now))
+                Some(t.screen_in_all(&senders, class, now))
             } else {
-                Some(t.screen_out(&k.account, &sender, now))
+                Some(t.screen_out_all(&senders, now))
             }
         }
         "fini.undo" => t.undo(now).map(|(toast, _)| toast),
@@ -180,25 +200,34 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         "fini.redo" => t.redo(now),
         _ => return None,
     };
-    let toast = toast.map(|x| toast_naming(&t, before, x));
+    let history = matches!(cmd, "fini.undo" | "fini.redo");
+    let toast = toast.and_then(|x| if history { Some(Toast::new(x.text, None)) } else { toast_naming(&t, before, x) });
+    // Block leaves the sender's Critical mail where it is.
+    let taken = TAKE_AWAY.contains(&cmd) && toast.is_some() && keys.iter().any(|k| newest_changed(&t, k));
     drop(t);
-    if toast.is_some() {
-        w.toast = toast;
-    }
+    // Nothing changed: the selection, the toast and the window stay.
+    let Some(toast) = toast else { return Some(true) };
+    w.toast = Some(toast);
     after_change(hub, w);
-    if !matches!(cmd, "fini.undo" | "fini.redo") {
+    if !history {
         w.selection.clear();
+    }
+    if taken {
+        w.thread_taken();
     }
     Some(true)
 }
 
-/// A Screener decision on the Allowed tab's cursor row (D171): Y / P / M
+/// A Screener decision on the Allowed tab's selected rows, else the cursor's (D171): Y / P / M
 /// move the sender to Inbox / Notifications / Marketing, N blocks them.
 /// Always handled: an Allowed row is a sender, never a thread.
 fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
     let now = now_ms(w);
-    let Some(row) = w.focused_row() else { return true };
-    let Some(sender) = w.shared.borrow().mailbox.allowed_sender(&row).cloned() else { return true };
+    let rows: Vec<_> = if w.selection.is_empty() { w.focused_row().into_iter().collect() } else { w.rows().into_iter().filter(|r| w.selection.contains(&r.thread)).collect() };
+    let senders: Vec<_> = rows.iter().filter_map(|r| w.shared.borrow().mailbox.allowed_sender(r).map(|s| (s.account.clone(), s.key.clone()))).collect();
+    if senders.is_empty() {
+        return true;
+    }
     let class = match cmd {
         "fini.screener.allow" | "fini.screener.unblock" => Some(MailClass::Important),
         "fini.screener.allow_notifications" => Some(MailClass::Notification),
@@ -211,13 +240,16 @@ fn run_allowed(hub: &Hub, w: &mut WindowModel, cmd: &str) -> bool {
         let mut t = hub.triage.lock().unwrap();
         let before = t.peek_undo_id();
         let toast = match class {
-            Some(c) => t.move_sender(&sender.account, &sender.key, c, now),
-            None => t.screen_out(&sender.account, &sender.key, now),
+            Some(c) => t.move_senders(&senders, c, now),
+            None => t.screen_out_all(&senders, now),
         };
         toast_naming(&t, before, toast)
     };
-    w.toast = Some(toast);
-    after_change(hub, w);
+    if toast.is_some() {
+        w.toast = toast;
+        after_change(hub, w);
+        w.selection.clear();
+    }
     true
 }
 
@@ -243,9 +275,12 @@ pub fn act_live(w: &mut WindowModel, action: TriageAction, threads: &[fini_core:
         let toast = t.act(action, &keys, now);
         toast_naming(&t, before, toast)
     };
-    w.toast = Some(toast);
-    after_change(&hub, w);
-    Some(true)
+    let changed = toast.is_some();
+    if changed {
+        w.toast = toast;
+        after_change(&hub, w);
+    }
+    Some(changed)
 }
 
 /// Undo Send after Send and Done (05 D5): when the next entry on triage's
@@ -258,12 +293,7 @@ pub fn undo_done_of(w: &mut WindowModel, thread: &fini_core::ids::ThreadId) -> O
     let undone = {
         let mut t = hub.triage.lock().unwrap();
         let Some(k) = key_for(&t, thread) else { return Some(false) };
-        let is_done = match t.peek_undo() {
-            Some(fini_core::UndoEntry::Triage { action: TriageAction::Done | TriageAction::DoneLabel, deltas }) => deltas.iter().any(|(a, d)| {
-                a == &k.account && t.inbox.message(&MessageKey { account: a.clone(), message: d.message.clone() }).is_some_and(|m| m.thread_id == k.thread)
-            }),
-            _ => false,
-        };
+        let is_done = matches!(t.peek_undo(), Some(fini_core::UndoEntry::Triage { action: TriageAction::Done | TriageAction::DoneLabel, .. })) && newest_changed(&t, &k);
         is_done && t.undo(now).is_some()
     };
     if undone {
@@ -280,7 +310,7 @@ pub fn after_change(hub: &Hub, w: &mut WindowModel) {
     hub.save_triage();
     hub.bump();
     mirror_shared(hub, &w.shared);
-    let n = w.rows().len();
+    let n = w.list().len();
     if w.cursor >= n {
         w.cursor = n.saturating_sub(1);
     }
@@ -314,20 +344,16 @@ pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::Th
     true
 }
 
-/// `fini.reauth_account` (REQ-PRV-10, REQ-USR-14): the account named by
-/// the banner, else the first that needs it, re-authenticates through
+/// `fini.reauth_account` (REQ-PRV-10, REQ-USR-14): the account of
+/// [`WindowModel::reauth_target`] re-authenticates through
 /// `AccountSync::reauthenticate` on the sync side.
 pub fn reauth(hub: &Hub, w: &mut WindowModel, arg: Option<&str>) -> bool {
-    let account = {
-        let banner = w.banners().into_iter().find(|b| b.account.is_some() && b.critical).and_then(|b| b.account);
-        let s = w.shared.borrow();
-        arg.and_then(|a| s.mailbox.accounts.iter().find(|e| e.id().as_str() == a).map(|e| e.id().clone()))
-            .or(banner)
-            .or_else(|| s.mailbox.accounts.iter().find(|a| a.needs_reauth()).map(|a| a.id().clone()))
-    };
-    if let Some(a) = account {
-        hub.request(Cmd::Reauth(a));
-        hub.bump();
+    match w.reauth_target(arg) {
+        Some(a) => {
+            hub.request(Cmd::Reauth(a));
+            hub.bump();
+        }
+        None => w.requests.push(crate::views::main::model::Request::Accounts),
     }
     true
 }

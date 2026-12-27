@@ -202,9 +202,8 @@ fn set_07_accounts_pane_send_as_orchid_and_imap_alias(cx: &mut TestAppContext) {
     vcx.simulate_input("billing@imap.example");
     vcx.simulate_keystrokes("enter");
     assert!(h.shared.borrow().settings.account("i").unwrap().from_addresses().contains(&"billing@imap.example".to_string()));
-    // Default From is a pop-up (settings-accounts frame): open it to choose.
-    click(&mut vcx, "ctl-from");
-    assert!(has(&mut vcx, "from-1"));
+    // Default From is drawn (settings-accounts frame) but greyed: nothing reads it yet.
+    assert!(has(&mut vcx, "ctl-from") && has(&mut vcx, "greyed-set-row-default-from-address"));
 }
 
 #[gpui::test]
@@ -330,6 +329,23 @@ fn prv_26_colour_change_updates_row_marker_and_persists(cx: &mut TestAppContext)
     assert_eq!(back.account("i").unwrap().color, 6, "survives relaunch");
 }
 
+/// A command with nothing behind it has no row to give a key to.
+#[gpui::test]
+fn mnu_08_the_shortcut_table_leaves_out_hidden_commands(cx: &mut TestAppContext) {
+    let _h = setup(cx, "mnu08", |_| {});
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Keyboard);
+    for (cmd, listed) in [("fini.star", true), ("fini.print", false), ("fini.compose", true)] {
+        click(&mut vcx, "field-ShortcutFilter");
+        for _ in 0..20 {
+            vcx.simulate_keystrokes("backspace");
+        }
+        vcx.simulate_input(cmd);
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(has(&mut vcx, &format!("bind-{cmd}")), listed, "{cmd}");
+    }
+}
+
 #[gpui::test]
 fn set_12_recording_shows_spotlight_conflict(cx: &mut TestAppContext) {
     let h = setup(cx, "set12", |_| {});
@@ -348,12 +364,15 @@ fn set_12_recording_shows_spotlight_conflict(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn set_23_menu_bar_toggle_disabled_when_keep_running_off(cx: &mut TestAppContext) {
-    let h = setup(cx, "set23", |_| {});
+    let h = setup(cx, "set23", |s| s.set("general.keep_running", json!(false)).unwrap());
     let (_sh, mut vcx) = open(cx);
-    click(&mut vcx, "ctl-general.keep_running");
     assert!(!h.shared.borrow().settings.general.menu_bar_extra_shown());
-    click(&mut vcx, "ctl-general.menu_bar_extra"); // disabled: no effect
-    assert!(!h.shared.borrow().settings.general.menu_bar_extra);
+    let before = h.shared.borrow().settings.general.menu_bar_extra;
+    // Both are greyed until something in Fini acts on them.
+    click(&mut vcx, "ctl-general.menu_bar_extra");
+    click(&mut vcx, "ctl-general.keep_running");
+    assert_eq!(h.shared.borrow().settings.general.menu_bar_extra, before);
+    assert!(!h.shared.borrow().settings.general.keep_running);
 }
 
 fn msg(id: &str, list_id: Option<&str>, class: MailClass, days_ago: i64, now: i64) -> MailItem {
@@ -388,7 +407,15 @@ fn agt_25_preview_button_lists_matches_and_saves_nothing(cx: &mut TestAppContext
     cx.update(|cx| sv::set_preview_source(cx, Rc::new(move |_| (Pipeline::shipped(), (*c2).clone(), now))));
     let (h, mut vcx) = open(cx);
     pane(&mut vcx, Pane::InboxTriage);
+    // The button is greyed until rules can be saved, so the sheet is opened here.
     click(&mut vcx, "rules-open");
+    assert!(!has(&mut vcx, "rule-sheet"), "a click opens nothing");
+    h.update(&mut vcx, |v, _, cx| {
+        v.rule = Some(fini_app::settings::rules::RuleDraft { field: fini_app::settings::rules::Field::Header, header: "List-Id".into(), value: String::new(), class: MailClass::Notification });
+        cx.notify();
+    })
+    .unwrap();
+    vcx.run_until_parked();
     click(&mut vcx, "field-RuleValue");
     vcx.simulate_input("vercel");
     click(&mut vcx, "rule-preview");
@@ -700,13 +727,10 @@ fn every_settings_pane_opens_from_the_capture_scene(cx: &mut TestAppContext) {
 fn settings_panes_follow_their_frames(cx: &mut TestAppContext) {
     let _h = setup(cx, "panes-frames", |s| fini_app::design_capture::settings_pane(s, "inbox"));
     let (_w, mut vcx) = open(cx);
-    // Views in the sidebar: one line that opens to the checklist.
+    // Views in the sidebar: one line, greyed until the sidebar follows it.
     assert!(has(&mut vcx, "views-summary"), "views summarised");
-    assert!(!has(&mut vcx, "view-important"), "checklist closed");
     click(&mut vcx, "views-summary");
-    assert!(has(&mut vcx, "view-important"), "checklist open");
-    click(&mut vcx, "views-collapse");
-    assert!(has(&mut vcx, "views-summary"));
+    assert!(!has(&mut vcx, "view-important"), "greyed: the checklist stays closed");
     // A radio choice is a pop-up: its options appear only once opened.
     assert!(has(&mut vcx, "ctl-inbox.done_action"));
     assert!(!has(&mut vcx, "opt-inbox.done_action-1"), "options closed");
@@ -836,7 +860,10 @@ fn p6_accounts_pane_is_full_width_rows_with_status_and_a_chooser_below(cx: &mut 
     assert_eq!(sv::account_status(&a), "Gmail: not connected");
     let mut off = a.clone();
     off.sync_enabled = false;
-    assert_eq!(sv::account_status(&off), "Gmail: sync is off for this account");
+    assert_eq!(sv::account_status(&off), "Stored as off, but still syncs in this version. Gmail: not connected");
+    // The switch is greyed: nothing in this version stops an account's sync.
+    click(&mut vcx, "acct-toggle-1");
+    assert!(h.shared.borrow().settings.account("a").unwrap().sync_enabled, "a click changes nothing");
     // The chooser switches the rows to another account: IMAP has aliases.
     assert!(has(&mut vcx, "send-as-refresh"), "Gmail's send-as is read from the provider");
     click(&mut vcx, "account-row-i");
@@ -855,4 +882,287 @@ fn settings_fields_take_the_macos_text_keys(cx: &mut TestAppContext) {
     pane(&mut vcx, Pane::Keyboard);
     click(&mut vcx, "field-ShortcutFilter");
     crate::text_keys::single_line(&mut vcx, "shortcut filter", &mut |c| sh.read_with(c, |v, _| v.editing.as_ref().map(|(_, b)| b.to_string()).unwrap_or_default()).unwrap());
+}
+
+/// Lock and Touch ID do nothing in this version: greyed, they say so, and
+/// neither a click nor the keyboard changes them.
+#[gpui::test]
+fn set_16_lock_and_touch_id_are_greyed(cx: &mut TestAppContext) {
+    let h = setup(cx, "lockgrey", |_| {});
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::PrivacySecurity);
+    let before = h.shared.borrow().settings.privacy.clone();
+    let keys = ["privacy.lock_after", "privacy.touch_id"];
+    for key in keys {
+        assert_eq!(fini_app::settings::schema::control(key).unwrap().help, Some("Not in this version yet"));
+        click(&mut vcx, &format!("ctl-{key}"));
+    }
+    assert!(!has(&mut vcx, "opt-privacy.lock_after-1"), "its menu does not open");
+    let mut reached = 0;
+    for _ in 0..40 {
+        vcx.simulate_keystrokes("tab");
+        let at = sh.read_with(&vcx, |v, _| v.kb_control().and_then(|c| c.key)).unwrap();
+        if at.is_some_and(|k| keys.contains(&k)) {
+            reached += 1;
+            vcx.simulate_keystrokes("space right left");
+        }
+    }
+    assert!(reached >= 2, "the keyboard reaches them");
+    assert!(h.shared.borrow().settings.privacy == before);
+}
+
+/// "When unlocked" is no longer offered. A file that holds it shows Always,
+/// and is not rewritten; another change keeps the stored word.
+#[gpui::test]
+fn set_15_a_stored_when_unlocked_shows_always_and_stays_in_the_file(cx: &mut TestAppContext) {
+    let h = setup(cx, "unlocked", |_| {});
+    let path = h.dir.join("settings.json");
+    let text = r#"{ "notify": { "preview": "unlocked" } }"#;
+    std::fs::write(&path, text).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let c = fini_app::settings::schema::control("notify.preview").unwrap();
+    assert_eq!(h.shared.borrow().settings.notify.preview, "unlocked", "read");
+    assert_eq!(c.value_title(&h.shared.borrow().settings), Some("Always"));
+    assert_eq!(c.options().into_iter().map(|(_, t)| t).collect::<Vec<_>>(), ["Always", "Never"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the file is left alone");
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Notifications);
+    click(&mut vcx, "ctl-notify.quiet_hours.enabled");
+    assert_eq!(file(&h)["notify"]["preview"], json!("unlocked"));
+    click(&mut vcx, "ctl-notify.preview");
+    click(&mut vcx, "opt-notify.preview-1");
+    assert_eq!(file(&h)["notify"]["preview"], json!("never"));
+}
+
+/// Every control nothing acts on yet is drawn greyed, says so, and changes
+/// nothing for the mouse; every other one is drawn live.
+#[gpui::test]
+fn set_03_controls_nothing_reads_are_greyed_and_a_click_changes_nothing(cx: &mut TestAppContext) {
+    let h = setup(cx, "greyed", accounts);
+    let (sh, mut vcx) = open(cx);
+    let before = h.shared.borrow().settings.clone();
+    let mut greyed = 0;
+    for p in Pane::ALL {
+        pane(&mut vcx, p);
+        assert_eq!(has(&mut vcx, "settings-pane-note"), p == Pane::AgentsMcp, "{p:?}: the pane's line");
+        for c in fini_app::settings::schema::controls(p) {
+            let id = format!("greyed-{}", c.row_id());
+            let fixed = c.key == Some("privacy.block_trackers");
+            assert_eq!(has(&mut vcx, &id), c.not_yet || fixed, "{p:?} › {}", c.label);
+            if !c.not_yet {
+                continue;
+            }
+            greyed += 1;
+            match p {
+                Pane::AgentsMcp => assert_eq!(c.help, None, "{}: said once, above the rows", c.label),
+                _ => assert_eq!(c.help, Some("Not in this version yet"), "{}", c.label),
+            }
+            // Across the control, so that every segment and both steps are tried.
+            let b = vcx.debug_bounds(sel(id)).unwrap();
+            for i in 1..12 {
+                let at = gpui::point(b.origin.x + b.size.width * (i as f32 / 12.), b.center().y);
+                vcx.simulate_click(at, Modifiers::none());
+            }
+            vcx.run_until_parked();
+            let opened = sh.read_with(&vcx, |v, _| (v.open_popup.clone(), v.rule.is_some(), v.editing.is_some())).unwrap();
+            assert_eq!(opened, (None, false, false), "{} opens nothing", c.label);
+        }
+    }
+    assert!(greyed > 80, "only {greyed} greyed");
+    assert!(has(&mut vcx, "settings-body"));
+    let mut after = h.shared.borrow().settings.clone();
+    after.extra = before.extra.clone(); // the pane Settings remembers
+    assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
+    pane(&mut vcx, Pane::Accounts);
+    assert!(has(&mut vcx, "accounts-not-yet"), "one line under the accounts");
+}
+
+/// The keyboard changes no greyed control, and what is stored for one stays.
+#[gpui::test]
+fn set_03_the_keyboard_changes_no_greyed_control(cx: &mut TestAppContext) {
+    let h = setup(cx, "greyedkeys", |s| {
+        s.set("compose.default_reply", json!("reply_all")).unwrap();
+        s.set("mcp.enabled", json!(true)).unwrap();
+        s.set("inbox.undo_depth", json!(120)).unwrap();
+    });
+    let (sh, mut vcx) = open(cx);
+    let mut tried = std::collections::BTreeSet::new();
+    for p in Pane::ALL {
+        pane(&mut vcx, p);
+        let n = sh.read_with(&vcx, |v, _| v.kb_controls().len()).unwrap();
+        for _ in 0..n {
+            vcx.simulate_keystrokes("tab");
+            let c = sh.read_with(&vcx, |v, _| v.kb_control()).unwrap().unwrap();
+            if !c.not_yet {
+                continue;
+            }
+            let key = c.key.unwrap();
+            let before = h.shared.borrow().settings.get(key);
+            for k in ["space", "right", "left", "left"] {
+                vcx.simulate_keystrokes(k);
+                assert_eq!(h.shared.borrow().settings.get(key), before, "{key} after {k}");
+            }
+            tried.insert(key);
+        }
+        vcx.simulate_keystrokes("escape");
+    }
+    let all: std::collections::BTreeSet<_> = fini_app::settings::schema::CONTROLS.iter().filter(|c| c.not_yet && c.kind != fini_app::settings::schema::Kind::Text).filter_map(|c| c.key).collect();
+    assert_eq!(tried, all, "every greyed control the keyboard reaches was tried");
+    // A live change saves the file with the stored values in it.
+    pane(&mut vcx, Pane::Appearance);
+    click(&mut vcx, "opt-appearance.density-0");
+    let f = file(&h);
+    assert_eq!((&f["compose"]["default_reply"], &f["mcp"]["enabled"], &f["inbox"]["undo_depth"]), (&json!("reply_all"), &json!(true), &json!(120)));
+}
+
+/// A search shows no dead button for a setting that belongs to an account.
+#[gpui::test]
+fn set_05_a_search_draws_account_settings_as_a_pointer_to_their_pane(cx: &mut TestAppContext) {
+    let _h = setup(cx, "searchacct", accounts);
+    let (_sh, mut vcx) = open(cx);
+    vcx.simulate_input("resync");
+    vcx.run_until_parked();
+    assert!(has(&mut vcx, "search-pane-accounts") && has(&mut vcx, "search-pane-advanced"));
+    assert!(!has(&mut vcx, "btn-set-row-full-resync-"), "no button that does nothing");
+    assert!(has(&mut vcx, "greyed-set-row-full-resync-all-accounts-"), "the greyed one stays greyed");
+}
+
+/// "Show shortcut bar" reaches the windows that are already open. One whose
+/// bar was switched with its own command keeps that until the setting changes.
+#[gpui::test]
+fn set_02_the_shortcut_bar_follows_its_setting_in_open_windows(cx: &mut TestAppContext) {
+    let h = setup(cx, "shortcut-bar", |_| {});
+    let main: Vec<WindowHandle<MainView>> = (0..2)
+        .map(|_| {
+            let s = h.shared.clone();
+            cx.add_window(move |window, cx| MainView::new(WindowModel::new(s, WindowKind::Viewer), None, window, cx))
+        })
+        .collect();
+    let bars = |cx: &mut TestAppContext| -> Vec<bool> {
+        cx.run_until_parked();
+        main.iter().map(|w| has(&mut VisualTestContext::from_window((*w).into(), cx), "footer")).collect()
+    };
+    // Settings' own loop reads the file: what a person edits by hand arrives there.
+    let by_hand = |cx: &mut TestAppContext, on: bool| {
+        let mut v = file(&h);
+        v["view"]["footer"] = json!(on);
+        std::fs::write(h.dir.join("settings.json"), v.to_string()).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(600));
+    };
+    let menu_shows_bar = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let bar = cx.global::<app::FiniGlobal>().last_menus.as_ref().unwrap();
+            let v = format!("{bar:?}");
+            v.contains("Hide Shortcut Bar")
+        })
+    };
+    assert_eq!(bars(cx), [true, true]);
+
+    let (_sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Keyboard);
+    click(&mut vcx, "ctl-view.footer");
+    assert_eq!(file(&h)["view"]["footer"], json!(false));
+    assert_eq!(bars(cx), [false, false], "switched off in Settings");
+
+    main[0].update(cx, |v, window, cx| {
+        window.activate_window();
+        v.run("fini.view.shortcut_bar", None, window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    assert_eq!(bars(cx), [true, false], "the command is for its own window");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.update(|cx| cx.refresh_windows());
+    assert_eq!(bars(cx), [true, false], "and it lasts while the setting stays");
+    h.shared.borrow_mut().settings.density = Density::Compact;
+    cx.executor().advance_clock(Duration::from_millis(600));
+    assert_eq!(bars(cx), [true, false], "also when another setting changes");
+
+    by_hand(cx, true);
+    assert_eq!(bars(cx), [true, true]);
+    assert!(menu_shows_bar(cx), "the View menu agrees");
+    by_hand(cx, false);
+    assert_eq!(bars(cx), [false, false], "the setting changed, so it wins in both");
+    assert!(!menu_shows_bar(cx), "the View menu follows without a command");
+}
+
+// ------------------------------------------------------------- questions from the keyboard
+
+fn keys(vcx: &mut VisualTestContext, k: &str) {
+    vcx.simulate_keystrokes(k);
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn remove_account_is_never_one_enter_away(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-keys", accounts);
+    let n = h.shared.borrow().settings.accounts.len();
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    for k in ["enter", "escape"] {
+        click(&mut vcx, "account-remove");
+        assert!(has(&mut vcx, "ring-remove-cancel"), "Cancel is the default");
+        // Nothing typed reaches the search field or the panes behind.
+        keys(&mut vcx, "x down cmd-]");
+        assert!(has(&mut vcx, "remove-confirm"));
+        keys(&mut vcx, k);
+        assert!(!has(&mut vcx, "remove-confirm"), "{k}");
+        assert_eq!(h.shared.borrow().settings.accounts.len(), n, "{k}");
+    }
+    click(&mut vcx, "account-remove");
+    keys(&mut vcx, "tab");
+    assert!(has(&mut vcx, "ring-remove-confirm-button"));
+}
+
+#[gpui::test]
+fn add_account_answers_to_tab_and_escape(cx: &mut TestAppContext) {
+    use fini_app::accounts::Step;
+    let _h = setup(cx, "add-keys", accounts);
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-add");
+    assert!(has(&mut vcx, "ring-add-continue"));
+    keys(&mut vcx, "tab enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap(), "Tab to Cancel, Enter");
+    // While the browser is open, Enter must not break off the sign-in.
+    let step = |vcx: &mut VisualTestContext, s: Step| {
+        sh.update(vcx, |v, _, cx| {
+            let mut a = fini_app::accounts::AddAccount::new();
+            a.step = s;
+            v.adding = Some(a);
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+    };
+    step(&mut vcx, Step::Waiting { account: "a3".into() });
+    keys(&mut vcx, "enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_some()).unwrap());
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap());
+    // In a field, Escape and Enter are the field's first.
+    step(&mut vcx, Step::Client { client_id: String::new(), client_secret: String::new() });
+    assert!(has(&mut vcx, "ring-add-client-continue"));
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap());
+}
+
+#[gpui::test]
+fn a_new_rule_is_previewed_with_enter_and_dropped_with_escape(cx: &mut TestAppContext) {
+    let _h = setup(cx, "rule-keys", |_| {});
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::InboxTriage);
+    // Its button is greyed until rules can be saved.
+    sh.update(&mut vcx, |v, _, cx| {
+        v.rule = Some(fini_app::settings::rules::RuleDraft { field: fini_app::settings::rules::Field::Header, header: "List-Id".into(), value: String::new(), class: MailClass::Notification });
+        cx.notify();
+    })
+    .unwrap();
+    vcx.run_until_parked();
+    assert!(has(&mut vcx, "ring-rule-preview"));
+    keys(&mut vcx, "enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.preview.is_some()).unwrap(), "previewed");
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.rule.is_none() && v.preview.is_none()).unwrap());
 }

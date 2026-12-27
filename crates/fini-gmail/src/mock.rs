@@ -16,6 +16,7 @@ use hyper::{Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -79,7 +80,13 @@ struct Scripted {
     body: String,
     retry_after_secs: Option<u64>,
     remaining: usize,
+    /// Close the connection instead of answering.
+    hang_up: bool,
 }
+
+/// Marks a response the mock does not send: it closes the connection.
+#[derive(Clone)]
+struct HangUp;
 
 #[derive(Clone, Debug)]
 struct AuthCode {
@@ -121,6 +128,12 @@ pub struct MockState {
     counter: u64,
     /// "Now" for `newer_than:` searches; the system clock when unset.
     pub now_ms: Option<i64>,
+    /// Messages that `messages.list` leaves out, though each answers by its id.
+    pub unlisted: BTreeSet<String>,
+    /// `messages.list` of this label answers 500.
+    pub label_list_fails: Option<String>,
+    /// The list of drafts is behind: it has none, though each draft answers.
+    pub drafts_list_lags: bool,
 }
 
 /// The few Gmail search operators Fini sends (`in:inbox`, `newer_than:Nd`, `from:address`), all ANDed.
@@ -156,6 +169,15 @@ impl MockState {
         let id = h.id.clone();
         self.history.push(h);
         id
+    }
+
+    /// Gone for good, and told in the history as Gmail does.
+    fn delete_message(&mut self, id: &str) {
+        if self.messages.contains_key(id) {
+            let r = self.msg_ref(id);
+            self.messages.remove(id);
+            self.push_history(History { messages: vec![r.clone()], messages_deleted: vec![HistoryMessage { message: r }], ..Default::default() });
+        }
     }
 
     fn msg_ref(&self, id: &str) -> Message {
@@ -203,7 +225,8 @@ impl MockState {
 pub struct MockGmail {
     addr: SocketAddr,
     pub state: Arc<Mutex<MockState>>,
-    server: Mutex<Option<JoinHandle<()>>>,
+    /// The server's task, and whether it still answers.
+    server: Mutex<Option<(JoinHandle<()>, Arc<AtomicBool>)>>,
 }
 
 impl MockGmail {
@@ -254,28 +277,48 @@ impl MockGmail {
 
     fn serve(&self, listener: TcpListener) {
         let state = self.state.clone();
+        let up = Arc::new(AtomicBool::new(true));
+        let answering = up.clone();
         let handle = tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
                 let Ok((sock, _)) = listener.accept().await else { break };
-                let state = state.clone();
+                let (state, up) = (state.clone(), answering.clone());
                 conns.spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(sock);
                     let svc = hyper::service::service_fn(move |req| {
-                        let state = state.clone();
-                        async move { Ok::<_, std::convert::Infallible>(handle(state, req).await) }
+                        let (state, up) = (state.clone(), up.clone());
+                        async move {
+                            if !up.load(Ordering::SeqCst) {
+                                return Err(std::io::Error::other("the mock is offline"));
+                            }
+                            let r = handle(state, req).await;
+                            match r.extensions().get::<HangUp>() {
+                                Some(_) => Err(std::io::Error::other("the mock hangs up")),
+                                None => Ok(r),
+                            }
+                        }
                     });
                     let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
                 });
             }
         });
-        *self.server.lock().unwrap() = Some(handle);
+        *self.server.lock().unwrap() = Some((handle, up));
     }
 
     /// Simulates the network going away: the port stops accepting and open connections drop.
+    /// No request made after this is answered: the task may go on for a moment after it
+    /// was told to stop, and a slow machine then got an answer from a mock that was offline.
     pub fn go_offline(&self) {
-        if let Some(h) = self.server.lock().unwrap().take() {
+        self.stop_answering();
+        if let Some((h, _)) = self.server.lock().unwrap().take() {
             h.abort();
+        }
+    }
+
+    fn stop_answering(&self) {
+        if let Some((_, up)) = self.server.lock().unwrap().as_ref() {
+            up.store(false, Ordering::SeqCst);
         }
     }
 
@@ -365,8 +408,21 @@ impl MockGmail {
                 body: body.into(),
                 retry_after_secs,
                 remaining: times,
+                hang_up: false,
             })
         });
+    }
+
+    /// Closes the connection of the next `times` requests whose path contains
+    /// `path_contains`, without an answer. The requests are logged.
+    pub fn hang_up(&self, method: Option<&str>, path_contains: &str, times: usize) {
+        self.script(method, path_contains, 200, "", None, times);
+        self.with(|s| s.scripted.back_mut().expect("just scripted").hang_up = true);
+    }
+
+    /// Delete a message for good, as from Trash on another device.
+    pub fn external_delete(&self, id: &str) {
+        self.with(|s| s.delete_message(id));
     }
 
     /// Gmail web adds a label to a message.
@@ -523,6 +579,9 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             s.scripted.remove(i);
         }
         let mut r = json(sc.status, sc.body);
+        if sc.hang_up {
+            r.extensions_mut().insert(HangUp);
+        }
         if let Some(ra) = sc.retry_after_secs {
             r.headers_mut().insert("retry-after", ra.to_string().parse().expect("hv"));
         }
@@ -717,12 +776,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
         ("GET", ["messages"]) => {
             let label = q.get("labelIds").cloned();
+            if label.is_some() && label == s.label_list_fails {
+                return json(500, "{}");
+            }
             let max: usize = q.get("maxResults").and_then(|v| v.parse().ok()).unwrap_or(100);
             let start: usize = q.get("pageToken").and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut all: Vec<&MockMessage> = s
                 .messages
                 .values()
-                .filter(|m| !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| q.get("includeSpamTrash").is_some_and(|v| v == "true") || !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| !s.unlisted.contains(&m.id))
                 .filter(|m| label.as_ref().is_none_or(|l| m.labels.contains(l)))
                 .filter(|m| q.get("q").is_none_or(|query| matches_query(m, query, s.now_ms)))
                 .collect();
@@ -814,12 +877,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             let drafts = s
                 .drafts
                 .iter()
+                .filter(|_| !s.drafts_list_lags)
                 .map(|(d, mid)| Draft { id: d.clone(), message: s.msg_ref(mid) })
                 .collect();
             ok(&ListDraftsResponse { drafts, next_page_token: None })
         }
         ("POST", ["drafts"]) | ("PUT", ["drafts", _]) => {
             let d: Draft = serde_json::from_value(jbody()).expect("draft body");
+            if !d.message.thread_id.is_empty() && !s.messages.values().any(|m| m.thread_id == d.message.thread_id) {
+                return json(404, fixtures::ERROR_404);
+            }
             let raw = decode(d.message.raw.as_deref().unwrap_or(""));
             let draft_id = if let ["drafts", id] = parts.as_slice() {
                 if !s.drafts.contains_key(*id) {
@@ -830,7 +897,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 s.next("r-")
             };
             if let Some(old) = s.drafts.get(&draft_id).cloned() {
-                s.messages.remove(&old);
+                s.delete_message(&old);
             }
             let mid = s.next("19f0");
             let thread = if d.message.thread_id.is_empty() { mid.clone() } else { d.message.thread_id.clone() };
@@ -845,9 +912,19 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             s.drafts.insert(draft_id.clone(), mid.clone());
             ok(&Draft { id: draft_id, message: s.msg_ref(&mid) })
         }
+        ("GET", ["drafts", id]) => match s.drafts.get(*id) {
+            Some(mid) => {
+                let mut message = s.msg_ref(mid);
+                if q.get("format").map(String::as_str) == Some("raw") {
+                    message.raw = Some(URL_SAFE_NO_PAD.encode(&s.messages[mid].raw));
+                }
+                ok(&Draft { id: id.to_string(), message })
+            }
+            None => json(404, fixtures::ERROR_404),
+        },
         ("DELETE", ["drafts", id]) => match s.drafts.remove(*id) {
             Some(mid) => {
-                s.messages.remove(&mid);
+                s.delete_message(&mid);
                 json(204, "")
             }
             None => json(404, fixtures::ERROR_404),
@@ -868,4 +945,27 @@ pub fn raw_of(mock: &MockGmail, id: &str) -> Option<Vec<u8>> {
 /// Status code helper for tests.
 pub fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).expect("status")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offline holds from the moment it is asked for, whenever the server's task ends:
+    /// here it never does.
+    #[tokio::test]
+    async fn an_offline_mock_answers_nothing_even_while_its_task_still_runs() {
+        let mock = MockGmail::start_empty().await;
+        let client = reqwest::Client::new();
+        let url = mock.origin();
+        assert!(client.get(url.clone()).send().await.is_ok());
+        let seen = mock.requests().len();
+        mock.stop_answering();
+        assert!(client.get(url.clone()).send().await.is_err(), "on the open connection");
+        assert!(reqwest::Client::new().get(url.clone()).send().await.is_err(), "on a new one");
+        assert_eq!(mock.requests().len(), seen);
+        mock.go_offline();
+        mock.go_online().await;
+        assert!(client.get(url).send().await.is_ok());
+    }
 }

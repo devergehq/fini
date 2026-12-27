@@ -31,18 +31,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// `~/Library/Application Support/Fini` (macOS) or `%APPDATA%\Fini`.
-/// `FINI_SUPPORT_DIR` overrides it (tests, multiple profiles).
+/// `FINI_SUPPORT_DIR` overrides it, and holds the cache and the logs too
+/// ([`fini_platform::dirs`]).
 pub fn support_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("FINI_SUPPORT_DIR") {
-        return PathBuf::from(d);
-    }
-    if cfg!(target_os = "windows") {
-        if let Ok(a) = std::env::var("APPDATA") {
-            return PathBuf::from(a).join("Fini");
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Library/Application Support/Fini")
+    fini_platform::dirs::current().map_or_else(|| "./Library/Application Support/Fini".into(), |d| d.support)
 }
 
 #[derive(Clone, PartialEq, Debug)]

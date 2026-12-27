@@ -9,6 +9,7 @@
 use crate::areas::Slot;
 use crate::compose::composer::{Composer, Field, SigState};
 use crate::compose::engine::{PickerKind, QuitState};
+use crate::views::question;
 use crate::compose::store::SendState;
 use crate::compose::{addr, engine, mime, spell, ComposeArea, EngineRef};
 use crate::theme::{Theme, RADIUS_CHIP, RADIUS_INPUT, RADIUS_POPOVER, SPACING};
@@ -359,7 +360,7 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
         };
         if ready {
             eng.borrow_mut().quit = None;
-            cx.quit();
+            crate::compose::quit::quit(cx);
         }
     }
     let busy = eng.borrow().busy();
@@ -380,7 +381,7 @@ pub fn render(area: &ComposeArea, slot: Slot, w: &WindowModel, cx: &mut Context<
             let c = e.get(id)?;
             Some(composer(&t, w, &e, c, cx))
         }
-        Slot::Overlay => overlay(&t, &eng, cx),
+        Slot::Overlay => overlay(&t, &eng, w, cx),
         _ => None,
     }
 }
@@ -595,6 +596,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     }
     // From: always visible, in the account colour (REQ-CMP-12).
     let from_text = match &c.from_name {
+        _ if e.needs_from(c.id) => "Choose an address".into(),
         Some(n) => format!("{n} <{}>", c.from),
         None => c.from.clone(),
     };
@@ -1000,13 +1002,15 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     if !files.is_empty() {
         let mut row = div().id("compose-attachments").role(Role::List).aria_label("Attachments").flex().flex_wrap().gap(px(SPACING[2])).pt(px(12.));
         for (i, a) in files.iter().enumerate() {
-            let sel = format!("attachment-{}", a.name);
+            let (sel, full) = (format!("attachment-{}", a.name), a.name.clone());
             row = row.child(
                 div()
                     .id(SharedString::from(format!("attachment-{i}")))
                     .debug_selector(move || sel.clone())
                     .role(Role::ListItem)
                     .aria_label(SharedString::from(a.name.clone()))
+                    .tooltip(crate::views::main::a11y::tooltip(t, full))
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1017,8 +1021,8 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                     .border_1()
                     .border_color(h(t, "border.subtle"))
                     .child(crate::icons::icon("paperclip", 13.0, h(t, "text.secondary")))
-                    .child(txt(t, a.name.clone(), 12.0, 400.0, h(t, "text.primary")))
-                    .child(txt(t, fini_mime::raw::size_label(a.bytes.len()), 11.0, 400.0, h(t, "text.tertiary")))
+                    .child(crate::views::attachments::chip_name(txt(t, a.name.clone(), 12.0, 400.0, h(t, "text.primary"))))
+                    .child(txt(t, fini_mime::raw::size_label(a.bytes.len()), 11.0, 400.0, h(t, "text.tertiary")).flex_none())
                     .child(remove_x(t, "attachment-remove", &format!("Remove {}", a.name), "fini.compose.remove_attachment", Some(i.to_string()), cx)),
             );
         }
@@ -1233,9 +1237,9 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
         .into_any_element()
 }
 
-fn overlay(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let e = eng.borrow();
-    if e.quit == Some(QuitState::Asking) {
+    if question::draws(w, "quit-sheet") {
         let n = e.held_keys().len();
         let sheet = div()
             .id("quit-sheet")
@@ -1255,14 +1259,14 @@ fn overlay(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> Option<Any
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "quit-cancel", "Cancel", "fini.quit.cancel", None, cx))
-                    .child(button(t, "quit-later", "Quit and Send at Next Launch", "fini.quit.later", None, cx))
-                    .child(button(t, "quit-send-now", "Send Now and Quit", "fini.quit.send_now", None, cx)),
+                    .child(choice(t, w, "quit-cancel", "Cancel", cx))
+                    .child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx))
+                    .child(choice(t, w, "quit-send-now", "Send Now and Quit", cx)),
             );
         return Some(sheet.into_any_element());
     }
-    let overdue: Vec<(String, String)> = e.sends.iter().filter(|s| s.state == SendState::Overdue).map(|s| (s.key.clone(), s.snapshot.subject.clone())).collect();
-    if let Some((key, subject)) = overdue.into_iter().next() {
+    if question::draws(w, "overdue-sheet") {
+        let subject = e.overdue_asked()?.snapshot.subject.clone();
         let sheet = div()
             .id("overdue-sheet")
             .debug_selector(|| "overdue-sheet".into())
@@ -1279,11 +1283,27 @@ fn overlay(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> Option<Any
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "overdue-discard", "Discard", "fini.outbox.discard", Some(key.clone()), cx))
-                    .child(button(t, "overdue-edit", "Edit", "fini.outbox.edit", Some(key.clone()), cx))
-                    .child(button(t, "overdue-send", "Send now", "fini.outbox.send_now", Some(key), cx)),
+                    .child(choice(t, w, "overdue-discard", "Discard", cx))
+                    .child(choice(t, w, "overdue-edit", "Edit", cx))
+                    .child(choice(t, w, "overdue-send", "Send now", cx)),
             );
         return Some(sheet.into_any_element());
     }
     None
+}
+
+/// A button of the quit or the overdue question.
+fn choice(t: &Theme, w: &WindowModel, id: &'static str, text: &'static str, cx: &mut Context<MainView>) -> gpui::Div {
+    let button = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(text)
+        .px(px(SPACING[3]))
+        .py(px(SPACING[1]))
+        .rounded(px(RADIUS_CHIP))
+        .bg(h(t, "bg.badge"))
+        .child(label(t, text, "text.primary", "font.ui"))
+        .on_click(cx.listener(move |v, _, window, cx| question::press(v, id, window, cx)));
+    question::ringed(t, w, id, button)
 }

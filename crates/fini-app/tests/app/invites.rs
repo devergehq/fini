@@ -26,6 +26,7 @@ struct Rig<'a> {
     shared: SharedRef,
     cal: Arc<OfflineCalendar>,
     ui: UiLoop,
+    view: gpui::Entity<MainView>,
 }
 
 /// The reader showing fixture invite `n` in Client's mail, with `cal` as Client's calendar.
@@ -39,11 +40,12 @@ fn open<'a>(cx: &'a mut TestAppContext, n: usize, cal: OfflineCalendar) -> Rig<'
     dc::prepare_reader("invite");
     let s3 = shared.clone();
     let handle = cx.add_window(move |window, cx| MainView::new(dc::scene_model(s3, "invite"), None, window, cx));
+    let view = handle.root(cx).unwrap();
     let vcx = Box::leak(Box::new(VisualTestContext::from_window(handle.into(), cx)));
     vcx.simulate_resize(size(px(1440.), px(944.)));
     vcx.run_until_parked();
     let ui = UiLoop::new(fini_app::integration::hub().unwrap(), shared.clone());
-    let mut r = Rig { vcx, shared, cal, ui };
+    let mut r = Rig { vcx, shared, cal, ui, view };
     r.settle();
     r
 }
@@ -74,6 +76,15 @@ impl Rig<'_> {
     fn click(&mut self, sel: &'static str) {
         let b = self.vcx.debug_bounds(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
         self.vcx.simulate_click(b.center(), Modifiers::default());
+        self.settle();
+    }
+    /// The commands run so far.
+    fn ran(&mut self) -> String {
+        self.view.read_with(self.vcx, |v, _| format!("{:?}", v.model.ran))
+    }
+    fn key(&mut self, k: &'static str) {
+        self.vcx.simulate_keystrokes(k);
+        self.vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(k).unwrap() });
         self.settle();
     }
     fn drawn(&mut self, sel: &'static str) -> bool {
@@ -137,6 +148,40 @@ fn prv_31_declined_or_closed_consent_sends_no_answer(cx: &mut TestAppContext) {
     }
     assert!(r.calls().iter().all(|c| c == "consent"), "{:?}", r.calls());
     assert!(!r.shared.borrow().settings.account("client").unwrap().calendar_access);
+}
+
+/// The sheet has the keys: nothing is chosen until Tab, Escape is Not now,
+/// and no key reaches the mail behind.
+#[gpui::test]
+fn prv_31_the_consent_sheet_answers_to_enter_escape_and_tab(cx: &mut TestAppContext) {
+    let mut r = open(cx, 0, OfflineCalendar::new(false, vec![event("quarterly", "patrick@client.example", Response::NeedsAction)]));
+    let rings = ["ring-consent-not-now", "ring-consent-continue"];
+    r.click("invite-0-button-0");
+    let ran = r.ran();
+    for k in ["enter", "e", "j"] {
+        r.key(k);
+        assert!(r.drawn("calendar-consent") && r.calls().is_empty(), "{k}");
+    }
+    assert!(!rings.iter().any(|s| r.drawn(s)), "nothing is chosen for the user");
+    r.key("escape");
+    assert!(!r.drawn("calendar-consent") && r.calls().is_empty(), "Escape is Not now");
+    assert_eq!(r.ran(), ran, "no command ran behind it");
+    // Tab to Not now, and on to Continue. Google says no: Try again asks once more.
+    *r.cal.consent.lock().unwrap() = Consent::Declined;
+    r.click("invite-0-button-0");
+    r.key("tab");
+    assert!(r.drawn(rings[0]) && !r.drawn(rings[1]));
+    r.key("tab");
+    assert!(!r.drawn(rings[0]) && r.drawn(rings[1]));
+    r.key("enter");
+    assert!(r.drawn("consent-declined"));
+    assert_eq!(r.calls(), ["consent"], "no answer is sent");
+    r.key("shift-tab");
+    assert!(r.drawn("ring-consent-try-again"));
+    r.key("enter");
+    assert_eq!(r.calls(), ["consent", "consent"]);
+    r.key("escape");
+    assert!(!r.drawn("consent-declined"));
 }
 
 #[test]
@@ -340,13 +385,13 @@ fn att_22_an_idle_card_follows_the_time_zone(cx: &mut TestAppContext) {
 fn att_41_an_idle_card_follows_the_emailed_answer(cx: &mut TestAppContext) {
     let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
     let key = emailed(&mut r, &MemoryStore::default());
-    let hub = fini_app::integration::hub().unwrap();
-    let frames = || hub.triage.lock().unwrap().inbox.times_counted();
-    let held = frames();
+    r.idle();
+    fini_app::views::probe::clear();
+    let card = || fini_app::views::probe::text_style("invite-0-note").is_some();
     accepted(&r, &key);
-    assert_eq!(frames(), held);
+    assert!(!card());
     r.settle();
-    assert!(frames() > held, "drawn after the send went");
+    assert!(card(), "drawn after the send went");
     r.idle();
 }
 

@@ -272,6 +272,64 @@ async fn sec_14_local_dkim_dmarc_verified_at_sync_stored_and_no_lookup_on_open_a
     assert_eq!(v.results().unwrap().dkim, Some(fini_core::security::auth::AuthResult::Pass));
 }
 
+/// Answers for slow.example only once the other message's key was asked for.
+struct WaitsForTheOther {
+    dns: Arc<LoggingDns>,
+    gave_up: AtomicUsize,
+}
+
+impl TxtSource for WaitsForTheOther {
+    fn txt(&self, name: &str) -> Option<Vec<String>> {
+        if name.ends_with("slow.example") {
+            let started = std::time::Instant::now();
+            while !self.dns.log.lock().unwrap().iter().any(|n| n == "ed1._domainkey.newsender.example") {
+                if started.elapsed().as_secs() >= 5 {
+                    self.gave_up.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.dns.txt(name)
+    }
+}
+
+/// REQ-SEC-14: messages whose sender's domain answers slowly, or cannot exist,
+/// do not hold up the one between them.
+#[tokio::test]
+async fn sec_14_a_slow_sender_domain_does_not_hold_up_other_messages() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let d = Arc::new(WaitsForTheOther { dns: dns(), gave_up: AtomicUsize::new(0) });
+    let (store, mut sync) = launch(&e, &mock, &clock, Some(d.clone()));
+    sync.tick().await;
+    let slow = "From: a@slow.example\r\nTo: pat@example.com\r\nSubject: Slow\r\n\r\nhi\r\n".to_string();
+    let long = format!("From: a@{}example.com\r\nTo: pat@example.com\r\nSubject: Long\r\n\r\nhi\r\n", "a.".repeat(20_000));
+    let good = as_delivered(&signed("Amount due: $42.00\r\n"));
+    let all = [("18c1aSLOW0000001", &slow), ("18c1aSLOW0000002", &long), ("18c1aSLOW0000003", &good), ("18c1aSLOW0000004", &long), ("18c1aSLOW0000005", &slow)];
+    mock.with(|s| {
+        for (i, (id, raw)) in all.iter().enumerate() {
+            s.insert_message(MockMessage {
+                id: id.to_string(),
+                thread_id: id.to_string(),
+                labels: ["INBOX".to_string()].into_iter().collect(),
+                raw: raw.as_bytes().to_vec(),
+                internal_date: (T0 / 1000) as i64 * 1000 + i as i64,
+                snippet: "hi".into(),
+            });
+        }
+    });
+    run(&mut sync, &clock, 31).await;
+    assert_eq!(d.gave_up.load(Ordering::SeqCst), 0, "checked one after another");
+    let a = AccountId::new("pat");
+    let result = |id: &str| SyncStore::local_auth(&*store, &a, id).unwrap_or_else(|| panic!("{id} has a result"));
+    assert_eq!(result("18c1aSLOW0000003").dmarc, Some(AuthStatus::Pass));
+    for id in ["18c1aSLOW0000001", "18c1aSLOW0000002", "18c1aSLOW0000004", "18c1aSLOW0000005"] {
+        assert_ne!(result(id).dmarc, Some(AuthStatus::Pass), "{id}");
+    }
+}
+
 // ---------------- REQ-SEC-28 ----------------
 
 /// REQ-SEC-28: "Remove account and wipe" revokes the grant at Google's revoke endpoint:

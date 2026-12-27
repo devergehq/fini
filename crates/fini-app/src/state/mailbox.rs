@@ -13,7 +13,10 @@ use fini_core::mail::{Message, Thread};
 use fini_core::triage::{LabelDelta, TriageAction};
 use fini_core::undo::{UndoEntry, UndoStack};
 use fini_provider::accounts::AccountRegistry;
+use fini_triage::ThreadKey;
+use super::tracked::Tracked;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// An account's sync health as the window shows it (10 "States").
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -221,10 +224,119 @@ impl View {
     }
 }
 
+/// A thread's class and which of the labels in [`bit`] its messages carry:
+/// small, since one is kept for every thread.
+#[derive(Clone, Copy, PartialEq)]
 struct Facts {
     class: Option<MailClass>,
-    labels: BTreeSet<Label>,
+    labels: u16,
 }
+
+impl Facts {
+    fn has(self, bit: u16) -> bool {
+        self.labels & bit != 0
+    }
+}
+
+const INBOX: u16 = 1;
+const UNREAD: u16 = 1 << 1;
+
+/// The bit of a label that a view or a number asks about; none for the others.
+fn bit(l: &Label) -> Option<u16> {
+    Some(match l {
+        Label::Inbox => INBOX,
+        Label::Unread => UNREAD,
+        Label::Starred => 1 << 2,
+        Label::Sent => 1 << 3,
+        Label::Draft => 1 << 4,
+        Label::Spam => 1 << 5,
+        Label::Trash => 1 << 6,
+        Label::Snoozed => 1 << 7,
+        Label::Muted => 1 << 8,
+        Label::Screener => 1 << 9,
+        Label::ScreenedOut => 1 << 10,
+        _ => return None,
+    })
+}
+
+/// What a kept list shows: its view and filter, and for an Unread filter's the
+/// thread that stays though it is read.
+type Listed<'a> = (&'a View, &'a [AccountId], Option<&'a Option<ThreadId>>);
+
+/// Every kept list.
+fn lists<'a>(
+    rows: &'a mut HashMap<Shows, KeptRows>,
+    unread: &'a mut HashMap<Shows, (Option<ThreadId>, KeptRows)>,
+) -> impl Iterator<Item = (Listed<'a>, &'a mut Rc<Vec<Row>>)> {
+    let all = rows.iter_mut().map(|((v, f), r)| ((v, &f[..], None), &mut r.rows));
+    all.chain(unread.iter_mut().map(|((v, f), (keep, r))| ((v, &f[..], Some(&*keep)), &mut r.rows)))
+}
+
+/// Take a thread's rows out, in the band and below it, where `cmp` says it is.
+fn take_out(rows: &mut Rc<Vec<Row>>, cmp: impl Fn(&Row) -> std::cmp::Ordering) {
+    let band_ends = rows.partition_point(|r| r.critical_band);
+    let (band, own) = rows.split_at(band_ends);
+    let found = [own.binary_search_by(&cmp).ok().map(|p| band_ends + p), band.binary_search_by(&cmp).ok()];
+    for p in found.into_iter().flatten() {
+        Rc::make_mut(rows).remove(p);
+    }
+}
+
+fn newest_first(a: &Thread, b: &Thread) -> std::cmp::Ordering {
+    b.last_date_ms.cmp(&a.last_date_ms).then_with(|| a.id.cmp(&b.id))
+}
+
+/// A list's view and account filter.
+type Shows = (View, Vec<AccountId>);
+
+/// Lists and numbers worked out from the mail: they go through every thread,
+/// and the window asks for them on every frame (REQ-USR-26 to REQ-USR-28).
+/// When threads change and [`Changed`] names them, the lists are put right in
+/// place; after any other change everything here is worked out again.
+#[derive(Default)]
+struct Kept {
+    stamp: Option<Stamp>,
+    sorted: Option<Rc<Vec<(usize, Facts)>>>,
+    rows: HashMap<Shows, KeptRows>,
+    /// The Unread filter's rows, with the thread that stays though it is read.
+    unread_rows: HashMap<Shows, (Option<ThreadId>, KeptRows)>,
+    counts: HashMap<Shows, (usize, usize)>,
+    inbox: Option<usize>,
+    unread_counts: Option<(Vec<View>, Vec<AccountId>, Rc<UnreadCounts>)>,
+}
+
+/// A list, and whether anyone asked for it since the mail last changed: one
+/// nobody looks at is not worth putting right.
+struct KeptRows {
+    rows: Rc<Vec<Row>>,
+    asked: bool,
+}
+
+impl KeptRows {
+    fn new(rows: &Rc<Vec<Row>>) -> KeptRows {
+        KeptRows { rows: rows.clone(), asked: true }
+    }
+
+    fn ask(&mut self) -> Rc<Vec<Row>> {
+        self.asked = true;
+        self.rows.clone()
+    }
+}
+
+/// Where a thread is in a list: newest first, then as the threads themselves
+/// are ordered, so that a tie falls as the full sort leaves it.
+type Place<'a> = (std::cmp::Reverse<i64>, &'a ThreadId, &'a AccountId);
+
+/// The threads written to between two stamps, each with its date before, or
+/// `None` for one that was not there.
+struct Changed {
+    from: Stamp,
+    to: Stamp,
+    was: BTreeMap<ThreadKey, Option<i64>>,
+}
+
+/// With more changed threads than this, working everything out again is as quick.
+const IN_PLACE: usize = 32;
 
 /// One row of the list.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -288,13 +400,13 @@ pub struct AgentPresence {
 #[derive(Default)]
 pub struct Mailbox {
     pub accounts: Vec<AccountEntry>,
-    pub threads: Vec<Thread>,
-    pub messages: super::messages::Messages,
+    pub threads: Tracked<Vec<Thread>>,
+    pub messages: Tracked<super::messages::Messages>,
     /// Messages with attachments: count per message of real files only
     /// (REQ-ATT-40): no invites, inline images or cloud links.
-    pub attachments: BTreeMap<MessageId, u8>,
+    pub attachments: Tracked<BTreeMap<MessageId, u8>>,
     /// Messages carrying a calendar invite (`text/calendar`, `.ics`).
-    pub invites: std::collections::BTreeSet<MessageId>,
+    pub invites: Tracked<BTreeSet<MessageId>>,
     pub saved_searches: Vec<String>,
     /// Mail can be reached: false while the user chose to be offline or no
     /// account can be reached.
@@ -302,6 +414,9 @@ pub struct Mailbox {
     /// The user chose Go Offline (REQ-MNU-09). Only the command changes it;
     /// what sync finds never does.
     pub offline_by_choice: bool,
+    /// No account can be reached, as sync last found. Go Offline does not
+    /// change it, so the window can tell the two apart (REQ-WIN-16).
+    pub network_lost: bool,
     pub queue: Vec<(AccountId, LabelDelta)>,
     pub undo: UndoStack,
     pub redo: Vec<UndoEntry>,
@@ -311,23 +426,27 @@ pub struct Mailbox {
     /// footer's "MCP: 1 agent connected" (D135).
     pub agents: Vec<AgentPresence>,
     /// Allowed senders, by name, for the Screener's Allowed tab (D171).
-    pub allowed: Vec<fini_triage::AllowedSender>,
+    pub allowed: Tracked<Vec<fini_triage::AllowedSender>>,
     /// Senders waiting in the Screener per account, read or unread (D171).
     pub screener_waiting: BTreeMap<AccountId, usize>,
     /// The [`fini_triage::Triage::senders_rev`] those two were read at.
-    pub senders_rev: Option<[u64; 3]>,
+    pub senders_rev: Option<([u64; 3], u64)>,
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
     /// What the mail and accounts here were mirrored from.
     shown: Option<crate::integration::mirror::Shown>,
-    /// `rev` at the end of that mirror: past it, the window changed its own copy.
-    mirrored_rev: u64,
+    /// The stamp at the end of that mirror: any other, and the window changed its own copy.
+    mirrored_at: Stamp,
+    /// The same for what the stamp leaves out: `tags`, `attachments`, `invites`.
+    mirrored_beside: [u64; 3],
+    /// Threads the last mirror took from the model.
+    taken: usize,
     /// Compose's Draft markers on it; `None` until they are put on.
     marks: Option<DraftMarks>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
-    pub tags: BTreeMap<ThreadId, String>,
+    pub tags: Tracked<BTreeMap<ThreadId, String>>,
     /// The Critical lane's Waiting on you and Done today counts (D139);
     /// zero until reply tracking and done history land (M2).
     pub critical_waiting: usize,
@@ -338,7 +457,7 @@ pub struct Mailbox {
     /// Who starred a thread, when an agent did ("Starred by Bob").
     pub starred_by: BTreeMap<ThreadId, String>,
     /// Possibly-critical items in Screener and Other (REQ-TRI-39).
-    pub possibly_critical: BTreeSet<ThreadId>,
+    pub possibly_critical: Tracked<BTreeSet<ThreadId>>,
     pub provider: RecordingProvider,
     /// Changes the provider refused and Fini reverted ("Couldn't apply Mark
     /// as Read to 1 thread: the server refused it (403)"), newest last,
@@ -348,16 +467,34 @@ pub struct Mailbox {
     pub registry: AccountRegistry,
     index: HashMap<ThreadId, usize>,
     /// Bumped by every change through `&mut self` and by [`Mailbox::touch`];
-    /// with the thread and message counts it keys the rows cache.
+    /// part of the [`Stamp`] of what is kept.
     rev: std::cell::Cell<u64>,
-    /// `rows()` per (view, filter): one sort and one pass over 50,000
-    /// threads is 100 ms in a debug build, and the sidebar, menus, palette
-    /// and list each ask for rows every frame (REQ-USR-26 to REQ-USR-28).
-    rows_cache: std::cell::RefCell<HashMap<(View, Vec<AccountId>), (Stamp, std::rc::Rc<Vec<Row>>)>>,
-    counts_cache: std::cell::RefCell<Option<(Stamp, Vec<View>, Vec<AccountId>, std::rc::Rc<UnreadCounts>)>>,
+    kept: std::cell::RefCell<Kept>,
+    /// What to put right in `kept`; `None` when only working it out again will do.
+    changed: std::cell::RefCell<Option<Changed>>,
+    /// No thread or message id is here twice, so a change has one place.
+    ids_once: bool,
+    worked: std::cell::Cell<usize>,
+    looked: std::cell::Cell<usize>,
 }
 
 impl Mailbox {
+    /// The first thing a mirror fills in from the mail that differs from `other`.
+    pub(crate) fn mail_differs(&self, other: &Mailbox) -> Option<&'static str> {
+        [
+            ("threads", *self.threads == *other.threads),
+            ("messages", *self.messages == *other.messages),
+            ("tags", *self.tags == *other.tags),
+            ("possibly critical", *self.possibly_critical == *other.possibly_critical),
+            ("attachments", *self.attachments == *other.attachments),
+            ("invites", *self.invites == *other.invites),
+            ("index", self.index == other.index),
+        ]
+        .into_iter()
+        .find(|(_, same)| !same)
+        .map(|(what, _)| what)
+    }
+
     /// Everything a mirror fills in, as text, to compare two mailboxes. Every
     /// field is named: a new one has to be added here or left out on purpose.
     #[cfg(test)]
@@ -370,6 +507,7 @@ impl Mailbox {
             invites,
             online,
             offline_by_choice,
+            network_lost,
             allowed,
             screener_waiting,
             senders_rev,
@@ -395,14 +533,19 @@ impl Mailbox {
             starred_by: _,
             provider: _,
             // They count edits, and what was worked out from the fields above.
-            mirrored_rev: _,
+            mirrored_at: _,
+            mirrored_beside: _,
+            taken: _,
             rev: _,
-            rows_cache: _,
-            counts_cache: _,
+            kept: _,
+            changed: _,
+            ids_once: _,
+            worked: _,
+            looked: _,
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
         let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
-        let rest = format!("{accounts:?}\n{online} {offline_by_choice}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
         format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
     }
 
@@ -414,7 +557,10 @@ impl Mailbox {
     }
 }
 
-type Stamp = (u64, usize, usize);
+/// When what is kept is out of date: `rev`, then the threads, the messages, the
+/// allowed senders and the possibly-critical set, each of which notices by
+/// itself when it is written to.
+type Stamp = [u64; 5];
 
 /// Which messages compose says are drafts, and which are no more.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -445,46 +591,135 @@ impl Mailbox {
     pub(crate) fn mirrored(&mut self, from: crate::integration::mirror::Shown) {
         self.shown = Some(from);
         self.marks = None;
-        self.mirrored_rev = self.rev.get();
+        self.named();
+        self.mirrored_at = self.stamp();
+        self.mirrored_beside = self.beside();
+    }
+
+    /// Threads are about to be written to, each named with [`Self::name`] first,
+    /// until [`Self::named`]. Only on what a mirror left here.
+    pub(crate) fn name_changes(&mut self) {
+        let now = self.stamp();
+        let changed = self.changed.get_mut();
+        if !self.ids_once || self.mirrored_at != now {
+            *changed = None;
+        } else if changed.as_ref().is_none_or(|c| c.to != now) {
+            *changed = Some(Changed { from: now, to: now, was: BTreeMap::new() });
+        }
+    }
+
+    /// Thread `k` is about to change.
+    pub(crate) fn name(&mut self, k: &ThreadKey) {
+        let date = self.at(&k.account, &k.thread).map(|i| self.threads[i].last_date_ms);
+        let changed = self.changed.get_mut();
+        if let Some(c) = changed {
+            c.was.entry(k.clone()).or_insert(date);
+            if c.was.len() > IN_PLACE {
+                *changed = None;
+            }
+        }
+    }
+
+    /// Every change since [`Self::name_changes`] was named.
+    fn named(&mut self) {
+        let now = self.stamp();
+        if let Some(c) = self.changed.get_mut() {
+            c.to = now;
+        }
+    }
+
+    /// Changes were made that nobody can name.
+    pub(crate) fn took_everything(&mut self) {
+        *self.changed.get_mut() = None;
+        self.ids_once = self.index.len() == self.threads.len() && self.threads.iter().map(|t| t.messages.len()).sum::<usize>() == self.messages.len();
+    }
+
+    /// Where a thread is in `threads`, which a mirror leaves in this order.
+    fn at(&self, account: &AccountId, thread: &ThreadId) -> Option<usize> {
+        self.threads.binary_search_by(|t| (&t.account_id, &t.id).cmp(&(account, thread))).ok()
+    }
+
+    fn beside(&self) -> [u64; 3] {
+        [self.tags.rev(), self.attachments.rev(), self.invites.rev()]
+    }
+
+    /// What the mail here was mirrored from, if nothing but compose's Draft
+    /// markers was written to it since.
+    pub(crate) fn untouched(&self) -> Option<&crate::integration::mirror::Shown> {
+        self.shown.as_ref().filter(|_| self.mirrored_at == self.stamp() && self.mirrored_beside == self.beside())
+    }
+
+    /// The messages compose's Draft markers are on.
+    pub(crate) fn marked(&self) -> Vec<MessageId> {
+        let Some(marks) = &self.marks else { return vec![] };
+        let last = |(a, t): &(AccountId, ThreadId)| self.thread(t).filter(|t| t.account_id == *a)?.messages.last().cloned();
+        marks.ended.iter().cloned().chain(marks.replies.iter().filter_map(last)).collect()
+    }
+
+    /// How many threads the last mirror took from the model: all of them, or
+    /// only those that changed.
+    pub fn threads_taken(&self) -> usize {
+        self.taken
+    }
+
+    pub(crate) fn took(&mut self, threads: usize) {
+        self.taken = threads;
     }
 
     /// Put compose's Draft markers on messages just taken from the hub.
     pub(crate) fn mark_drafts(&mut self, marks: DraftMarks) {
         // Other markers than the ones here can't be exchanged in place: the
         // mailbox then counts as changed, and the next mirror starts afresh.
-        let clean = self.mirrored_rev == self.rev.get() && self.marks.as_ref().is_none_or(|m| *m == marks);
+        let clean = self.mirrored_at == self.stamp() && self.marks.as_ref().is_none_or(|m| *m == marks);
+        self.name_changes();
         for id in &marks.ended {
+            if let Some(m) = self.messages.get(id) {
+                self.name(&ThreadKey { account: m.account_id.clone(), thread: m.thread_id.clone() });
+            }
             if let Some(m) = self.messages.get_mut(id) {
                 m.labels.remove(&Label::Draft);
             }
         }
         for (account, t) in &marks.replies {
             let Some(last) = self.thread(t).filter(|t| t.account_id == *account).and_then(|t| t.messages.last().cloned()) else { continue };
+            self.name(&ThreadKey { account: account.clone(), thread: t.clone() });
             if let Some(m) = self.messages.get_mut(&last) {
                 m.labels.insert(Label::Draft);
             }
         }
         self.touch();
+        self.named();
         if clean {
             self.marks = Some(marks);
-            self.mirrored_rev = self.rev.get();
+            self.mirrored_at = self.stamp();
         }
     }
 
     /// This mailbox is what a mirror of `now` would make it.
     pub(crate) fn is_mirror_of(&self, now: &crate::integration::mirror::Shown, marks: &DraftMarks) -> bool {
-        self.shown.as_ref() == Some(now) && self.marks.as_ref() == Some(marks) && self.mirrored_rev == self.rev.get()
+        self.shown.as_ref() == Some(now) && self.marks.as_ref() == Some(marks) && self.mirrored_at == self.stamp()
     }
 
     fn stamp(&self) -> Stamp {
-        (self.rev.get(), self.threads.len(), self.messages.len())
+        [self.rev.get(), self.threads.rev(), self.messages.rev(), self.allowed.rev(), self.possibly_critical.rev()]
     }
 
     /// Rebuild the thread index and re-sort accounts into registry order,
     /// taking each account's colour from the registry.
     pub fn reindex(&mut self) {
+        self.index_threads();
+        self.arrange_accounts();
+    }
+
+    /// Note where each thread is, after one came, went or changed places.
+    pub(crate) fn index_threads(&mut self) {
         self.touch();
         self.index = self.threads.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
+    }
+
+    /// Accounts in registry order, each with its colour from the registry.
+    pub(crate) fn arrange_accounts(&mut self) {
+        self.touch();
         let order: Vec<AccountId> = self.registry.ordered().iter().map(|a| a.id.clone()).collect();
         self.accounts.sort_by_key(|a| order.iter().position(|o| o == a.id()).unwrap_or(usize::MAX));
         for a in &mut self.accounts {
@@ -621,10 +856,7 @@ impl Mailbox {
     fn facts(&self, t: &Thread) -> Facts {
         let msgs: Vec<&Message> = t.messages.iter().filter_map(|m| self.messages.get(m)).collect();
         let class = thread_view_class(t.class_override, msgs.iter().copied());
-        let mut labels = BTreeSet::new();
-        for m in &msgs {
-            labels.extend(m.labels.iter().cloned());
-        }
+        let labels = msgs.iter().flat_map(|m| &m.labels).filter_map(bit).fold(0, |all, b| all | b);
         Facts { class, labels }
     }
 
@@ -632,7 +864,7 @@ impl Mailbox {
     /// count on the list's Unread filter (D169). Band rows are the band's,
     /// not the list's, and are not counted.
     pub fn unread_in(&self, view: &View, filter: &[AccountId]) -> usize {
-        self.rows_shared(view, filter).iter().filter(|r| !r.critical_band && self.is_unread(&r.thread)).count()
+        self.counts(view, filter).1
     }
 
     /// Does a thread belong in `view` (ignoring the Critical band)?
@@ -645,7 +877,10 @@ impl Mailbox {
     fn belongs_with(&self, view: &View, t: &Thread, f: &Facts) -> bool {
         let id = &t.id;
         let class = f.class;
-        let has = |l: &Label| f.labels.contains(l);
+        let has = |l: &Label| match bit(l) {
+            Some(b) => f.has(b),
+            None => t.messages.iter().filter_map(|m| self.messages.get(m)).any(|m| m.labels.contains(l)),
+        };
         let screener = has(&Label::Screener);
         match view {
             View::Inbox | View::Important => class == Some(MailClass::Important) && !screener,
@@ -695,22 +930,68 @@ impl Mailbox {
     }
 
     /// [`Mailbox::rows`] without the copy, cached until the mailbox changes.
-    pub fn rows_shared(&self, view: &View, filter: &[AccountId]) -> std::rc::Rc<Vec<Row>> {
+    pub fn rows_shared(&self, view: &View, filter: &[AccountId]) -> Rc<Vec<Row>> {
         let key = (view.clone(), filter.to_vec());
-        let stamp = self.stamp();
-        if let Some((st, rows)) = self.rows_cache.borrow().get(&key) {
-            if *st == stamp {
-                return rows.clone();
+        let kept = self.kept().rows.get_mut(&key).map(KeptRows::ask);
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let rows = Rc::new(self.compute_rows(view, filter, || self.sorted()));
+            self.kept().rows.insert(key, KeptRows::new(&rows));
+            rows
+        })
+    }
+
+    /// The rows the Unread filter leaves: the band, the unread threads and
+    /// `keep`, read or not (D169).
+    pub fn unread_rows(&self, view: &View, filter: &[AccountId], keep: Option<&ThreadId>) -> Rc<Vec<Row>> {
+        let key = (view.clone(), filter.to_vec());
+        // An unread thread stays anyway, so moving over one changes nothing.
+        let keep = keep.filter(|t| !self.is_unread(t));
+        let kept = self.kept().unread_rows.get_mut(&key).filter(|(k, _)| k.as_ref() == keep).map(|(_, rows)| rows.ask());
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let all = self.rows_shared(view, filter);
+            let other = self.kept().unread_rows.remove(&key);
+            let rows = match other {
+                Some((was, r)) => self.keep_instead(r.rows, &all, was.as_ref(), keep),
+                None => Rc::new(self.only_unread(&all, keep)),
+            };
+            self.kept().unread_rows.insert(key, (keep.cloned(), KeptRows::new(&rows)));
+            rows
+        })
+    }
+
+    /// [`Self::only_unread`] of `all` with another thread kept: the cursor moved.
+    fn keep_instead(&self, mut rows: Rc<Vec<Row>>, all: &[Row], was: Option<&ThreadId>, keep: Option<&ThreadId>) -> Rc<Vec<Row>> {
+        let list = Rc::make_mut(&mut rows);
+        if let Some(was) = was.filter(|t| !self.is_unread(t)) {
+            list.retain(|r| r.critical_band || r.thread != *was);
+        }
+        if let Some(keep) = keep {
+            // `list` is `all` with rows left out: the kept one goes in after
+            // as many as come before it.
+            let mut at = 0;
+            for r in all {
+                if list.get(at) == Some(r) {
+                    at += 1;
+                } else if r.thread == *keep {
+                    list.insert(at, r.clone());
+                    at += 1;
+                }
             }
         }
-        let rows = std::rc::Rc::new(self.compute_rows(view, filter));
-        let mut c = self.rows_cache.borrow_mut();
-        c.retain(|_, (st, _)| *st == stamp);
-        c.insert(key, (stamp, rows.clone()));
+        #[cfg(debug_assertions)]
+        if self.messages.len() <= 400 {
+            assert_eq!(*list, self.only_unread(all, keep), "the unread rows with another thread kept");
+        }
         rows
     }
 
-    fn compute_rows(&self, view: &View, filter: &[AccountId]) -> Vec<Row> {
+    fn only_unread(&self, rows: &[Row], keep: Option<&ThreadId>) -> Vec<Row> {
+        rows.iter().filter(|r| r.critical_band || self.is_unread(&r.thread) || Some(&r.thread) == keep).cloned().collect()
+    }
+
+    fn compute_rows(&self, view: &View, filter: &[AccountId], sorted: impl FnOnce() -> Rc<Vec<(usize, Facts)>>) -> Vec<Row> {
         if *view == View::Allowed {
             // One row per sender, not per thread: its id names the sender.
             return self
@@ -720,44 +1001,232 @@ impl Mailbox {
                 .map(|a| Row { thread: allowed_row_id(&a.key), account: a.account.clone(), critical_band: false })
                 .collect();
         }
-        let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id)).collect();
         if let View::Search(q) = view {
+            // Every match is a row: a search asks nothing of a thread's class
+            // or labels (REQ-USR-28), so it doesn't work them out either.
             let q = q.to_lowercase();
-            threads.retain(|t| self.matches_query(t, &q));
-        }
-        threads.sort_by(|a, b| b.last_date_ms.cmp(&a.last_date_ms).then(a.id.cmp(&b.id)));
-        if matches!(view, View::Search(_)) {
-            // Every thread left is a row: a search asks nothing of a thread's
-            // class or labels (REQ-USR-28).
+            let mut threads: Vec<&Thread> = self.threads.iter().filter(|t| Self::passes_filter(filter, &t.account_id) && self.matches_query(t, &q)).collect();
+            threads.sort_by(|a, b| newest_first(a, b));
             return threads.iter().map(|t| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false }).collect();
         }
-        let facts: Vec<Facts> = threads.iter().map(|t| self.facts(t)).collect();
-        let mut out = Vec::new();
-        if view.is_inbox_view() {
-            for (t, f) in threads.iter().zip(&facts) {
-                if f.class == Some(MailClass::Critical) {
-                    out.push(Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: true });
+        let row = |t: &Thread, critical_band| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band };
+        let (mut out, mut own) = (Vec::new(), Vec::new());
+        for (i, f) in sorted().iter() {
+            let t = &self.threads[*i];
+            if !Self::passes_filter(filter, &t.account_id) {
+                continue;
+            }
+            if view.is_inbox_view() && f.class == Some(MailClass::Critical) {
+                out.push(row(t, true));
+            }
+            if self.belongs_with(view, t, f) {
+                own.push(row(t, false));
+            }
+        }
+        out.append(&mut own);
+        out
+    }
+
+    /// Every thread's place in `threads`, newest first, with its facts.
+    fn sorted(&self) -> Rc<Vec<(usize, Facts)>> {
+        let kept = self.kept().sorted.clone();
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let sorted = Rc::new(self.compute_sorted());
+            self.looked.set(self.looked.get() + sorted.len());
+            self.kept().sorted = Some(sorted.clone());
+            sorted
+        })
+    }
+
+    fn compute_sorted(&self) -> Vec<(usize, Facts)> {
+        let mut order: Vec<usize> = (0..self.threads.len()).collect();
+        order.sort_by(|a, b| newest_first(&self.threads[*a], &self.threads[*b]));
+        order.into_iter().map(|i| (i, self.facts(&self.threads[i]))).collect()
+    }
+
+    /// What is kept from the mail as it is now. The one place that puts kept
+    /// lists right or throws them away, whenever the stamp differs.
+    fn kept(&self) -> std::cell::RefMut<'_, Kept> {
+        let mut kept = self.kept.borrow_mut();
+        let stamp = self.stamp();
+        if kept.stamp != Some(stamp) {
+            let changed = self.changed.take().filter(|c| kept.stamp == Some(c.from) && c.to == stamp);
+            if !changed.is_some_and(|c| self.put_right(&mut kept, &c)) {
+                *kept = Kept::default();
+            }
+            kept.stamp = Some(stamp);
+            #[cfg(debug_assertions)]
+            self.check_kept(&kept);
+        }
+        kept
+    }
+
+    /// Move the changed threads to their places in the kept lists. `false`
+    /// when that can't be done; the lists may then be half right.
+    fn put_right(&self, kept: &mut Kept, c: &Changed) -> bool {
+        // Quick to work out from the lists again, or not worth it.
+        kept.counts.clear();
+        kept.inbox = None;
+        kept.unread_counts = None;
+        let same_allowed = c.from[3] == c.to[3];
+        let stays = |(view, _): &Shows, r: &mut KeptRows| {
+            std::mem::take(&mut r.asked) && (*view != View::Allowed || same_allowed)
+        };
+        kept.rows.retain(|k, r| stays(k, r));
+        kept.unread_rows.retain(|k, (_, r)| stays(k, r));
+        // The lists come from `sorted`: without it there are none.
+        let Some(sorted) = kept.sorted.as_mut().map(Rc::make_mut) else {
+            kept.rows.clear();
+            kept.unread_rows.clear();
+            return true;
+        };
+
+        let mut now = Vec::new();
+        for (k, was) in &c.was {
+            match self.at(&k.account, &k.thread) {
+                Some(i) => now.push((i, k, *was)),
+                None if was.is_none() => {}
+                None => return false,
+            }
+        }
+        // New threads moved the others along. `now` is in the threads' order.
+        let new: Vec<usize> = now.iter().filter(|(_, _, was)| was.is_none()).map(|(i, ..)| *i).collect();
+        if !new.is_empty() {
+            for (i, _) in sorted.iter_mut() {
+                for n in &new {
+                    if *i >= *n {
+                        *i += 1;
+                    }
                 }
             }
         }
-        for (t, f) in threads.iter().zip(&facts) {
-            if self.belongs_with(view, t, f) {
-                out.push(Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false });
+
+        // First every changed thread comes out of the place its old date gave
+        // it, while all the others are still where they were.
+        let date = |i: usize| {
+            let t = &self.threads[i];
+            now.binary_search_by_key(&i, |(i, ..)| *i).ok().and_then(|n| now[n].2).unwrap_or(t.last_date_ms)
+        };
+        for (_, k, was) in &now {
+            let Some(was) = was else { continue };
+            let old: Place = (std::cmp::Reverse(*was), &k.thread, &k.account);
+            let place = |i: usize| -> Place { (std::cmp::Reverse(date(i)), &self.threads[i].id, &self.threads[i].account_id) };
+            let Ok(p) = sorted.binary_search_by(|(i, _)| place(*i).cmp(&old)) else { return false };
+            sorted.remove(p);
+            for (_, rows) in lists(&mut kept.rows, &mut kept.unread_rows) {
+                // The Allowed list's rows are senders, so nothing is found there.
+                take_out(rows, |r| self.at(&r.account, &r.thread).map_or(std::cmp::Ordering::Less, |i| place(i).cmp(&old)));
             }
         }
-        out
+
+        // Then each goes in where it belongs now.
+        for (i, k, _) in &now {
+            let t = &self.threads[*i];
+            let f = self.facts(t);
+            self.looked.set(self.looked.get() + 1);
+            let place = |i: usize| -> Place { (std::cmp::Reverse(self.threads[i].last_date_ms), &self.threads[i].id, &self.threads[i].account_id) };
+            let here = place(*i);
+            let p = sorted.partition_point(|(i, _)| place(*i) < here);
+            sorted.insert(p, (*i, f));
+            let before = |r: &Row| self.at(&r.account, &r.thread).is_some_and(|i| place(i) < here);
+            for ((view, filter, only), rows) in lists(&mut kept.rows, &mut kept.unread_rows) {
+                if *view == View::Allowed || !Self::passes_filter(filter, &t.account_id) {
+                    continue;
+                }
+                let band = view.is_inbox_view() && f.class == Some(MailClass::Critical);
+                let own = self.belongs_with(view, t, &f) && only.is_none_or(|keep| f.has(UNREAD) || keep.as_ref() == Some(&k.thread));
+                for (critical_band, yes) in [(true, band), (false, own)] {
+                    if yes {
+                        let band_ends = rows.partition_point(|r| r.critical_band);
+                        let p = if critical_band { rows[..band_ends].partition_point(before) } else { band_ends + rows[band_ends..].partition_point(before) };
+                        Rc::make_mut(rows).insert(p, Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band });
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// A row in the wrong place looks right. In a debug build with little mail,
+    /// compare every kept list with working it out from nothing.
+    #[cfg(debug_assertions)]
+    fn check_kept(&self, kept: &Kept) {
+        let Some(sorted) = kept.sorted.as_ref().filter(|_| self.messages.len() <= 400) else { return };
+        let want = Rc::new(self.compute_sorted());
+        assert!(*sorted == want, "the kept order of the threads is not what the mail gives");
+        for ((view, filter), r) in &kept.rows {
+            assert_eq!(*r.rows, self.compute_rows(view, filter, || want.clone()), "the kept rows of {view:?} for {filter:?} are not what the mail gives");
+        }
+        for ((view, filter), (keep, r)) in &kept.unread_rows {
+            let want = self.only_unread(&self.compute_rows(view, filter, || want.clone()), keep.as_ref());
+            assert_eq!(*r.rows, want, "the kept unread rows of {view:?} for {filter:?} are not what the mail gives");
+        }
+    }
+
+    fn count_work(&self) {
+        self.worked.set(self.worked.get() + 1);
+    }
+
+    /// How many times a list or a number was worked out from the mail rather
+    /// than taken from what is kept: not at all by a frame without a change.
+    pub fn times_worked(&self) -> usize {
+        self.worked.get()
+    }
+
+    /// How many threads were gone through for the lists, over all changes.
+    pub fn threads_looked_at(&self) -> usize {
+        self.looked.get()
+    }
+
+    /// How many threads a view's own list holds, and how many are unread. The
+    /// Critical band's rows are the band's, not the list's.
+    fn counts(&self, view: &View, filter: &[AccountId]) -> (usize, usize) {
+        let key = (view.clone(), filter.to_vec());
+        let kept = self.kept().counts.get(&key).copied();
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let mut n = (0, 0);
+            let mut add = |unread: bool| {
+                n.0 += 1;
+                n.1 += usize::from(unread);
+            };
+            match view {
+                View::Allowed | View::Search(_) => self.rows_shared(view, filter).iter().for_each(|r| add(self.is_unread(&r.thread))),
+                _ => {
+                    for (i, f) in self.sorted().iter() {
+                        let t = &self.threads[*i];
+                        if Self::passes_filter(filter, &t.account_id) && self.belongs_with(view, t, f) {
+                            add(f.has(UNREAD));
+                        }
+                    }
+                }
+            }
+            self.kept().counts.insert(key, n);
+            n
+        })
+    }
+
+    /// Threads with a message in the inbox, on every account.
+    pub fn inbox_total(&self) -> usize {
+        let kept = self.kept().inbox;
+        kept.unwrap_or_else(|| {
+            self.count_work();
+            let n = self.sorted().iter().filter(|(_, f)| f.has(INBOX)).count();
+            self.kept().inbox = Some(n);
+            n
+        })
     }
 
     /// Every sidebar count in one pass over the threads, each thread's facts
     /// worked out once; the same numbers as counting each view's rows, but
     /// one pass instead of one sort per view. Cached until the mailbox changes.
-    pub fn unread_counts(&self, views: &[View], filter: &[AccountId]) -> std::rc::Rc<UnreadCounts> {
-        let stamp = self.stamp();
-        if let Some((st, v, f, c)) = &*self.counts_cache.borrow() {
-            if *st == stamp && v == views && f == filter {
-                return c.clone();
-            }
+    pub fn unread_counts(&self, views: &[View], filter: &[AccountId]) -> Rc<UnreadCounts> {
+        let kept = self.kept().unread_counts.as_ref().filter(|(v, f, _)| v == views && f == filter).map(|(_, _, c)| c.clone());
+        if let Some(c) = kept {
+            return c;
         }
+        self.count_work();
         let mut out = UnreadCounts::default();
         for v in views {
             out.views.insert(v.clone(), 0);
@@ -780,8 +1249,8 @@ impl Mailbox {
                 *out.accounts.entry(t.account_id.clone()).or_default() += 1;
             }
         }
-        let c = std::rc::Rc::new(out);
-        *self.counts_cache.borrow_mut() = Some((stamp, views.to_vec(), filter.to_vec(), c.clone()));
+        let c = Rc::new(out);
+        self.kept().unread_counts = Some((views.to_vec(), filter.to_vec(), c.clone()));
         c
     }
 
@@ -804,7 +1273,7 @@ impl Mailbox {
     /// Threads in a view, the Critical band left out.
 
     pub fn count(&self, view: &View, filter: &[AccountId]) -> usize {
-        self.rows_shared(view, filter).iter().filter(|r| !r.critical_band).count()
+        self.counts(view, filter).0
     }
 
     /// Apply a triage action to threads: locally at once, then to the
@@ -861,13 +1330,16 @@ impl Mailbox {
     /// Take one thread's messages as the triage model now has them: the only
     /// change that took its mail from revision `before` to `after`.
     pub fn refresh_messages<'a>(&mut self, messages: impl IntoIterator<Item = &'a Message>, before: u64, after: u64) {
-        let unchanged = self.mirrored_rev == self.rev.get();
+        let unchanged = self.mirrored_at == self.stamp();
+        self.name_changes();
         self.touch();
         for m in messages {
+            self.name(&ThreadKey { account: m.account_id.clone(), thread: m.thread_id.clone() });
             self.messages.insert(m.id.clone(), m.clone());
         }
+        self.named();
         if unchanged {
-            self.mirrored_rev = self.rev.get();
+            self.mirrored_at = self.stamp();
         }
         // Not if other changes wait to be mirrored.
         if let Some(s) = self.shown.as_mut().filter(|s| s.mail == before) {
@@ -916,12 +1388,17 @@ impl Mailbox {
         undo_title_of(self.undo.peek())
     }
 
+    /// Mail cannot be reached, whatever the user chose.
+    pub fn unreachable(&self) -> bool {
+        self.network_lost || (!self.online && !self.offline_by_choice)
+    }
+
     /// Reconnect: flush the offline queue to the provider in order.
     pub fn set_online(&mut self, online: bool) {
         self.touch();
-        self.online = online;
         self.offline_by_choice = !online;
-        if online {
+        self.online = online && !self.network_lost;
+        if self.online {
             for (a, d) in std::mem::take(&mut self.queue) {
                 self.provider.apply(&a, &d);
             }
@@ -931,11 +1408,18 @@ impl Mailbox {
 
 /// The Edit menu's title for undoing `entry`.
 pub fn undo_title_of(entry: Option<&UndoEntry>) -> String {
+    entry.map_or("Undo".into(), |e| format!("Undo {}", entry_name(e)))
+}
+
+pub fn redo_title_of(entry: &UndoEntry) -> String {
+    format!("Redo {}", entry_name(entry))
+}
+
+fn entry_name(entry: &UndoEntry) -> String {
     match entry {
-        Some(UndoEntry::Triage { action, .. }) => format!("Undo {}", action_name(action)),
-        Some(UndoEntry::SendHold { .. }) => "Undo Send".into(),
-        Some(UndoEntry::DiscardedDraft { .. }) => "Undo Discard".into(),
-        None => "Undo".into(),
+        UndoEntry::Triage { action, .. } => action_name(action),
+        UndoEntry::SendHold { .. } => "Send".into(),
+        UndoEntry::DiscardedDraft { .. } => "Discard".into(),
     }
 }
 

@@ -26,6 +26,7 @@ use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::Method;
 use fini_mime::raw::RawMode;
 use fini_render::darkmode::DarkToggle;
+use crate::views::question;
 use fini_render::export::BROWSER_WARNING;
 use fini_render::links::LinkAction;
 use fini_render::reader::Body;
@@ -38,11 +39,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Premultiplied RGBA → the BGRA GPUI images hold.
+/// For each alpha, 255/alpha in 65536ths: a premultiplied colour times this is
+/// the colour itself.
+const OWN_COLOUR: [u32; 256] = {
+    let mut k = [0; 256];
+    let mut a = 1;
+    while a < 256 {
+        k[a] = (255u32 * 65536).div_ceil(a as u32);
+        a += 1;
+    }
+    k
+};
+
+/// Premultiplied RGBA → the BGRA GPUI images hold. The window multiplies by
+/// alpha itself, so each pixel gets its own colour back. Without a branch, so
+/// that a strip costs the same whatever is in it.
 pub fn to_render_image(b: &Bitmap) -> Arc<RenderImage> {
     let mut px = b.rgba.clone();
     for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
+        let k = OWN_COLOUR[p[3] as usize];
+        let own = |c: u8| ((c as u32 * k + 32768) >> 16).min(255) as u8;
+        (p[0], p[1], p[2]) = (own(p[2]), own(p[1]), own(p[0]));
     }
     let buf = image::RgbaImage::from_raw(b.width, b.height, px).unwrap_or_else(|| image::RgbaImage::new(1, 1));
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
@@ -72,7 +89,7 @@ fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: St
 fn apply(this: &mut MainView, e: Effect, window: &mut Window, cx: &mut Context<MainView>) {
     match e {
         Effect::OpenUrl(u) => cx.open_url(&u),
-        Effect::Compose(m) => this.run("fini.compose", Some(&m), window, cx),
+        Effect::Compose(m) => this.run("fini.mailto", Some(&m), window, cx),
         Effect::Redraw => cx.notify(),
         Effect::None => {}
     }
@@ -96,6 +113,10 @@ fn mark_read(w: &WindowModel, ids: &[String]) -> bool {
         Err(_) => false,
     }
 }
+
+/// A drawing given up on runs on for a while (`RENDER_DEADLINE` is 2 s), so
+/// a conversation counts as drawn this long after its first frame.
+const OPENED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Draw the reading pane.
 pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) -> AnyElement {
@@ -126,6 +147,17 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         }
         marked.extend(s.tick(now));
         s.set_dark(dark);
+        // The launch's first conversation, whole: its sources are there, and
+        // the pictures are painted with this frame.
+        let whole = !s.cards.is_empty() && !s.cards.iter().any(|c| c.missing && c.state == CardState::Expanded);
+        let opening = whole.then(|| crate::reader::shared().borrow_mut().opening.take()).flatten();
+        if let Some(dir) = opening {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(OPENED_AFTER).await;
+                crate::state::session::opened(&dir);
+            })
+            .detach();
+        }
         if mark_read(w, &marked) {
             cx.notify();
         }
@@ -278,13 +310,37 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     if let Some(p) = panel {
         root = root.child(p);
     }
-    if let Some(d) = confirm_sheet(area, &t, cx) {
-        root = root.child(d);
-    }
-    if let Some(d) = export_sheet(area, &t, cx) {
-        root = root.child(d);
+    // One question at a time, and only one that is drawn has the keys.
+    if question::over(w).is_none() {
+        area.asking.set(true);
+        if let Some(d) = confirm_sheet(area, &t, w, cx).or_else(|| export_sheet(area, &t, w, cx)) {
+            root = root.child(d);
+        }
     }
     root.into_any_element()
+}
+
+/// Laid over a card the reader was sent to: once the card's place is known, the
+/// column scrolls to put its top at the top.
+fn bring_to_top(st: std::rc::Rc<std::cell::RefCell<crate::reader::state::ReaderState>>) -> impl IntoElement {
+    canvas(
+        move |b, window, cx| {
+            let mut s = st.borrow_mut();
+            s.bring = None;
+            let mut o = s.scroll.offset();
+            let y = (o.y + s.scroll.bounds().top() + px(SPACING[2]) - b.top()).clamp(-s.scroll.max_offset().y, px(0.));
+            if (o.y - y).abs() > px(0.5) {
+                o.y = y;
+                s.scroll.set_offset(o);
+                window.defer(cx, |window, _| window.refresh());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// What the reader says when a message's source could not be fetched.
@@ -356,7 +412,7 @@ fn message_header(w: &WindowModel, tid: &ThreadId, t: &Theme, from_row: Option<A
                 div()
                     .id("reader-account-chip")
                     .debug_selector(|| "reader-account-chip".into())
-                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(email.clone())).into())
+                    .tooltip(crate::views::main::a11y::tooltip(t, email))
                     .child(chip(t, dot.into_any_element(), name))
                     .into_any_element()
             }
@@ -479,6 +535,7 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
     let st = area.state.clone();
     let mut s = area.state.borrow_mut();
     let focus = s.focus;
+    let bring = s.bring == Some(i);
     let multi = s.cards.len() > 1;
     let s_thread = s.thread.clone();
     let c = &mut s.cards[i];
@@ -534,7 +591,7 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
     let st_fold = st.clone();
     let mut column = div()
         .id(("reader-from-column", i))
-        .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+        .tooltip(crate::views::main::a11y::tooltip(t, full))
         .flex_1()
         .min_w_0()
         .flex()
@@ -630,9 +687,11 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
     let mut card = div()
         .id(("reader-card", i))
         .debug_selector(move || format!("reader-card-{i}"))
+        .relative()
         .flex()
         .flex_col()
         .gap(px(20.))
+        .when(bring, |d| d.child(bring_to_top(st.clone())))
         .when(i == 0 && part == Part::Whole, |d| d.mt(px(-8.)))
         .when(multi && i == focus && part == Part::Whole, |d| d.pl(px(FOCUS_RING_INDENT - 2.)).border_l_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
         .when(part == Part::Whole, |d| d.child(header));
@@ -696,12 +755,15 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
             let size = size_label(size as usize);
             let icon = if invite { "calendar" } else { "file-text" };
             let (t1, m1, t2, m2) = (thread_id.clone(), msg_id.clone(), thread_id.clone(), msg_id.clone());
+            let full = name.clone();
             row = row.child(
                 div()
                     .id(("attachment", i * 100 + k))
                     .debug_selector(move || format!("attachment-{i}-{k}"))
                     .role(Role::Button)
                     .aria_label(format!("{name}, {size}"))
+                    .tooltip(crate::views::main::a11y::tooltip(t, full))
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -714,8 +776,8 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
                     .border_color(t.hsla("border.subtle"))
                     .cursor_pointer()
                     .child(crate::icons::icon(icon, 16., t.hsla("text.secondary")))
-                    .child(tx(name, 12., 15., 400., t.hsla("text.primary"), false))
-                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false))
+                    .child(crate::views::attachments::chip_name(tx(name, 12., 15., 400., t.hsla("text.primary"), false)).probe(format!("attachment-name-{i}-{k}")))
+                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false).flex_none().probe(format!("attachment-size-{i}-{k}")))
                     // A click opens the file, through the risk check (REQ-ATT-12,
                     // REQ-ATT-39); the chip keeps focus, so Space is Quick Look
                     // and Enter opens again (D166).
@@ -1464,6 +1526,17 @@ fn raw_view(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> AnyElem
         .into_any_element()
 }
 
+/// Answer the reader's question.
+pub fn answer(this: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(state) = crate::areas::area_ref::<ReaderArea>(&this.model).map(|r| r.state.clone()) else { return };
+    let e = match id {
+        "link-confirm-open" | "link-confirm-cancel" => state.borrow_mut().resolve_confirm(id == "link-confirm-open"),
+        "export-open" | "export-cancel" => state.borrow_mut().accept_export_warning(id == "export-open"),
+        _ => return,
+    };
+    apply(this, e, window, cx);
+}
+
 fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1483,13 +1556,12 @@ fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
         .border_color(t.hsla("border.strong"))
 }
 
-fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn confirm_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let (real, shown) = match &area.state.borrow().confirm {
         Some(LinkAction::Confirm { real_host, shown, .. }) => (real_host.clone(), shown.clone()),
         _ => return None,
     };
     let msg = format!("This link goes to {real}, not {shown}.");
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "link-confirm")
             .aria_label(msg.clone())
@@ -1499,22 +1571,15 @@ fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Op
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().resolve_confirm(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().resolve_confirm(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "link-confirm-open", button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-open", window, cx)))))
+                    .child(question::ringed(t, w, "link-confirm-cancel", button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-cancel", window, cx))))),
             )
             .into_any_element(),
     )
 }
 
-fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn export_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     area.state.borrow().export_warning?;
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "export-warning")
             .aria_label(BROWSER_WARNING)
@@ -1524,15 +1589,32 @@ fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Opt
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().accept_export_warning(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().accept_export_warning(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "export-open", button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-open", window, cx)))))
+                    .child(question::ringed(t, w, "export-cancel", button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-cancel", window, cx))))),
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a window makes of each pixel is what the drawing meant; whole and
+    /// clear pixels are handed on as they are.
+    #[test]
+    fn a_drawings_pixels_reach_the_window_with_their_own_colour() {
+        for a in 0..=255u32 {
+            let rgba: Vec<u8> = (0..=255u32).flat_map(|c| [(c * a + 127) / 255, 0, (255 * a + 127) / 255, a].map(|v| v as u8)).collect();
+            let img = to_render_image(&Bitmap { width: 256, height: 1, rgba: rgba.clone() });
+            for (p, was) in img.as_bytes(0).unwrap().chunks_exact(4).zip(rgba.chunks_exact(4)) {
+                assert_eq!(p[3], was[3]);
+                for (got, meant) in [(p[2], was[0]), (p[1], was[1]), (p[0], was[2])] {
+                    // The window multiplies by the pixel's own alpha.
+                    assert!((got as f32 * a as f32 / 255.0 - meant as f32).abs() <= 0.51, "alpha {a}: {got} for {meant}");
+                    assert!((a > 0 && a < 255) || got == meant, "alpha {a}: {got} for {meant}");
+                }
+            }
+        }
+    }
 }

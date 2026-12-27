@@ -55,19 +55,27 @@ impl GmailSendProvider {
         }
     }
 
-    async fn send_inner(&self, msg: OutgoingMessage) -> Result<SendReceipt, SendError> {
+    async fn send_inner(&self, mut msg: OutgoingMessage) -> Result<SendReceipt, SendError> {
         let token = self.tokens.access_token(&msg.account).await?;
-        let (path, body) = Self::request_body(&msg);
-        let resp = self
-            .http
-            .post(format!("{}{}", self.base_url, path))
-            .header(reqwest::header::AUTHORIZATION, token.bearer_header().as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| SendError::Transient(format!("network: {}", e.without_url())))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let (status, text) = loop {
+            let (path, body) = Self::request_body(&msg);
+            let resp = self
+                .http
+                .post(format!("{}{}", self.base_url, path))
+                .header(reqwest::header::AUTHORIZATION, token.bearer_header().as_str())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| SendError::Transient(format!("network: {}", e.without_url())))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            // The conversation may have been deleted for good since. Refused is
+            // not sent, so the message goes once more, on its own.
+            if matches!(status.as_u16(), 400 | 404) && msg.draft.is_none() && msg.thread.take().is_some() {
+                continue;
+            }
+            break (status, text);
+        };
         match status.as_u16() {
             200..=299 => {
                 let v: serde_json::Value = serde_json::from_str(&text)

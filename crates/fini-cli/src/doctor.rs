@@ -15,10 +15,7 @@ pub struct Env {
 
 impl Env {
     pub fn from_process() -> Env {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let support_dir = std::env::var_os("FINI_STORE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("Library/Application Support/Fini"));
+        let support_dir = fini_platform::dirs::current().map_or_else(|| "Library/Application Support/Fini".into(), |d| d.support);
         let socket = std::env::var_os("FINI_SOCKET")
             .map(PathBuf::from)
             .unwrap_or_else(|| support_dir.join("mcp.sock"));

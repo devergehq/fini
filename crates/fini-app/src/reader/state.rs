@@ -58,6 +58,9 @@ pub struct ReaderShared {
     pub boundary: ProviderBoundary,
     /// The on-quit cleanup has been registered with the app.
     pub quit_hook: bool,
+    /// The support directory, while the launch's first conversation is not
+    /// drawn yet (`state::session::at_launch`).
+    pub opening: Option<PathBuf>,
     /// Each window's reader state (see [`crate::reader::states`]).
     pub windows: Vec<std::rc::Weak<RefCell<ReaderState>>>,
     /// Threads fetched from a provider for search results that are not in
@@ -74,19 +77,7 @@ impl ReaderShared {
     fn new() -> Self {
         let root = super::export_root();
         let export_dir = root.join(std::process::id().to_string());
-        // At launch, delete whatever a previous session left behind (REQ-RDR-32), but never
-        // this process's own exports: a second reader context in the same process (another
-        // thread) must not delete files a browser may still be showing.
-        {
-            let _guard = super::export_root_lock();
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for e in entries.flatten() {
-                    if e.path() != export_dir {
-                        let _ = fini_render::export::wipe_session_dir(&e.path());
-                    }
-                }
-            }
-        }
+        super::delete_left_exports(&root);
         Self {
             source: Box::new(MemorySource::default()),
             policy: RemotePolicy::default(),
@@ -108,6 +99,7 @@ impl ReaderShared {
             deadline: RENDER_DEADLINE,
             boundary: ProviderBoundary::for_kind(ProviderKind::Gmail),
             quit_hook: false,
+            opening: None,
             windows: Vec::new(),
         }
     }
@@ -269,6 +261,8 @@ pub struct ReaderState {
     /// Whether the reply's header rows were showing at that scroll: they
     /// grow the card, so showing or hiding them scrolls again (D163).
     pub scrolled_rows: bool,
+    /// The card to bring to the top of the column when it is next drawn.
+    pub bring: Option<usize>,
     pub thread: Option<ThreadId>,
     pub cards: Vec<Card>,
     /// The focused card (REQ-RDR-01).
@@ -306,6 +300,9 @@ pub struct ReaderState {
     /// until the first layout. HTML bodies are laid out to fill its column.
     pub reader_w: f32,
 }
+
+/// What stays on screen when the reader scrolls a page: about two lines.
+const PAGE_OVERLAP: f32 = 40.0;
 
 /// The narrowest an HTML body is laid out, in logical px (REQ-RDR-35, D176).
 /// Email is designed for about 600 px and its tables collapse to a few
@@ -599,6 +596,50 @@ impl ReaderState {
             // What is folded away is not left selected.
             self.clear_selection();
         }
+    }
+
+    /// Go to the next or previous message: open it and bring it into view. The
+    /// raw source view, when open, goes along.
+    pub fn step(&mut self, next: bool) {
+        let to = if next { self.focus + 1 } else { self.focus.wrapping_sub(1) };
+        if to >= self.cards.len() {
+            return;
+        }
+        self.expand(to, self.dark.unwrap_or(false));
+        self.bring = Some(to);
+        if let Some(tab) = self.raw.take().map(|r| r.tab) {
+            self.toggle_raw();
+            self.set_raw_tab(tab);
+        }
+    }
+
+    pub fn expand_all(&mut self) {
+        let dark = self.dark.unwrap_or(false);
+        for c in self.cards.iter_mut().filter(|c| c.state == CardState::Collapsed) {
+            c.state = CardState::Expanded;
+            c.open(dark);
+        }
+        // What opened above it would push the message being read away.
+        self.bring = Some(self.focus);
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.cards.iter_mut().for_each(|c| c.state = CardState::Collapsed);
+        self.clear_selection();
+    }
+
+    /// Scroll the column a page, less two lines to read on from.
+    pub fn page(&mut self, down: bool) {
+        let page = (self.scroll.bounds().size.height - gpui::px(PAGE_OVERLAP)).max(gpui::px(0.));
+        let mut o = self.scroll.offset();
+        o.y = (if down { o.y - page } else { o.y + page }).clamp(-self.scroll.max_offset().y, gpui::px(0.));
+        self.scroll.set_offset(o);
+    }
+
+    /// Whether the message in focus holds back remote content that can be loaded.
+    pub fn can_load_remote(&self) -> bool {
+        let banner = self.cards.get(self.focus).filter(|c| c.state == CardState::Expanded).and_then(|c| c.body.as_ref()?.banner.as_ref());
+        banner.is_some_and(|b| !b.choices.is_empty())
     }
 
     /// Strip `n` of card `i`'s HTML body, [`STRIP_ROWS`] rows of device px

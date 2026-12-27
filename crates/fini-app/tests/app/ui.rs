@@ -364,7 +364,8 @@ fn screener_frame_tabs_lane_chips_and_decisions(cx: &mut TestAppContext) {
         name: Some("Ana Ruiz".into()),
         lane: Some(MailClass::Notification),
         decided: true,
-    }];
+    }]
+    .into();
     mb.screener_waiting.insert(AccountId::new("me"), 2);
     let (view, vcx, shared) = open(cx, mb);
     view.update(vcx, |v, cx| {
@@ -1083,3 +1084,27 @@ fn win_25_every_sidebar_hint_is_its_go_menu_items_key(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(vcx, |v, _| v.model.sidebar_count_labels())[entries.iter().position(|(_, v)| *v == Some(fini_app::state::mailbox::View::Other)).unwrap()].as_deref(), Some("2"));
 }
 
+/// A long file name on a compose chip leaves room for the size and for the
+/// button that removes it.
+#[gpui::test]
+fn a_long_file_name_stays_inside_the_compose_window(cx: &mut TestAppContext) {
+    use fini_app::design_capture;
+    let shared = design_capture::shared("compose", false);
+    let s2 = shared.clone();
+    cx.update(|cx| app::init(cx, s2));
+    let model = design_capture::compose_window(&shared);
+    let eng = fini_app::compose::engine(&shared);
+    let id = *eng.borrow().hosts.values().next().expect("a composer");
+    let name = "statement_of_work_with_every_page_".repeat(6) + ".pdf";
+    eng.borrow_mut().get_mut(id).unwrap().attachments[0].name = name.clone();
+    let (_, vcx) = cx.add_window_view(move |window, cx| MainView::new(model, None, window, cx));
+    let chip_id: &'static str = Box::leak(format!("attachment-{name}").into_boxed_str());
+    for wide in [821., 520.] {
+        vcx.simulate_resize(size(px(wide), px(721.)));
+        vcx.run_until_parked();
+        let chip = vcx.debug_bounds(chip_id).expect("the chip");
+        let remove = vcx.debug_bounds("attachment-remove").expect("its remove button");
+        assert!(chip.right() <= px(wide), "at {wide}: {chip:?}");
+        assert!(remove.right() <= chip.right() && remove.size.width > px(8.), "at {wide}: {remove:?} in {chip:?}");
+    }
+}

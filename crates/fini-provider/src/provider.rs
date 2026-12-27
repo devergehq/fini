@@ -52,6 +52,15 @@ pub trait Provider: Send + Sync {
     async fn list_messages(&self, page_token: Option<&str>) -> ProviderResult<Page<MessageRef>>;
     /// Metadata for the given messages (batched by the implementation).
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<MessageMeta>>;
+    /// One message's metadata now. `Ok(None)` only when the provider says that this
+    /// message does not exist: Fini then removes it.
+    async fn look_up(&self, _id: &str) -> ProviderResult<Option<MessageMeta>> {
+        Err(ProviderError::Protocol("no look-up of one message".into()))
+    }
+    /// One page of the messages that have the system label `label`, Trash and Spam too.
+    async fn list_labelled(&self, _label: &str, _page_token: Option<&str>) -> ProviderResult<Page<MessageRef>> {
+        Err(ProviderError::Protocol("no listing by label".into()))
+    }
     /// The raw RFC 5322 bytes of one message, fetched on demand.
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>>;
     /// One page of message references matching a provider search `query` (`None`: all
@@ -89,6 +98,10 @@ pub trait Provider: Send + Sync {
     async fn create_draft(&self, content: &DraftContent) -> ProviderResult<Draft>;
     async fn update_draft(&self, draft_id: &str, content: &DraftContent) -> ProviderResult<Draft>;
     async fn delete_draft(&self, draft_id: &str) -> ProviderResult<()>;
+    /// This draft and its whole message as the provider has them now.
+    /// `NotFound` only when it says so about this draft: a list that lacks
+    /// it is no answer, a list can be incomplete.
+    async fn get_draft(&self, draft_id: &str) -> ProviderResult<(Draft, Vec<u8>)>;
 
     // ---- identities ----
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>>;

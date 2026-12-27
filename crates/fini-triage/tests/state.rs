@@ -192,5 +192,98 @@ fn mail_rev_changes_with_every_write_to_the_mail() {
     step("its labels", true, &mut |t| t.inbox.apply_delta(&id, &LabelDelta { message: k.message.clone(), add: [Label::Starred].into(), remove: Default::default() }));
     step("the last sync", false, &mut |t| t.inbox.account_mut(&id).unwrap().last_sync_ms = Some(1));
     step("reading", false, &mut |t| assert!(t.inbox.message(&k).is_some() && t.inbox.thread(&th).is_some()));
+    step("a message deleted", true, &mut |t| assert!(t.inbox.remove_message(&k).is_some()));
+    step("one that is not there deleted", false, &mut |t| assert!(t.inbox.remove_message(&k).is_none()));
     step("an account removed", true, &mut |t| assert!(t.inbox.remove_account(&id).is_some()));
+}
+
+/// A window takes only the threads named here, so every way to write to the
+/// mail must name its thread, or say that it can't.
+#[test]
+fn every_write_to_the_mail_names_its_thread() {
+    use fini_core::ids::MessageId;
+    use fini_core::{Account, AccountId, Label, LabelDelta, Message, Ownership, ProviderKind};
+    use fini_triage::{AccountInfo, MessageKey, ThreadKey, Triage};
+    let info = |a: &str| AccountInfo::new(Account::new(AccountId::new(a), format!("{a}@fini.example"), ProviderKind::Gmail, Ownership::Mine), a, "account.1");
+    let key = |m: &str| MessageKey { account: AccountId::new("a"), message: MessageId::new(m) };
+    let th = |t: &str| ThreadKey::new("a", t);
+    let mail = |t: &mut Triage, a: &str, m: &str, thread: &str| {
+        t.ingest(fini_rules::MailItem::new(Message::fixture(m, thread, a)), 0);
+    };
+    let star = |m: &str| LabelDelta { message: MessageId::new(m), add: [Label::Starred].into(), remove: Default::default() };
+    let mut t = Triage::with_defaults();
+    let start = t.inbox.mail_rev();
+    t.inbox.add_account(info("a"));
+    assert_eq!(t.inbox.changed_since(start), None, "an account added");
+    let first = t.inbox.mail_rev();
+    assert_eq!(t.inbox.changed_since(first), Some([].into()), "nothing yet");
+    let step = |t: &mut Triage, what: &str, named: Option<&[&str]>, f: &mut dyn FnMut(&mut Triage)| {
+        let rev = t.inbox.mail_rev();
+        f(t);
+        assert_eq!(t.inbox.changed_since(rev), named.map(|n| n.iter().map(|x| th(x)).collect()), "{what}");
+    };
+    step(&mut t, "a message", Some(&["t"]), &mut |t| mail(t, "a", "m", "t"));
+    step(&mut t, "another", Some(&["u"]), &mut |t| mail(t, "a", "n", "u"));
+    step(&mut t, "its marks", Some(&["t"]), &mut |t| t.inbox.markers_mut(&key("m")).unwrap().clear());
+    step(&mut t, "its thread", Some(&["t"]), &mut |t| t.inbox.thread_mut(&th("t")).unwrap().class_override = None);
+    step(&mut t, "its labels", Some(&["t"]), &mut |t| t.inbox.apply_delta(&"a".into(), &star("m")));
+    step(&mut t, "its saved labels", Some(&["t"]), &mut |t| t.restore_labels(&"a".into(), vec![(MessageId::new("m"), vec!["Fini/Muted".into()])]));
+    step(&mut t, "two of them", Some(&["t", "u"]), &mut |t| {
+        t.inbox.apply_delta(&"a".into(), &star("n"));
+        t.inbox.apply_delta(&"a".into(), &star("m"));
+    });
+    assert_eq!(t.inbox.changed_since(first), Some([th("t"), th("u")].into()), "a window that is further behind");
+
+    // A message that changes threads stays in the old one too.
+    step(&mut t, "a message in another thread", None, &mut |t| mail(t, "a", "n", "t"));
+    step(&mut t, "and its labels after that", None, &mut |t| t.inbox.apply_delta(&"a".into(), &star("n")));
+    step(&mut t, "the others", Some(&["t"]), &mut |t| t.inbox.apply_delta(&"a".into(), &star("m")));
+    // Handed out whole, so its thread can be another.
+    step(&mut t, "the whole message", None, &mut |t| t.inbox.message_mut(&key("m")).unwrap().thread_id = "v".into());
+    step(&mut t, "and its labels after that", None, &mut |t| t.inbox.apply_delta(&"a".into(), &star("m")));
+
+    // Ids another account uses too, in `accounts` or not.
+    mail(&mut t, "a", "own", "w");
+    assert!(!t.inbox.id_in_two_accounts(&th("w")));
+    mail(&mut t, "b", "x", "w");
+    assert!(t.inbox.id_in_two_accounts(&th("w")), "the thread's");
+    mail(&mut t, "a", "shared", "y");
+    mail(&mut t, "b", "shared", "z");
+    assert!(t.inbox.id_in_two_accounts(&th("y")), "a message's");
+    let rev = t.inbox.mail_rev();
+    t.inbox.remove_account(&"b".into());
+    assert_eq!(t.inbox.changed_since(rev), None, "an account removed");
+    assert!(!t.inbox.id_in_two_accounts(&th("w")));
+
+    // Too far behind.
+    let rev = t.inbox.mail_rev();
+    for _ in 0..256 {
+        t.inbox.markers_mut(&key("own"));
+    }
+    assert_eq!(t.inbox.changed_since(rev), Some([th("w")].into()));
+    t.inbox.markers_mut(&key("own"));
+    assert_eq!(t.inbox.changed_since(rev), None);
+    // Another model, as after a restore.
+    assert_eq!(Triage::with_defaults().inbox.changed_since(rev), None);
+}
+
+/// A deleted message leaves every conversation that names it, also the one it
+/// was in before the provider moved it, and so does what was known about it.
+#[test]
+fn a_deleted_message_leaves_every_conversation_that_names_it() {
+    use fini_triage::{MessageKey, ThreadKey};
+    let mut t = Triage::with_defaults();
+    let account = fini_core::AccountId::new("a");
+    let put = |t: &mut Triage, id: &str, thread: &str| {
+        t.ingest(fini_rules::MailItem::new(fini_core::Message::fixture(id, thread, "a")), 0);
+    };
+    put(&mut t, "m1", "old");
+    put(&mut t, "m2", "old");
+    put(&mut t, "m1", "new");
+    let (k, new, old) = (MessageKey { account: account.clone(), message: "m1".into() }, ThreadKey { account: account.clone(), thread: "new".into() }, ThreadKey { account, thread: "old".into() });
+    assert_eq!(t.inbox.remove_message(&k), Some(new.clone()));
+    assert!(t.inbox.message(&k).is_none() && t.inbox.meta(&k).is_none());
+    assert!(t.inbox.thread(&new).is_none(), "its last message");
+    assert_eq!(t.inbox.thread(&old).unwrap().messages, vec!["m2".into()]);
+    assert_eq!(t.inbox.remove_message(&k), None, "a second time changes nothing");
 }

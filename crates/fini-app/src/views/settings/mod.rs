@@ -20,6 +20,7 @@ use crate::settings::store::{SettingsStore, POLL_MS};
 use crate::settings::{keys, Settings};
 use crate::theme::{tokens::ACCOUNT_COLORS, AccentRole, Theme, RADIUS_CHIP, RADIUS_INPUT, SPACING};
 use crate::views::main::model::SharedRef;
+use crate::views::question::{self, Press, Question};
 use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
@@ -43,6 +44,8 @@ const TOOLBAR_H: f32 = 85.0;
 const ACCOUNTS_H: f32 = 713.0 + 56.0;
 const ROW_H: f32 = 37.0;
 const FOOTER_H: f32 = 44.0;
+/// A line of help under a row.
+const HELP_H: f32 = 15.0;
 
 /// The toolbar icon for each pane (settings frames).
 pub fn pane_icon(p: Pane) -> &'static str {
@@ -183,9 +186,8 @@ fn provider_name(kind: &str) -> &'static str {
 /// words that do not change from one second to the next.
 pub fn account_status(a: &crate::settings::model::AccountSettings) -> String {
     let name = provider_name(&a.kind);
-    if !a.sync_enabled {
-        return format!("{name}: sync is off for this account");
-    }
+    // *Sync this account* is greyed: nothing stops an account's sync in this version.
+    let name = if a.sync_enabled { name.to_string() } else { format!("Stored as off, but still syncs in this version. {name}") };
     let Some(hub) = crate::integration::runtime::hub() else {
         return format!("{name}: not connected");
     };
@@ -357,20 +359,37 @@ pub fn open(cx: &mut App) {
     .detach();
 }
 
-/// The open Settings window, if any.
-/// A launch with no accounts (10 "No accounts"): Settings › Accounts with the
+fn remember_pane(cx: &mut App, pane: Pane) {
+    let shared = crate::app::shared(cx);
+    let mut s = shared.borrow_mut();
+    let ui = s.settings.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if let Some(o) = ui.as_object_mut() {
+        o.insert("settings_pane".into(), serde_json::Value::from(pane.id()));
+    }
+}
+
+/// Settings › Accounts, in the open window or a new one.
+pub fn open_accounts(cx: &mut App) {
+    if let Some(h) = window(cx) {
+        let shown = h.update(cx, |v, window, cx| {
+            v.select_pane(Pane::Accounts, window, cx);
+            window.activate_window();
+            window.focus(&v.focus, cx);
+            cx.notify();
+        });
+        if shown.is_ok() {
+            return;
+        }
+    }
+    remember_pane(cx, Pane::Accounts);
+    open(cx);
+}
+
+/// File › Add Account…, and a launch with no accounts (10 "No accounts"): Settings › Accounts with the
 /// add-account picker open, the onboarding frame (D151). The window opens on a
 /// later turn of the loop, so the sheet is opened once it exists.
 pub fn open_add_account(cx: &mut App) {
-    {
-        let shared = crate::app::shared(cx);
-        let mut s = shared.borrow_mut();
-        let ui = s.settings.extra.entry("ui").or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if let Some(o) = ui.as_object_mut() {
-            o.insert("settings_pane".into(), serde_json::Value::from("accounts"));
-        }
-    }
-    open(cx);
+    open_accounts(cx);
     cx.spawn(async move |cx| {
         for _ in 0..80 {
             cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
@@ -393,6 +412,7 @@ pub fn open_add_account(cx: &mut App) {
     .detach();
 }
 
+/// The open Settings window, if any.
 pub fn window(cx: &App) -> Option<WindowHandle<SettingsView>> {
     cx.try_global::<SettingsGlobal>().and_then(|g| g.window)
 }
@@ -408,7 +428,8 @@ pub fn window_height(pane: Pane) -> f32 {
         return ACCOUNTS_H;
     }
     let rows = schema::controls(pane).count() as f32;
-    (TOOLBAR_H + rows * ROW_H + FOOTER_H + SPACING[5] * 2.0).min(900.0)
+    let lines = schema::controls(pane).filter(|c| c.help.is_some()).count() + pane.note().is_some() as usize;
+    (TOOLBAR_H + rows * ROW_H + lines as f32 * HELP_H + FOOTER_H + SPACING[5] * 2.0).min(900.0)
 }
 
 /// A dragged account row.
@@ -467,6 +488,8 @@ pub struct SettingsView {
     pub adding: Option<crate::accounts::AddAccount>,
     /// The account whose removal waits for confirmation.
     pub removing: Option<String>,
+    /// The focus ring of the question on screen ([`SettingsView::question`]).
+    ring: question::Ring,
     /// What the last account action reported (removal, re-authentication).
     pub account_note: Option<String>,
     /// The signature editor, while one From address's signature is open (D175).
@@ -478,9 +501,24 @@ fn kb_editable(c: &Control) -> bool {
     c.key.is_some() && matches!(c.kind, Kind::Toggle | Kind::Popup(_) | Kind::Segmented(_) | Kind::Radio(_) | Kind::Stepper { .. } | Kind::Slider { .. })
 }
 
-/// Controls drawn but not settable now (their dependency is off).
-fn control_disabled(key: &str, s: &Settings) -> bool {
-    key == "general.menu_bar_extra" && !s.general.menu_bar_extra_enabled() || key == "privacy.block_trackers"
+/// Controls drawn but not settable: nothing acts on them yet, or their value
+/// is fixed (trackers are blocked in every mode, D167).
+fn control_disabled(c: &Control) -> bool {
+    c.not_yet || c.key == Some("privacy.block_trackers")
+}
+
+/// The line above a pane's rows ([`Pane::note`]).
+fn pane_note(t: &Theme, n: &'static str) -> gpui::Div {
+    text(t, n, "text.secondary", "font.footer").pb(px(6.)).debug_selector(|| "settings-pane-note".into())
+}
+
+/// Any control drawn greyed: faded, under a sheet that takes the mouse.
+fn greyed(control: AnyElement, row: String) -> AnyElement {
+    div()
+        .relative()
+        .child(div().opacity(0.4).child(control))
+        .child(div().absolute().top_0().left_0().size_full().occlude().cursor_default().debug_selector(move || format!("greyed-{row}")))
+        .into_any_element()
 }
 
 impl SettingsView {
@@ -488,6 +526,12 @@ impl SettingsView {
         let shared = app::shared(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                app::default_mail_again(cx);
+            }
+        })
+        .detach();
         let pane = current_pane(&shared.borrow().settings);
         let selected_account = shared.borrow().settings.accounts.first().map(|a| a.id.clone());
         SettingsView {
@@ -507,6 +551,7 @@ impl SettingsView {
             kb: None,
             adding: None,
             removing: None,
+            ring: Default::default(),
             account_note: None,
             sig_editor: None,
         }
@@ -546,11 +591,11 @@ impl SettingsView {
     fn kb_change(&mut self, dir: i64, cx: &mut Context<Self>) {
         let Some(c) = self.kb_control() else { return };
         let Some(key) = c.key else { return };
-        let s = self.settings();
-        if control_disabled(key, &s) {
+        if control_disabled(c) {
             return;
         }
-        let v = s.get(key).unwrap_or(Value::Null);
+        let s = self.settings();
+        let v = c.value(&s).unwrap_or(Value::Null);
         let next = match c.kind {
             Kind::Toggle => Value::from(!v.as_bool().unwrap_or(false)),
             Kind::Popup(_) | Kind::Segmented(_) | Kind::Radio(_) => {
@@ -575,7 +620,11 @@ impl SettingsView {
     }
 
     /// Change one key: applied to the model, written to disk, every window redrawn.
+    /// A greyed control changes nothing, whatever asked for it.
     pub fn set(&mut self, key: &str, value: Value, cx: &mut Context<Self>) {
+        if schema::control(key).is_some_and(control_disabled) {
+            return;
+        }
         let store = Self::store(cx);
         let r = store.borrow_mut().set(&mut self.shared.borrow_mut().settings, key, value, now_ms());
         self.error = r.err();
@@ -787,6 +836,104 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The question this window shows, if any: its keys are the ones of the mail
+    /// windows' questions. A field being edited keeps its own keys.
+    pub fn question(&self) -> Option<Question> {
+        use crate::accounts::Step;
+        if self.recording.is_some() || !self.query.text.trim().is_empty() {
+            return None;
+        }
+        if self.rule.is_some() {
+            return Some(Question::new("rule-sheet", &["rule-preview", "rule-cancel"], Some("rule-preview"), "rule-cancel"));
+        }
+        if self.pane != Pane::Accounts {
+            return None;
+        }
+        if let Some(a) = &self.adding {
+            return Some(match &a.step {
+                Step::Picker | Step::Failed(_) => Question::new("add-picker", &["add-cancel", "add-continue"], Some("add-continue"), "add-cancel"),
+                Step::Client { .. } => Question::new("add-client", &["add-cancel", "add-client-continue"], Some("add-client-continue"), "add-cancel"),
+                // Enter would break off the sign-in that has just begun.
+                Step::Waiting { .. } => Question::new("add-waiting", &["add-cancel"], None, "add-cancel"),
+                Step::Confirm(_) => Question::new("add-confirm-screen", &["add-cancel", "add-confirm"], Some("add-confirm"), "add-cancel"),
+            });
+        }
+        self.removing.as_ref().map(|_| Question::new("remove-confirm", &["remove-cancel", "remove-confirm-button"], Some("remove-cancel"), "remove-cancel"))
+    }
+
+    /// Whether the question took the key. Shortcuts with ⌘ go on to the menus,
+    /// except those that would change the pane behind.
+    fn question_key(&mut self, q: &Question, k: &gpui::Keystroke, held: bool, cx: &mut Context<Self>) -> bool {
+        let m = &k.modifiers;
+        if m.platform {
+            return matches!(k.key.as_str(), "[" | "]");
+        }
+        if self.editing.is_some() && k.key != "tab" {
+            return false;
+        }
+        // The account picker's own keys choose a row.
+        if q.name == "add-picker" && matches!(k.key.as_str(), "1" | "2" | "3" | "4" | "up" | "down") {
+            return false;
+        }
+        if held && k.key == "enter" {
+            return true;
+        }
+        match self.ring.key(q, &Stroke::from_gpui(k)) {
+            Press::Button(id) => self.press(id, cx),
+            Press::Moved => {
+                self.commit_edit(cx);
+                cx.notify();
+            }
+            Press::Type | Press::Nothing => {}
+        }
+        true
+    }
+
+    /// Press a question's button, by mouse or key.
+    fn press(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ring.clear();
+        match id {
+            "rule-preview" => {
+                if self.editing.is_some() {
+                    self.commit_edit(cx);
+                }
+                self.press_preview(cx);
+            }
+            "rule-cancel" => {
+                self.rule = None;
+                self.preview = None;
+                self.editing = None;
+            }
+            "add-cancel" => {
+                self.adding = None;
+                self.editing = None;
+            }
+            "add-continue" => {
+                let kind = self.adding.as_ref().and_then(|a| a.tiles.get(a.selected)).filter(|t| t.enabled).map(|t| t.kind);
+                if let Some(kind) = kind {
+                    self.choose_tile(kind, cx);
+                }
+            }
+            "add-client-continue" => self.submit_client(cx),
+            "add-confirm" => self.confirm_add(cx),
+            "remove-cancel" => self.removing = None,
+            "remove-confirm-button" => self.confirm_remove(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// `button` with the focus ring when Enter would press it.
+    fn ringed(&self, t: &Theme, id: &'static str, button: impl IntoElement) -> gpui::Div {
+        let at = self.question().filter(|_| self.editing.is_none()).and_then(|q| self.ring.at(&q));
+        question::framed(t, at == Some(id), id, button)
+    }
+
+    /// A question's button, drawn as a chip.
+    fn choice(&self, t: &Theme, id: &'static str, label: &'static str, cx: &mut Context<Self>) -> gpui::Div {
+        self.ringed(t, id, chip(t, id, label, false).on_click(cx.listener(move |this, _, _, cx| this.press(id, cx))))
+    }
+
     /// Typing: into the field being edited, else the search field.
     pub fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
@@ -830,8 +977,14 @@ impl SettingsView {
             }
             return;
         }
-        // The add-account picker (D151): 1–4 pick a row, ↑ ↓ move, Return
-        // continues, Escape cancels.
+        if let Some(q) = self.question() {
+            if self.question_key(&q, k, ev.is_held, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // The add-account picker (D151): 1–4 pick a row, ↑ ↓ move. Return
+        // and Escape are the question's.
         if let Some(a) = self.adding.as_mut().filter(|a| matches!(a.step, crate::accounts::Step::Picker | crate::accounts::Step::Failed(_))) {
             let m = &k.modifiers;
             if !m.platform && !m.control && !m.alt {
@@ -846,17 +999,6 @@ impl SettingsView {
                     }
                     "up" => {
                         a.step_selection(-1);
-                        true
-                    }
-                    "enter" => {
-                        let kind = a.tiles.get(a.selected).filter(|t| t.enabled).map(|t| t.kind);
-                        if let Some(kind) = kind {
-                            self.choose_tile(kind, cx);
-                        }
-                        true
-                    }
-                    "escape" => {
-                        self.adding = None;
                         true
                     }
                     _ => false,
@@ -1192,16 +1334,21 @@ impl SettingsView {
         col.debug_selector(move || id.clone())
     }
 
-    /// The control for a keyed setting, drawn from its kind.
+    /// The control of a row, greyed when nothing can change it.
     fn control(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
+        let drawn = self.live_control(t, c, s, cx);
+        if control_disabled(c) { greyed(drawn, c.row_id()) } else { drawn }
+    }
+
+    /// The control for a keyed setting, drawn from its kind.
+    fn live_control(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let Some(key) = c.key else { return self.special(t, c, s, cx) };
-        let v = s.get(key).unwrap_or(Value::Null);
-        let disabled = control_disabled(key, s);
+        let v = c.value(s).unwrap_or(Value::Null);
         match c.kind {
             Kind::Toggle => {
                 let on = v.as_bool().unwrap_or(false);
-                switch(t, format!("ctl-{key}"), c.label, on, disabled)
-                    .when(!disabled, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.set(key, Value::Bool(!on), cx))))
+                switch(t, format!("ctl-{key}"), c.label, on, false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set(key, Value::Bool(!on), cx)))
                     .into_any_element()
             }
             // Accent colour is a row of swatches (settings-appearance frame);
@@ -1237,7 +1384,8 @@ impl SettingsView {
                 let title = c.value_title(s).map(str::to_string).unwrap_or_else(|| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                 let open = self.open_popup.as_deref() == Some(key);
                 let mut col = div().flex().flex_col().items_end();
-                col = col.child(popup_button(t, format!("ctl-{key}"), title).on_click(cx.listener(move |this, _, _, cx| {
+                let button = popup_button(t, format!("ctl-{key}"), title);
+                col = col.child(button.on_click(cx.listener(move |this, _, _, cx| {
                     this.open_popup = if this.open_popup.as_deref() == Some(key) { None } else { Some(key.to_string()) };
                     cx.notify();
                 })));
@@ -1336,12 +1484,27 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The app that opens mail links, and "Make Default" while that is not Fini.
+    fn default_mail(&self, t: &Theme, info: impl Fn(String) -> AnyElement) -> AnyElement {
+        let s = self.shared.borrow();
+        let name = s.default_mail.as_ref().map_or_else(|| "Not set".into(), |m| m.name.clone());
+        let row = div().flex().flex_row().items_center().gap(px(SPACING[2])).child(div().debug_selector(|| "default-mail-app".into()).child(info(name)));
+        if s.is_default_mail() {
+            return row.into_any_element();
+        }
+        let button = control_box(t, "Make Default").id("make-default-mail").debug_selector(|| "make-default-mail".into());
+        let button = button.role(Role::Button).aria_label("Make Default").cursor_pointer().on_click(|_, _, cx| crate::platform::default_mail::make(cx));
+        row.child(button).into_any_element()
+    }
+
     /// Controls without a generic key.
     fn special(&self, t: &Theme, c: &'static Control, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         // Long values (paths) end in an ellipsis rather than pushing the label.
         let info = |v: String| text(t, v, "text.secondary", "font.ui").max_w(px(380.)).truncate().into_any_element();
         match (c.pane, c.label) {
-            (Pane::General, "Default mail app") => info(if self.shared.borrow().default_mailto { "Fini".into() } else { "Another app".into() }),
+            // Drawn here only by a search: an account's settings belong to an account.
+            (Pane::Accounts, _) => info("In the Accounts pane, for each account".into()),
+            (Pane::General, "Default mail app") => self.default_mail(t, info),
             (Pane::AgentsMcp, "Local socket and stdio") => info("Unix socket mcp.sock, mode 0600 · stdio".into()),
             (Pane::AgentsMcp, "Agent label prefix") => info("ai/".into()),
             (Pane::PrivacySecurity, "Encrypt local mail cache") => info("On: key stored in Keychain".into()),
@@ -1643,7 +1806,7 @@ impl SettingsView {
 
     fn shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let km: Keymap = self.shared.borrow().keymap.clone();
-        let mut cmds: Vec<String> = crate::keymap::known_commands().iter().cloned().collect();
+        let mut cmds: Vec<String> = crate::keymap::known_commands().iter().filter(|c| !crate::commands::UNSHIPPED.contains(&c.as_str())).cloned().collect();
         let typing = self.editing.as_ref().filter(|(e, _)| *e == EditTarget::ShortcutFilter).map(|(_, b)| b.text.clone());
         let f = typing.unwrap_or_else(|| self.shortcut_filter.clone()).to_lowercase();
         cmds.retain(|c| f.is_empty() || c.contains(&f) || crate::commands::title(c).to_lowercase().contains(&f));
@@ -1770,7 +1933,8 @@ impl SettingsView {
                 None => div().py(px(8.)).child(text(t, self.account_note.clone().unwrap_or_else(|| "Add an account with +".into()), "text.tertiary", "font.ui")).into_any_element(),
             }
         };
-        div().flex().flex_col().child(detail).child(chooser).into_any_element()
+        let note = text(t, format!("Greyed settings: {}.", schema::NOT_YET.to_lowercase()), "text.secondary", "font.footer").pt(px(8.)).debug_selector(|| "accounts-not-yet".into());
+        div().flex().flex_col().child(detail).child(chooser).child(note).into_any_element()
     }
 
     fn account_detail(&self, t: &Theme, s: &Settings, a: crate::settings::model::AccountSettings, cx: &mut Context<Self>) -> AnyElement {
@@ -1839,27 +2003,10 @@ impl SettingsView {
             })));
         }
         col = col.child(line("Ownership", own.into_any_element()));
-        let toggle = |label: &'static str, which: usize, on: bool, cx: &mut Context<Self>| {
-            let id2 = id.clone();
-            line(
-                label,
-                switch(t, format!("acct-toggle-{which}"), label, on, false)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let id = id2.clone();
-                        this.edit(cx, move |s| {
-                            match which {
-                                0 => s.account_mut(&id).ok_or("no account")?.unified = !on,
-                                1 => s.account_mut(&id).ok_or("no account")?.sync_enabled = !on,
-                                _ => s.set_screener(&id, !on),
-                            }
-                            Ok(())
-                        })
-                    }))
-                    .into_any_element(),
-            )
-        };
-        col = col.child(toggle("Include in unified views", 0, a.unified, cx));
-        col = col.child(toggle("Sync this account", 1, a.sync_enabled, cx));
+        // The greyed rows keep the frame's height: one line under the chooser says why.
+        let off = |label: &'static str, ctl: AnyElement| line(label, greyed(ctl, format!("set-row-{}", label.to_lowercase().replace(' ', "-"))));
+        col = col.child(off("Include in unified views", switch(t, "acct-toggle-0".into(), "Include in unified views", a.unified, false).into_any_element()));
+        col = col.child(off("Sync this account", switch(t, "acct-toggle-1".into(), "Sync this account", a.sync_enabled, false).into_any_element()));
         // Send-as: read from the provider (two quiet lines, as the frame's
         // Info Value), or aliases added by hand on Graph and IMAP accounts.
         let mut send_as = div().id("send-as").debug_selector(|| "send-as".into()).role(Role::Table).aria_label("Send-as addresses").flex().flex_col().items_end();
@@ -1923,24 +2070,16 @@ impl SettingsView {
             );
         }
         col = col.child(line("Name", names.into_any_element()));
-        col = col.child(toggle("Screen first-time senders", 2, s.screener_on(&a.id), cx));
-        // Default From is a pop-up of the account's addresses.
-        let cur = a.default_from();
-        let mut from = div().flex().flex_col().items_end().gap(px(4.));
-        from = from.child(acct_popup(t, "ctl-from", &cur).on_click(cx.listener(toggle_open("from"))));
-        let from_open = self.open_popup.as_deref() == Some("from");
-        for (i, f) in a.from_addresses().into_iter().enumerate().filter(|_| from_open) {
-            let id2 = id.clone();
-            let f2 = f.clone();
-            from = from.child(chip(t, format!("from-{i}"), f.clone(), f == cur).role(Role::RadioButton).on_click(cx.listener(move |this, _, _, cx| {
-                let (id, f) = (id2.clone(), f2.clone());
-                this.edit(cx, move |s| {
-                    s.account_mut(&id).ok_or("no account")?.default_from = Some(f);
-                    Ok(())
-                })
-            })));
-        }
-        col = col.child(line("Default From address", from.into_any_element()));
+        let (screened, id2) = (s.screener_on(&a.id), id.clone());
+        let screener = switch(t, "acct-toggle-2".into(), "Screen first-time senders", screened, false).on_click(cx.listener(move |this, _, _, cx| {
+            let id = id2.clone();
+            this.edit(cx, move |s| {
+                s.set_screener(&id, !screened);
+                Ok(())
+            })
+        }));
+        col = col.child(line("Screen first-time senders", screener.into_any_element()));
+        col = col.child(off("Default From address", acct_popup(t, "ctl-from", &a.default_from()).into_any_element()));
         col = col.child(line("OAuth client", control_box(t, a.oauth_client.clone().unwrap_or_else(|| "The client used at sign-in".into())).into_any_element()));
         col = col.child(line("Status", div().w(px(320.)).flex().justify_end().child(info(t, account_status(&a))).debug_selector(|| "account-status".into()).into_any_element()));
         for (n, b) in ["Re-authenticate…", "Full Resync…", "Revoke Access and Remove…"].into_iter().enumerate() {
@@ -2034,17 +2173,8 @@ impl SettingsView {
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(chip(t, "rule-preview", "Preview", false).on_click(cx.listener(|this, _, _, cx| {
-                        if this.editing.is_some() {
-                            this.commit_edit(cx);
-                        }
-                        this.press_preview(cx);
-                    })))
-                    .child(chip(t, "rule-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                        this.rule = None;
-                        this.preview = None;
-                        cx.notify();
-                    }))),
+                    .child(self.choice(t, "rule-preview", "Preview", cx))
+                    .child(self.choice(t, "rule-cancel", "Cancel", cx)),
             );
         match &self.preview {
             Some(Ok(p)) => {
@@ -2078,6 +2208,9 @@ impl SettingsView {
                     continue;
                 }
                 col = col.child(text(t, p.title(), "text.secondary", "font.ui.emphasis").debug_selector(move || format!("search-pane-{}", p.id())));
+                if let Some(n) = p.note() {
+                    col = col.child(pane_note(t, n));
+                }
                 for m in in_pane {
                     let ctl = self.control(t, m.control, &s, cx);
                     col = col.child(self.row(t, m.control, highlighted(t, m.control.label, &m.ranges).into_any_element(), ctl));
@@ -2091,6 +2224,9 @@ impl SettingsView {
         if self.pane == Pane::Accounts {
             col = col.child(self.accounts_pane(t, &s, cx));
         } else {
+            if let Some(n) = self.pane.note() {
+                col = col.child(pane_note(t, n));
+            }
             for c in schema::controls(self.pane) {
                 let ctl = self.control(t, c, &s, cx);
                 col = col.child(self.row(t, c, div().text_size(px(13.)).text_color(t.hsla("text.primary")).child(c.label).into_any_element(), ctl));
@@ -2244,11 +2380,8 @@ impl SettingsView {
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[1]))
-                    .child(chip(t, "remove-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                        this.removing = None;
-                        cx.notify();
-                    })))
-                    .child(chip(t, "remove-confirm-button", "Revoke and Remove", false).on_click(cx.listener(|this, _, _, cx| this.confirm_remove(cx)))),
+                    .child(self.choice(t, "remove-cancel", "Cancel", cx))
+                    .child(self.choice(t, "remove-confirm-button", "Revoke and Remove", cx)),
             )
             .into_any_element()
     }
@@ -2256,10 +2389,7 @@ impl SettingsView {
     fn add_account_sheet(&self, t: &Theme, a: &crate::accounts::AddAccount, cx: &mut Context<Self>) -> AnyElement {
         use crate::accounts::Step;
         let mut col = div().id("add-account").debug_selector(|| "add-account".into()).role(Role::Dialog).aria_label("Add Account").flex().flex_col().gap(px(SPACING[2]));
-        let cancel = chip(t, "add-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-            this.adding = None;
-            cx.notify();
-        }));
+        let cancel = self.choice(t, "add-cancel", "Cancel", cx);
         match &a.step {
             Step::Picker | Step::Failed(_) => {
                 // onboarding-add-account-provider-picker (D151): a title, one
@@ -2346,7 +2476,7 @@ impl SettingsView {
                     .bg(t.accent_hsla(AccentRole::DefaultButton))
                     .child(text(t, format!("Continue with {}", chosen.map(|k| provider_copy(k).4).unwrap_or("provider")), "accent.on", "font.ui.emphasis"))
                     .child(text(t, "⏎", "accent.on", "font.footer").font_family(t.font("font.mono").family).opacity(0.7))
-                    .when_some(chosen, |d, kind| d.cursor_pointer().aria_label(format!("Continue with {}", provider_copy(kind).4)).on_click(cx.listener(move |this, _, _, cx| this.choose_tile(kind, cx))));
+                    .when_some(chosen, |d, kind| d.cursor_pointer().aria_label(format!("Continue with {}", provider_copy(kind).4)).on_click(cx.listener(|this, _, _, cx| this.press("add-continue", cx))));
                 col = col.child(rows).child(
                     div()
                         .flex()
@@ -2355,7 +2485,7 @@ impl SettingsView {
                         .pt(px(4.))
                         .child(div().flex_1().child(text(t, "Name, colour and Mine or Client are set on the next step.", "text.tertiary", "font.footer")))
                         .child(cancel)
-                        .child(cont),
+                        .child(self.ringed(t, "add-continue", cont)),
                 );
             }
             Step::Client { client_id, client_secret } => {
@@ -2364,7 +2494,7 @@ impl SettingsView {
                     .child(text(t, "Fini signs in with your own Desktop OAuth client. You enter it once; every Google account you add later uses it.", "text.secondary", "font.ui"))
                     .child(self.text_field(t, EditTarget::AddClientId, client_id, "Client ID", cx))
                     .child(self.text_field(t, EditTarget::AddClientSecret, client_secret, "Client secret", cx))
-                    .child(div().flex().flex_row().gap(px(SPACING[1])).child(cancel).child(chip(t, "add-client-continue", "Continue", false).on_click(cx.listener(|this, _, _, cx| this.submit_client(cx)))));
+                    .child(div().flex().flex_row().gap(px(SPACING[1])).child(cancel).child(self.choice(t, "add-client-continue", "Continue", cx)));
             }
             Step::Waiting { .. } => {
                 // onboarding-oauth-and-re-auth-states, "Waiting for browser"
@@ -2423,7 +2553,7 @@ impl SettingsView {
                         cx.notify();
                     })));
                 }
-                col = col.child(sw).child(own).child(div().flex().flex_row().gap(px(SPACING[1])).child(cancel).child(chip(t, "add-confirm", "Add Account", false).on_click(cx.listener(|this, _, _, cx| this.confirm_add(cx)))));
+                col = col.child(sw).child(own).child(div().flex().flex_row().gap(px(SPACING[1])).child(cancel).child(self.choice(t, "add-confirm", "Add Account", cx)));
             }
         }
         col.into_any_element()

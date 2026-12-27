@@ -332,7 +332,9 @@ impl SyncActivityView {
         match id {
             "window.close" => window.remove_window(),
             "window.minimize" => window.minimize_window(),
-            "app.quit" => cx.quit(),
+            "app.quit" => cx.defer(|cx| {
+                crate::compose::quit::quit(cx);
+            }),
             // Everything else belongs to a mail window.
             _ => {}
         }

@@ -5,7 +5,7 @@
 use super::original::Original;
 use fini_mime::message::InlinePart;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Quote {
     /// The quoted HTML exactly as the original had it (or escaped text).
     pub inner_html: String,
@@ -16,6 +16,7 @@ pub struct Quote {
     /// The original had no HTML part.
     pub from_plain: bool,
     /// Inline parts the quoted HTML references (REQ-CMP-43).
+    #[serde(with = "super::kept::parts")]
     pub cids: Vec<InlinePart>,
     /// Sender, for the remote-content policy (REQ-CMP-45).
     pub sender: String,

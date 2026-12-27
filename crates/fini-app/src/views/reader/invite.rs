@@ -3,12 +3,13 @@
 //! say and do is `crate::reader::invite`; this turns clicks into its calls.
 
 use super::tx;
-use crate::reader::invite::{self, Act, Button, Desk, Face, Facts, Look, Next, Sheet, Step, Tone, Want, Who};
+use crate::reader::invite::{self, Act, Button, Face, Facts, Look, Next, Sheet, Step, Tone, Want, Who};
 use crate::reader::state::ReaderState;
 use crate::theme::{AccentRole, Theme};
 use crate::views::main::model::{SharedRef, WindowModel};
 use crate::views::main::MainView;
 use crate::views::probe::Probe;
+use crate::views::question::{self, Question};
 use accesskit::Role;
 use fini_core::ids::AccountId;
 use fini_mime::invite::{Answer, Invite, Person};
@@ -400,6 +401,10 @@ pub fn finish(shared: &SharedRef, d: invite::Done) {
 
 /// The consent sheet over the window that asked (frame "Calendar — Google Consent").
 pub fn sheet(w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
+    // One question at a time.
+    if !question::draws(w, "calendar-consent") {
+        return None;
+    }
     let desk = invite::desk();
     let desk = desk.borrow();
     let s = desk.sheet.as_ref()?;
@@ -409,9 +414,9 @@ pub fn sheet(w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> 
         (sh.theme(), Who { id: a.account_id(), label: a.name.clone(), address: a.address.clone(), colour: a.color, granted: false })
     };
     let body = match s.step {
-        Step::Explain => explain(&t, s, &who, cx),
-        Step::Waiting => waiting(&t, cx),
-        Step::Declined => declined(&t, s, cx),
+        Step::Explain => explain(&t, s, &who, w, cx),
+        Step::Waiting => waiting(&t, w, cx),
+        Step::Declined => declined(&t, s, w, cx),
     };
     Some(
         div()
@@ -431,16 +436,50 @@ pub fn sheet(w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> 
 
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-fn go(cx: &mut Context<MainView>, f: impl Fn(&mut Desk) + 'static) -> OnClick {
-    Box::new(cx.listener(move |v: &mut MainView, _: &ClickEvent, _, cx| {
-        f(&mut invite::desk().borrow_mut());
-        if invite::desk().borrow().sheet.is_none() {
-            show_sheet(&mut v.model, false);
+/// The sheet's buttons, for the keys ([`crate::views::question`]). None is
+/// chosen for the user: Continue ends in an answer that is sent, and the frame
+/// has no ring (D197). `None` when this window does not ask.
+pub fn asked(w: &WindowModel) -> Option<Question> {
+    crate::areas::area_ref::<crate::reader::ReaderArea>(w).filter(|a| a.consent.get())?;
+    let desk = invite::desk();
+    let desk = desk.borrow();
+    let s = desk.sheet.as_ref()?;
+    w.shared.borrow().settings.accounts.iter().find(|a| a.id == s.calendar.as_str())?;
+    Some(match s.step {
+        Step::Explain => Question::new("calendar-consent", &["consent-not-now", "consent-continue"], None, "consent-not-now"),
+        Step::Waiting => Question::new("calendar-consent waiting", &["consent-cancel"], None, "consent-cancel"),
+        // Google's answer brings this one, perhaps while someone types.
+        Step::Declined => Question { by_itself: true, ..Question::new("calendar-consent declined", &["consent-open-google", "consent-try-again"], None, "consent-close") },
+    })
+}
+
+/// A button of the sheet was pressed, by mouse or key.
+pub fn answer(v: &mut MainView, id: &str, cx: &mut Context<MainView>) {
+    match id {
+        "consent-continue" | "consent-try-again" => invite::desk().borrow_mut().consent_continue(),
+        "consent-not-now" | "consent-cancel" | "consent-close" => invite::desk().borrow_mut().consent_close(),
+        "consent-open-google" => {
+            cx.open_url("https://calendar.google.com/calendar/r");
+            invite::desk().borrow_mut().consent_close();
         }
-        let shared = v.model.shared.clone();
-        kick(&shared, cx);
-        cx.notify();
-    }))
+        _ => return,
+    }
+    if invite::desk().borrow().sheet.is_none() {
+        show_sheet(&mut v.model, false);
+    }
+    let shared = v.model.shared.clone();
+    kick(&shared, cx);
+    cx.notify();
+}
+
+/// A button of the sheet with what a click does, and the focus ring once Tab
+/// brought it there. The ring lies round the button and takes no room, so the
+/// sheet is drawn as in its frame.
+fn choice(t: &Theme, w: &WindowModel, id: &'static str, button: gpui::Stateful<gpui::Div>, cx: &mut Context<MainView>) -> AnyElement {
+    let on = question::asked(w).and_then(|q| w.ring.at(&q)) == Some(id);
+    let ring = div().absolute().inset(px(-4.)).rounded(px(10.)).border_2().border_color(t.accent_hsla(AccentRole::FocusRing)).debug_selector(move || format!("ring-{id}"));
+    let button = button.on_click(cx.listener(move |v, _: &ClickEvent, window, cx| question::press(v, id, window, cx)));
+    div().relative().flex_none().child(button).when(on, |d| d.child(ring)).into_any_element()
 }
 
 fn sheet_button(t: &Theme, id: &'static str, label: &str, primary: bool, trail: Option<&'static str>) -> gpui::Stateful<gpui::Div> {
@@ -462,7 +501,7 @@ fn sheet_button(t: &Theme, id: &'static str, label: &str, primary: bool, trail: 
         .children(trail.map(|i| icon(i, 13., fg)))
 }
 
-fn explain(t: &Theme, s: &Sheet, who: &Who, cx: &mut Context<MainView>) -> AnyElement {
+fn explain(t: &Theme, s: &Sheet, who: &Who, w: &WindowModel, cx: &mut Context<MainView>) -> AnyElement {
     let title = s.invite.summary.trim();
     let (heading, pending) = match s.want {
         Want::Answer(a) => (format!("Answer invites from Fini on {}?", who.label), format!("Your {} to {title} is sent as soon as you're back.", a.label())),
@@ -572,8 +611,8 @@ fn explain(t: &Theme, s: &Sheet, who: &Who, cx: &mut Context<MainView>) -> AnyEl
                 .items_center()
                 .gap(px(8.))
                 .child(tx("One time per account", 12., 15., 400., t.hsla("text.tertiary"), false).flex_1().probe("consent-footnote"))
-                .child(sheet_button(t, "consent-not-now", "Not now", false, None).on_click(go(cx, Desk::consent_close)))
-                .child(sheet_button(t, "consent-continue", "Continue to Google", true, Some("external-link")).on_click(go(cx, Desk::consent_continue))),
+                .child(choice(t, w, "consent-not-now", sheet_button(t, "consent-not-now", "Not now", false, None), cx))
+                .child(choice(t, w, "consent-continue", sheet_button(t, "consent-continue", "Continue to Google", true, Some("external-link")), cx)),
         )
         .into_any_element()
 }
@@ -604,12 +643,12 @@ fn small(t: &Theme, id: &str, label: &str) -> gpui::Stateful<gpui::Div> {
     push(t, id.into(), &Button { label: label.into(), act: Act::Add, look: Look::Plain, icon: None, trail: None }, true)
 }
 
-fn waiting(t: &Theme, cx: &mut Context<MainView>) -> AnyElement {
-    let cancel = small(t, "consent-cancel", "Cancel").on_click(go(cx, Desk::consent_close));
-    after(t, "consent-waiting", ("globe", "Waiting for Google", Tone::Muted), "Finish in your browser, then come back. Nothing is sent until Google says yes.".into(), vec![cancel.into_any_element()])
+fn waiting(t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> AnyElement {
+    let cancel = choice(t, w, "consent-cancel", small(t, "consent-cancel", "Cancel"), cx);
+    after(t, "consent-waiting", ("globe", "Waiting for Google", Tone::Muted), "Finish in your browser, then come back. Nothing is sent until Google says yes.".into(), vec![cancel])
 }
 
-fn declined(t: &Theme, s: &Sheet, cx: &mut Context<MainView>) -> AnyElement {
+fn declined(t: &Theme, s: &Sheet, w: &WindowModel, cx: &mut Context<MainView>) -> AnyElement {
     let not = match s.want {
         Want::Answer(_) => "Your answer wasn't sent.",
         Want::Add => "The event wasn't added.",
@@ -618,13 +657,7 @@ fn declined(t: &Theme, s: &Sheet, cx: &mut Context<MainView>) -> AnyElement {
         Some(why) => format!("{not} {why}"),
         None => format!("{not} Fini will ask again next time you answer."),
     };
-    let open = small(t, "consent-open-google", "Open in Google Calendar").on_click({
-        let close = go(cx, Desk::consent_close);
-        move |e, window, cx| {
-            cx.open_url("https://calendar.google.com/calendar/r");
-            close(e, window, cx);
-        }
-    });
-    let again = small(t, "consent-try-again", "Try again").on_click(go(cx, Desk::consent_continue));
-    after(t, "consent-declined", ("circle-alert", "Permission not given", Tone::Warn), body, vec![open.into_any_element(), again.into_any_element()])
+    let open = choice(t, w, "consent-open-google", small(t, "consent-open-google", "Open in Google Calendar"), cx);
+    let again = choice(t, w, "consent-try-again", small(t, "consent-try-again", "Try again"), cx);
+    after(t, "consent-declined", ("circle-alert", "Permission not given", Tone::Warn), body, vec![open, again])
 }

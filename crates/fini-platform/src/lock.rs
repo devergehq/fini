@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const LOCK_FILE: &str = "writer.lock";
-/// How long the app waits at launch for a `fini-sendd` run to finish (Process model).
-pub const APP_HANDOVER_WAIT: Duration = Duration::from_secs(30);
+/// How long the app waits at launch, for a Fini that is ending or a
+/// `fini-sendd` run, before a small window says so (Process model, "Hand-over").
+/// Just past the 5 s an ending Fini may take to save drafts.
+pub const HANDOVER_LINE_AFTER: Duration = Duration::from_secs(6);
 
 /// An exclusive hold on `writer.lock`. Released when dropped.
 #[derive(Debug)]
@@ -46,8 +48,8 @@ impl WriterLock {
         }
     }
 
-    /// Retries until `timeout`, calling `waiting` once if the first try fails (the app shows
-    /// "Finishing scheduled send…" then).
+    /// Retries until `timeout`, calling `waiting` once if the first try fails. It blocks the
+    /// thread; the app waits without blocking (`fini_app::launch::handover`).
     pub fn acquire_within(
         store_dir: &Path,
         timeout: Duration,
@@ -152,9 +154,9 @@ mod tests {
             drop(sendd);
         });
         let mut shown = 0;
-        let lock = WriterLock::acquire_within(dir.path(), APP_HANDOVER_WAIT, || shown += 1).unwrap();
+        let lock = WriterLock::acquire_within(dir.path(), Duration::from_secs(30), || shown += 1).unwrap();
         releaser.join().unwrap();
         assert!(lock.is_some());
-        assert_eq!(shown, 1, "\"Finishing scheduled send…\" shown once");
+        assert_eq!(shown, 1, "told once that it waits");
     }
 }

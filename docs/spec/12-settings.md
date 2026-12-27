@@ -41,6 +41,8 @@ Fini adds two things a developer wants:
 | Button | runs an action; destructive buttons are red and confirm |
 | Info | read-only value |
 
+A control that nothing in the shipped version acts on is greyed: faded, and neither the mouse nor the keyboard changes it (D191). Its row says "Not in this version yet"; Agents & MCP and Accounts say it once for the pane. The stored value is kept and applies when the control ships. A test (`set_03_every_control_is_read_or_greyed`) fails for a control that is neither read nor greyed, and for a greyed one that code reads.
+
 Settings keys use dotted paths (`inbox.done_action`). Each table below lists the label, the type, the default, and the settings key.
 
 ## Panes
@@ -49,7 +51,7 @@ Settings keys use dotted paths (`inbox.done_action`). Each table below lists the
 
 | Control | Type | Default | Key / notes |
 |---|---|---|---|
-| Default mail app | Info + Button "Make Default" | Info shows the current handler | `mailto:` registration; Button hidden when Fini is already the default |
+| Default mail app | Info + Button "Make Default" | Info shows the current handler | `mailto:` registration. Info is the app's name as the system gives it, or "Not set"; it is read again when Fini comes to the front. The Button is to its right and hidden when Fini is already the default. Fini never asks to be the default by itself |
 | Open at login | Toggle | off | `general.open_at_login` (SMAppService on macOS, Run key on Windows) |
 | Keep running when the last window closes | Toggle | on | `general.keep_running`; sync and MCP keep working; Dock icon stays (D25) |
 | Show in menu bar | Toggle | on while Keep running is on; off and disabled otherwise | `general.menu_bar_extra`; the menu bar extra of REQ-PLT-09 (counts, agent activity, Pause agents, Open Fini, Quit) |
@@ -75,7 +77,7 @@ The left column is a Table of accounts (colour dot, short label, address, status
 | Colour | Swatches (the eight account colours in 13) | next unused colour in 13's order | `accounts[].color` |
 | Ownership | Radio: Mine / I administer this Workspace / Client's Workspace | Mine for gmail.com, otherwise asked during onboarding | `accounts[].ownership`; Client's Workspace sets the agent and signature defaults below |
 | Include in unified views | Toggle | on | `accounts[].unified` |
-| Sync this account | Toggle | on | `accounts[].sync_enabled` |
+| Sync this account | Toggle | on | `accounts[].sync_enabled`. Not in this version yet: greyed, and an account stored as off still syncs, which its Status row says (D189) |
 | Send-as addresses | Table | Gmail: loaded from `users.settings.sendAs`, read-only, with a Refresh button. JMAP: loaded from `Identity/get`, read-only. Graph and IMAP: the primary address only, editable with + / − (address and display name) | `accounts[].aliases[]` for hand-added aliases (REQ-PRV-25, REQ-CMP-16); a send refused for lack of send-as rights keeps the draft and shows the provider's error on it |
 | Name | Text, one field per From address | the send-as display name from the provider; if that is empty, the name in the From header of the newest named message sent from the address (Gmail's `SENT` label, headers only, the newest 25); else empty | `accounts[].from_names[]` (`address`, `name`) once typed; the name recipients see (REQ-CMP-12, D183). A typed name is never overwritten; an emptied field sends the address alone |
 | Screen first-time senders | Toggle | on when Ownership is Mine; off for I administer this Workspace and Client's Workspace (D35) | `inbox.screener_scope.<account id>`; the same value as the account's row in Inbox & Triage › Screener |
@@ -241,10 +243,10 @@ One row per class in 03's vocabulary, so every message matches exactly one class
 | Possibly critical in the Screener | Toggle | on | `notify.possibly_critical_screener` (03) |
 | Agent draft ready for review | Toggle | on | `notify.agent_draft` |
 | Account needs attention (auth or sync error) | Toggle | on (cannot be set to None for auth expiry) | `notify.account_health` |
-| Show message preview | Popup: Always / When unlocked / Never | When unlocked | `notify.preview` |
+| Show message preview | Popup: Always / Never | Always | `notify.preview`. Never: every notification that would show mail says "New mail" and the account, also for Critical mail, and still opens its thread. Hiding it only while the Mac is locked is macOS's own setting, which the row names (D189) |
 | Sound | Popup (system sounds) | "Glass" for Critical; none for the others | `notify.sound` |
 | Per-account | Table of toggles per account | on for all | `notify.accounts` |
-| Quiet hours | Toggle + time range | off; 22:00–07:00 when enabled | `notify.quiet_hours`; Critical still notifies |
+| Quiet hours | Toggle + time range | off; 22:00–07:00 when enabled | `notify.quiet_hours`, on the Mac's own clock and time zone; Critical still notifies, everything else is silent and is not posted later |
 
 ### 9. Privacy & Security
 
@@ -260,8 +262,8 @@ One row per class in 03's vocabulary, so every message matches exactly one class
 | Confirm before opening mismatched links | Toggle | on | `privacy.link_confirm` |
 | Ask when a message requests a read receipt | Toggle | off | `privacy.read_receipt_prompt` (REQ-SEC-11). Off: the request is ignored. On: an inline prompt offers to send one. Fini never sends a receipt automatically |
 | Encrypt local mail cache | Info | "On: key stored in Keychain" | always on (SEC); shown for assurance, not configurable |
-| Lock Fini after inactivity | Popup: Never / 5 min / 15 min / 1 hour | Never | `privacy.lock_after` |
-| Unlock with Touch ID | Toggle | off; enabled when Lock is set | `privacy.touch_id` |
+| Lock Fini after inactivity | Popup: Never / 5 min / 15 min / 1 hour | Never | `privacy.lock_after`. Greyed: not in this version yet (D189) |
+| Unlock with Touch ID | Toggle | off; enabled when Lock is set | `privacy.touch_id`. Greyed: not in this version yet (D189) |
 | Send crash reports | Toggle | **off** | `privacy.crash_reports` = false (REQ-SEC-27: opt-in); reports never include subjects, addresses, bodies or tokens |
 | Usage analytics | Info | "Fini collects no usage analytics." | no setting, because nothing is collected |
 | Clear local cache… | Button | | deletes cached bodies and attachments; accounts stay signed in |
