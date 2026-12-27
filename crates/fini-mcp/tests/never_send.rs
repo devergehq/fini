@@ -135,6 +135,21 @@ fn plt_24_checks_fail_when_the_graph_is_broken() {
     assert_eq!(send_provider_impls(&[("fini-gmail".into(), dir.path().to_path_buf())]).len(), 1);
 }
 
+/// No agent-facing crate names the calendar API at all, so there is no tool to
+/// answer an invite, add an event or email an answer (REQ-ATT-23, REQ-ATT-41, D179).
+#[test]
+fn att_23_att_41_agent_crates_never_name_the_calendar() {
+    let hits = |dir: &Path| -> Vec<PathBuf> {
+        rust_files(&dir.join("src")).into_iter().filter(|f| std::fs::read_to_string(f).unwrap().contains("CalendarApi")).collect()
+    };
+    let crates = workspace_crates();
+    let dir = |n: &str| crates.iter().find(|(c, _)| c == n).unwrap_or_else(|| panic!("no crate {n}")).1.clone();
+    for n in ["fini-mcp", "fini-agent", "fini-cli"] {
+        assert_eq!(hits(&dir(n)), Vec::<PathBuf>::new(), "{n}");
+    }
+    assert!(!hits(&dir("fini-provider")).is_empty(), "sanity: the scan finds the real trait");
+}
+
 #[test]
 fn plt_24_agt_10_mcp_cannot_forge_or_call_send() {
     let t = trybuild::TestCases::new();

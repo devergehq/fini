@@ -24,7 +24,7 @@ use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
@@ -57,7 +57,8 @@ impl Notifier for PlatformNotifier {
             title: n.sender.clone(),
             subtitle: Some(n.account.clone()),
             body: n.subject.clone(),
-            sound: n.sound,
+            sound: n.sound.clone().map(fini_platform::Sound::Named),
+            actions: vec![],
         };
         // Refused (permission off, Focus) is not an error to surface here:
         // Settings › Notifications shows `notification_status`.
@@ -72,7 +73,11 @@ impl Notifier for PlatformNotifier {
 /// `Hub::open_requests` for the UI to open (REQ-TRI-42).
 pub fn route_notification_clicks(platform: &dyn fini_platform::PlatformServices, hub: &Arc<Hub>) {
     let weak = Arc::downgrade(hub);
-    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str| {
+    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str, action: Option<&str>| {
+        if let Some(hub) = weak.upgrade().filter(|_| crate::calendar::is_calendar_notification(id)) {
+            hub.calendar_clicks.lock().unwrap().push((id.to_string(), action.map(String::from)));
+            return;
+        }
         if let (Some(hub), Some(k)) = (weak.upgrade(), thread_of_notification(id)) {
             hub.open_requests.lock().unwrap().push(k);
             hub.bump();
@@ -117,20 +122,33 @@ pub enum Cmd {
 
 /// The raw-source cache sync and the reader share (REQ-PRV-40). In memory until the
 /// app opens the store and installs the encrypted cache (`Storage::install`).
-pub struct SharedRaw(Mutex<Arc<dyn RawCache>>);
+///
+/// Every source is written through here, so this is where an account that was
+/// removed is refused: a fetch that was under way writes nothing after it.
+pub struct SharedRaw {
+    cache: Mutex<Arc<dyn RawCache>>,
+    closed: RwLock<BTreeSet<AccountId>>,
+}
 
 impl Default for SharedRaw {
     fn default() -> Self {
-        SharedRaw(Mutex::new(Arc::new(MemoryRawCache::new())))
+        SharedRaw { cache: Mutex::new(Arc::new(MemoryRawCache::new())), closed: RwLock::default() }
     }
 }
 
 impl SharedRaw {
     pub fn install(&self, cache: Arc<dyn RawCache>) {
-        *self.0.lock().unwrap() = cache;
+        *self.cache.lock().unwrap() = cache;
     }
     fn current(&self) -> Arc<dyn RawCache> {
-        self.0.lock().unwrap().clone()
+        self.cache.lock().unwrap().clone()
+    }
+    /// Refuse the account's sources from here on. A write under way ends first.
+    fn close(&self, account: &AccountId) {
+        self.closed.write().unwrap().insert(account.clone());
+    }
+    fn open(&self, account: &AccountId) {
+        self.closed.write().unwrap().remove(account);
     }
 }
 
@@ -139,7 +157,13 @@ impl RawCache for SharedRaw {
         self.current().get(account, id)
     }
     fn put(&self, account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
-        self.current().put(account, id, raw)
+        let closed = self.closed.read().unwrap();
+        if !closed.contains(&AccountId::new(account.as_str())) {
+            self.current().put(account, id, raw)
+        }
+    }
+    fn remove(&self, account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        self.current().remove(account, id)
     }
     fn contains(&self, account: &fini_provider::AccountId, id: &str) -> bool {
         self.current().contains(account, id)
@@ -156,7 +180,8 @@ pub struct NewAccount {
     pub clock: Arc<dyn Clock>,
 }
 
-/// State both halves read. Lock order: `saved`, then `triage`, then `badge`.
+/// State both halves read. Lock order: `saved`, then `triage`, then `badge`,
+/// then `badged_invites`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
     /// Where each account's triage state is kept (D187).
@@ -176,6 +201,14 @@ pub struct Hub {
     pub reauth_log: Mutex<Vec<(AccountId, ReauthOutcome)>>,
     /// Threads to open, from notification clicks (REQ-TRI-42).
     pub open_requests: Mutex<Vec<ThreadKey>>,
+    /// New mail with a calendar part, for the UI loop to post (REQ-SET-28).
+    pub invites_arrived: Mutex<Vec<crate::calendar::Arrived>>,
+    /// Set once a UI loop takes `invites_arrived`; until then such mail notifies as mail.
+    pub wants_invites: std::sync::atomic::AtomicBool,
+    /// Clicks on invite banners and reminders (id, button), for the UI loop (REQ-SET-28).
+    pub calendar_clicks: Mutex<Vec<(String, Option<String>)>>,
+    /// Invites the user chose "Badge only" for, until they are read (REQ-SET-28).
+    pub badged_invites: Mutex<BTreeSet<ThreadKey>>,
     /// Accounts the UI connected, for the next tick to add.
     pub adds: Mutex<Vec<NewAccount>>,
     /// Accounts the UI removed, for the next tick to drop.
@@ -184,11 +217,16 @@ pub struct Hub {
     pub mirrored: std::sync::atomic::AtomicBool,
     /// Accounts removed since launch: the mirror drops them from the shell.
     pub removed: Mutex<BTreeSet<AccountId>>,
+    /// What to do once sync lets go of an account that was removed, for one
+    /// it did not let go of in time.
+    late: Mutex<BTreeMap<AccountId, Box<dyn FnOnce() + Send>>>,
     /// Bumped to have the window mirror and redraw. A change to what
     /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
     /// Each connected account's provider, for live search (`search::live`).
     pub providers: Mutex<BTreeMap<AccountId, Arc<dyn Provider>>>,
+    /// Each connected account's calendar, for invites (D179).
+    pub calendars: Mutex<crate::reader::invite::Calendars>,
     /// Each account's send-as aliases, primary excluded, once fetched (REQ-SRC-22).
     pub aliases: Mutex<BTreeMap<AccountId, Vec<String>>>,
     /// Every fetched message source, fetched once (REQ-PRV-40).
@@ -243,12 +281,18 @@ impl Hub {
             opened: Default::default(),
             reauth_log: Mutex::default(),
             open_requests: Mutex::default(),
+            invites_arrived: Mutex::default(),
+            wants_invites: Default::default(),
+            calendar_clicks: Mutex::default(),
+            badged_invites: Mutex::default(),
             adds: Mutex::default(),
             removes: Mutex::default(),
             mirrored: Default::default(),
             removed: Mutex::default(),
+            late: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
+            calendars: Mutex::default(),
             aliases: Mutex::default(),
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),
@@ -292,14 +336,47 @@ impl Hub {
 
     /// Hand a connected account to the sync side (the next `tick` adds it).
     pub fn connect(&self, a: NewAccount) {
+        self.raw.open(&a.info.account.id);
         self.adds.lock().unwrap().push(a);
     }
 
     /// Ask the sync side to drop an account. Its triage state is not written
     /// from here on: the store is about to be wiped.
     pub fn disconnect(&self, id: AccountId) {
+        self.raw.close(&id);
         self.saved.lock().unwrap().remove(&id);
+        self.adds.lock().unwrap().retain(|a| a.info.account.id != id);
         self.removes.lock().unwrap().push(id);
+    }
+
+    /// Wait until sync has let go of a disconnected account, at most `wait`.
+    /// Whether it has.
+    pub async fn let_go(&self, id: &AccountId, wait: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + wait;
+        while !self.removed.lock().unwrap().contains(id) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Run `f` when sync lets go of the account. Not at all if it just has:
+    /// then it writes nothing any more.
+    pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
+        let mut late = self.late.lock().unwrap();
+        if !self.removed.lock().unwrap().contains(id) {
+            late.insert(id.clone(), Box::new(f));
+        }
+    }
+
+    /// Sync let go of the account.
+    fn finish_late(&self, id: &AccountId) {
+        let f = self.late.lock().unwrap().remove(id);
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// Push the Dock badge for the current model (REQ-TRI-29).
@@ -307,10 +384,28 @@ impl Hub {
         let t = self.triage.lock().unwrap();
         let mut b = self.badge.lock().unwrap();
         if let Some(b) = b.as_mut() {
-            let (classes, counts) = badge_inputs(&t);
+            let (classes, mut counts) = badge_inputs(&t);
+            // Every choice of `general.badge` that shows anything counts Critical.
+            counts.critical += badged_invites(&t, &self.badged_invites.lock().unwrap(), &classes);
             let _ = b.set_classes(&classes, counts);
         }
     }
+}
+
+/// The unread "Badge only" invites in the inbox that `classes` leaves out.
+fn badged_invites(t: &Triage, invites: &BTreeSet<ThreadKey>, classes: &[BadgeClass]) -> u32 {
+    let counted = |k: &ThreadKey| {
+        t.inbox.thread_class(k).is_some_and(|c| {
+            use fini_core::MailClass;
+            classes.contains(&match c {
+                MailClass::Critical => BadgeClass::Critical,
+                MailClass::Important => BadgeClass::Important,
+                MailClass::Notification => BadgeClass::Notification,
+                MailClass::Marketing => BadgeClass::Marketing,
+            })
+        })
+    };
+    invites.iter().filter(|k| t.inbox.is_unread(k) && t.inbox.thread_messages(k).iter().any(|m| m.in_inbox()) && !counted(k)).count() as u32
 }
 
 /// The badge classes for `general.badge` and the counts to feed them: the Dock
@@ -611,6 +706,7 @@ impl Integration {
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
         self.hub.triage.lock().unwrap().remove_account(id);
+        self.hub.finish_late(id);
         self.hub.bump();
     }
 
@@ -892,8 +988,14 @@ impl Integration {
                     t.hydrate(it);
                 }
                 for it in new {
+                    let mid = it.message.id.clone();
                     let out = t.ingest(it, now_ms);
-                    posted.extend(out.notification);
+                    // An invite posts its own banner in place of the mail's (D180).
+                    let raw = raw_cache.get(&pid, mid.as_str()).filter(|r| crate::calendar::may_hold_invite(r));
+                    match raw.filter(|_| self.hub.wants_invites.load(std::sync::atomic::Ordering::SeqCst)) {
+                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, quiet: out.quiet, mail: out.notification }),
+                        None => posted.extend(out.notification),
+                    }
                 }
             }
             loaded += chunk.len();

@@ -337,6 +337,27 @@ fn rdr_39_quotes_colours_and_width_download_nothing_again(cx: &mut TestAppContex
     assert_eq!(server.asked().len(), 2);
 }
 
+/// An account is removed. Its wipe never starts: its future is dropped.
+fn remove_account(id: &str) {
+    use fini_app::accounts;
+    use fini_core::{secret::MemorySecretStore, SecretStore};
+    let secrets: std::sync::Arc<dyn SecretStore> = std::sync::Arc::new(MemorySecretStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    let store = std::sync::Arc::new(fini_store::Store::open(paths, secrets.as_ref()).unwrap());
+    let connector = accounts::Connector {
+        origin: fini_sync::GoogleOrigin::Google,
+        secrets,
+        opener: std::sync::Arc::new(accounts::DesktopOpener(std::sync::Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()))),
+        clock: fini_sync::ManualClock::new(0),
+        store,
+        wipe: None,
+    };
+    let hub = fini_app::integration::engine::Integration::new(fini_triage::Triage::with_defaults()).hub;
+    let compose = std::rc::Rc::new(std::cell::RefCell::new(fini_app::compose::engine::ComposeEngine::with_store(Box::new(fini_app::compose::store::MemoryStore::default()))));
+    drop(accounts::remove(&AccountId::new(id), &connector, &mut Default::default(), &hub, &compose));
+}
+
 /// Going back to a message shown a moment ago shows it whole at once.
 #[gpui::test]
 fn rdr_39_the_last_messages_keep_their_pictures(cx: &mut TestAppContext) {
@@ -357,7 +378,7 @@ fn rdr_39_the_last_messages_keep_their_pictures(cx: &mut TestAppContext) {
     // Not when the choice changes, nor for an account that is gone.
     pictures::forget(Some(&AccountId::new("another")));
     assert_eq!(reader::shared().borrow().recent.len(), 5);
-    pictures::forget(Some(&AccountId::new("a1")));
+    remove_account("a1");
     assert!(reader::shared().borrow().recent.is_empty());
     o.key("k");
     o.all_in();

@@ -37,11 +37,13 @@ accesskit = "0.24"
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+jiff = "0.2"
 # search and attachments areas
 futures = "0.3"
 toml = "0.8"
 url = "2"
 sha2 = "0.10"
+getrandom = "0.4"
 base64 = "0.23.1"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 zeroize = "1"

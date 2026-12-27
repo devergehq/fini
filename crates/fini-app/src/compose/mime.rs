@@ -126,7 +126,10 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         b = b.references(c.references.iter().map(|r| one_line(r.trim_matches(['<', '>']))).collect::<Vec<_>>());
     }
     let text = MimePart::new("text/plain; charset=utf-8", plain_part(c));
-    let mut body = if c.plain_only {
+    let mut body = if let Some(ics) = &c.calendar_reply {
+        // What the organiser's calendar reads (RFC 6047 §2.4), beside the words.
+        MimePart::new("multipart/alternative", vec![text, MimePart::new("text/calendar; charset=utf-8; method=REPLY", ics.clone())])
+    } else if c.plain_only {
         text
     } else {
         let html = MimePart::new("text/html; charset=utf-8", html_part(c));

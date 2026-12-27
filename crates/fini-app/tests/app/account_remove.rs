@@ -139,6 +139,8 @@ impl Rig<'_> {
             if let Some(b) = self.view.read_with(self.vcx, |v, _| v.model.banners().last().cloned()) {
                 return b.text;
             }
+            // The sync side goes on meanwhile, as in the app.
+            runtime::runtime().block_on(self.integ.tick(NOW as i64));
             std::thread::sleep(Duration::from_millis(10));
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
@@ -884,4 +886,55 @@ fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut
     assert!(r.mock.requests().is_empty(), "{:?}", r.mock.requests());
     assert_eq!(r.questions(), 0);
     assert!(r.store.messages(&r.account).is_empty());
+}
+
+/// Its calendar goes too: the connection, what was read of it, the answers
+/// given to its invites, and the reminders already posted.
+#[gpui::test]
+fn sec_29_the_calendar_of_a_removed_account_goes_with_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let id = r.account.clone();
+    assert!(r.integ.hub.calendars.lock().unwrap().contains_key(&id), "connected with its mail");
+    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:reminded", "calendar:badged"] {
+        r.store.put_state(&id, k, b"[]").unwrap();
+    }
+    r.remove(ADDRESS);
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    r.tick();
+    assert!(!r.integ.hub.calendars.lock().unwrap().contains_key(&id));
+    assert!(fini_app::reader::invite::is_gone(&id), "what comes late is not stored");
+    assert!(r.store.state_with_prefix(&id, "").unwrap().is_empty());
+}
+
+// ---- its text that is only on this Mac ------------------------------------
+
+/// The question says that a reply Gmail does not have goes too, and then its
+/// composer closes with it.
+#[gpui::test]
+fn sec_29_the_question_names_the_draft_that_goes(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let eng = fini_app::compose::engine(&r.shared);
+    let ask = |r: &mut Rig| {
+        r.run("fini.account.remove", Some(r.account.to_string()));
+        r.vcx.debug_bounds("dialog-unsent").is_some()
+    };
+    assert!(!ask(&mut r), "nothing to say");
+    r.vcx.simulate_keystrokes("escape");
+    r.vcx.run_until_parked();
+    reply(&mut r);
+    assert!(ask(&mut r), "a reply that is not in Gmail");
+    r.vcx.simulate_keystrokes("enter");
+    r.vcx.run_until_parked();
+    r.untouched();
+    r.view.update(r.vcx, |v, _| v.model.edit(Some(ADDRESS)));
+    r.view.update(r.vcx, |_, cx| cx.notify());
+    r.vcx.run_until_parked();
+    let b = r.vcx.debug_bounds("dialog-confirm").unwrap();
+    r.vcx.simulate_click(b.center(), Modifiers::none());
+    r.vcx.run_until_parked();
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.compose.is_none()), "its composer closes");
+    assert!(eng.borrow().composers.is_empty());
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    r.run("fini.compose.tick", None);
+    assert!(eng.borrow().composers.is_empty(), "and the text does not come back");
 }

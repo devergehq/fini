@@ -23,6 +23,7 @@ pub mod original;
 pub mod quit;
 pub mod quote;
 pub mod quote_remote;
+pub mod removal;
 pub mod reopen;
 pub mod signature;
 pub mod sig_fetch;
@@ -174,7 +175,7 @@ pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
     let eng = engine(shared);
     let mut e = eng.borrow_mut();
     let s = shared.borrow();
-    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).is_some());
+    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
     ids.into_iter()
         .filter_map(|id| {
             let c = e.get(id)?;
@@ -205,7 +206,7 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     let (resume, released) = {
         let mut e = eng.borrow_mut();
         let s = shared.borrow();
-        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).is_some());
+        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
         drop(s);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
@@ -223,6 +224,27 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     }
     crate::views::compose::kick(eng);
     !resume.is_empty()
+}
+
+/// Put a held send on the undo stack, or let it go now when undo-send is off.
+fn undoable(w: &WindowModel, eng: &EngineRef, account: &AccountId, key: &str, release_at_ms: i64) {
+    if eng.borrow().settings.undo_secs == 0 {
+        // This one is due now; one held from before the delay was
+        // turned off keeps its time and its Undo.
+        eng.borrow_mut().release_due(false);
+    } else {
+        let mut s = w.shared.borrow_mut();
+        s.mailbox.undo.push(UndoEntry::SendHold { account: account.clone(), draft: DraftId::new(key), release_at_ms });
+        s.mailbox.redo.clear();
+    }
+}
+
+/// "Email my answer" went into its hold: undo and the countdown toast, as for
+/// a message sent from a composer (REQ-ATT-41).
+pub fn held(w: &mut WindowModel, eng: &EngineRef, account: &AccountId, key: &str, release_at_ms: i64) {
+    undoable(w, eng, account, key, release_at_ms);
+    countdown(w, eng, true);
+    crate::views::compose::kick(eng);
 }
 
 /// The toast of a send (REQ-CMP-28): the countdown, then "Sending…" until the
@@ -469,6 +491,11 @@ impl ComposeArea {
             return;
         };
         let mut e = eng.borrow_mut();
+        if e.hosts.get(&host.draft.id).copied().or(self.active.get()).is_some_and(|id| e.has_ended(id)) {
+            drop(e);
+            self.close_host(w);
+            return;
+        }
         let have = self.active.get().filter(|id| e.composers.contains_key(id));
         let id = match have {
             Some(id) => id,
@@ -752,6 +779,14 @@ impl ComposeArea {
                     s.mailbox.undo.remove_send_hold(&draft);
                 }
                 let r = eng.borrow_mut().cancel_hold(draft.as_str());
+                // "Email my answer" was never a draft: undoing it drops it.
+                let reply = r.as_ref().and_then(|(id, _)| eng.borrow().get(*id).filter(|c| c.calendar_reply.is_some()).map(|c| (*id, c.account.clone())));
+                if let Some((id, account)) = reply {
+                    eng.borrow_mut().composers.remove(&id);
+                    crate::reader::invite::mail_ended(&account, draft.as_str(), false);
+                    w.toast = Some("Answer not emailed".into());
+                    return true;
+                }
                 if let Some((id, done)) = r {
                     if let Some(t) = done.filter(|t| crate::inbox::undo_done_of(w, t).is_none()) {
                         // Send and Done: the Done entry sits right under the hold
@@ -829,15 +864,7 @@ impl ComposeArea {
         let held = eng.borrow_mut().hold(id, done.clone());
         let Some((key, release)) = held else { return true };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
-        if eng.borrow().settings.undo_secs == 0 {
-            // This one is due now; one held from before the delay was
-            // turned off keeps its time and its Undo.
-            eng.borrow_mut().release_due(false);
-        } else {
-            let mut s = w.shared.borrow_mut();
-            s.mailbox.undo.push(UndoEntry::SendHold { account, draft: DraftId::new(key), release_at_ms: release });
-            s.mailbox.redo.clear();
-        }
+        undoable(w, eng, &account, &key, release);
         Self::clear_marker(w, &thread);
         self.close_host(w);
         countdown(w, eng, true);

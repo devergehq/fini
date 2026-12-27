@@ -670,3 +670,48 @@ fn plt_16_synced_message_upsert_keeps_body_index_and_delete_cleans_up() {
     assert!(s.message(&"acct-new".into(), &"n1".into()).unwrap().is_none());
     assert!(s.search("quokka", &[], 10).unwrap().is_empty());
 }
+
+// ------------------------------------------------- what a message leaves behind
+
+/// REQ-PRV-12: a message deleted at the provider takes its cached files along,
+/// also those found only through its attachment rows. Nobody else's go.
+#[test]
+fn prv_12_a_deleted_message_takes_its_cached_files() {
+    let (_e, s) = seeded();
+    s.upsert_account(&gmail("acct-d", "d@example.com")).unwrap();
+    s.upsert_message(&msg("acct-p", "m2", "Other"), "x", "").unwrap();
+    s.upsert_message(&msg("acct-d", "m1", "Same id"), "x", "").unwrap();
+    let (p, d): (AccountId, AccountId) = ("acct-p".into(), "acct-d".into());
+    let part = || BlobKind::Attachment("0.7".into());
+    for (a, m) in [(&p, "m1"), (&p, "m2"), (&d, "m1")] {
+        s.upsert_attachment(&crate::attachments::AttachmentRecord { account: a.clone(), ..att(&format!("{a}-{m}"), m, "0.7", 10) }).unwrap();
+        for k in [BlobKind::Body, BlobKind::RenderedHtml, part()] {
+            s.blobs().put(a, &m.into(), &k, b"bytes").unwrap();
+        }
+    }
+    assert!(s.delete_message(&p, &"m1".into()).unwrap());
+    for k in [BlobKind::Body, BlobKind::RenderedHtml, part()] {
+        assert!(!s.blobs().contains(&p, &"m1".into(), &k), "{k:?} is still here");
+        assert!(s.blobs().contains(&p, &"m2".into(), &k), "{k:?} of another message");
+        assert!(s.blobs().contains(&d, &"m1".into(), &k), "{k:?} of another account");
+    }
+    assert!(!s.delete_message(&p, &"m1".into()).unwrap(), "gone already");
+}
+
+/// A message is known by its row or by sync's own record, in any account.
+#[test]
+fn sec_29_message_ids_are_those_of_every_account() {
+    let (_e, s) = seeded();
+    s.upsert_account(&gmail("acct-d", "d@example.com")).unwrap();
+    s.upsert_message(&msg("acct-d", "d1", "Row"), "x", "").unwrap();
+    // No accounts row: one whose removal was cut short, or only synced.
+    s.put_state(&"acct-z".into(), "sync.msg:z1", b"{}").unwrap();
+    s.put_state(&"acct-z".into(), "sync.cursor", b"1").unwrap();
+    s.put_state(&"acct-z".into(), "sync.msh", b"1").unwrap();
+    let set = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(s.all_message_ids("sync.msg:").unwrap(), set(&["m1", "d1", "z1"]));
+    assert_eq!(s.message_ids(&"acct-z".into(), "sync.msg:").unwrap(), set(&["z1"]));
+    assert_eq!(s.held_ids(["m1", "z1", "gone", "cursor"], "sync.msg:").unwrap(), set(&["m1", "z1"]));
+    s.writer().call(|c| Ok(c.execute_batch("ALTER TABLE messages RENAME TO elsewhere")?)).unwrap();
+    assert!(s.all_message_ids("sync.msg:").is_err() && s.held_ids(["z1"], "sync.msg:").is_err(), "a failed read is no answer");
+}

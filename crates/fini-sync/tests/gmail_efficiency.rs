@@ -246,3 +246,32 @@ async fn prv_42_first_sync_saved_before_phases_resumes_and_keeps_a_cursor() {
     h.sync.tick().await;
     assert_eq!(h.metadata_gets(), 0, "started the first sync over");
 }
+
+/// REQ-PRV-12: a message deleted at the provider takes its source along,
+/// whether the history says so or, after the history expired, a look-up.
+#[tokio::test]
+async fn prv_12_a_deleted_message_takes_its_source() {
+    for expired in [false, true] {
+        let mock = MockGmail::start_empty().await;
+        mock.add_mailbox(20, 10, now_ms() - 3_600_000);
+        let mut h = harness(mock).await;
+        for _ in 0..20 {
+            h.tick().await;
+        }
+        let a = h.account();
+        assert!(h.store.full_sync(&a).is_none(), "the first sync is done");
+        let inbox: Vec<String> = h.store.messages(&a).iter().filter(|m| m.mailboxes.contains("INBOX")).map(|m| m.provider_message_id.clone()).collect();
+        assert!(inbox.iter().all(|id| h.raw.contains(&a, id)));
+        h.mock.external_delete(&inbox[0]);
+        if expired {
+            h.mock.expire_history();
+        }
+        h.clock.advance(FOCUSED_POLL_MS);
+        for _ in 0..20 {
+            h.tick().await;
+        }
+        assert!(h.store.message(&a, &inbox[0]).is_none(), "gone (expired: {expired})");
+        assert!(!h.raw.contains(&a, &inbox[0]), "its source is still here (expired: {expired})");
+        assert!(inbox[1..].iter().all(|id| h.raw.contains(&a, id)), "the others stay");
+    }
+}

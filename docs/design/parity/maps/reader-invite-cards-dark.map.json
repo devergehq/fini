@@ -1,0 +1,4 @@
+{
+ "extends": "reader-invite-cards-light.map.json",
+ "appearance": "dark"
+}
