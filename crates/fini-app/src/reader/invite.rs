@@ -446,6 +446,27 @@ pub fn time_line(start: &When, end: Option<&When>, now_ms: i64, zone: &TimeZone)
     }
 }
 
+/// `3:00 – 3:30 pm` in the user's zone.
+pub fn clock_span(start_ms: i64, end_ms: i64, zone: &TimeZone) -> String {
+    let s = zoned(start_ms, zone);
+    span(&s, Some(&zoned(end_ms, zone)), s.date())
+}
+
+/// `Today 3:00 – 3:30 pm`, for a banner.
+pub fn when_short(start: &When, end: Option<&When>, now_ms: i64, zone: &TimeZone) -> String {
+    let full = time_line(start, end, now_ms, zone);
+    full.split(" (").next().unwrap_or(&full).replace(" · ", " ")
+}
+
+/// Whether a one-off event has ended. A series is never over by its first date.
+pub fn is_over(i: &Invite, now_ms: i64, zone: &TimeZone) -> bool {
+    !i.recurring
+        && match i.end.as_ref().unwrap_or(&i.start) {
+            When::At { ms, .. } => *ms < now_ms,
+            When::Day(d) => *d < zoned(now_ms, zone).date(),
+        }
+}
+
 /// `1:00 – 1:30 pm in Tokyo`: the organiser's own clock, when it reads
 /// differently from the user's (REQ-ATT-22). The day leads when that differs.
 fn there_line(start: &When, end: Option<&When>, now_ms: i64, zone: &TimeZone) -> Option<String> {
@@ -767,6 +788,9 @@ pub struct Desk {
     /// Accounts the permission was given to or taken from since the last
     /// [`Desk::take_grants`], for Settings to keep.
     grants: Vec<(AccountId, bool)>,
+    /// Accounts whose permission Google took away, until it is given again. Not
+    /// those the user removed it from: their reminders stop at once.
+    pub lost: BTreeSet<AccountId>,
     /// The user's time zone; the system's unless a test or capture set it.
     zone: Option<TimeZone>,
 }
@@ -968,6 +992,11 @@ impl Desk {
                 }
             }
         }
+    }
+
+    /// The reminders' read of `account`'s events found the permission gone.
+    pub fn permission_gone(&mut self, account: AccountId) {
+        self.grants.push((account, false));
     }
 
     /// A lookup that found the permission gone: Settings must forget it too.

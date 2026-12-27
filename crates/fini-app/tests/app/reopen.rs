@@ -352,7 +352,7 @@ pub fn log_ring(dir: &std::path::Path) -> (ActivityRing, (tracing::subscriber::D
     (ring, (on, second))
 }
 
-fn window_lines(ring: &ActivityRing) -> Vec<String> {
+pub(crate) fn window_lines(ring: &ActivityRing) -> Vec<String> {
     ring.lines().into_iter().map(|l| l.text).filter(|t| t.contains("window")).collect()
 }
 

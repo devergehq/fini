@@ -143,14 +143,13 @@ mod tests {
         let fake = FakePlatform::default();
         let clicked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let c = clicked.clone();
-        fake.set_notification_click_handler(Arc::new(move |id: &str| c.lock().unwrap().push(id.to_string()))).unwrap();
+        fake.set_notification_click_handler(Arc::new(move |id: &str, _: Option<&str>| c.lock().unwrap().push(id.to_string()))).unwrap();
         let n = crate::UserNotification {
             id: "acct-p/t-42".into(),
             title: "Billing <billing@example.com>".into(),
             subtitle: Some("patrick@gmail.com".into()),
             body: "Invoice overdue".into(),
-            sound: true,
-        };
+            sound: Some(crate::Sound::Default), actions: vec![] };
         fake.post_notification(&n).unwrap();
         assert_eq!(fake.state.lock().unwrap().posted, vec![n]);
         assert!(fake.click_notification("acct-p/t-42"));
