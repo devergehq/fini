@@ -350,6 +350,20 @@ impl CalendarLoop {
                     self.center.stored(&account, a);
                     continue;
                 }
+                Came::Month(m) => {
+                    self.center.month_came(&account, m);
+                    continue;
+                }
+                Came::MonthsEnded(failed) => {
+                    self.center.months_ended(&account, failed.is_some(), now);
+                    match failed {
+                        None => {}
+                        Some(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
+                        Some(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
+                        Some(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: months not read"),
+                    }
+                    continue;
+                }
                 Came::Read(r) => r,
             };
             self.reading.remove(&account);
@@ -397,6 +411,7 @@ impl CalendarLoop {
         }
         if crate::calendar::live::take_retry() {
             self.retrying.extend(self.failed.keys().cloned());
+            self.center.retry_months();
         }
         if let Some(older) = crate::calendar::live::take_ask() {
             self.center.read_again(now, older, |a| self.reading.contains_key(a));
@@ -447,6 +462,18 @@ impl CalendarLoop {
                     let read = agenda::read(api.as_ref(), &have, now, &zone, &fetched).await;
                     slot.lock().unwrap().push((account, Came::Read(read)));
                 }
+            });
+        }
+        for (account, wants) in self.center.months_due(&crate::calendar::live::shown_months(), now, &zone) {
+            let api = hub.calendars.lock().unwrap().get(&account).cloned();
+            let slot = self.loaded.clone();
+            spawn(async move {
+                let put = |came| slot.lock().unwrap().push((account.clone(), came));
+                let failed = match api {
+                    Some(api) => crate::calendar::months::read(api.as_ref(), wants, now, |m| put(Came::Month(m))).await,
+                    None => Some(CalendarError::Other("the account is not ready".into())),
+                };
+                put(Came::MonthsEnded(failed));
             });
         }
         self.find_mails(&zone, cx);

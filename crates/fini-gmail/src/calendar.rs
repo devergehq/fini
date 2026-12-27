@@ -6,7 +6,7 @@ use crate::credentials::GoogleCredentials;
 use crate::oauth::{self, AuthFlowError, AuthRequestOptions, BrowserOpener, GoogleEndpoints, TokenError};
 use async_trait::async_trait;
 use fini_core::HumanCaller;
-use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, CalendarInfo, Consent, Event, EventTime, Guest, NewEvent, Person, Response, When};
+use fini_provider::calendar::{Brief, CalendarApi, CalendarError, CalendarEvent, CalendarInfo, Consent, Event, EventTime, Guest, NewEvent, Person, Response, When};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -110,6 +110,45 @@ fn agenda_event(v: &Value) -> Option<Event> {
     })
 }
 
+/// All that is asked for of the days outside today and the next 30: no guest's
+/// name or address, no description, no meeting link. Of the guests only who is
+/// the calendar's own, and each answer.
+const BRIEF: &str = "nextPageToken,items(id,iCalUID,recurringEventId,status,eventType,summary,location,start,end,htmlLink,organizer(self),attendees(self,responseStatus))";
+
+/// `None` for a cancelled event, and for a working location.
+fn brief(v: &Value) -> Option<Brief> {
+    if v["status"] == "cancelled" || v["eventType"] == "workingLocation" {
+        return None;
+    }
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let me = v["attendees"].as_array().into_iter().flatten().find(|g| g["self"] == true);
+    Some(Brief {
+        id: s(&v["id"]),
+        ical_uid: s(&v["iCalUID"]),
+        series: v["recurringEventId"].as_str().map(str::to_string),
+        when: when(v)?,
+        title: one_line(&s(&v["summary"])),
+        location: one_line(&s(&v["location"])),
+        mine: v["organizer"]["self"] == true,
+        answer: me.and_then(|g| g["responseStatus"].as_str()).map(Response::parse),
+        link: google_link(&v["htmlLink"]),
+    })
+}
+
+/// Which fields the events came with, names alone: `attendees.self, id, …`.
+fn field_names(items: &[Value]) -> String {
+    let mut names = std::collections::BTreeSet::new();
+    for (k, v) in items.iter().filter_map(Value::as_object).flatten() {
+        let inner: Vec<&Value> = v.as_array().map_or_else(|| vec![v], |a| a.iter().collect());
+        let before = names.len();
+        names.extend(inner.iter().filter_map(|x| x.as_object()).flat_map(|o| o.keys()).map(|i| format!("{k}.{i}")));
+        if names.len() == before && !inner.iter().any(|x| x.is_object()) {
+            names.insert(k.clone());
+        }
+    }
+    names.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 /// Unix ms as RFC 3339, UTC, to the second.
 fn rfc3339(ms: i64) -> String {
     let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
@@ -175,33 +214,40 @@ impl GoogleCalendar {
     }
 
     async fn send(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, CalendarError> {
+        self.ask(method, path, query, body).await.map_err(|(_, e)| e)
+    }
+
+    /// With the status of a refusal.
+    async fn ask(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, (Option<StatusCode>, CalendarError)> {
+        let none = |e| (None, e);
+        let offline = |e: reqwest::Error| (None, CalendarError::Offline(e.without_url().to_string()));
         let mut url = self.endpoints.calendar.clone();
         url.path_segments_mut().expect("https url").pop_if_empty().extend(["calendar", "v3"]).extend(path);
         for retried in [false, true] {
             let token = self.creds.access_token(&self.http, &self.endpoints).await.map_err(|e| match e {
-                TokenError::Offline(e) => CalendarError::Offline(e),
-                e => CalendarError::Other(e.to_string()),
+                TokenError::Offline(e) => none(CalendarError::Offline(e)),
+                e => none(CalendarError::Other(e.to_string())),
             })?;
             // The refresh that made this token may have said the permission is gone.
             if !self.creds.calendar_granted() {
-                return Err(CalendarError::NotGranted);
+                return Err(none(CalendarError::NotGranted));
             }
             let mut req = self.http.request(method.clone(), url.clone()).bearer_auth(&token).query(query);
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
+            let resp = req.send().await.map_err(offline)?;
             let status = resp.status();
             let retry_after_ms = crate::provider::retry_after_ms(&resp);
-            let text = resp.text().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
+            let text = resp.text().await.map_err(offline)?;
             if status.is_success() {
-                return serde_json::from_str(&text).map_err(|e| CalendarError::Other(e.to_string()));
+                return serde_json::from_str(&text).map_err(|e| none(CalendarError::Other(e.to_string())));
             }
             if status == StatusCode::UNAUTHORIZED && !retried {
                 self.creds.invalidate().await;
                 continue;
             }
-            return Err(self.refusal(status, &text, retry_after_ms));
+            return Err((Some(status), self.refusal(status, &text, retry_after_ms)));
         }
         unreachable!("the second pass returns")
     }
@@ -282,6 +328,22 @@ impl CalendarApi for GoogleCalendar {
         let (from, to) = (rfc3339(from_ms), rfc3339(to_ms));
         let q = [("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
         Ok(self.all(&["calendars", calendar, "events"], &q).await?.iter().filter_map(agenda_event).collect())
+    }
+
+    async fn briefs(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Brief>, CalendarError> {
+        let (from, to) = (rfc3339(from_ms), rfc3339(to_ms));
+        let q = [("fields", BRIEF), ("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
+        let items = self.all(&["calendars", calendar, "events"], &q).await?;
+        tracing::debug!(fields = %field_names(&items), "calendar: fields of a month");
+        Ok(items.iter().filter_map(brief).collect())
+    }
+
+    async fn event(&self, calendar: &str, id: &str) -> Result<Option<Event>, CalendarError> {
+        match self.ask(Method::GET, &["calendars", calendar, "events", id], &[], None).await {
+            Ok(v) => Ok(agenda_event(&v)),
+            Err((Some(StatusCode::NOT_FOUND | StatusCode::GONE), _)) => Ok(None),
+            Err((_, e)) => Err(e),
+        }
     }
 
     async fn answer(&self, _human: &HumanCaller, id: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError> {

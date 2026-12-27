@@ -331,3 +331,73 @@ async fn a_limit_is_a_wait_and_not_a_lost_permission() {
     assert_eq!(a.calendar.events("primary", 0, 1).await, Err(CalendarError::NotGranted));
     assert!(!a.calendar.granted(), "gone is still seen");
 }
+
+/// Of days outside today and the next 30 no guest, description or meeting link
+/// is asked for, and none is kept (Stage 4b).
+#[tokio::test]
+async fn far_days_are_read_without_guests_or_descriptions() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let ev = |id: &str, extra: serde_json::Value| {
+        let mut e = json!({"id": id, "iCalUID": format!("{id}@google.com"), "summary": id, "start": {"dateTime": "2026-12-22T10:30:00+11:00"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}, "organizer": {"email": "kenji@example.com", "displayName": "Kenji"}, "description": "A long text", "hangoutLink": "https://meet.google.com/abc-defg-hij", "htmlLink": "https://www.google.com/calendar/event?eid=1"});
+        e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e
+    };
+    let lena = json!({"email": "lena@example.com", "displayName": "Lena", "responseStatus": "accepted"});
+    mock.with(|s| {
+        s.calendar_page = Some(2);
+        s.events = vec![
+            ev("asked", json!({"recurringEventId": "series", "location": "Level 2", "attendees": [lena, {"email": ME, "self": true, "responseStatus": "needsAction"}]})),
+            ev("unknown", json!({"attendees": [lena]})),
+            ev("own", json!({"organizer": {"email": ME, "self": true}})),
+            ev("day", json!({"start": {"date": "2026-12-22"}, "end": {"date": "2026-12-23"}})),
+            ev("off", json!({"status": "cancelled"})),
+            ev("home", json!({"eventType": "workingLocation"})),
+        ];
+    });
+    mock.clear_requests();
+    let from = 1_797_890_400_000;
+    let got = a.calendar.briefs("primary", from, from + 4 * 3_600_000).await.unwrap();
+    let row = |b: &fini_provider::calendar::Brief| (b.id.clone(), b.answer, b.mine);
+    assert_eq!(
+        got.iter().map(row).collect::<Vec<_>>(),
+        [("asked".into(), Some(Response::NeedsAction), false), ("unknown".into(), None, false), ("own".into(), None, true), ("day".into(), None, false)],
+        "without my own row the answer is not known"
+    );
+    let first = &got[0];
+    assert_eq!((&*first.title, &*first.location, first.series.as_deref(), &*first.ical_uid), ("asked", "Level 2", Some("series"), "asked@google.com"));
+    assert_eq!(first.link.as_deref(), Some("https://www.google.com/calendar/event?eid=1"));
+    let kept = serde_json::to_string(&got).unwrap();
+    for never in ["lena", "Lena", "kenji", "Kenji", "long text", "meet.google"] {
+        assert!(!kept.contains(never), "{never} in {kept}");
+    }
+    let asked = mock.requests();
+    assert_eq!(asked.len(), 3, "every page");
+    for r in &asked {
+        assert!(r.query.contains("attendees%28self%2CresponseStatus%29") && r.query.contains("organizer%28self%29"), "{}", r.query);
+        assert!(["description", "hangoutLink", "conferenceData", "email", "displayName"].iter().all(|f| !r.query.contains(f)), "{}", r.query);
+    }
+    // A list of fields Google does not take is a failed read, not empty days.
+    mock.script(None, "/calendar/", 400, r#"{"error":{"message":"Invalid field selection"}}"#, None, 1);
+    assert!(matches!(a.calendar.briefs("primary", from, from + 4 * 3_600_000).await, Err(CalendarError::Other(_))));
+}
+
+#[tokio::test]
+async fn one_event_is_read_as_it_is_now() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let ev = |id: &str, status: &str| json!({"id": id, "status": status, "summary": id, "description": "Notes", "start": {"dateTime": "2026-12-22T10:30:00+11:00"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}, "attendees": [{"email": "lena@example.com", "responseStatus": "accepted"}]});
+    mock.with(|s| {
+        s.events = vec![ev("here", "confirmed"), ev("off", "cancelled")];
+        s.other_events.insert("team@example.com".into(), vec![ev("theirs", "confirmed")]);
+    });
+    let e = a.calendar.event("primary", "here").await.unwrap().expect("there");
+    assert_eq!((&*e.description, e.guests.len()), ("Notes", 1), "with all its details");
+    assert!(a.calendar.event("team@example.com", "theirs").await.unwrap().is_some(), "on a shared calendar");
+    assert_eq!(a.calendar.event("primary", "off").await, Ok(None), "cancelled");
+    assert_eq!(a.calendar.event("primary", "never").await, Ok(None), "gone");
+    mock.script(None, "/calendar/", 410, r#"{"error":{"message":"Resource has been deleted"}}"#, None, 1);
+    assert_eq!(a.calendar.event("primary", "here").await, Ok(None), "deleted");
+    mock.script(None, "/calendar/", 500, "", None, 1);
+    assert!(a.calendar.event("primary", "here").await.is_err(), "trouble is not the same as gone");
+}

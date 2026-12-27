@@ -149,6 +149,47 @@ impl Event {
     }
 }
 
+/// An event as Fini keeps it for the days outside today and the next 30: what
+/// Week and Month draw. It has no place for guests, a description or a meeting
+/// link, so none can be stored; [`CalendarApi::event`] has them.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Brief {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ical_uid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
+    pub when: When,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    /// The calendar's own answer. `None` when it is not a guest, and when
+    /// Google did not say: never a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Response>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl Brief {
+    pub fn of(e: &Event) -> Brief {
+        Brief {
+            id: e.id.clone(),
+            ical_uid: e.ical_uid.clone(),
+            series: e.series.clone(),
+            when: e.when.clone(),
+            title: e.title.clone(),
+            location: e.location.clone(),
+            mine: e.mine,
+            answer: e.answer(),
+            link: e.link.clone(),
+        }
+    }
+}
+
 /// A start or end in the shape the API takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventTime {
@@ -217,6 +258,10 @@ pub trait CalendarApi: Send + Sync {
     /// The events of one calendar that overlap `from_ms..to_ms`, each date of
     /// a series on its own. Cancelled ones and working locations are left out.
     async fn events(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, CalendarError>;
+    /// The same for days further off, without what [`Brief`] leaves out.
+    async fn briefs(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Brief>, CalendarError>;
+    /// One event as it is now; `None` when it was cancelled or is gone.
+    async fn event(&self, calendar: &str, id: &str) -> Result<Option<Event>, CalendarError>;
     /// Set the account's own answer on an event; Google tells the guests it tells.
     async fn answer(&self, human: &HumanCaller, event: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError>;
     /// Add an invite to the primary calendar.
