@@ -1100,3 +1100,57 @@ fn shots_long_file_names() {
         fini_app::integration::runtime::uninstall();
     }
 }
+
+/// The numbers at the end of the sidebar's rows, top to bottom, cut from the
+/// picture: each is the block of lines with ink in the numbers' column.
+fn sidebar_numbers(img: &RgbaImage) -> Vec<RgbaImage> {
+    let (x, width) = (2 * 182, 2 * 24);
+    let ground = img.get_pixel(x, 2 * 60)[0];
+    // Text, not the light ground of the selected row.
+    let inked = |y: u32| (x..x + width).any(|x| img.get_pixel(x, y)[0].abs_diff(ground) > 40);
+    let (mut out, mut from) = (vec![], None);
+    for y in 2 * 100..img.height() - 2 * 60 {
+        match (inked(y), from) {
+            (true, None) => from = Some(y),
+            (false, Some(top)) => {
+                out.push(imageops::crop_imm(img, x, top, width, y - top).to_image());
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// REQ-TRI-28: with one account, "All accounts" and the account draw the
+/// same number.
+#[test]
+fn pixels_all_accounts_and_the_only_account_draw_the_same_number() {
+    let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = crate::shell::one_account_some_read();
+    let s2 = shared.clone();
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    let kind = fini_app::state::layout::WindowKind::Viewer;
+    let handle: gpui::AnyWindowHandle = cx
+        .open_window(size(px(1300.), px(800.)), move |window, cx| {
+            cx.new(|cx| MainView::new(fini_app::views::main::model::WindowModel::new(shared, kind), None, window, cx))
+        })
+        .unwrap()
+        .into();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle).expect("headless render");
+    cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    fini_app::integration::runtime::uninstall();
+    let numbers = sidebar_numbers(&img);
+    let out = root().join("target/design-diff");
+    std::fs::create_dir_all(&out).unwrap();
+    img.save(out.join("all-accounts.png")).unwrap();
+    // Other, its Notifications, All accounts and the account; no other row
+    // has unread mail.
+    assert_eq!(numbers.len(), 4, "numbers drawn in the sidebar");
+    assert!(numbers[2] == numbers[3], "All accounts draws another number than the only account");
+}

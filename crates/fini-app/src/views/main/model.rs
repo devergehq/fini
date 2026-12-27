@@ -1090,22 +1090,25 @@ impl WindowModel {
         self.sidebar_figures().0
     }
 
-    /// The labels of [`Self::sidebar_count_labels`] and the number of
-    /// [`Self::sidebar_critical`] from one count of the mail. A frame takes
-    /// both from here: counting goes through every thread.
-    pub fn sidebar_figures(&self) -> (Vec<Option<String>>, usize) {
+    /// The labels of [`Self::sidebar_count_labels`], the number of
+    /// [`Self::sidebar_critical`] and the label of "All accounts" (the sum of
+    /// the accounts' counts) from one count of the mail. A frame takes them
+    /// from here: counting goes through every thread.
+    pub fn sidebar_figures(&self) -> (Vec<Option<String>>, usize, Option<String>) {
         let live = self.live_counts();
         let counts = self.counts_by_row(live.as_ref());
+        let label = |n: usize| (n > 0).then(|| n.to_string());
         let labels = self
             .sidebar()
             .iter()
             .enumerate()
             .map(|(i, (_, v))| match v {
                 Some(View::Search(q)) => self.saved_counts.get(q).filter(|c| c.as_str() != "0").cloned(),
-                _ => counts.get(i).copied().flatten().filter(|n| *n > 0).map(|n| n.to_string()),
+                _ => counts.get(i).copied().flatten().and_then(label),
             })
             .collect();
-        (labels, live.map_or(0, |c| c.critical))
+        let all = live.as_ref().and_then(|c| label(c.accounts.values().sum()));
+        (labels, live.map_or(0, |c| c.critical), all)
     }
 
     /// Byte ranges of row `i`'s subject and snippet to highlight.

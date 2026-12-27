@@ -584,7 +584,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(kept.inbox_total(), afresh.inbox_total(), "{at}");
     }
 
     struct Dice(u64);

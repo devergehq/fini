@@ -789,7 +789,7 @@ impl MainView {
             .py(px(20.))
             .overflow_hidden()
             .when(self.model.focus == Pane::Sidebar, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)));
-        let (counts, critical) = self.model.sidebar_figures();
+        let (counts, critical, all_accounts) = self.model.sidebar_figures();
         let entries = self.model.sidebar();
         let ui = t.font("font.ui").family;
         let mono = t.font("font.mono");
@@ -829,13 +829,12 @@ impl MainView {
             if account && !accounts_started && !rail {
                 accounts_started = true;
                 // ACCOUNTS: "All accounts" clears the account filter.
-                let total = self.model.shared.borrow().mailbox.inbox_total();
                 col = col.child(div().h(px(24.))).child(heading("Accounts")).child(
                     div()
                         .id("sidebar-all-accounts")
                         .debug_selector(|| "sidebar-all-accounts".into())
                         .role(Role::Link)
-                        .aria_label("All accounts")
+                        .aria_label(all_accounts.as_ref().map_or("All accounts".into(), |n| format!("All accounts, {n} unread")))
                         .flex()
                         .items_center()
                         .gap(px(10.))
@@ -847,7 +846,7 @@ impl MainView {
                         .child(div().flex_1().child(text("All accounts".into(), h(t, "text.secondary"), 13.0, 400.0).probe("sidebar-label-all-accounts")))
                         .child(match self.cmd_hints.then(|| self.model.shared.borrow().keymap.shortcut_label("fini.account.all")).flatten() {
                             Some(k) => div().debug_selector(|| "sidebar-hint-all-accounts".into()).child(text(k, h(t, "text.tertiary"), 12.0, 400.0).font_family(mono.family.clone())),
-                            None => text(total.to_string(), h(t, "text.tertiary"), 12.0, 400.0),
+                            None => text(all_accounts.clone().unwrap_or_default(), h(t, "text.tertiary"), 12.0, 400.0),
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.model.filter.clear();
