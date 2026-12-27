@@ -69,7 +69,7 @@ fn ids(v: &[Brief]) -> Vec<&str> {
 }
 
 #[test]
-fn win_31_the_range_is_last_month_to_three_months_ahead() {
+fn win_33_the_range_is_last_month_to_three_months_ahead() {
     assert_eq!(range(day(2026, 12, 28)), (NOV, day(2027, 4, 1)));
     assert_eq!(range(day(2027, 1, 31)), (DEC, day(2027, 5, 1)));
 }
@@ -77,7 +77,7 @@ fn win_31_the_range_is_last_month_to_three_months_ahead() {
 /// A month is read while it is on screen: once an hour, or once a day when it
 /// is over. Without one on screen nothing more is asked than before.
 #[test]
-fn win_31_a_month_is_read_only_while_it_is_shown() {
+fn win_33_a_month_is_read_only_while_it_is_shown() {
     let cal = OfflineCalendar::new(true, vec![]);
     let mut hidden = info("side", true);
     hidden.shown = false;
@@ -97,7 +97,7 @@ fn win_31_a_month_is_read_only_while_it_is_shown() {
 /// A refused month says so, keeps what was there, and is tried again after
 /// five minutes or on Retry. The other calendar's month still comes.
 #[test]
-fn win_31_a_refused_month_does_not_look_empty() {
+fn win_33_a_refused_month_does_not_look_empty() {
     let cal = OfflineCalendar::new(true, vec![]);
     cal.calendars.lock().unwrap().push(info("team", false));
     put(&cal, "primary", vec![on("trip", "2026-11-10T10:00:00+11:00")]);
@@ -123,7 +123,7 @@ fn win_31_a_refused_month_does_not_look_empty() {
 
 /// Google's wait holds for months as for the other reads, both ways.
 #[test]
-fn win_31_months_wait_when_google_asks() {
+fn win_33_months_wait_when_google_asks() {
     let cal = OfflineCalendar::new(true, vec![]);
     let now = clock("08:00");
     let mut c = center_of(&cal, now);
@@ -144,7 +144,7 @@ fn win_31_months_wait_when_google_asks() {
 /// Reminders, the sidebar's count and next event, and the time of the last
 /// read go by Agenda's days alone.
 #[gpui::test]
-fn win_31_months_neither_remind_nor_count(cx: &mut TestAppContext) {
+fn win_33_months_neither_remind_nor_count(cx: &mut TestAppContext) {
     let mut r = Rig::new(cx, true);
     r.shared.borrow_mut().settings = settings();
     let now = clock("10:00");
@@ -171,7 +171,7 @@ fn win_31_months_neither_remind_nor_count(cx: &mut TestAppContext) {
 /// A month read last week neither makes the calendar look old, nor keeps the
 /// marks of answers.
 #[test]
-fn win_31_an_old_month_does_not_age_the_rest() {
+fn win_33_an_old_month_does_not_age_the_rest() {
     let cal = OfflineCalendar::new(true, vec![]);
     let now = clock("08:00");
     let mut c = center_of(&cal, now);
@@ -189,7 +189,7 @@ fn win_31_an_old_month_does_not_age_the_rest() {
 /// An answer to an invite after day 30 shows at once, is there after a
 /// relaunch, and a month read that began before it does not take it back.
 #[gpui::test]
-fn win_31_an_answer_to_a_far_invite_stays(cx: &mut TestAppContext) {
+fn win_33_an_answer_to_a_far_invite_stays(cx: &mut TestAppContext) {
     let _r = Rig::new(cx, true);
     let cal = OfflineCalendar::new(true, vec![]);
     let dated = |id: &str, start: &str| Event { series: Some("weekly".into()), ..invite(id, start) };
@@ -230,7 +230,7 @@ fn win_31_an_answer_to_a_far_invite_stays(cx: &mut TestAppContext) {
 
 /// What Google says of an opened event takes the place of the stored one.
 #[gpui::test]
-fn win_31_an_opened_event_corrects_the_stored_month(cx: &mut TestAppContext) {
+fn win_33_an_opened_event_corrects_the_stored_month(cx: &mut TestAppContext) {
     let _r = Rig::new(cx, true);
     let cal = OfflineCalendar::new(true, vec![]);
     let e = on("e", "2027-02-10T10:00:00+11:00");
@@ -257,7 +257,7 @@ fn win_31_an_opened_event_corrects_the_stored_month(cx: &mut TestAppContext) {
 /// Months that are over go by the Mac's date, also when Google cannot be
 /// reached and when a row cannot be read.
 #[gpui::test]
-fn win_31_old_months_go_without_google(cx: &mut TestAppContext) {
+fn win_33_old_months_go_without_google(cx: &mut TestAppContext) {
     let mut r = Rig::new(cx, true);
     r.shared.borrow_mut().settings = settings();
     let last = at("2026-12-31T23:50:00+11:00");
@@ -308,7 +308,7 @@ fn sec_29_months_do_not_outlive_the_calendar_or_the_account(cx: &mut TestAppCont
 
 /// A calendar unticked in Google loses its months at the next read of the list.
 #[test]
-fn win_31_a_calendar_no_longer_shown_loses_its_months() {
+fn win_33_a_calendar_no_longer_shown_loses_its_months() {
     let cal = OfflineCalendar::new(true, vec![]);
     cal.calendars.lock().unwrap().push(info("side", true));
     let now = clock("08:00");
@@ -327,7 +327,7 @@ fn win_31_a_calendar_no_longer_shown_loses_its_months() {
 /// within the month; in another zone a stored month is read again, and an
 /// event just before midnight on the 1st is then in the other month.
 #[test]
-fn win_31_the_edges_of_a_month_follow_the_macs_zone() {
+fn win_33_the_edges_of_a_month_follow_the_macs_zone() {
     let cal = OfflineCalendar::new(true, vec![]);
     // 23:30 on 31 January in Melbourne, 21:30 in Perth; 00:30 on the 1st in Auckland.
     let e = Event { when: When::At { start_ms: at("2027-01-31T23:30:00+11:00"), end_ms: at("2027-01-31T23:45:00+11:00"), zone: None }, ..on("edge", "2027-01-31T23:30:00+11:00") };
@@ -351,7 +351,7 @@ fn win_31_the_edges_of_a_month_follow_the_macs_zone() {
 /// An event in two months is there once, and the newest read of a time it
 /// touches says whether it still is.
 #[test]
-fn win_31_the_newest_read_decides_between_two_months() {
+fn win_33_the_newest_read_decides_between_two_months() {
     let cal = OfflineCalendar::new(true, vec![]);
     let trip = |from: &str, to: &str| Event { when: When::Days { from: from.into(), to: to.into() }, ..on("trip", "2026-11-30T10:00:00+11:00") };
     put(&cal, "primary", vec![trip("2026-11-29", "2026-12-03")]);
@@ -368,7 +368,7 @@ fn win_31_the_newest_read_decides_between_two_months() {
 
 /// Nothing is written when a month is as it was, but when it was read is.
 #[gpui::test]
-fn win_31_a_month_that_did_not_change_is_not_written_again(cx: &mut TestAppContext) {
+fn win_33_a_month_that_did_not_change_is_not_written_again(cx: &mut TestAppContext) {
     let _r = Rig::new(cx, true);
     let cal = OfflineCalendar::new(true, vec![]);
     put(&cal, "primary", vec![on("e", "2027-02-10T10:00:00+11:00")]);
@@ -389,7 +389,7 @@ fn win_31_a_month_that_did_not_change_is_not_written_again(cx: &mut TestAppConte
 
 /// A month that came for a calendar that is not listed any more has no place.
 #[test]
-fn win_31_a_month_of_an_unlisted_calendar_is_left() {
+fn win_33_a_month_of_an_unlisted_calendar_is_left() {
     let cal = OfflineCalendar::new(true, vec![]);
     let now = clock("08:00");
     let mut c = center_of(&cal, now);
