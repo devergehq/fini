@@ -154,6 +154,20 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_account_takes_its_texts_out_of_undo() {
+        let mut s: UndoStack = UndoStack::default();
+        let triage = UndoEntry::Triage { action: TriageAction::Done, deltas: vec![] };
+        s.push(triage.clone());
+        for a in ["a", "b"] {
+            s.push(UndoEntry::DiscardedDraft { account: a.into(), draft: "d".into() });
+            s.push(UndoEntry::SendHold { account: a.into(), draft: "d".into(), release_at_ms: 0 });
+        }
+        s.remove_texts_of(&"b".into());
+        assert_eq!(s.len(), 3);
+        assert!(matches!(s.pop().unwrap(), UndoEntry::SendHold { account, .. } if account.as_str() == "a"));
+    }
+
+    #[test]
     fn extras_travel_with_entries() {
         let mut s: UndoStack<u32> = UndoStack::with_capacity(2);
         let e = |d: &str| UndoEntry::DiscardedDraft { account: "a".into(), draft: d.into() };
