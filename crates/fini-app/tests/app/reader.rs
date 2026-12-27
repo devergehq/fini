@@ -2340,6 +2340,32 @@ fn att_36_a_question_lies_over_the_sheet(cx: &mut TestAppContext) {
     }
 }
 
+/// The sheet lies under Find's bar, and ⌘F puts it away: a match behind it
+/// could not be seen.
+#[gpui::test]
+fn src_13_the_bar_and_the_sheet(cx: &mut TestAppContext) {
+    let (mut o, _desk) = with_parts(cx, PAGE_PART, "src13-sheet");
+    focus_reader(&mut o);
+    o.vcx.simulate_keystrokes("cmd-f");
+    redraw(&mut o);
+    click(&mut o, "attachment-0-1");
+    let (bar, sheet) = (o.vcx.debug_bounds("find-bar").expect("the bar stays"), o.vcx.debug_bounds("attachment-sheet").expect("the sheet"));
+    assert!(sheet.top() >= bar.bottom(), "{sheet:?} is over the bar {bar:?}");
+    // Esc is for what lies on top: the sheet, the chip, then the bar.
+    for (sheet, bar) in [(false, true), (false, true), (false, false)] {
+        o.vcx.simulate_keystrokes("escape");
+        redraw(&mut o);
+        assert_eq!((has(&mut o, "attachment-sheet"), has(&mut o, "find-bar")), (sheet, bar));
+    }
+    click(&mut o, "attachment-0-1");
+    assert!(has(&mut o, "attachment-sheet"));
+    o.vcx.simulate_keystrokes("cmd-f");
+    redraw(&mut o);
+    assert!(sheet_of(&mut o).is_none() && !has(&mut o, "attachment-sheet"));
+    assert!(has(&mut o, "find-bar"));
+    assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.context()), "FindText");
+}
+
 /// In the narrowest window, with a long name, the buttons stay inside.
 #[gpui::test]
 fn att_36_the_sheet_fits_a_narrow_window(cx: &mut TestAppContext) {

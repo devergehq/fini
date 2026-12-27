@@ -9,14 +9,18 @@
 //! keymap on the first press (REQ-RDR-06).
 
 pub mod fetch;
+pub mod find;
 pub mod invite;
 pub mod select;
+pub mod sender;
 pub mod source;
 pub mod state;
 
 use crate::menus::model::MenuState;
 use crate::areas::{Area, Slot};
-use crate::views::main::model::WindowModel;
+use crate::state::layout::Mode;
+use crate::state::text::TextBuffer;
+use crate::views::main::model::{Pane, WindowModel};
 use crate::views::main::MainView;
 use gpui::{AnyElement, Context};
 use fini_mime::raw::RawMode;
@@ -33,6 +37,9 @@ pub use state::{shared, ReaderShared};
 /// Commands the reader handles itself.
 pub const METADATA: &str = "fini.view.metadata";
 pub const RAW_SOURCE: &str = "fini.view.raw_source";
+pub const FIND: &str = "fini.find";
+pub const FIND_NEXT: &str = "fini.find_next";
+pub const FIND_PREVIOUS: &str = "fini.find_previous";
 pub const LOAD_IMAGES: &str = "fini.view.load_images";
 pub const ORIGINAL_COLOURS: &str = "fini.view.original_colours";
 
@@ -114,6 +121,23 @@ fn area(w: &WindowModel) -> Option<&ReaderArea> {
     w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<ReaderArea>())
 }
 
+/// Whether Find is open on the conversation this window shows.
+pub fn finding(w: &WindowModel) -> bool {
+    let Some(a) = area(w) else { return false };
+    let s = a.state.borrow();
+    s.find.as_ref().is_some_and(|f| Some(&f.thread) == w.focused_thread().as_ref())
+}
+
+/// The Find bar's Close button. Esc does it from the field or the reader.
+pub fn close_find(w: &mut WindowModel) {
+    if let Some(a) = area(w) {
+        a.state.borrow_mut().find_close();
+    }
+    if w.focus == Pane::Find {
+        w.focus = Pane::Reader;
+    }
+}
+
 /// The message in focus in this window's reader, while it shows `thread`.
 pub fn focused_in(w: &WindowModel, thread: &fini_core::ids::ThreadId) -> Option<fini_core::ids::MessageId> {
     let s = area(w)?.state.borrow();
@@ -140,9 +164,9 @@ pub fn shows_original(switched: bool) -> bool {
 }
 
 /// What the menus take from the reader: when it changes, they are built again.
-pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool)> {
+pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool, bool)> {
     let s = area(w)?.state.borrow();
-    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote()))
+    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote(), s.find_active()))
 }
 
 impl Area for ReaderArea {
@@ -170,13 +194,13 @@ impl Area for ReaderArea {
         state.first_message = s.focus == 0;
         state.last_message = s.focus + 1 >= s.cards.len();
         state.blocked_remote = s.can_load_remote();
+        state.active_find |= s.find_active();
     }
 
-    fn run(&mut self, w: &mut WindowModel, cmd: &str, _arg: Option<&str>) -> bool {
-        if w.focused_thread().is_none() {
-            return false;
-        }
+    fn run(&mut self, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> bool {
+        let Some(thread) = w.focused_thread() else { return false };
         let mut s = self.state.borrow_mut();
+        let finding = s.find.as_ref().is_some_and(|f| f.thread == thread);
         match cmd {
             METADATA => {
                 s.metadata = !s.metadata;
@@ -184,6 +208,28 @@ impl Area for ReaderArea {
             }
             RAW_SOURCE => {
                 s.toggle_raw();
+                true
+            }
+            // Opens the bar with an empty field; on an open one, what is typed
+            // is selected, to type over.
+            FIND => {
+                if let Some(q) = arg {
+                    w.find = TextBuffer::new(q);
+                } else if finding {
+                    let n = w.find.text.chars().count();
+                    w.find.select(0..n);
+                } else {
+                    w.find = TextBuffer::default();
+                }
+                s.find_open(thread, Some(&w.find.text));
+                // Where the reader is not shown, the conversation opens.
+                w.stacked_open |= w.mode() == Mode::Stacked;
+                w.focus = Pane::Find;
+                true
+            }
+            FIND_NEXT | FIND_PREVIOUS if finding => {
+                s.find_open(thread, Some(&w.find.text));
+                s.find_step(cmd == FIND_NEXT);
                 true
             }
             LOAD_IMAGES => {
@@ -218,6 +264,11 @@ impl Area for ReaderArea {
                 s.raw = None;
                 s.confirm = None;
                 s.export_warning = None;
+                true
+            }
+            "fini.escape" | "fini.back" if finding && matches!(w.focus, Pane::Find | Pane::Reader) => {
+                s.find_close();
+                w.focus = Pane::Reader;
                 true
             }
             _ => false,

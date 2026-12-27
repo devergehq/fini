@@ -40,6 +40,7 @@ Related: triage semantics in `03-inbox-triage.md` (TRI), compose behaviour in `0
 | `Autocomplete` | `ComposeText` | yes | the recipient suggestion list is open |
 | `QuoteBlock` | `Compose` | no | the collapsed quote block in a composer has focus (CMP REQ-CMP-20) |
 | `SearchText` | `Global` | yes | the search box has focus |
+| `FindText` | `Global` | yes | the field of the reader's Find bar has focus (SRC REQ-SRC-13) |
 | `TextInput` | `Global` | yes | any other editable field (settings, label picker, dialogs) |
 | `Palette` | `Global` | yes | the command palette is open (its query field has focus) |
 | `Overlay` | `Global` | no | the shortcut overlay is open |
@@ -254,6 +255,15 @@ One row per keystroke. **W** is the Windows rule: `=` the Windows key is the mec
 | SearchText | `text.undo` | Undo typing | `cmd-z` | `ctrl-z` | = | macOS, D77 |
 | SearchText | `text.redo` | Redo typing | `cmd-shift-z` | `ctrl-shift-z` | = | macOS, D77 |
 | SearchText | `text.redo` | Redo typing (Windows convention) | — | `ctrl-y` | × | Win |
+| FindText | `fini.find_next` | Next match | `enter` | `enter` | = | macOS |
+| FindText | `fini.find_previous` | Previous match | `shift-enter` | `shift-enter` | = | macOS |
+| FindText | `fini.back` | Close the Find bar | `escape` | `escape` | = | macOS |
+| FindText | `fini.find` | Select what is typed | `cmd-f` | `ctrl-f` | = | macOS |
+| FindText | `fini.find_next` | Next match | `cmd-g` | `ctrl-g` | = | macOS |
+| FindText | `fini.find_previous` | Previous match | `cmd-shift-g` | `ctrl-shift-g` | = | macOS |
+| FindText | `text.undo` | Undo typing | `cmd-z` | `ctrl-z` | = | macOS, D77 |
+| FindText | `text.redo` | Redo typing | `cmd-shift-z` | `ctrl-shift-z` | = | macOS, D77 |
+| FindText | `text.redo` | Redo typing (Windows convention) | — | `ctrl-y` | × | Win |
 | TextInput | `text.undo` | Undo typing | `cmd-z` | `ctrl-z` | = | macOS, D77 |
 | TextInput | `text.redo` | Redo typing | `cmd-shift-z` | `ctrl-shift-z` | = | macOS, D77 |
 | TextInput | `text.redo` | Redo typing (Windows convention) | — | `ctrl-y` | × | Win |
@@ -311,6 +321,11 @@ An inner context may rebind a key its parent also binds only if the pair is list
 | SearchText | `ctrl-z` | Windows | `text.undo` | `fini.undo` | D77 |
 | SearchText | `ctrl-shift-z` | Windows | `text.redo` | `fini.redo` | D77 |
 | SearchText | `ctrl-y` | Windows | `text.redo` | `fini.redo` | D77 |
+| FindText | `cmd-z` | macOS | `text.undo` | `fini.undo` | D77 |
+| FindText | `cmd-shift-z` | macOS | `text.redo` | `fini.redo` | D77 |
+| FindText | `ctrl-z` | Windows | `text.undo` | `fini.undo` | D77 |
+| FindText | `ctrl-shift-z` | Windows | `text.redo` | `fini.redo` | D77 |
+| FindText | `ctrl-y` | Windows | `text.redo` | `fini.redo` | D77 |
 | TextInput | `cmd-z` | macOS | `text.undo` | `fini.undo` | D77 |
 | TextInput | `cmd-shift-z` | macOS | `text.redo` | `fini.redo` | D77 |
 | TextInput | `ctrl-z` | Windows | `text.undo` | `fini.undo` | D77 |

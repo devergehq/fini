@@ -120,6 +120,27 @@ async fn an_answer_is_one_list_and_one_patch_of_my_row_only() {
     assert_eq!(mock.with(|s| s.events[0]["attendees"][0]["responseStatus"].clone()), "accepted", "Ava's answer is untouched");
 }
 
+/// Google leaves out the other guests of a long or hidden list. Fini never
+/// sends back the list it was given, so they all keep their place and answer.
+#[tokio::test]
+async fn an_answer_to_an_event_with_guests_left_out_changes_only_my_row() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let guest = |i: usize| json!({"email": format!("guest{i}@example.com"), "responseStatus": (["accepted", "declined", "tentative"][i % 3]), "comment": format!("note {i}")});
+    let mut before: Vec<_> = (0..250).map(guest).collect();
+    before.push(json!({"email": ME, "self": true, "responseStatus": "needsAction"}));
+    mock.with(|s| {
+        s.events[0]["attendees"] = before.clone().into();
+        s.events[0]["attendeesOmitted"] = true.into();
+    });
+    let found = a.calendar.events_by_uid("u-1").await.unwrap();
+    assert_eq!(found[0].me, Some((ME.into(), Response::NeedsAction)), "my own row is always sent");
+    let e = a.calendar.answer(&HumanCaller::for_tests(), "ev1", ME, Response::Tentative).await.unwrap();
+    assert_eq!(e.me, Some((ME.into(), Response::Tentative)));
+    before[250]["responseStatus"] = "tentative".into();
+    assert_eq!(mock.with(|s| s.events[0]["attendees"].clone()), json!(before), "251 rows, and only mine changed");
+}
+
 #[tokio::test]
 async fn a_declined_partial_or_wrong_account_consent_leaves_mail_signed_in() {
     let (mock, a) = account().await;

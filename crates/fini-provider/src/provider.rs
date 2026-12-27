@@ -98,9 +98,13 @@ pub trait Provider: Send + Sync {
     async fn create_draft(&self, content: &DraftContent) -> ProviderResult<Draft>;
     async fn update_draft(&self, draft_id: &str, content: &DraftContent) -> ProviderResult<Draft>;
     async fn delete_draft(&self, draft_id: &str) -> ProviderResult<()>;
+    /// Which message this draft is now, without its content. `None` only when
+    /// the provider says there is no such draft; whatever keeps it from
+    /// saying is an error. A list that lacks it is no answer: a list can be
+    /// incomplete.
+    async fn draft_now(&self, draft_id: &str) -> ProviderResult<Option<Draft>>;
     /// This draft and its whole message as the provider has them now.
-    /// `NotFound` only when it says so about this draft: a list that lacks
-    /// it is no answer, a list can be incomplete.
+    /// `NotFound` only when it says so about this draft.
     async fn get_draft(&self, draft_id: &str) -> ProviderResult<(Draft, Vec<u8>)>;
 
     // ---- identities ----

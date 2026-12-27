@@ -6,6 +6,7 @@
 //! class is assigned (REQ-TRI-08). [`Inbox::render_before_classify`] is the
 //! instrument that would count a violation.
 
+use fini_core::rev::Rev;
 use fini_core::{Account, AccountId, Label, MailClass, Message, MessageId, ThreadId};
 use fini_rules::{Classification, KeywordHit, SenderKey};
 use std::cell::{Cell, RefCell};
@@ -124,6 +125,8 @@ pub struct Inbox {
     /// Every account with mail here, also one that is not in `accounts`.
     holding: BTreeSet<AccountId>,
     pub(crate) senders: RefCell<crate::senders::KeptSenders>,
+    /// Changes with the messages the user sent, and with which those are.
+    sent: Rev,
     pub(crate) counts: RefCell<crate::counts::KeptCounts>,
 }
 
@@ -138,6 +141,7 @@ impl Inbox {
         self.mail.everything();
         self.moved.retain(|k| &k.account != id);
         self.holding.remove(id);
+        self.sent.bump();
         self.messages.retain(|k, _| &k.account != id);
         self.meta.retain(|k, _| &k.account != id);
         self.threads.retain(|k, _| &k.account != id);
@@ -164,7 +168,11 @@ impl Inbox {
             self.holding.insert(mk.account.clone());
         }
         self.meta.insert(mk.clone(), meta);
-        self.messages.insert(mk.clone(), Arc::new(message));
+        let sent = message.labels.contains(&Label::Sent);
+        let was = self.messages.insert(mk.clone(), Arc::new(message));
+        if sent || was.is_some_and(|m| m.labels.contains(&Label::Sent)) {
+            self.sent.bump();
+        }
         self.message_changed(&mk);
         let msgs = &self.messages;
         let t = self.threads.entry(tk.clone()).or_default();
@@ -264,6 +272,7 @@ impl Inbox {
     pub fn message_mut(&mut self, k: &MessageKey) -> Option<&mut Message> {
         self.mail.everything();
         self.moved.insert(k.clone());
+        self.sent.bump();
         self.messages.get_mut(k).map(Arc::make_mut)
     }
 
@@ -277,7 +286,9 @@ impl Inbox {
     pub fn remove_message(&mut self, k: &MessageKey) -> Option<ThreadKey> {
         let thread = ThreadKey { account: k.account.clone(), thread: self.messages.get(k)?.thread_id.clone() };
         self.message_changed(k);
-        self.messages.remove(k);
+        if self.messages.remove(k).is_some_and(|m| m.labels.contains(&Label::Sent)) {
+            self.sent.bump();
+        }
         self.meta.remove(k);
         if self.moved.remove(k) {
             // It changed threads: the older ones may still name it.
@@ -323,7 +334,11 @@ impl Inbox {
     pub fn apply_delta(&mut self, account: &AccountId, d: &fini_core::LabelDelta) {
         let k = MessageKey { account: account.clone(), message: d.message.clone() };
         let Some(m) = self.messages.get_mut(&k).map(Arc::make_mut) else { return };
+        let sent = m.labels.contains(&Label::Sent);
         d.apply(&mut m.labels);
+        if sent != m.labels.contains(&Label::Sent) {
+            self.sent.bump();
+        }
         self.message_changed(&k);
     }
 
@@ -333,6 +348,13 @@ impl Inbox {
     /// there, so whoever shows an account compares what it shows.
     pub fn mail_rev(&self) -> u64 {
         self.mail.rev()
+    }
+
+    /// Changes whenever a message the user sent may have: who they write to
+    /// is read from those alone. A change of labels on other mail, or one that
+    /// leaves a message sent, does not count.
+    pub fn sent_rev(&self) -> u64 {
+        self.sent.id()
     }
 
     /// The threads changed since [`Self::mail_rev`] was `rev`, for a copy of

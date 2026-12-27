@@ -4,7 +4,8 @@
 //! [`Job`]s and run by [`pump`], so the engine itself is synchronous and
 //! testable step by step.
 
-use super::composer::{AsWritten, Composer, ComposerId, Conflict, Field, Kind, SigState};
+use super::composer::{AsWritten, Composer, ComposerId, Field, Formatted, Kind, SigState};
+use super::elsewhere::{Seen, Why};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
@@ -35,6 +36,15 @@ const OFFLINE: &str = "Offline — will send";
 const WILL_RETRY: &str = " — will retry";
 /// A try that did not get through, while nothing says the Mac is offline.
 pub const UNREACHED: &str = "Could not reach Gmail — will retry";
+/// The Outbox's words for a message whose draft Gmail no longer has.
+const DRAFT_GONE: &str = "Not sent: its draft is no longer in Gmail. It may have been sent from another device";
+/// A draft that could not be fetched is not opened at all.
+const OPEN_OFFLINE: &str = "The draft was not opened: Gmail could not be reached.";
+const OPEN_GONE: &str = "This draft is no longer in Gmail. It may have been sent or deleted on another device.";
+/// A fetched draft waits this long for its window, and a fetch this long
+/// for its answer.
+const OPEN_KEPT_MS: i64 = 10_000;
+const OPEN_WAIT_MS: i64 = 180_000;
 /// "Send Now and Quit" waits this long for the provider.
 pub const QUIT_WAIT_MS: i64 = 10_000;
 /// How many confirmed sends are remembered, for a window that says so late.
@@ -64,27 +74,86 @@ impl Default for ComposeSettings {
     }
 }
 
+/// What a send does about the message's provider draft first (REQ-CMP-54).
+#[derive(Debug, PartialEq)]
+pub enum DraftCheck {
+    /// It never had one, or the person chose *Send anyway*.
+    Skip,
+    /// Send only if the provider still has this one.
+    Look(String),
+    /// Known to be gone: nothing is sent.
+    Gone,
+}
+
 #[derive(Debug)]
 pub enum Job {
-    SaveDraft { composer: ComposerId, account: AccountId, draft: Option<String>, content: DraftContent, rev: u64 },
-    DeleteDraft { account: AccountId, draft: String },
+    SaveDraft { composer: ComposerId, account: AccountId, draft: Option<String>, content: DraftContent, rev: u64, base: Base },
     /// `again`: an earlier try may have reached the provider, so Sent is
     /// looked at first.
-    Send { key: String, account: AccountId, msg: OutgoingMessage, again: bool },
+    Send { key: String, account: AccountId, msg: OutgoingMessage, again: bool, draft: DraftCheck },
     ListSendAs { account: AccountId },
-    ListDrafts { account: AccountId },
+    /// `since`: a draft Fini heard of after this is not taken from the list.
+    /// `open`: the drafts that are open here, each with the message its text
+    /// is based on. Only these are downloaded, and only when changed.
+    ListDrafts { account: AccountId, since: u64, open: Vec<(String, String)> },
+    /// Delete this draft if it is still what Fini knows of it.
+    DropDraft { account: AccountId, draft: String, seen: Seen },
+    OpenDraft { token: u64, account: AccountId, find: DraftRef },
     /// The draft in Gmail a kept text belongs to: by its id, or, when a save
     /// got no answer, by the Message-ID.
     CheckKept { composer: ComposerId, account: AccountId, draft: Option<String>, message_id: String },
 }
 
+/// What a save knows of its draft before it writes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Base {
+    /// The message the text is based on; `None` when that is not known.
+    pub message: Option<String>,
+    pub tried: Vec<String>,
+    pub message_id: String,
+}
+
+impl Base {
+    fn of(c: &Composer) -> Base {
+        Base { message: c.base.clone(), tried: c.unanswered.clone(), message_id: super::kept::saved_id(c) }
+    }
+}
+
+/// Which draft to fetch: by its own id, or by what the mailbox knows of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DraftRef {
+    Id(String),
+    /// Its message, or else (saved again elsewhere) the draft of its thread.
+    Message { message: String, thread: String },
+}
+
+/// A draft as the provider has it now, and what was read from it.
+#[derive(Debug)]
+pub struct Fetched {
+    pub account: AccountId,
+    pub draft: ProviderDraft,
+    pub raw: Vec<u8>,
+    pub parts: super::reopen::Parts,
+}
+
+/// What became of opening a fetched draft.
+#[derive(Debug, PartialEq)]
+pub enum OpenDraft {
+    Show(ComposerId, Option<ThreadId>),
+    AlreadyOpen(ComposerId),
+    BeingSent,
+}
+
 #[derive(Debug)]
 pub enum Done {
     DraftSaved { composer: ComposerId, account: AccountId, rev: u64, result: Result<ProviderDraft, ProviderError> },
-    DraftDeleted { account: AccountId, draft: String, result: Result<(), ProviderError> },
     Sent { key: String, result: Result<SendReceipt, SendError> },
     SendAs { account: AccountId, result: Result<Vec<SendAsAlias>, ProviderError> },
-    Drafts { account: AccountId, result: Result<Vec<(ProviderDraft, Vec<u8>)>, ProviderError> },
+    Drafts { account: AccountId, since: u64, result: Result<Vec<(ProviderDraft, Option<Vec<u8>>)>, ProviderError> },
+    /// The save found a message in its draft that Fini has not seen.
+    DraftElsewhere { composer: ComposerId, account: AccountId, draft: ProviderDraft, raw: Vec<u8> },
+    DraftDropped { account: AccountId, draft: String, result: Result<bool, ProviderError> },
+    DraftFetched { token: u64, result: Result<Box<Fetched>, ProviderError> },
     KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
 }
 
@@ -95,7 +164,6 @@ pub struct KnownDraft {
     pub draft: String,
     pub message: String,
     pub thread: Option<String>,
-    pub raw: Vec<u8>,
 }
 
 /// The quit confirmation while a send is held (REQ-CMP-38).
@@ -138,13 +206,24 @@ pub struct ComposeEngine {
     pub sends: Vec<StoredSend>,
     store: Box<dyn SendStore>,
     /// Composers of sends in their hold, to reopen on Undo.
-    held: HashMap<String, Composer>,
+    pub(super) held: HashMap<String, Composer>,
     /// Keys of the latest sends the provider confirmed, oldest first: only
     /// these may be called sent. At most [`CONFIRMED_KEPT`].
     confirmed: VecDeque<String>,
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
+    /// Counts what Fini hears of drafts, and when it last heard of each.
+    pub(super) lists: u64,
+    pub(super) touched: HashMap<String, u64>,
+    /// Other devices' versions, for the windows that show those drafts.
+    pub(super) newer: HashMap<ComposerId, Fetched>,
+    /// Versions nobody chose, still to be deleted.
+    pub(super) losers: Vec<super::elsewhere::Loser>,
+    /// Drafts being fetched to open, and those here for their window, by
+    /// number and since when.
+    opening: Vec<(u64, i64)>,
+    opened: Vec<(u64, i64, Result<Fetched, String>)>,
     /// Draft messages that are no more (replaced, sent or deleted here): the
     /// synced copy loses its Draft marker before the provider says so.
     gone_drafts: std::collections::HashSet<String>,
@@ -202,7 +281,7 @@ pub struct ComposeEngine {
     /// The compose view should show the file picker (`Cmd-Shift-A` with no paths).
     pub want_file_picker: bool,
     clock: Option<i64>,
-    seq: u64,
+    pub(super) seq: u64,
     /// Starts the app's compose ticker (D168): called when something starts
     /// to wait on time. It must not touch the engine or the app inline.
     waker: Option<Rc<dyn Fn()>>,
@@ -253,6 +332,12 @@ impl ComposeEngine {
             confirmed: VecDeque::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
+            lists: 0,
+            touched: HashMap::new(),
+            newer: HashMap::new(),
+            losers: vec![],
+            opening: vec![],
+            opened: vec![],
             gone_drafts: Default::default(),
             kept: HashMap::new(),
             kept_file: None,
@@ -298,7 +383,14 @@ impl ComposeEngine {
     /// true, whether or not any composer is drawn (D168). An overdue send
     /// waits on the person, not on time, and does not keep it ticking.
     pub fn busy(&self) -> bool {
-        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s)) || self.composers.values().any(|c| c.dirty() && !self.waits_for_person(c.id)) || self.looks() || self.quit.is_some() || !self.recovered
+        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s))
+            || self.composers.values().any(|c| c.dirty() && (!c.asks() || c.unsaved_raw().is_some()) && !self.waits_for_person(c.id))
+            || self.looks()
+            || self.drops()
+            || self.newer.keys().any(|id| self.composers.contains_key(id))
+            || self.quit.is_some()
+            || !self.recovered
+            || !(self.opening.is_empty() && self.opened.is_empty() && self.focus_requests.is_empty())
     }
 
     /// Ask the app to tick while the engine is busy (D168).
@@ -580,6 +672,11 @@ impl ComposeEngine {
         let acc_id = acc.account.clone();
         let (sig, parts) = self.signature_with_parts(&alias.email);
         let from_name = self.name_for(&alias);
+        if let Some(c) = self.composers.get_mut(&id).filter(|c| c.formatted.is_some() && c.account != acc_id) {
+            // The move deletes the draft where it was: the question first.
+            c.touch(now);
+            return false;
+        }
         self.person_saves(id);
         if self.composers.get(&id).is_some_and(|c| c.account != acc_id) {
             self.kept_moved(id);
@@ -598,8 +695,11 @@ impl ComposeEngine {
                     acc.label, acc.label
                 ));
             }
-            if let Some(d) = c.draft_id.take() {
-                self.jobs.push(Job::DeleteDraft { account: old_account, draft: d });
+            let old = c.draft_id.clone();
+            let seen = self.seen(&self.composers[&id]);
+            self.apart(id);
+            if let Some(d) = old {
+                self.drop_later(old_account, d, seen, Why::Moved, None);
             }
         }
         let c = self.composers.get_mut(&id).unwrap();
@@ -611,7 +711,7 @@ impl ComposeEngine {
     // --------------------------------------------------------------- drafts
 
     fn content(c: &Composer, now: i64) -> DraftContent {
-        DraftContent { rfc822: mime::build(c, now / 1000), thread_id: c.thread.as_ref().map(|t| t.to_string()) }
+        DraftContent { rfc822: c.unsaved_raw().cloned().unwrap_or_else(|| mime::build(c, now / 1000)), thread_id: c.thread.as_ref().map(|t| t.to_string()) }
     }
 
     /// Queue a provider write of this composer now (blur, close, first edit).
@@ -621,7 +721,7 @@ impl ComposeEngine {
         if !c.has_content() && c.draft_id.is_none() {
             return;
         }
-        if c.saving || !c.dirty() {
+        if c.saving || !c.dirty() || c.formatted.is_some() && c.unsaved_raw().is_none() {
             return;
         }
         if !self.backends.contains_key(&c.account) || self.kept.get(&id).is_some_and(|k| k.check != super::kept::Check::Clear) {
@@ -629,13 +729,14 @@ impl ComposeEngine {
         }
         c.saving = true;
         self.out.insert(id, super::kept::of_composer(c));
-        let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content: Self::content(c, now), rev: c.rev };
+        let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content: Self::content(c, now), rev: if c.formatted.is_some() { c.saved_rev } else { c.rev }, base: Base::of(c) };
         self.jobs.push(job);
     }
 
     /// Debounced autosave: 2 s after typing stops (REQ-CMP-09).
     pub fn autosave(&mut self) {
         self.check_kept();
+        self.drop_losers();
         let now = self.now();
         let due: Vec<ComposerId> = self
             .composers
@@ -648,14 +749,20 @@ impl ComposeEngine {
         }
     }
 
-    /// Sync the provider's drafts (REQ-CMP-10).
-    pub fn sync_drafts(&mut self) {
-        for account in self.backends.keys().cloned().collect::<Vec<_>>() {
-            self.jobs.push(Job::ListDrafts { account });
+    /// Look which drafts an account has at the provider (REQ-CMP-10): once it
+    /// is connected, and after each sync.
+    pub fn sync_drafts(&mut self, account: &AccountId) {
+        let asked = self.jobs.iter().any(|j| matches!(j, Job::ListDrafts { account: a, .. } if a == account));
+        if asked || !self.backends.contains_key(account) {
+            return;
         }
+        let open = self.composers.values().filter(|c| c.account == *account && !self.closed.contains(&c.id));
+        let open = open.filter_map(|c| Some((c.draft_id.clone()?, c.base.clone()?))).collect();
+        self.jobs.push(Job::ListDrafts { account: account.clone(), since: self.lists, open });
     }
 
-    fn forget_known(&mut self, draft: &str) {
+    pub(super) fn forget_known(&mut self, draft: &str) {
+        self.touch_draft(draft);
         self.gone_drafts.extend(self.known_drafts.iter().filter(|k| k.draft == draft).map(|k| k.message.clone()));
         self.known_drafts.retain(|k| k.draft != draft);
     }
@@ -677,38 +784,6 @@ impl ComposeEngine {
         }
     }
 
-    pub fn apply_remote(c: &mut Composer, raw: &[u8]) {
-        let (mut body, subject, to) = remote_fields(raw);
-        if let Some(sig) = c.live_signature().map(super::signature::html_to_text) {
-            if let Some(b) = body.trim_end().strip_suffix(sig.trim_end()) {
-                body = b.trim_end().to_string();
-            }
-        }
-        c.body = body;
-        // The text part does not say which text was to stay as written: a
-        // picture the draft's own HTML did not have must not appear.
-        let html = fini_mime::ParsedMessage::parse(raw).html_bodies;
-        c.as_written = if super::markdown::adds_picture(&c.body, html.first().map_or("", |h| h)) { AsWritten::all(&c.body) } else { None };
-        c.subject = subject;
-        c.to = to;
-        c.cursor = c.cursor.min(c.body.chars().count());
-    }
-
-    /// The user chose a version after a conflict (REQ-CMP-10).
-    pub fn resolve_conflict(&mut self, id: ComposerId, keep_mine: bool) {
-        let now = self.now();
-        let Some(c) = self.composers.get_mut(&id) else { return };
-        let Some(other) = c.conflict.take() else { return };
-        if !keep_mine {
-            c.body = other.other_body;
-            c.subject = other.other_subject;
-            c.to = other.other_to;
-            c.cursor = c.body.chars().count();
-        }
-        c.touch(now);
-        self.save_now(id);
-    }
-
     /// Discard (REQ-CMP-46): the provider draft is deleted; the composer is
     /// kept while its undo entry lives. Returns the undo key.
     pub fn discard(&mut self, id: ComposerId) -> Option<String> {
@@ -722,7 +797,8 @@ impl ComposeEngine {
         self.parked.retain(|_, v| *v != id);
         self.hosts.retain(|_, v| *v != id);
         if let Some(d) = &c.draft_id {
-            self.jobs.push(Job::DeleteDraft { account: c.account.clone(), draft: d.clone() });
+            let seen = self.seen(&c);
+            self.drop_later(c.account.clone(), d.clone(), seen, Why::Discarded, None);
         }
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-discard-{}", self.seq));
@@ -733,13 +809,10 @@ impl ComposeEngine {
     /// Undo a discard: recreate the provider draft with the same content.
     pub fn restore_discard(&mut self, key: &str) -> Option<ComposerId> {
         let mut c = self.discarded.remove(key)?;
-        let now = self.now();
-        c.draft_id = None;
         c.saving = false;
-        c.touch(now);
         let id = c.id;
         self.composers.insert(id, c);
-        self.save_now(id);
+        self.save_as_new(id);
         Some(id)
     }
 
@@ -748,52 +821,129 @@ impl ComposeEngine {
         self.discarded.remove(key);
     }
 
-    /// Open a provider draft (REQ-CMP-47). `Ok(id)` with where it belongs:
-    /// `Some(thread)` inline in that thread, `None` in a compose window.
-    /// `Err(id)` when it is already open: focus it.
-    pub fn open_draft(&mut self, draft: &str, synced_thread: impl Fn(&str, Option<&str>) -> Option<ThreadId>) -> Option<Result<(ComposerId, Option<ThreadId>), ComposerId>> {
-        if let Some(c) = self.composers.values().find(|c| c.draft_id.as_deref() == Some(draft)) {
-            let id = c.id;
-            if self.closed.remove(&id) {
-                return Some(Ok((id, c.reply_thread.clone())));
-            }
-            return Some(Err(id));
-        }
-        let k = self.known_drafts.iter().find(|k| k.draft == draft)?.clone();
-        let id = self.alloc();
+    /// Fetch a draft as the provider has it now (REQ-CMP-47). The result
+    /// waits under the returned number for whoever asked: [`Self::take_opened`].
+    pub fn fetch_draft(&mut self, account: &AccountId, find: DraftRef) -> u64 {
+        self.seq += 1;
+        let token = self.seq;
         let now = self.now();
-        let p = fini_mime::ParsedMessage::parse(&k.raw);
-        let first = |n: &str| p.headers.iter().find(|h| h.name.eq_ignore_ascii_case(n)).map(|h| h.value.clone());
-        let from = first("From").map(|f| addr::addresses(&f).into_iter().next().map(|a| a.email).unwrap_or_default()).unwrap_or_default();
-        let mut c = Composer::new(id, Kind::New, k.account.clone(), from.clone(), now);
-        if let Some(al) = self.identities.account(&k.account).and_then(|a| a.alias(&from)) {
-            self.apply_alias(&mut c, &al);
+        if self.online {
+            self.opening.push((token, now));
+            self.jobs.push(Job::OpenDraft { token, account: account.clone(), find });
+        } else {
+            self.opened.push((token, now, Err(OPEN_OFFLINE.into())));
         }
-        Self::apply_remote(&mut c, &k.raw);
-        c.cc = first("Cc").map(|v| super::original::field_text(&v)).unwrap_or_default();
-        c.show_cc = !c.cc.is_empty();
-        c.in_reply_to = first("In-Reply-To").map(|v| v.trim().to_string());
-        c.references = first("References").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
-        if let Some(mid) = first("Message-ID") {
-            c.message_id = mid.trim().to_string();
+        token
+    }
+
+    /// The fetched draft, or why there is none, once it is here.
+    pub fn take_opened(&mut self, token: u64) -> Option<Result<Fetched, String>> {
+        let i = self.opened.iter().position(|(t, ..)| *t == token)?;
+        Some(self.opened.remove(i).2)
+    }
+
+    /// The fetch is still under way, or its result is here.
+    pub fn is_opening(&self, token: u64) -> bool {
+        self.opening.iter().any(|(t, _)| *t == token) || self.opened.iter().any(|(t, ..)| *t == token)
+    }
+
+    pub fn has_opened(&self) -> bool {
+        !self.opened.is_empty()
+    }
+
+    /// End fetches that never answered, and drop results whose window closed.
+    pub fn tidy_opened(&mut self) {
+        let now = self.now();
+        self.opened.retain(|(_, at, _)| now - at < OPEN_KEPT_MS);
+        let (late, open) = std::mem::take(&mut self.opening).into_iter().partition(|(_, at)| now - at >= OPEN_WAIT_MS);
+        self.opening = open;
+        self.opened.extend(Vec::into_iter(late).map(|(t, _): (u64, i64)| (t, now, Err(OPEN_OFFLINE.into()))));
+    }
+
+    /// The composer that has this draft open, or holds text of it that is
+    /// not at the provider yet: that one is shown, nothing is fetched.
+    pub fn draft_here(&self, draft: &str) -> Option<ComposerId> {
+        let c = self.composers.values().find(|c| c.draft_id.as_deref() == Some(draft))?;
+        (!self.closed.contains(&c.id) || c.dirty() || c.saving).then_some(c.id)
+    }
+
+    /// Put a fetched draft in a composer (REQ-CMP-47), with where it belongs:
+    /// `Some(thread)` inline in that thread, `None` in a compose window.
+    /// Nothing is written to the provider until an edit.
+    pub fn open_draft(&mut self, f: Fetched, synced_thread: impl Fn(&str, Option<&str>) -> Option<ThreadId>) -> OpenDraft {
+        let Fetched { account, draft, raw, parts } = f;
+        let did = draft.provider_draft_id.clone();
+        if self.sends.iter().any(|s| s.draft.as_deref() == Some(did.as_str())) {
+            return OpenDraft::BeingSent;
         }
-        c.draft_id = Some(k.draft.clone());
-        // A draft Fini built keeps its signature block (its HTML part marks
-        // it): the alias's signature shows rendered, logo included, and its
-        // text left the body above. Any other draft carries its signature
-        // as text already.
-        let fini_block = p.html_bodies.first().is_some_and(|h| h.contains("gmail_signature"));
-        if !(fini_block && c.signature_html.is_some()) {
-            c.sig = SigState::Converted;
+        if let Some(id) = self.draft_here(&did) {
+            return if self.closed.remove(&id) { OpenDraft::Show(id, self.composers[&id].reply_thread.clone()) } else { OpenDraft::AlreadyOpen(id) };
         }
-        let thread = synced_thread(k.thread.as_deref().unwrap_or(""), c.in_reply_to.as_deref());
+        if let Some((id, same)) = self.composers.values().find(|c| c.draft_id.as_ref() == Some(&did)).map(|c| (c.id, c.base.as_ref() == Some(&draft.provider_message_id))) {
+            self.closed.remove(&id);
+            if same {
+                // Closed here, and still what the provider has.
+                return OpenDraft::Show(id, self.composers[&id].reply_thread.clone());
+            }
+            self.composers.remove(&id);
+            self.parked.retain(|_, v| *v != id);
+            self.hosts.retain(|_, v| *v != id);
+        }
+        let id = self.alloc();
+        let thread = synced_thread(draft.thread_id.as_deref().unwrap_or(""), parts.in_reply_to.as_deref());
+        self.remember(KnownDraft { account: account.clone(), draft: did, message: draft.provider_message_id.clone(), thread: draft.thread_id.clone() });
+        self.wanted(&account, &draft.provider_draft_id);
+        let c = self.from_draft(id, Fetched { account, draft, raw, parts }, thread.clone());
+        self.composers.insert(id, c);
+        OpenDraft::Show(id, thread)
+    }
+
+    /// A composer with everything a fetched draft holds.
+    pub(super) fn from_draft(&self, id: ComposerId, f: Fetched, thread: Option<ThreadId>) -> Composer {
+        let Fetched { account, draft, raw, parts } = f;
+        let (from, name) = parts.from.clone();
+        let mut c = Composer::new(id, Kind::New, account.clone(), from.clone(), self.now());
+        match self.identities.account(&account).and_then(|a| a.alias(&from)) {
+            Some(al) => self.apply_alias(&mut c, &al),
+            None => c.from_name = name,
+        }
+        let lost = super::reopen::fill(&mut c, parts);
+        c.draft_id = Some(draft.provider_draft_id);
+        c.base = Some(draft.provider_message_id);
+        if thread.is_some() || c.in_reply_to.is_some() {
+            c.thread = draft.thread_id.as_deref().map(ThreadId::new);
+        }
         if let Some(t) = &thread {
             c.kind = Kind::Reply;
-            c.thread = k.thread.as_deref().map(ThreadId::new);
             c.reply_thread = Some(t.clone());
         }
-        self.composers.insert(id, c);
-        Some(Ok((id, thread)))
+        if lost {
+            c.formatted = Some(Box::new(Formatted { opened: c.clone(), raw, unsaved: false }));
+        }
+        c
+    }
+
+    /// The answer about a draft's formatting (REQ-CMP-55): go on and save as
+    /// Fini writes mail, or put back what was opened.
+    pub fn answer_formatting(&mut self, id: ComposerId, go_on: bool) {
+        let now = self.now();
+        let Some(c) = self.composers.get_mut(&id) else { return };
+        let Some(f) = c.formatted.take() else { return };
+        if go_on {
+            c.touch(now);
+            self.save_now(id);
+        } else {
+            // Where it is saved can have changed since: a discard undone.
+            let now = Composer { formatted: Some(f.clone()), ..f.opened };
+            let was = std::mem::replace(c, now);
+            (c.id, c.message_id, c.draft_id, c.base, c.unanswered) = (was.id, was.message_id, was.draft_id, was.base, was.unanswered);
+            (c.saving, c.edited_at_ms, c.saved_at_ms) = (was.saving, was.edited_at_ms, was.saved_at_ms);
+        }
+    }
+
+    /// Composers whose edit waits for that answer.
+    pub fn asking(&self) -> Vec<ComposerId> {
+        self.composers.values().filter(|c| c.asks()).map(|c| c.id).collect()
     }
 
     // ----------------------------------------------------------------- send
@@ -807,6 +957,7 @@ impl ComposeEngine {
         if self.unchecked(id) && self.composers.get(&id).is_some_and(|c| c.draft_id.is_some()) {
             return Err("Fini has not looked at this draft in Gmail yet. Send it when you are online.".into());
         }
+        let now = self.now();
         let c = self.composers.get_mut(&id).ok_or("no composer")?;
         if c.has_invalid_recipient() {
             return Err("Fix the address shown in red before sending.".into());
@@ -827,6 +978,15 @@ impl ComposeEngine {
                 Some(text)
             }
         };
+        if c.formatted.is_some() {
+            if let Some(t) = confirm(c, "formatting", "This draft has formatting that Fini cannot keep. Press ⌘↩ again to send it without.".into()) {
+                return Ok(Some(t));
+            }
+            if c.formatted.take().is_some_and(|f| f.unsaved) {
+                // An undone send has it to save.
+                c.touch(now);
+            }
+        }
         if c.bcc_only {
             if let Some(t) = confirm(c, "bcc", "You were Bcc'd on this message. Replying to all reveals that. Press ⌘↩ again to send.".into()) {
                 return Ok(Some(t));
@@ -880,6 +1040,9 @@ impl ComposeEngine {
             snapshot: snapshot(&c),
             attempts: 0,
             next_try_ms: release,
+            draft_gone: c.draft_gone,
+            send_anyway: false,
+            seen: self.seen(&c),
         };
         tracing::info!(account = %entry.account, key = %key, release_in_ms = release - now, "send: held");
         // A draft's key comes back when it is cancelled and sent again.
@@ -915,6 +1078,8 @@ impl ComposeEngine {
         c.as_written = s.snapshot.as_written.clone();
         c.cursor = c.body.chars().count();
         c.draft_id = s.draft.clone();
+        c.base = s.seen.message.clone();
+        c.unanswered = s.seen.tried.clone();
         c.thread = s.thread.as_deref().map(ThreadId::new);
         c.reply_thread = s.snapshot.reply_thread.as_deref().map(ThreadId::new);
         c.sig = SigState::Converted;
@@ -993,11 +1158,14 @@ impl ComposeEngine {
                     thread: s.thread.as_deref().map(ThreadId::new),
                     rfc822: s.rfc822.clone(),
                 };
-                self.jobs.push(Job::Send { key: s.key.clone(), account: msg.account.clone(), msg, again: s.attempts > 1 });
+                let draft = match &s.draft {
+                    _ if s.send_anyway => DraftCheck::Skip,
+                    _ if s.draft_gone => DraftCheck::Gone,
+                    Some(d) => DraftCheck::Look(d.clone()),
+                    None => DraftCheck::Skip,
+                };
+                self.jobs.push(Job::Send { key: s.key.clone(), account: msg.account.clone(), msg, again: s.attempts > 1, draft });
             }
-        }
-        for k in &out {
-            self.held.remove(k);
         }
         if changed || self.sends.iter().any(|s| s.state == SendState::Sending) {
             self.persist();
@@ -1073,6 +1241,7 @@ impl ComposeEngine {
                 let s = &mut self.sends[pos];
                 // Released as a hold due now: it skips the backoff and is
                 // never judged overdue. Offline by choice still holds it.
+                s.send_anyway |= s.asks_about_draft();
                 s.state = SendState::Held;
                 s.release_at_ms = now;
                 s.next_try_ms = now;
@@ -1083,10 +1252,16 @@ impl ComposeEngine {
                 let s = self.sends.remove(pos);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
                 self.persist();
-                let c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
+                let mut c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
                 let id = c.id;
+                if s.asks_about_draft() {
+                    // The person knows: from here it is a new message.
+                    c.draft_gone = false;
+                    c.touch(self.now());
+                }
                 self.closed.remove(&id);
                 self.composers.insert(id, c);
+                self.save_now(id);
                 Some(id)
             }
             _ => {
@@ -1133,6 +1308,7 @@ impl ComposeEngine {
             }
             SendState::Queued { error } => format!("Not sent: {error}"),
             SendState::Sending => "Sending…".into(),
+            SendState::Overdue if s.draft_gone => DRAFT_GONE.into(),
             SendState::Overdue => "Overdue — not sent. Send now, Edit or Discard".into(),
         }
     }
@@ -1205,17 +1381,25 @@ impl ComposeEngine {
         match done {
             Done::DraftSaved { composer, account, rev, result } => {
                 let now = self.now();
-                self.out.remove(&composer);
+                let sent = self.out.remove(&composer);
                 let Some(c) = self.composers.get_mut(&composer) else {
                     // Sent or discarded meanwhile: a draft created now is orphaned.
+                    let held = self.held.values_mut().find(|c| c.id == composer);
                     if let Ok(d) = result {
-                        let still_needed = self.discarded.values().any(|c| c.id == composer);
-                        if let Some(c) = self.discarded.values_mut().find(|c| c.id == composer) {
-                            c.draft_id = Some(d.provider_draft_id.clone());
+                        // A send in its hold is checked against its draft, and
+                        // an undone one goes on in it.
+                        let discarded = self.discarded.values().any(|c| c.id == composer);
+                        let still_needed = self.sends.iter().any(|s| s.draft.as_deref() == Some(d.provider_draft_id.as_str()));
+                        if let Some(c) = held {
+                            // Undo Send goes on from this save.
+                            c.base = Some(d.provider_message_id.clone());
+                            c.unanswered.clear();
                         }
                         if !still_needed {
-                            self.jobs.push(Job::DeleteDraft { account, draft: d.provider_draft_id });
+                            self.drop_draft(account, d, if discarded { Why::Discarded } else { Why::Sent });
                         }
+                    } else if let Some(c) = held {
+                        c.unanswered.extend(sent);
                     }
                     return;
                 };
@@ -1224,17 +1408,28 @@ impl ComposeEngine {
                     Ok(d) => {
                         if c.account != account {
                             // Moved meanwhile: drop the copy in the old account.
-                            self.jobs.push(Job::DeleteDraft { account, draft: d.provider_draft_id });
+                            self.drop_draft(account, d, Why::Moved);
+                            return;
+                        }
+                        if c.draft_id.as_ref().is_some_and(|x| *x != d.provider_draft_id) {
+                            // The other version was chosen meanwhile.
+                            self.drop_draft(account, d, Why::Other);
                             return;
                         }
                         c.draft_id = Some(d.provider_draft_id.clone());
+                        c.base = Some(d.provider_message_id.clone());
+                        c.unanswered.clear();
                         c.saved_rev = c.saved_rev.max(rev);
                         c.saved_at_ms = Some(now);
-                        let known = KnownDraft { account, draft: d.provider_draft_id.clone(), message: d.provider_message_id.clone(), thread: d.thread_id.clone(), raw: Self::content(c, now).rfc822 };
+                        let known = KnownDraft { account, draft: d.provider_draft_id.clone(), message: d.provider_message_id.clone(), thread: d.thread_id.clone() };
+                        if let Some(f) = c.formatted.as_mut() {
+                            f.unsaved = false;
+                        }
                         let id = c.id;
+                        self.wanted(&known.account, &known.draft);
                         self.forget_known(&known.draft);
                         self.gone_drafts.remove(&known.message);
-                        self.known_drafts.push(known);
+                        self.remember(known);
                         if !self.composers[&id].dirty() {
                             self.kept_done(id);
                         } else if self.kept.contains_key(&id) {
@@ -1250,21 +1445,22 @@ impl ComposeEngine {
                         }
                     }
                     Err(ProviderError::NotFound) if c.draft_id.is_some() => {
-                        // Deleted elsewhere: recreate on the next save.
+                        // Sent or deleted elsewhere: recreate on the next save.
                         c.draft_id = None;
+                        c.draft_gone = true;
+                        super::elsewhere::line(c, super::elsewhere::RECREATED);
                     }
-                    Err(e) => self.notices.push(format!("Draft not saved: {e}")),
+                    Err(e) => {
+                        // It may have arrived all the same.
+                        c.unanswered.extend(sent);
+                        c.unanswered.dedup();
+                        self.notices.push(format!("Draft not saved: {e}"));
+                    }
                 }
             }
+            Done::DraftElsewhere { composer, account, draft, raw } => self.found_elsewhere(composer, account, draft, raw),
+            Done::DraftDropped { account, draft, result } => self.draft_dropped(&account, &draft, result),
             Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
-            Done::DraftDeleted { draft, result, .. } => {
-                self.forget_known(&draft);
-                if let Err(e) = result {
-                    if e != ProviderError::NotFound {
-                        self.notices.push(format!("Draft not deleted: {e}"));
-                    }
-                }
-            }
             Done::Sent { key, result } => {
                 let now = self.now();
                 let Some(pos) = self.sends.iter().position(|s| s.key == key) else { return };
@@ -1273,14 +1469,37 @@ impl ComposeEngine {
                         let s = self.sends.remove(pos);
                         tracing::info!(account = %s.account, key = %s.key, "send: accepted");
                         crate::reader::invite::mail_ended(&AccountId::new(s.account.clone()), &s.key, true);
+                        self.held.remove(&s.key);
                         self.confirmed.push_back(s.key.clone());
                         if self.confirmed.len() > CONFIRMED_KEPT {
                             self.confirmed.pop_front();
                         }
                         if let Some(d) = s.draft {
                             self.forget_known(&d);
-                            self.jobs.push(Job::DeleteDraft { account: AccountId::new(s.account), draft: d });
+                            let mut seen = s.seen;
+                            seen.tried.push(super::kept::fingerprint(&s.rfc822));
+                            self.drop_later(AccountId::new(s.account), d, seen, Why::Sent, None);
                         }
+                    }
+                    Err(SendError::DraftGone) => {
+                        let s = &mut self.sends[pos];
+                        tracing::warn!(account = %s.account, key = %s.key, "send: its draft is gone; asking");
+                        s.state = SendState::Overdue;
+                        if !s.draft_gone {
+                            // Forget the dead draft: an id kept from here on is
+                            // one saved since, for a send or an Edit to use up.
+                            s.draft_gone = true;
+                            s.draft = None;
+                            if let Some(c) = self.held.get_mut(&key) {
+                                c.draft_id = None;
+                            }
+                        }
+                        // Send Now and Quit: ending now would look like sent.
+                        if matches!(self.quit, Some(QuitState::Sending { .. })) {
+                            self.quit = None;
+                        }
+                        // This try stopped before the provider.
+                        s.attempts = s.attempts.saturating_sub(1);
                     }
                     Err(e) => {
                         let s = &mut self.sends[pos];
@@ -1289,6 +1508,7 @@ impl ComposeEngine {
                             SendError::Transient(_) => "transient",
                             SendError::AuthExpired => "auth_expired",
                             SendError::Rejected(_) => "rejected",
+                            SendError::DraftGone => "draft_gone",
                         };
                         tracing::warn!(account = %s.account, key = %s.key, attempt = s.attempts, error = class, "send: failed");
                         let error = match &e {
@@ -1296,6 +1516,7 @@ impl ComposeEngine {
                             SendError::Transient(m) => format!("{m}{WILL_RETRY}"),
                             SendError::AuthExpired => "Sign in again to send".to_string(),
                             SendError::Rejected(m) => m.clone(),
+                            SendError::DraftGone => DRAFT_GONE.to_string(),
                         };
                         s.state = SendState::Queued { error };
                         // Backoff: 30 s doubling, at most 15 minutes (REQ-CMP-31).
@@ -1329,26 +1550,20 @@ impl ComposeEngine {
                     self.notices.push(format!("Signatures not refreshed: {e}"));
                 }
             },
-            Done::Drafts { account, result } => {
-                let Ok(list) = result else { return };
-                let mut known: Vec<KnownDraft> = self.known_drafts.iter().filter(|k| k.account != account).cloned().collect();
-                for (d, raw) in list {
-                    let prev = self.known_drafts.iter().find(|k| k.draft == d.provider_draft_id);
-                    // Gmail mints a new message id per update; compare content too.
-                    let changed = prev.is_some_and(|p| p.message != d.provider_message_id || remote_fields(&p.raw) != remote_fields(&raw));
-                    if changed {
-                        if let Some(c) = self.composers.values_mut().find(|c| c.draft_id.as_deref() == Some(d.provider_draft_id.as_str())) {
-                            if c.dirty() || c.saving {
-                                let (body, subject, to) = remote_fields(&raw);
-                                c.conflict = Some(Conflict { other_body: body, other_subject: subject, other_to: to });
-                            } else {
-                                Self::apply_remote(c, &raw);
-                            }
-                        }
-                    }
-                    known.push(KnownDraft { account: account.clone(), draft: d.provider_draft_id, message: d.provider_message_id, thread: d.thread_id, raw });
+            Done::DraftFetched { token, result } => {
+                self.opening.retain(|(t, _)| *t != token);
+                let result = result.map(|f| *f).map_err(|e| match e {
+                    ProviderError::NotFound => OPEN_GONE.to_string(),
+                    ProviderError::Offline(_) => OPEN_OFFLINE.to_string(),
+                    ProviderError::Auth(_) => "The draft was not opened: sign in to the account again.".to_string(),
+                    e => format!("The draft was not opened: {e}"),
+                });
+                self.opened.push((token, self.now(), result));
+            }
+            Done::Drafts { account, since, result } => {
+                if let Ok(list) = result {
+                    self.drafts_listed(account, since, list);
                 }
-                self.known_drafts = known;
             }
         }
     }
@@ -1449,13 +1664,6 @@ pub fn strip_added(text: &str) -> String {
     lines[..end].join("\n").trim_end().to_string()
 }
 
-pub fn remote_fields(raw: &[u8]) -> (String, String, String) {
-    let p = fini_mime::ParsedMessage::parse(raw);
-    let body = p.text_bodies.first().map(|t| strip_added(&t.text)).unwrap_or_default();
-    let to = p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("To")).map(|h| super::original::field_text(&h.value)).unwrap_or_default();
-    (body, p.subject.unwrap_or_default(), to)
-}
-
 // ------------------------------------------------------------------ pump
 
 static HUMAN: std::sync::OnceLock<HumanCaller> = std::sync::OnceLock::new();
@@ -1470,7 +1678,7 @@ pub fn human() -> Option<&'static HumanCaller> {
     HUMAN.get()
 }
 
-async fn save_draft(b: &Backend, draft: Option<&str>, content: &DraftContent) -> Result<fini_provider::model::Draft, ProviderError> {
+async fn write_draft(b: &Backend, draft: Option<&str>, content: &DraftContent) -> Result<ProviderDraft, ProviderError> {
     match draft {
         Some(d) => b.drafts.update_draft(d, content).await,
         None => b.drafts.create_draft(content).await,
@@ -1487,6 +1695,43 @@ async fn already_sent(b: &Backend, msg: &OutgoingMessage) -> Result<Option<SendR
         Err(ProviderError::Offline(e)) => Err(SendError::Transient(format!("network: {e}"))),
         Err(_) => Err(SendError::Transient("Could not check Sent for an earlier copy".into())),
     }
+}
+
+/// Whether the message may go as far as its draft is concerned (REQ-CMP-54).
+/// Only the provider's clear "no such draft" stops it for a person to decide;
+/// when that cannot be found out, the send waits for its next try.
+async fn check_draft(b: &Backend, draft: &DraftCheck) -> Result<(), SendError> {
+    match draft {
+        DraftCheck::Skip => Ok(()),
+        DraftCheck::Gone => Err(SendError::DraftGone),
+        DraftCheck::Look(id) => match b.drafts.draft_now(id).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(SendError::DraftGone),
+            Err(ProviderError::Auth(_)) => Err(SendError::AuthExpired),
+            Err(ProviderError::Offline(e)) => Err(SendError::Transient(format!("network: {e}"))),
+            Err(_) => Err(SendError::Transient("Could not check the draft in Gmail".into())),
+        },
+    }
+}
+
+/// The draft as the provider has it now, attachments included.
+async fn fetch_draft(b: &Backend, find: DraftRef) -> Result<(ProviderDraft, Vec<u8>), ProviderError> {
+    let id = match find {
+        DraftRef::Id(id) => id,
+        DraftRef::Message { message, thread } => {
+            let list = b.drafts.list_drafts().await?;
+            let by_message = list.iter().find(|d| d.provider_message_id == message);
+            match by_message.or_else(|| list.iter().find(|d| d.thread_id.as_deref() == Some(thread.as_str()))) {
+                Some(d) => d.provider_draft_id.clone(),
+                None => {
+                    // A list can be incomplete: only its message settles it.
+                    b.drafts.get_raw(&message).await?;
+                    return Err(ProviderError::Protocol("Gmail did not list it".into()));
+                }
+            }
+        }
+    };
+    b.drafts.get_draft(&id).await
 }
 
 /// The draft in Gmail a kept text belongs to, as it is now. One Fini has the
@@ -1512,38 +1757,89 @@ async fn find_kept(b: &Backend, draft: Option<&str>, message_id: &str) -> Result
     Ok(None)
 }
 
+/// Save a draft, unless Gmail has a message in it that Fini has not seen:
+/// then that one comes back, and nothing is written. A change in the moment
+/// between the look and the write is not seen: Gmail has no "only if".
+async fn save_draft(b: &Backend, draft: Option<String>, content: &DraftContent, base: &Base) -> Result<Result<ProviderDraft, (ProviderDraft, Vec<u8>)>, ProviderError> {
+    let own = |raw: &[u8]| base.tried.contains(&super::kept::fingerprint(raw));
+    let id = match (draft, &base.message) {
+        (Some(id), Some(seen)) => {
+            let now = b.drafts.draft_now(&id).await?.ok_or(ProviderError::NotFound)?;
+            if now.provider_message_id != *seen {
+                let (d, raw) = b.drafts.get_draft(&id).await?;
+                if !own(&raw) {
+                    return Ok(Err((d, raw)));
+                }
+            }
+            Some(id)
+        }
+        (Some(id), None) => Some(id),
+        // Its first save got no answer: Gmail may have the draft.
+        (None, _) if !base.tried.is_empty() => match find_kept(b, None, &base.message_id).await? {
+            Some((d, raw)) if !own(&raw) => return Ok(Err((d, raw))),
+            found => found.map(|(d, _)| d.provider_draft_id),
+        },
+        (None, _) => None,
+    };
+    match write_draft(b, id.as_deref(), content).await {
+        // The conversation it answers may have been deleted for good since:
+        // then it is a draft on its own.
+        Err(ProviderError::NotFound | ProviderError::Http { status: 400, .. }) if content.thread_id.is_some() => {
+            write_draft(b, id.as_deref(), &DraftContent { thread_id: None, ..content.clone() }).await
+        }
+        r => r,
+    }
+    .map(Ok)
+}
+
+/// Delete a draft that is still what Fini knows of it. `false`: it changed
+/// on another device, and is left alone.
+async fn drop_draft(b: &Backend, draft: &str, seen: &Seen) -> Result<bool, ProviderError> {
+    let now = b.drafts.draft_now(draft).await?.ok_or(ProviderError::NotFound)?;
+    if seen.message.as_ref() != Some(&now.provider_message_id) {
+        let (_, raw) = b.drafts.get_draft(draft).await?;
+        if !seen.tried.contains(&super::kept::fingerprint(&raw)) {
+            return Ok(false);
+        }
+    }
+    b.drafts.delete_draft(draft).await.map(|()| true)
+}
+
 async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Done> {
     let missing = || ProviderError::Protocol("account has no provider".into());
     Some(match job {
-        Job::SaveDraft { composer, account, draft, content, rev } => {
+        Job::SaveDraft { composer, account, draft, content, rev, base } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
-                Some(b) => match save_draft(b, draft.as_deref(), &content).await {
-                    // The conversation it answers may have been deleted for
-                    // good since: then it is a draft on its own.
-                    Err(ProviderError::NotFound | ProviderError::Http { status: 400, .. }) if content.thread_id.is_some() => {
-                        save_draft(b, draft.as_deref(), &DraftContent { thread_id: None, ..content }).await
-                    }
+                Some(b) => save_draft(b, draft, &content, &base).await,
+            };
+            match result {
+                Ok(Err((draft, raw))) => Done::DraftElsewhere { composer, account, draft, raw },
+                Ok(Ok(d)) => Done::DraftSaved { composer, account, rev, result: Ok(d) },
+                Err(e) => Done::DraftSaved { composer, account, rev, result: Err(e) },
+            }
+        }
+        Job::DropDraft { account, draft, seen } => {
+            let result = match backends.get(&account) {
+                None => Err(missing()),
+                Some(b) => match drop_draft(b, &draft, &seen).await {
+                    Err(ProviderError::NotFound) => Ok(true),
                     r => r,
                 },
             };
-            Done::DraftSaved { composer, account, rev, result }
+            Done::DraftDropped { account, draft, result }
         }
-        Job::DeleteDraft { account, draft } => {
-            let result = match backends.get(&account) {
-                None => Err(missing()),
-                Some(b) => b.drafts.delete_draft(&draft).await,
-            };
-            Done::DraftDeleted { account, draft, result }
-        }
-        Job::Send { key, account, msg, again } => {
+        Job::Send { key, account, msg, again, draft } => {
             let result = match (backends.get(&account), human()) {
                 (Some(b), Some(h)) => match if again { already_sent(b, &msg).await } else { Ok(None) } {
                     Ok(Some(receipt)) => {
                         tracing::info!(account = %account, key = %key, "send: already in Sent");
                         Ok(receipt)
                     }
-                    Ok(None) => fini_core::send(h, b.send.as_ref(), msg).await,
+                    Ok(None) => match check_draft(b, &draft).await {
+                        Ok(()) => fini_core::send(h, b.send.as_ref(), msg).await,
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
                 },
                 (None, _) => Err(SendError::Rejected("this account cannot send".into())),
@@ -1574,6 +1870,13 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
             };
             Done::SendAs { account, result }
         }
+        Job::OpenDraft { token, account, find } => {
+            let result = match backends.get(&account) {
+                None => Err(missing()),
+                Some(b) => fetch_draft(b, find).await.map(|(draft, raw)| Box::new(Fetched { parts: super::reopen::read(&raw), account, draft, raw })),
+            };
+            Done::DraftFetched { token, result }
+        }
         Job::CheckKept { composer, account, draft, message_id } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
@@ -1581,7 +1884,7 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
             };
             Done::KeptChecked { composer, account, result }
         }
-        Job::ListDrafts { account } => {
+        Job::ListDrafts { account, since, open } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
                 Some(b) => {
@@ -1589,7 +1892,8 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
                     match b.drafts.list_drafts().await {
                         Ok(list) => {
                             for d in list {
-                                let raw = b.drafts.get_raw(&d.provider_message_id).await.unwrap_or_default();
+                                let changed = open.iter().any(|(id, base)| *id == d.provider_draft_id && *base != d.provider_message_id);
+                                let raw = if changed { b.drafts.get_raw(&d.provider_message_id).await.ok() } else { None };
                                 out.push((d, raw));
                             }
                             Ok(out)
@@ -1598,7 +1902,7 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
                     }
                 }
             };
-            Done::Drafts { account, result }
+            Done::Drafts { account, since, result }
         }
     })
 }

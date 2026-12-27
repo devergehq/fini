@@ -161,6 +161,32 @@ fn set_27_the_sheet_answers_to_enter_escape_and_tab(cx: &mut TestAppContext) {
     assert!(r.calls() == ["consent"] && r.on("client"));
 }
 
+/// A field in another pane was still being edited. Going to the calendar ends
+/// that, so the sheet has Escape and the letters.
+#[gpui::test]
+fn set_27_no_field_is_edited_behind_the_sheet(cx: &mut TestAppContext) {
+    let mut r = open(cx, "editing", OfflineCalendar::new(false, vec![]));
+    let name = r.shared.borrow().settings.account("client").unwrap().name.clone();
+    r.view.update(&mut r.vcx, |v, w, cx| v.select_pane(Pane::Accounts, w, cx)).unwrap();
+    r.settle();
+    r.view.update(&mut r.vcx, |v, _, cx| {
+        v.editing = Some((sv::EditTarget::AccountName("client".into()), fini_app::state::text::TextBuffer::new(&name)));
+        cx.notify();
+    }).unwrap();
+    r.key("x");
+    let editing = |r: &mut Rig| r.view.update(&mut r.vcx, |v, _, _| v.editing.as_ref().map(|(_, b)| b.text.clone())).unwrap();
+    assert_eq!(editing(&mut r), Some(format!("{name}x")), "the key went to the field");
+    r.click("pane-calendar");
+    assert_eq!(editing(&mut r), None);
+    r.click("calendar-on-client");
+    r.key("y");
+    assert!(r.drawn("calendar-consent") && editing(&mut r).is_none());
+    assert_eq!(r.view.update(&mut r.vcx, |v, _, _| v.query.text.clone()).unwrap(), "", "nor does a letter go to the search");
+    r.key("escape");
+    assert!(!r.drawn("calendar-consent") && r.calls().is_empty(), "Escape is Not now");
+    assert_eq!(r.shared.borrow().settings.account("client").unwrap().name, name);
+}
+
 #[gpui::test]
 fn set_27_removing_the_permission_forgets_it_and_the_next_on_asks_again(cx: &mut TestAppContext) {
     let mut r = open(cx, "remove", OfflineCalendar::new(false, vec![]));

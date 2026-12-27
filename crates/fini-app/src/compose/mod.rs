@@ -13,6 +13,7 @@
 pub mod addr;
 pub mod composer;
 pub mod contacts;
+pub mod elsewhere;
 pub mod engine;
 pub mod identity;
 pub mod kept;
@@ -22,6 +23,7 @@ pub mod original;
 pub mod quit;
 pub mod quote;
 pub mod quote_remote;
+pub mod reopen;
 pub mod signature;
 pub mod sig_fetch;
 pub mod sig_images;
@@ -37,13 +39,14 @@ use crate::state::layout::WindowKind;
 use crate::state::mailbox::View;
 use crate::state::text::TextBuffer;
 use crate::state::toast::{Toast, Undoes};
-use crate::views::main::model::{ComposeHost, Pane, Placement, Request, Shared, SharedRef, WindowModel};
+use crate::views::main::model::{ComposeHost, Dialog, Pane, Placement, Request, Shared, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use composer::{ComposerId, Field, Kind, SigState};
-use engine::{Picker, PickerKind, QuitState};
+use engine::{DraftRef, OpenDraft, Picker, PickerKind, QuitState};
 use gpui::{AnyElement, Context};
 use fini_core::ids::{AccountId, DraftId, ThreadId};
 use fini_core::label::Label;
+use fini_core::security::phishing::reply_question;
 use fini_core::triage::TriageAction;
 use fini_core::undo::UndoEntry;
 use std::cell::{Cell, RefCell};
@@ -97,7 +100,13 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
                         sync_signatures(&shared, &eng);
                     }
                     crate::views::compose::kick(&eng);
-                    cx.update(|cx| cx.refresh_windows());
+                    cx.update(|cx| {
+                        // A fetched draft opens now, not at the next tick.
+                        if let Some(shared) = weak.upgrade().filter(|_| eng.borrow().has_opened()) {
+                            crate::views::compose::tick_app(cx, &shared);
+                        }
+                        cx.refresh_windows()
+                    });
                 }
             })
             .detach();
@@ -200,6 +209,7 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
         drop(s);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
+        e.tidy_opened();
         (resume, e.release_due(false))
     };
     {
@@ -273,6 +283,24 @@ pub fn countdown(w: &mut WindowModel, eng: &EngineRef, start: bool) {
 pub struct ComposeArea {
     active: Cell<Option<ComposerId>>,
     was_focused: Cell<bool>,
+    /// Drafts this window asked for (REQ-CMP-47).
+    asked: RefCell<Vec<Asked>>,
+}
+
+struct Asked {
+    token: u64,
+    find: DraftRef,
+    /// The conversation that was in focus.
+    from: Option<ThreadId>,
+}
+
+const OPENING: &str = "Opening draft…";
+
+/// This window's composer waits for the answer about a draft's formatting.
+pub fn asks(w: &WindowModel) -> bool {
+    let eng = engine(&w.shared);
+    let e = eng.borrow();
+    w.compose.as_ref().and_then(|h| e.hosts.get(&h.draft.id)).and_then(|id| e.get(*id)).is_some_and(|c| c.asks())
 }
 
 /// ⌘V with an image on the pasteboard: an inline `cid:` part at the cursor of
@@ -518,9 +546,12 @@ impl ComposeArea {
         }
         self.was_focused.set(focused);
         let stale = e.stale(id);
+        let newer = !stale && e.take_newer(id);
         drop(e);
         if stale {
             self.close_host(w);
+        } else if newer {
+            self.show_version(w, eng);
         }
     }
 
@@ -537,6 +568,14 @@ impl ComposeArea {
         if c.quote.is_some() && !c.quote_removed && host.draft.quote.is_none() {
             host.draft.quote = c.quote.as_ref().map(|q| HostQuote { text: q.attribution.clone(), expanded: q.expanded });
         }
+    }
+
+    /// Another version is in the composer now: the window shows all of it.
+    fn show_version(&self, w: &mut WindowModel, eng: &EngineRef) {
+        if let (Some(id), Some(host)) = (self.active.get(), w.compose.as_mut()) {
+            host.draft.quote = eng.borrow().get(id).and_then(|c| host_draft(c).quote);
+        }
+        self.push(w, eng);
     }
 
     /// Show a composer: inline in this window for a reply whose thread this
@@ -562,6 +601,87 @@ impl ComposeArea {
         } else {
             eng.borrow_mut().hosts.insert(draft.id, id);
             w.requests.push(Request::OpenCompose(Box::new(draft)));
+        }
+    }
+
+    /// Fetch a draft from the provider; [`Self::tick`] shows it.
+    fn fetch(&self, eng: &EngineRef, account: &AccountId, find: DraftRef, from: Option<ThreadId>) {
+        if self.asked.borrow().iter().any(|a| a.find == find) {
+            return;
+        }
+        let token = eng.borrow_mut().fetch_draft(account, find.clone());
+        self.asked.borrow_mut().push(Asked { token, find, from });
+    }
+
+    /// Show a draft whose composer is here already.
+    fn open_here(&self, w: &mut WindowModel, eng: &EngineRef, id: ComposerId) {
+        if self.active.get() == Some(id) && w.compose.is_some() {
+            w.focus = Pane::Compose;
+        } else if eng.borrow_mut().closed.remove(&id) {
+            let thread = eng.borrow().get(id).and_then(|c| c.reply_thread.clone());
+            self.show(w, eng, id, thread);
+        } else {
+            eng.borrow_mut().focus_requests.push(id);
+        }
+    }
+
+    /// Show the drafts this window asked for that are here now.
+    fn show_fetched(&self, w: &mut WindowModel, eng: &EngineRef) {
+        let mut here = vec![];
+        self.asked.borrow_mut().retain(|a| {
+            let mut e = eng.borrow_mut();
+            if let Some(r) = e.take_opened(a.token) {
+                here.push((a.from.clone(), r));
+                return false;
+            }
+            // One dropped (the Mac slept) can be asked for again.
+            e.is_opening(a.token)
+        });
+        if here.is_empty() {
+            if !self.asked.borrow().is_empty() && w.toast.is_none() {
+                w.toast = Some(OPENING.into());
+            }
+            return;
+        }
+        if w.toast.as_ref().is_some_and(|t| t.parts().0 == OPENING) {
+            w.toast = None;
+        }
+        for (from, r) in here {
+            let fetched = match r {
+                Ok(f) => f,
+                Err(line) => {
+                    crate::views::main::model::notice(&w.shared, line);
+                    continue;
+                }
+            };
+            let r = {
+                let s = w.shared.borrow();
+                let mb = &s.mailbox;
+                eng.borrow_mut().open_draft(fetched, |thread, irt| {
+                    // A reply into a synced thread: same provider thread with other
+                    // messages, or In-Reply-To matching a synced message.
+                    let by_thread = mb.thread(&ThreadId::new(thread)).filter(|t| t.messages.iter().any(|m| mb.messages.get(m).is_some_and(|m| !m.labels.contains(&Label::Draft))));
+                    if let Some(t) = by_thread {
+                        return Some(t.id.clone());
+                    }
+                    let irt = irt?.trim().trim_matches(['<', '>']).to_string();
+                    mb.messages.values().find(|m| m.rfc822_id.as_deref().map(|i| i.trim_matches(['<', '>'])) == Some(irt.as_str())).map(|m| m.thread_id.clone())
+                })
+            };
+            match r {
+                // While it was fetched the person went on: a window of its
+                // own leaves their place, and what they write, alone.
+                OpenDraft::Show(id, Some(_)) if w.compose.is_some() || w.focused_thread() != from => {
+                    let d = eng.borrow().get(id).map(host_draft);
+                    if let Some(d) = d {
+                        eng.borrow_mut().hosts.insert(d.id, id);
+                        w.requests.push(Request::OpenCompose(Box::new(d)));
+                    }
+                }
+                OpenDraft::Show(id, thread) => self.show(w, eng, id, thread),
+                OpenDraft::AlreadyOpen(id) => self.open_here(w, eng, id),
+                OpenDraft::BeingSent => crate::views::main::model::notice(&w.shared, "This draft is being sent. Its message is in the Outbox.".into()),
+            }
         }
     }
 
@@ -598,6 +718,18 @@ impl ComposeArea {
         }
         let msg = w.shared.borrow().mailbox.latest(&t).cloned();
         let Some(msg) = msg else { return false };
+        // A sender the provider could not confirm: ask first (REQ-SEC-15).
+        let confirmed = w.reply_anyway.take();
+        if confirmed.as_ref().is_some_and(|id| *id != msg.id) {
+            return true; // another message is in focus by now: nothing was asked about it
+        }
+        if kind != Kind::Forward && confirmed.is_none() {
+            let notice = crate::reader::sender::notice(&w.shared, &msg);
+            if let Some(question) = reply_question(notice.as_ref()) {
+                w.dialog = Some(Dialog::ReplyAnyway { question, message: msg.id, all: kind == Kind::ReplyAll, arg: arg.map(str::to_string) });
+                return true;
+            }
+        }
         // Text selected in this thread's reader becomes the quote (REQ-CMP-21).
         let picked = crate::reader::states().into_iter().find_map(|s| {
             let mut s = s.borrow_mut();
@@ -684,6 +816,7 @@ impl ComposeArea {
     fn tick(&self, w: &mut WindowModel, eng: &EngineRef) {
         let resumed = tick_engine(&w.shared, eng);
         countdown(w, eng, resumed);
+        self.show_fetched(w, eng);
         let mut e = eng.borrow_mut();
         let now = e.now();
         if let Some(QuitState::Sending { until_ms }) = e.quit {
@@ -1014,6 +1147,10 @@ impl ComposeArea {
                 let mut e = eng.borrow_mut();
                 e.person_saves(id);
                 e.save_now(id);
+                if closes && e.get(id).is_some_and(|c| c.asks()) {
+                    // The text is nowhere else yet: the question first.
+                    return true;
+                }
                 if closes {
                     let thread = e.get(id).and_then(|c| c.reply_thread.clone());
                     let has = e.get(id).is_some_and(|c| c.has_content());
@@ -1241,7 +1378,7 @@ impl ComposeArea {
             "fini.compose.keep_this" | "fini.compose.use_other" => {
                 let Some(id) = self.active.get() else { return false };
                 eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this"));
-                self.push(w, &eng);
+                self.show_version(w, &eng);
                 true
             }
             "fini.compose.spelling" => {
@@ -1270,13 +1407,25 @@ impl ComposeArea {
             }
             "fini.open" => {
                 if w.view == View::Drafts {
-                    if let Some(t) = w.focused_thread() {
-                        let draft = eng.borrow().known_drafts.iter().find(|k| k.thread.as_deref() == Some(t.as_str())).map(|k| k.draft.clone());
-                        if let Some(d) = draft {
-                            return self.run_cmd(w, &eng, "fini.draft.open", Some(&d));
-                        }
+                    let Some(t) = w.focused_thread() else { return false };
+                    let known = eng.borrow().known_drafts.iter().rfind(|k| k.thread.as_deref() == Some(t.as_str())).map(|k| (k.account.clone(), k.draft.clone()));
+                    let here = known.as_ref().and_then(|(_, d)| eng.borrow().draft_here(d));
+                    if let Some(id) = here {
+                        self.open_here(w, &eng, id);
+                        return true;
                     }
-                    return false;
+                    let message = {
+                        let s = w.shared.borrow();
+                        let of = s.mailbox.thread(&t).map(|t| t.messages.clone()).unwrap_or_default();
+                        of.iter().rev().filter_map(|m| s.mailbox.messages.get(m)).find(|m| m.labels.contains(&Label::Draft)).map(|m| (m.account_id.clone(), m.id.to_string()))
+                    };
+                    let (account, find) = match (message, known) {
+                        (Some((a, message)), _) => (a, DraftRef::Message { message, thread: t.to_string() }),
+                        (None, Some((a, d))) => (a, DraftRef::Id(d)),
+                        (None, None) => return false,
+                    };
+                    self.fetch(&eng, &account, find, Some(t));
+                    return true;
                 }
                 let parked = w.focused_thread().and_then(|t| eng.borrow().parked.get(&t).copied().map(|id| (t, id)));
                 match parked {
@@ -1290,31 +1439,22 @@ impl ComposeArea {
             }
             "fini.draft.open" => {
                 let Some(d) = arg else { return false };
-                let r = {
-                    let s = w.shared.borrow();
-                    let mb = &s.mailbox;
-                    eng.borrow_mut().open_draft(d, |thread, irt| {
-                        // A reply into a synced thread: same provider thread with other
-                        // messages, or In-Reply-To matching a synced message.
-                        let by_thread = mb.thread(&ThreadId::new(thread)).filter(|t| t.messages.iter().any(|m| mb.messages.get(m).is_some_and(|m| !m.labels.contains(&Label::Draft))));
-                        if let Some(t) = by_thread {
-                            return Some(t.id.clone());
-                        }
-                        let irt = irt?.trim().trim_matches(['<', '>']).to_string();
-                        mb.messages.values().find(|m| m.rfc822_id.as_deref().map(|i| i.trim_matches(['<', '>'])) == Some(irt.as_str())).map(|m| m.thread_id.clone())
-                    })
-                };
-                match r {
-                    Some(Ok((id, thread))) => self.show(w, &eng, id, thread),
-                    Some(Err(id)) => {
-                        if self.active.get() == Some(id) {
-                            w.focus = Pane::Compose;
-                        } else {
-                            eng.borrow_mut().focus_requests.push(id);
-                        }
-                    }
+                let here = eng.borrow().draft_here(d);
+                if let Some(id) = here {
+                    self.open_here(w, &eng, id);
+                    return true;
+                }
+                let account = eng.borrow().known_drafts.iter().find(|k| k.draft == d).map(|k| k.account.clone());
+                match account {
+                    Some(a) => self.fetch(&eng, &a, DraftRef::Id(d.to_string()), w.focused_thread()),
                     None => crate::views::main::model::notice(&w.shared, "Draft not found".into()),
                 }
+                true
+            }
+            "fini.compose.formatting.edit" | "fini.compose.formatting.cancel" => {
+                let Some(id) = self.active.get() else { return false };
+                eng.borrow_mut().answer_formatting(id, cmd.ends_with("edit"));
+                self.push(w, &eng);
                 true
             }
             "fini.toggle_offline" => {
@@ -1325,6 +1465,14 @@ impl ComposeArea {
                 true
             }
             "app.quit" => {
+                let asking = eng.borrow().asking();
+                if !asking.is_empty() {
+                    let mut e = eng.borrow_mut();
+                    e.focus_requests.extend(asking);
+                    drop(e);
+                    crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
+                    return true;
+                }
                 let held = !eng.borrow().held_keys().is_empty();
                 if held {
                     eng.borrow_mut().quit = Some(QuitState::Asking);

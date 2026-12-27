@@ -100,8 +100,8 @@ The Edit menu lists only what Fini implements. GPUI has no native text view (14)
 | — | | | | |
 | Find ▸ Search Mail… | `fini.search` | ⌥⌘F | `/` | always (local cache or *online*) |
 | Find ▸ Find in Message… | `fini.find` / `text.find` in compose | ⌘F | | *reader* or *compose* |
-| Find ▸ Find Next | `fini.find_next` | ⌘G | | an active find |
-| Find ▸ Find Previous | `fini.find_previous` | ⇧⌘G | | an active find |
+| Find ▸ Find Next | `fini.find_next` | ⌘G | `⏎` | an active find |
+| Find ▸ Find Previous | `fini.find_previous` | ⇧⌘G | `⇧⏎` | an active find |
 | — | | | | |
 | Spelling ▸ Show Spelling and Grammar | `spelling.panel` | ⇧⌘; | | *compose* text |
 | Spelling ▸ Check Document Now | `spelling.next` | ⌘; | | *compose* text |
