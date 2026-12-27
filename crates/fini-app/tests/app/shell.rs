@@ -212,6 +212,61 @@ fn tri_28_sidebar_counts_from_live_hub_and_done_updates_in_one_frame(cx: &mut Te
     fini_app::reader::configure(|s| s.mark_read = fini_render::readstate::MarkRead::default());
 }
 
+/// One account with 47 conversations in the inbox, 4 of them read: 1
+/// critical, 1 important and 2 of the 45 other ones.
+pub fn one_account_some_read() -> SharedRef {
+    let mut t = Triage::with_defaults();
+    let mut account = Account::new(AccountId::new("me"), "me@example.com".to_string(), ProviderKind::Gmail, Ownership::Mine);
+    account.display_name = "Personal".into();
+    t.add_account(AccountInfo::new(account, "ME", "#3b82f6"));
+    let mut add = |id: String, from: &str, subject: &str, reason: Option<&str>, read: bool, n: i64| {
+        let mut it = item("me", &id, from, subject, NOW - n);
+        if let Some(r) = reason {
+            it = it.with_header("X-GitHub-Reason", r);
+        }
+        it.auth = AuthResults::dkim_pass(from.split_once('@').unwrap().1);
+        if read {
+            it.message.labels.remove(&Label::Unread);
+        }
+        t.ingest(it, NOW);
+    };
+    add("c".into(), "no-reply@accounts.google.com", "Security alert: new sign-in", None, true, 0);
+    add("i".into(), "notifications@github.com", "Review requested", Some("review_requested"), true, 1);
+    for i in 0..45 {
+        add(format!("o{i}"), "notifications@github.com", "Run failed: CI", Some("ci_activity"), i < 2, 10 + i);
+    }
+    let hub = Hub::new(t);
+    runtime::install(hub.clone());
+    let shared = shared_with(Mailbox::default());
+    mirror(&hub, &mut shared.borrow_mut().mailbox);
+    shared.borrow_mut().now_ms = NOW;
+    shared
+}
+
+/// "All accounts" counts unread conversations, as each account's row does:
+/// with one account both rows say the same. The number itself, as drawn, is
+/// `pixels_all_accounts_and_the_only_account_draw_the_same_number`.
+#[gpui::test]
+fn tri_28_all_accounts_is_the_sum_of_the_accounts(cx: &mut TestAppContext) {
+    let shared = one_account_some_read();
+    let s2 = shared.clone();
+    cx.update(|cx| app::init(cx, s2));
+    let (view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(shared, WindowKind::Viewer), None, window, cx));
+    vcx.simulate_resize(size(px(1300.), px(800.)));
+    vcx.run_until_parked();
+    vcx.simulate_accessibility_activation();
+    vcx.run_until_parked();
+    let tree = vcx.update(|w, _| w.debug_a11y_tree_json()).expect("a11y tree");
+    let footer = view.update(vcx, |v, _| v.footer_counts());
+    vcx.update(|w, _| w.remove_window());
+    vcx.run_until_parked();
+    runtime::uninstall();
+    assert!(tree.contains("\"Personal, 43 unread\""), "the account");
+    assert!(tree.contains("\"All accounts, 43 unread\""), "all accounts");
+    // The footer says what the list holds, read or not.
+    assert_eq!(footer, "1 important · 45 other");
+}
+
 /// Counting goes through every thread, so the first frame after a change does
 /// it once, for the counts and the Critical figure together, and the frames
 /// after it not at all.
