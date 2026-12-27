@@ -15,6 +15,7 @@ pub mod select;
 pub mod darkmode;
 pub mod links;
 pub mod reader;
+pub mod form;
 pub mod simplified;
 pub mod export;
 pub mod quarantine;

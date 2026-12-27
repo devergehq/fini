@@ -538,6 +538,9 @@ impl fini_provider::Provider for Asked {
     async fn get_draft(&self, _: &str) -> ProviderResult<(Draft, Vec<u8>)> {
         unreachable!("this test asks for one message only")
     }
+    async fn draft_now(&self, _: &str) -> ProviderResult<Option<Draft>> {
+        unreachable!("this test asks for one message only")
+    }
     async fn read_state_record(&self) -> ProviderResult<Option<serde_json::Value>> {
         unreachable!("this test asks for one message only")
     }

@@ -202,6 +202,11 @@ impl MockState {
         true
     }
 
+    /// Forget the answers set with `script` and `hang_up`.
+    pub fn clear_scripts(&mut self) {
+        self.scripted.clear();
+    }
+
     pub fn insert_message(&mut self, m: MockMessage) {
         let id = m.id.clone();
         self.messages.insert(id.clone(), m);

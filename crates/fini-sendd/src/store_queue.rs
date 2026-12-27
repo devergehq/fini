@@ -56,6 +56,7 @@ impl ScheduledQueue for StoreQueue {
             ScheduledOutcome::Sent(receipt) => ScheduledStatus::Sent(receipt.message.as_str().to_owned()),
             ScheduledOutcome::Failed(why) => ScheduledStatus::Failed(why.clone()),
             ScheduledOutcome::Overdue => ScheduledStatus::Overdue,
+            ScheduledOutcome::DraftGone => ScheduledStatus::DraftGone,
             ScheduledOutcome::Retry(why) => ScheduledStatus::Retry(why.clone()),
         };
         self.store.record_send(id, &status, (self.now_ms)()).map_err(|e| e.to_string())

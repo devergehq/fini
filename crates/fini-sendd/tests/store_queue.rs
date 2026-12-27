@@ -70,3 +70,37 @@ async fn plt_25_sendd_sends_due_send_from_the_store_queue_and_records_it() {
     // A send remains (the future one and the overdue one): the agent stays registered.
     assert_eq!(platform.state.lock().unwrap().send_agent, ServiceStatus::Enabled);
 }
+
+/// REQ-CMP-54: a send whose draft is gone stays in the store for the app, and
+/// no later run takes it up again.
+#[tokio::test]
+async fn cmp_54_a_scheduled_send_whose_draft_is_gone_stays_and_is_not_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StorePaths { data_dir: tmp.path().join("Application Support/Fini"), cache_dir: tmp.path().join("Caches/Fini") };
+    let secrets = Arc::new(MemorySecretStore::new());
+    let now = 1_800_000_000_000i64;
+    Store::open(paths.clone(), &*secrets)
+        .unwrap()
+        .schedule_send(&ScheduledRow {
+            id: "s1".into(),
+            provider: "gmail".into(),
+            message: OutgoingMessage { account: "acct-gmail".into(), draft: Some("draft-s1".into()), thread: None, rfc822: vec![] },
+            due_at_ms: now - MIN_MS,
+        })
+        .unwrap();
+    let send = SendMock::start();
+    *send.fail_status.lock().unwrap() = Some(404);
+    let provider = GmailSendProvider::with_base_url(send.url.clone(), Arc::new(fini_send::mock::StaticTokens("ya29.fake")));
+    let platform = FakePlatform::default();
+    let human = HumanCaller::for_tests();
+    let dyn_secrets: Arc<dyn SecretStore> = secrets.clone();
+    for (at, failed) in [(now, vec!["s1".to_string()]), (now + MIN_MS, vec![])] {
+        let r = run(&paths.data_dir, |lock| StoreQueue::open(paths.clone(), &*dyn_secrets, lock), &human, &provider, &platform, at).await.unwrap();
+        assert_eq!(r, RunOutcome::Ran { sent: vec![], overdue: vec![], failed, retry: vec![], remaining: 1 });
+        // Gmail would take it now: still nobody has said to send it.
+        *send.fail_status.lock().unwrap() = None;
+    }
+    assert!(send.sent().is_empty(), "nothing was accepted");
+    let events = Store::open(paths, &*secrets).unwrap().events().unwrap();
+    assert!(events.iter().any(|(k, _)| k == "scheduled_draft_gone"), "{events:?}");
+}

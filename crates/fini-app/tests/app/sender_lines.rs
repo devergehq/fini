@@ -450,6 +450,9 @@ fn sec_16_known_means_written_to(cx: &mut TestAppContext) {
         snapshot: fini_app::compose::store::Snapshot { cc: "Jane <jane@new-job.example>".into(), ..Default::default() },
         attempts: 0,
         next_try_ms: i64::MAX,
+        draft_gone: false,
+        send_anyway: false,
+        seen: Default::default(),
     };
     fini_app::compose::engine(&o.shared).borrow_mut().sends.push(send);
     o.vcx.update(|w, _| w.refresh());

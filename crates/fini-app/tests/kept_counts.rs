@@ -400,7 +400,6 @@ fn two_windows_draw_what_the_mail_gives_after_every_change(cx: &mut TestAppConte
                             draft: "elsewhere".into(),
                             message: "elsewhere-m".into(),
                             thread: Some(thread.thread.to_string()),
-                            raw: vec![],
                         });
                     }
                 }
@@ -601,7 +600,6 @@ fn a_command_takes_only_the_threads_it_changes(cx: &mut TestAppContext) {
                 draft: "d".into(),
                 message: "dm".into(),
                 thread: Some("t5".into()),
-                raw: vec![],
             };
             fini_app::compose::engine(&app.shared).borrow_mut().known_drafts.push(draft);
             app.settle();

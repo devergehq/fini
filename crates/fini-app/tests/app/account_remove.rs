@@ -408,7 +408,6 @@ fn cmp_04_an_idle_window_follows_the_known_drafts(cx: &mut TestAppContext) {
         draft: "elsewhere".into(),
         message: "elsewhere-m".into(),
         thread: Some(t.to_string()),
-        raw: vec![],
     };
     eng.borrow_mut().known_drafts.push(known(&r));
     assert!(idle.pass(&mut r), "drawn by the next pass");
@@ -546,6 +545,150 @@ fn cmp_31_an_idle_app_sends_a_waiting_message_when_its_account_returns(cx: &mut 
     assert_eq!(server.sent.lock().unwrap().len(), 1);
 }
 
+// ------------------------- drafts changed on another device (REQ-CMP-10)
+
+impl Rig<'_> {
+    fn drafts(&self) -> Arc<dyn fini_provider::Provider> {
+        fini_app::compose::engine(&self.shared).borrow().backends[&self.account].drafts.clone()
+    }
+    /// The next sync, what the loop makes of it, and compose's own ticker.
+    fn synced(&mut self, ui: &mut Idle) {
+        self.clock.advance(60_000);
+        runtime::runtime().block_on(self.integ.tick(NOW as i64));
+        self.settled(ui);
+    }
+    fn settled(&mut self, ui: &mut Idle) {
+        for _ in 0..3 {
+            ui.pass(self);
+            pump(self);
+            self.vcx.executor().advance_clock(Duration::from_millis(500));
+            self.vcx.run_until_parked();
+        }
+    }
+    fn body(&mut self) -> String {
+        self.view.update(self.vcx, |v, _| v.model.compose.as_ref().expect("a composer").draft.body.text.clone())
+    }
+    fn on_phone(&self, draft: &str, thread: &ThreadId, text: &str) {
+        let rfc822 = format!("From: {ADDRESS}\r\nTo: kate@client.example\r\nSubject: Re: Plans\r\n\r\n{text}\r\n").into_bytes();
+        let content = fini_provider::model::DraftContent { rfc822, thread_id: Some(thread.to_string()) };
+        runtime::runtime().block_on(self.drafts().update_draft(draft, &content)).unwrap();
+    }
+    /// A saved reply that is open: its thread and draft.
+    fn saved_reply(&mut self) -> (ThreadId, String) {
+        let t = reply(self);
+        self.run("fini.compose.save", None);
+        pump(self);
+        let d = runtime::runtime().block_on(self.drafts().list_drafts()).unwrap();
+        let d = d.into_iter().find(|d| d.thread_id.as_deref() == Some(t.as_str())).expect("saved");
+        (t, d.provider_draft_id)
+    }
+}
+
+/// Nobody touches the Mac: the next sync brings the phone's text.
+#[gpui::test]
+fn cmp_10_the_next_sync_shows_what_the_phone_wrote(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (t, draft) = r.saved_reply();
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    r.settled(&mut ui);
+    assert!(r.body().contains("Half-written reply"));
+    r.on_phone(&draft, &t, "Finished on the phone");
+    r.settled(&mut ui);
+    assert!(r.body().contains("Half-written reply"), "not before a sync");
+    r.synced(&mut ui);
+    assert_eq!(r.body().trim(), "Finished on the phone");
+    let eng = fini_app::compose::engine(&r.shared);
+    let said: Vec<String> = eng.borrow().composers.values().flat_map(|c| c.warnings.clone()).collect();
+    assert_eq!(said.len(), 1, "a line says so: {said:?}");
+    assert!(r.vcx.debug_bounds("compose-conflict").is_none());
+}
+
+/// Typed here and not saved yet when the sync finds the phone's version.
+#[gpui::test]
+fn cmp_10_the_next_sync_asks_when_both_changed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (t, draft) = r.saved_reply();
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    r.settled(&mut ui);
+    // The clock stands still: only the sync can make Fini save.
+    let eng = fini_app::compose::engine(&r.shared);
+    let now = eng.borrow().now();
+    eng.borrow_mut().set_clock(now);
+    r.on_phone(&draft, &t, "Finished on the phone");
+    r.view.update(r.vcx, |v, _| v.model.edit(Some(" and more")));
+    r.run("fini.compose.tick", None);
+    assert!(r.vcx.debug_bounds("compose-conflict").is_none());
+    r.synced(&mut ui);
+    assert!(r.vcx.debug_bounds("compose-conflict").is_some(), "the banner is drawn");
+    assert!(r.body().contains("and more"), "with Fini's text under it");
+    let of_thread = runtime::runtime().block_on(r.drafts().list_drafts()).unwrap().into_iter().filter(|d| d.thread_id.as_deref() == Some(t.as_str())).count();
+    assert_eq!(of_thread, 2, "both are in Gmail");
+}
+
+/// A reply begun on the phone marks its row, until it is gone there. It is
+/// found at the start too, before any sync.
+#[gpui::test]
+fn cmp_04_a_reply_begun_on_the_phone_marks_its_row(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.discard", None);
+    pump(&r);
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    r.settled(&mut ui);
+    let known = |r: &Rig| fini_app::compose::engine(&r.shared).borrow().known_drafts.iter().any(|k| k.thread.as_deref() == Some(t.as_str()));
+    assert!(!known(&r));
+    let content = fini_provider::model::DraftContent { rfc822: b"Subject: Re: Plans\r\n\r\nLater\r\n".to_vec(), thread_id: Some(t.to_string()) };
+    let d = runtime::runtime().block_on(r.drafts().create_draft(&content)).unwrap();
+    r.synced(&mut ui);
+    assert!(known(&r) && ui.marked(&mut r, &t));
+    runtime::runtime().block_on(r.drafts().delete_draft(&d.provider_draft_id)).unwrap();
+    // A list that fails changes nothing: the marker does not come and go.
+    r.mock.script(Some("GET"), "/drafts", 500, "{}", None, 100);
+    r.synced(&mut ui);
+    assert!(known(&r) && ui.marked(&mut r, &t));
+    r.mock.with(|s| s.clear_scripts());
+    r.synced(&mut ui);
+    // Compose names the conversation no more, and the draft's own message has
+    // left with the sync: the marker goes.
+    assert!(!known(&r) && !ui.marked(&mut r, &t));
+    let marks = fini_app::compose::engine(&r.shared).borrow().draft_marks();
+    assert!(marks.replies.iter().all(|(_, x)| *x != t));
+}
+
+/// The list can come before the draft's own message has synced: a received
+/// message then carries the marker, and the row opens the draft all the same.
+#[gpui::test]
+fn cmp_47_a_draft_opens_before_its_message_has_synced(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.run("fini.compose.discard", None);
+    pump(&r);
+    let content = fini_provider::model::DraftContent { rfc822: format!("From: {ADDRESS}\r\nTo: kate@client.example\r\nSubject: Re: Plans\r\n\r\nBegun on the phone\r\n").into_bytes(), thread_id: Some(t.to_string()) };
+    runtime::runtime().block_on(r.drafts().create_draft(&content)).unwrap();
+    let eng = fini_app::compose::engine(&r.shared);
+    eng.borrow_mut().sync_drafts(&r.account);
+    pump(&r);
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    assert!(ui.marked(&mut r, &t));
+    r.view.update(r.vcx, |v, _| {
+        v.model.go(View::Drafts);
+        let i = v.model.rows().into_iter().position(|x| x.thread == t).expect("listed under Drafts");
+        v.model.place_cursor(i, Some(t.clone()));
+    });
+    r.run("fini.open", None);
+    r.settled(&mut ui);
+    let bodies: Vec<String> = eng.borrow().composers.values().map(|c| c.body.trim().to_string()).collect();
+    assert_eq!(bodies, ["Begun on the phone"]);
+}
+
+#[gpui::test]
+fn cmp_10_drafts_are_looked_at_once_an_account_is_connected(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    let eng = fini_app::compose::engine(&r.shared);
+    let asked = eng.borrow().jobs.iter().filter(|j| matches!(j, fini_app::compose::engine::Job::ListDrafts { .. })).count();
+    assert_eq!(asked, 1);
+}
+
 /// The conversation is deleted for good while a reply to it is being written:
 /// the text stays, and is saved as a draft of its own.
 #[gpui::test]
@@ -562,7 +705,7 @@ fn a_reply_outlives_the_conversation_it_answers(cx: &mut TestAppContext) {
     for status in [404, 400] {
         // Google does not document which of the two it answers.
         if status == 400 {
-            r.mock.script(None, "/drafts", 400, "{}", None, 1);
+            r.mock.script(Some("PUT"), "/drafts", 400, "{}", None, 1);
         }
         r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
         r.run("fini.compose.tick", None);
@@ -592,6 +735,85 @@ fn older_versions_of_a_draft_do_not_pile_up_in_its_conversation(cx: &mut TestApp
         r.tick();
         assert_eq!(r.shared.borrow().mailbox.thread_messages(&t).len(), answered + 1);
     }
+}
+
+/// A draft that lost its conversation is still the same draft: the next list
+/// is no change made elsewhere, and its row opens the text that is here.
+#[gpui::test]
+fn cmp_10_a_draft_without_its_conversation_is_still_the_same_draft(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    let ids: Vec<String> = r.shared.borrow().mailbox.thread_messages(&t).iter().map(|m| m.id.to_string()).collect();
+    ids.iter().for_each(|id| r.mock.external_delete(id));
+    r.synced(&mut ui);
+    let mut draft = None;
+    let eng = fini_app::compose::engine(&r.shared);
+    for n in 0..3 {
+        r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        pump(&r);
+        r.synced(&mut ui);
+        let e = eng.borrow();
+        let c: Vec<_> = e.composers.values().collect();
+        assert_eq!(c.len(), 1, "round {n}");
+        let id = c[0].draft_id.clone().expect("saved");
+        assert_eq!(*draft.get_or_insert(id.clone()), id, "round {n}");
+        assert!(c[0].warnings.is_empty() && c[0].conflict.is_none() && !c[0].dirty(), "round {n}: {:?}", c[0].warnings);
+        assert!(e.notices.is_empty(), "{:?}", e.notices);
+        assert_eq!(e.known_drafts.iter().filter(|k| k.account == r.account).count(), 1);
+    }
+    let all = runtime::runtime().block_on(r.drafts().list_drafts()).unwrap();
+    assert_eq!(all.len(), 1, "one draft: {all:?}");
+    assert_ne!(all[0].thread_id.as_deref(), Some(t.as_str()), "on its own");
+    assert!(r.body().ends_with(", more, more, more"));
+    // The phone goes on in it: that is the same draft too.
+    let own = ThreadId::new(all[0].thread_id.clone().unwrap());
+    r.on_phone(&draft.unwrap(), &own, "Finished on the phone");
+    r.synced(&mut ui);
+    assert_eq!(r.body().trim(), "Finished on the phone");
+}
+
+/// Each save deletes the draft's message before, and a draft alone in its
+/// conversation takes that conversation along. The text stays open.
+#[gpui::test]
+fn cmp_10_an_open_draft_stays_when_its_old_message_leaves(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (t, draft) = r.saved_reply();
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    r.synced(&mut ui);
+    for n in 0..3 {
+        r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
+        // Not saved yet when the sync removes the message of the last save.
+        r.synced(&mut ui);
+        assert!(r.body().contains("Half-written reply"), "round {n}");
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        pump(&r);
+        r.synced(&mut ui);
+    }
+    assert!(r.body().ends_with(", more, more, more"));
+    // The phone deletes the draft, and the conversation for good.
+    runtime::runtime().block_on(r.drafts().delete_draft(&draft)).unwrap();
+    let ids: Vec<String> = r.shared.borrow().mailbox.thread_messages(&t).iter().map(|m| m.id.to_string()).collect();
+    ids.iter().for_each(|id| r.mock.external_delete(id));
+    r.synced(&mut ui);
+    assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "the conversation is gone");
+    assert!(r.body().ends_with(", more, more, more"), "the text is still here");
+    let eng = fini_app::compose::engine(&r.shared);
+    assert_eq!(eng.borrow().composers.len(), 1);
+    // The next edit keeps it, as a draft again.
+    r.view.update(r.vcx, |v, _| v.model.edit(Some(", and on")));
+    for _ in 0..2 {
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        r.settled(&mut ui);
+    }
+    assert!(r.body().ends_with(", and on"));
+    let all = runtime::runtime().block_on(r.drafts().list_drafts()).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(!eng.borrow().composers.values().any(|c| c.dirty()));
 }
 
 // ---------------- mail deleted while Fini was away too long (REQ-PRV-13)

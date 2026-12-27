@@ -599,6 +599,9 @@ fn cmp_56_after_a_refused_quit_the_keys_work_again() {
             snapshot: Snapshot::default(),
             attempts: 0,
             next_try_ms: at,
+            draft_gone: false,
+            send_anyway: false,
+            seen: Default::default(),
         });
     };
     held(&r, "k1");
@@ -676,21 +679,310 @@ fn cmp_56_a_removed_accounts_draft_still_opens() {
     r.quit();
 }
 
-/// An open "changed elsewhere" question is not answered by quitting.
+/// Nor is the one about formatting (REQ-CMP-55), at a log out for instance,
+/// where Fini cannot wait for the answer.
 #[test]
-fn cmp_56_a_draft_with_an_open_question_is_kept_not_saved() {
+fn cmp_56_an_open_question_about_formatting_is_kept() {
+    use fini_app::compose::engine::{DraftRef, OpenDraft};
+    let w = world();
+    let red = b"From: pat@example.com\r\nTo: kate@example.net\r\nSubject: Plans\r\nContent-Type: text/html\r\n\r\n<div>Hello <font color=\"#cc0000\">there</font></div>\r\n".to_vec();
+    let d = w.rt.block_on(w.provider.create_draft(&DraftContent { rfc822: red, thread_id: None })).unwrap();
+    let ids = w.ids();
+    let mut r = w.start(true);
+    r.reach();
+    let account = r.eng.borrow().identities.accounts[0].account.clone();
+    let token = r.eng.borrow_mut().fetch_draft(&account, DraftRef::Id(d.provider_draft_id));
+    w.rt.block_on(compose::pump(&r.eng));
+    let got = r.eng.borrow_mut().take_opened(token).unwrap().unwrap();
+    let OpenDraft::Show(id, None) = r.eng.borrow_mut().open_draft(got, |_, _| None) else { panic!("opens") };
+    {
+        let mut e = r.eng.borrow_mut();
+        let c = e.get_mut(id).unwrap();
+        c.body = format!("{TEXT}. {}", c.body);
+        c.touch(0);
+        assert!(c.asks());
+    }
+    r.quit();
+    assert_eq!(w.ids(), ids, "the quit saves nothing over it");
+    let mut r = w.start(false);
+    r.settle(&w);
+    assert!(r.with(TEXT).asks(), "the question is still open");
+    assert_eq!(w.ids(), ids);
+    assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+    // Cancel still has the draft as it was opened.
+    let win = r.windows(WindowKind::Compose)[0].1;
+    r.command(win, "fini.compose.formatting.cancel", None);
+    r.settle(&w);
+    assert_eq!(w.ids(), ids);
+    assert!(r.eng.borrow().unsaved().is_empty());
+    r.quit();
+}
+
+/// A draft with formatting whose discard was undone while Gmail took no new
+/// draft: the quit tries the save, and the file keeps it, byte for byte.
+#[test]
+fn cmp_10_formatting_put_back_outlives_a_quit() {
+    use fini_app::compose::engine::{DraftRef, OpenDraft};
+    for offline in [false, true] {
+        let w = world();
+        let red = b"From: pat@example.com\r\nTo: kate@example.net\r\nSubject: Plans\r\nMessage-ID: <red@phone.example>\r\nContent-Type: text/html\r\n\r\n<div>Hello <font color=\"#cc0000\">there</font></div>\r\n".to_vec();
+        let d = w.rt.block_on(w.provider.create_draft(&DraftContent { rfc822: red.clone(), thread_id: None })).unwrap();
+        let mut r = w.start(true);
+        r.reach();
+        let account = r.eng.borrow().identities.accounts[0].account.clone();
+        // Its number in this run is not the one it gets in the next.
+        let other = r.eng.borrow_mut().new_message(&account);
+        r.eng.borrow_mut().discard(other);
+        let token = r.eng.borrow_mut().fetch_draft(&account, DraftRef::Id(d.provider_draft_id));
+        w.rt.block_on(compose::pump(&r.eng));
+        let got = r.eng.borrow_mut().take_opened(token).unwrap().unwrap();
+        let OpenDraft::Show(id, None) = r.eng.borrow_mut().open_draft(got, |_, _| None) else { panic!("opens") };
+        let key = r.eng.borrow_mut().discard(id).unwrap();
+        w.rt.block_on(compose::pump(&r.eng));
+        assert!(w.drafts().is_empty());
+        w.gmail.script(Some("POST"), "/drafts", 500, "{}", None, 100);
+        r.eng.borrow_mut().restore_discard(&key).unwrap();
+        w.rt.block_on(compose::pump(&r.eng));
+        w.gmail.with(|s| s.clear_scripts());
+        if offline {
+            w.gmail.go_offline();
+        }
+        r.quit();
+        if offline {
+            w.online();
+            assert!(w.drafts().is_empty());
+            let mut r = w.start(false);
+            let c = r.with("Hello");
+            assert!(!c.asks(), "nothing is asked");
+            // An edit and Cancel before Gmail is reached.
+            r.eng.borrow_mut().take_jobs();
+            r.eng.borrow_mut().get_mut(c.id).unwrap().touch(0);
+            r.eng.borrow_mut().answer_formatting(c.id, false);
+            assert_eq!(r.with("Hello").id, c.id);
+            r.settle(&w);
+            assert!(!r.with("Hello").dirty());
+            r.quit();
+        }
+        let d = w.drafts();
+        assert_eq!(d.len(), 1, "offline: {offline}");
+        assert_eq!(d[0].1.as_bytes(), red, "byte for byte");
+    }
+}
+
+/// The quit finds that the phone changed the draft too: both texts are in
+/// Gmail, and the next start still asks. Each answer leaves one draft.
+#[test]
+fn cmp_10_a_conflict_outlives_a_quit() {
+    for (keep, offline) in [(true, false), (false, false), (true, true), (false, true)] {
+        let w = world();
+        let mut r = w.start(true);
+        write(&w, &mut r, What::InGmail);
+        w.elsewhere(false);
+        if offline {
+            // Found while Fini runs; the quit cannot save the second draft.
+            r.reach();
+            let id = r.with(TEXT).id;
+            r.eng.borrow_mut().save_now(id);
+            for f in compose::engine::job_futures(&r.eng) {
+                let d = w.rt.block_on(f).unwrap();
+                r.eng.borrow_mut().apply(d);
+            }
+            assert!(r.with(TEXT).conflict.is_some());
+            r.eng.borrow_mut().take_jobs();
+            r.eng.borrow_mut().get_mut(id).unwrap().saving = false;
+            w.gmail.go_offline();
+        }
+        r.quit();
+        if offline {
+            w.online();
+        }
+        assert_eq!(w.drafts().len(), if offline { 1 } else { 2 });
+        let mut r = w.start(false);
+        r.settle(&w);
+        assert_eq!(w.drafts().len(), 2, "both are in Gmail");
+        assert_eq!(r.with(TEXT).conflict.expect("it still asks").other_body, "From the phone");
+        let win = r.windows(WindowKind::Compose)[0].1;
+        r.command(win, if keep { "fini.compose.keep_this" } else { "fini.compose.use_other" }, None);
+        r.settle(&w);
+        let d = w.drafts();
+        assert_eq!(d.len(), 1, "keep: {keep}, offline: {offline}");
+        assert!(d[0].1.contains(if keep { TEXT } else { "From the phone" }));
+        w.nothing_sent(&r);
+        r.quit();
+    }
+}
+
+/// The answer is given, then Fini ends before the other draft is deleted.
+#[test]
+fn cmp_10_the_other_version_is_deleted_after_a_quit() {
     let w = world();
     let mut r = w.start(true);
     write(&w, &mut r, What::InGmail);
-    r.reach();
-    let before = w.drafts();
-    let id = r.with("First words").id;
-    r.eng.borrow_mut().get_mut(id).unwrap().conflict =
-        Some(fini_app::compose::composer::Conflict { other_body: "Theirs".into(), other_subject: "Plans".into(), other_to: String::new() });
+    w.elsewhere(false);
     r.quit();
-    assert_eq!(w.drafts(), before);
-    let r = w.start(false);
-    assert_eq!(r.with(TEXT).conflict.unwrap().other_body, "Theirs", "the question is still open");
+    let mut r = w.start(false);
+    r.settle(&w);
+    let win = r.windows(WindowKind::Compose)[0].1;
+    w.gmail.go_offline();
+    r.command(win, "fini.compose.keep_this", None);
+    r.settle(&w);
+    r.quit();
+    w.online();
+    assert_eq!(w.drafts().len(), 2);
+    let mut r = w.start(false);
+    r.settle(&w);
+    let d = w.drafts();
+    assert_eq!(d.len(), 1);
+    assert!(d[0].1.contains(TEXT));
+    r.quit();
+    assert!(!std::fs::read_to_string(w.file()).unwrap_or_default().contains("\"message\""), "nothing is left to delete");
+}
+
+/// Discarded without a network: no window and no text is left, and the draft
+/// goes at the next start all the same, also when Fini was killed.
+#[test]
+fn cmp_10_a_discard_is_finished_after_a_quit() {
+    for killed in [false, true] {
+        let w = world();
+        let mut r = w.start(true);
+        let win = write(&w, &mut r, What::InGmail);
+        w.gmail.go_offline();
+        r.command(win, "fini.compose.discard", None);
+        r.settle(&w);
+        if killed {
+            let file = std::fs::read(w.file()).expect("written at once");
+            r.quit();
+            std::fs::write(w.file(), file).unwrap();
+        } else {
+            r.quit();
+        }
+        w.online();
+        assert_eq!(w.drafts().len(), 1);
+        let mut r = w.start(false);
+        assert_eq!(r.windows(WindowKind::Compose).len(), 0);
+        r.settle(&w);
+        assert!(w.drafts().is_empty(), "killed: {killed}");
+        r.quit();
+    }
+}
+
+/// A list of drafts can arrive before Fini looked at a draft from the last
+/// quit: the look decides, not the list.
+#[test]
+fn cmp_10_a_list_leaves_a_draft_from_the_last_quit_to_its_look() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.quit();
+    w.elsewhere(false);
+    let mut r = w.start(false);
+    r.eng.borrow_mut().take_jobs();
+    crate::compose::sync_all(&r.eng);
+    w.rt.block_on(compose::pump(&r.eng));
+    r.reach();
+    assert!(r.with(TEXT).warnings.is_empty());
+    r.settle(&w);
+    r.reach();
+    assert_eq!(r.windows(WindowKind::Compose).len(), 0, "as REQ-CMP-56 says");
+    assert!(!r.eng.borrow().busy());
+    r.quit();
+}
+
+/// Discarded without a network, then opened again from Drafts: the file has
+/// no delete any more, so a new run does not make it.
+#[test]
+fn cmp_10_a_draft_opened_again_leaves_the_file_too() {
+    let w = world();
+    let mut r = w.start(true);
+    let win = write(&w, &mut r, What::InGmail);
+    r.command(win, "fini.compose.save", None);
+    r.settle(&w);
+    w.gmail.go_offline();
+    r.command(win, "fini.compose.discard", None);
+    r.settle(&w);
+    let losers = || {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(w.file()).unwrap_or(b"{}".to_vec())).unwrap();
+        v["losers"].as_array().map_or(0, |l| l.len())
+    };
+    assert_eq!(losers(), 1);
+    w.online();
+    let draft: &'static str = w.drafts()[0].0.clone().leak();
+    let main = r.windows(WindowKind::Viewer)[0].1;
+    r.command(main, "fini.draft.open", Some(draft));
+    w.rt.block_on(compose::pump(&r.eng));
+    r.reach();
+    assert!(r.eng.borrow().draft_here(draft).is_some(), "it is open");
+    assert_eq!(losers(), 0);
+    r.quit();
+}
+
+/// A file that names a draft both as open and as one to delete: it stays.
+#[test]
+fn cmp_10_an_open_draft_in_the_file_is_not_deleted() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.quit();
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(w.file()).unwrap()).unwrap();
+    let c = v["drafts"][0]["composer"].clone();
+    v["losers"] = serde_json::json!([{ "account": c["account"], "draft": c["draft_id"], "seen": { "message": c["base"], "tried": [] }, "why": "Discarded", "after": null }]);
+    std::fs::write(w.file(), v.to_string()).unwrap();
+    let id = w.drafts()[0].0.clone();
+    let mut r = w.start(false);
+    // Before the look at the draft itself.
+    r.eng.borrow_mut().take_jobs();
+    r.eng.borrow_mut().autosave();
+    assert!(!r.eng.borrow_mut().take_jobs().iter().any(|j| matches!(j, compose::engine::Job::DropDraft { .. })), "no delete is asked for");
+    assert_eq!(w.drafts()[0].0, id);
+    r.windows(WindowKind::Compose);
+    r.quit();
+}
+
+/// Changed on the phone after Fini looked at it in the new run: the version
+/// that look found is what the next save is compared with.
+#[test]
+fn cmp_10_a_draft_from_the_last_quit_knows_its_version() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    r.quit();
+    let mut r = w.start(false);
+    r.settle(&w);
+    r.reach();
+    w.elsewhere(false);
+    let win = r.windows(WindowKind::Compose)[0].1;
+    r.type_text(win, " of all");
+    r.command(win, "fini.compose.save", None);
+    r.settle(&w);
+    let d = w.drafts();
+    assert_eq!(d.len(), 2, "{d:?}");
+    assert!(d.iter().any(|(_, raw)| raw.contains("From the phone")));
+    assert!(d.iter().any(|(_, raw)| raw.contains(&format!("{TEXT} of all"))));
+    r.quit();
+}
+
+/// The file of a Fini that knew none of this is read as it is.
+#[test]
+fn cmp_10_an_older_file_of_kept_drafts_is_read() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::InGmail);
+    w.gmail.go_offline();
+    r.quit();
+    w.online();
+    let mut f: serde_json::Value = serde_json::from_slice(&std::fs::read(w.file()).unwrap()).unwrap();
+    f.as_object_mut().unwrap().remove("losers").expect("written now");
+    let c = f["drafts"][0]["composer"].as_object_mut().unwrap();
+    for k in ["base", "unanswered", "draft_gone", "formatted"] {
+        c.remove(k).expect(k);
+    }
+    std::fs::write(w.file(), serde_json::to_vec(&f).unwrap()).unwrap();
+    let mut r = w.start(false);
+    r.settle(&w);
+    assert!(r.eng.borrow().kept_read);
+    let d = w.drafts();
+    assert_eq!(d.len(), 1);
+    saved_whole(&d[0].1, What::InGmail);
     r.quit();
 }
 
@@ -878,7 +1170,7 @@ fn cmp_56_a_newer_version_seen_before_the_look_is_not_written_over() {
     w.elsewhere(false);
     let before = w.drafts();
     let r = w.start(false);
-    r.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&r.eng);
     w.rt.block_on(compose::pump(&r.eng));
     w.gmail.go_offline();
     r.quit();

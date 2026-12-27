@@ -324,7 +324,11 @@ pub fn connect(account: &AccountId, settings: &Settings, hub: &Hub, compose: &En
     let colour = settings.account_colour_token(id).unwrap_or("account.1");
     let core = settings.core_account(id).ok_or("account not in settings")?;
     hub.connect(NewAccount { info: fini_triage::AccountInfo::new(core, &label, colour), provider: l.provider.clone(), store: l.store, auth: l.auth, clock: l.clock });
-    compose.borrow_mut().register(account.clone(), Backend { drafts: l.provider, send: l.send });
+    {
+        let mut e = compose.borrow_mut();
+        e.register(account.clone(), Backend { drafts: l.provider, send: l.send });
+        e.sync_drafts(account);
+    }
     hub.bump();
     Ok(())
 }

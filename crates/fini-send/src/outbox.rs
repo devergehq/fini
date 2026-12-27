@@ -140,8 +140,11 @@ impl Outbox {
                     keep.push(item);
                     stop = true;
                 }
-                Err(SendError::Rejected(why)) => {
-                    item.state = OutboxState::Failed(why);
+                Err(e @ (SendError::Rejected(_) | SendError::DraftGone)) => {
+                    item.state = OutboxState::Failed(match e {
+                        SendError::Rejected(why) => why,
+                        e => e.to_string(),
+                    });
                     report.failed.push(item.id);
                     keep.push(item);
                 }

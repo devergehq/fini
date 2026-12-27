@@ -283,6 +283,9 @@ impl Provider for FakeGmail {
     async fn delete_draft(&self, _id: &str) -> ProviderResult<()> {
         Ok(())
     }
+    async fn draft_now(&self, _id: &str) -> ProviderResult<Option<Draft>> {
+        Err(ProviderError::Protocol("drafts not mocked".into()))
+    }
     async fn get_draft(&self, _id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
         Err(ProviderError::Protocol("drafts not mocked".into()))
     }
@@ -3981,6 +3984,9 @@ fn undo_after_relaunch(cx: &mut TestAppContext, click: bool) {
         snapshot: Default::default(),
         attempts: 0,
         next_try_ms: T0 as i64 + 20_000,
+        draft_gone: false,
+        send_anyway: false,
+        seen: Default::default(),
     };
     let mut s = Stage::relaunched(cx, MemoryStore(Rc::new(RefCell::new(vec![left]))));
     assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the countdown goes on");

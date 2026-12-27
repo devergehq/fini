@@ -133,6 +133,9 @@ fn on_its_way() -> StoredSend {
         snapshot: Snapshot { to: "kate@example.net".into(), subject: "Plans".into(), ..Default::default() },
         attempts: 0,
         next_try_ms: 0,
+        draft_gone: false,
+        send_anyway: false,
+        seen: Default::default(),
     }
 }
 
