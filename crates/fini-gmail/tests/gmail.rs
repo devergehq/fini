@@ -381,6 +381,21 @@ async fn drafts_create_update_list_delete() {
     assert!(p.list_drafts().await.unwrap().is_empty());
 }
 
+/// REQ-CMP-56: one call brings the draft and its whole message.
+#[tokio::test]
+async fn get_draft_is_the_draft_as_gmail_has_it_now() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let content = |s: &str| DraftContent { rfc822: format!("To: a@example.org\r\nSubject: d\r\n\r\n{s}").into_bytes(), thread_id: None };
+    let d = p.create_draft(&content("one")).await.unwrap();
+    let id = d.provider_draft_id.as_str();
+    assert_eq!(p.get_draft(id).await, Ok((d.clone(), content("one").rfc822)));
+    let d2 = p.update_draft(id, &content("two \u{e9}")).await.unwrap();
+    assert_eq!(p.get_draft(id).await, Ok((d2, content("two \u{e9}").rfc822)));
+    p.delete_draft(id).await.unwrap();
+    assert_eq!(p.get_draft(id).await, Err(ProviderError::NotFound));
+}
+
 // ---------------- REQ-PRV-23 / REQ-PRV-24 ----------------
 
 #[tokio::test]

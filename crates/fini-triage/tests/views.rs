@@ -1,5 +1,6 @@
-//! Views, placement, band, counts, badge, empty state, navigation:
-//! REQ-TRI-01 to 06, 08, 28 to 31, 38 to 40, 43 to 46.
+//! Views, placement, band, counts, empty state, navigation:
+//! REQ-TRI-01 to 06, 08, 28, 30, 31, 38, 39, 43 to 46. The Dock badge (29, 40)
+//! is in fini-app's tests/badge.rs.
 
 mod common;
 use common::*;
@@ -168,22 +169,6 @@ fn tri_08_no_message_rendered_before_its_class_across_a_1000_message_sync() {
     assert_eq!(t.inbox.render_before_classify(), 0);
 }
 
-fn counts_fixture() -> (Triage, Gmail) {
-    let mut t = triage();
-    let mut g = Gmail::default();
-    for i in 0..2 {
-        deliver(&mut t, &mut g, critical(DEVERGE, &format!("c{i}"), NOW - i * MIN), NOW);
-    }
-    for i in 0..7 {
-        deliver(&mut t, &mut g, important(PERSONAL, &format!("i{i}"), NOW - i * MIN), NOW);
-    }
-    for i in 0..41 {
-        let it = if i % 2 == 0 { notification(CLIENT, &format!("o{i}"), NOW - i * MIN) } else { marketing(DEVERGE, &format!("o{i}"), NOW - i * MIN) };
-        deliver(&mut t, &mut g, it, NOW);
-    }
-    (t, g)
-}
-
 #[test]
 fn tri_28_sidebar_unread_counts_per_view_and_account_update_on_done() {
     let (mut t, _g) = counts_fixture();
@@ -196,17 +181,6 @@ fn tri_28_sidebar_unread_counts_per_view_and_account_update_on_done() {
     t.act(TriageAction::Done, &[key(DEVERGE, "c0")], NOW);
     let c = t.inbox.sidebar_counts(&AccountFilter::All);
     assert_eq!(c.critical, 1, "updated by the optimistic action itself");
-}
-
-#[test]
-fn tri_29_dock_badge_counts_critical_and_important_by_default() {
-    let (mut t, _g) = counts_fixture();
-    assert_eq!(t.settings.badge, BadgeSource::CriticalAndImportant);
-    assert_eq!(t.inbox.badge(t.settings.badge), 9);
-    t.settings.badge = BadgeSource::CriticalOnly;
-    assert_eq!(t.inbox.badge(t.settings.badge), 2);
-    assert_eq!(t.inbox.badge(BadgeSource::AllInbox), 50);
-    assert_eq!(t.inbox.badge(BadgeSource::None), 0);
 }
 
 #[test]
@@ -290,30 +264,6 @@ fn tri_39_band_counts_possibly_critical_and_opens_the_view() {
     let mut listed: Vec<_> = t.list().rows.into_iter().map(|r| r.key).collect();
     listed.sort();
     assert_eq!(listed, vec![key(PERSONAL, "agr"), key(PERSONAL, "inv")]);
-}
-
-#[test]
-fn tri_40_screener_possibly_critical_counts_in_badge_until_screened() {
-    let mut t = triage();
-    let mut g = Gmail::default();
-    deliver(&mut t, &mut g, critical(DEVERGE, "c1", NOW - 2 * MIN), NOW);
-    deliver(&mut t, &mut g, critical(DEVERGE, "c2", NOW - MIN), NOW);
-    deliver(&mut t, &mut g, msg(PERSONAL, "agr", "agr1", "new.person@unknown.example", "Docs", NOW).attach("Services Agreement.pdf"), NOW);
-    for src in [BadgeSource::CriticalOnly, BadgeSource::CriticalAndImportant] {
-        assert_eq!(t.inbox.badge(src), 3, "{src:?}");
-    }
-    // Read but still waiting: still counted.
-    t.act(TriageAction::MarkRead, &[key(PERSONAL, "agr")], NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 3);
-    t.screen_in(&PERSONAL.into(), &SenderKey::Address("new.person@unknown.example".into()), MailClass::Important, NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 2);
-    assert!(!t.inbox.row(&key(PERSONAL, "agr")).markers.possibly_critical, "screening clears the marker");
-    // Undo brings the marker and the count back.
-    t.undo(NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 3);
-    // Marking done also clears it.
-    t.act(TriageAction::Done, &[key(PERSONAL, "agr")], NOW);
-    assert_eq!(t.inbox.badge(BadgeSource::CriticalOnly), 2);
 }
 
 #[test]
@@ -518,4 +468,103 @@ fn tri_28_one_pass_counts_what_the_views_list_over_a_mixed_mailbox() {
     assert!(c.critical > 0 && c.screener_senders > 0 && c.screener_possibly_critical > 0, "{c:?}");
     assert!(c.views.values().chain(c.accounts.values()).all(|n| *n > 0), "{c:?}");
     assert!(!t.inbox.view_threads(&View::ScreenedOut, &AccountFilter::All).is_empty(), "a blocked sender");
+}
+
+/// Over changes made by chance, asked now and then and per filter, the kept
+/// counts are what counting view by view gives, also when two accounts use the
+/// same thread and message ids.
+#[test]
+fn tri_28_kept_counts_are_what_all_the_mail_gives() {
+    use fini_core::{LabelDelta, TriageAction as A};
+    const LABELS: [Label; 8] = [Label::Inbox, Label::Unread, Label::Starred, Label::Snoozed, Label::Muted, Label::Screener, Label::Trash, Label::Sent];
+    let (mut above_zero, mut few, mut twice) = ([0usize; 12], 0, 0);
+    for seed in 1..=30u64 {
+        let mut x = seed * 0x9E37_79B9;
+        let mut d = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        let mut t = triage();
+        let accounts = [PERSONAL, DEVERGE, CLIENT];
+        for step in 0..100 {
+            let a: fini_core::AccountId = accounts[d(3)].into();
+            // The same few ids on every account.
+            let (thread, id) = (format!("t{}", d(8)), format!("m{}", d(40)));
+            let k = key(a.as_str(), &thread);
+            match d(12) {
+                0..=3 => {
+                    let mut it = msg(a.as_str(), &thread, &id, &format!("s{}@new.example", d(6)), "Hello", NOW - d(5) as i64 * MIN);
+                    if d(3) == 0 {
+                        it = it.attach("Services Agreement.pdf");
+                    }
+                    t.ingest(it, NOW);
+                }
+                4..=6 => {
+                    let (add, remove) = (LABELS[d(8)].clone(), LABELS[d(8)].clone());
+                    t.inbox.apply_delta(&a, &LabelDelta { message: id.as_str().into(), add: [add].into(), remove: [remove].into() });
+                }
+                7 | 8 => {
+                    let action = [A::Done, A::Reclassify(MailClass::Critical), A::Reclassify(MailClass::Important), A::Reclassify(MailClass::Marketing), A::Reclassify(MailClass::Notification), A::Mute][d(6)].clone();
+                    t.act(action, &[k], NOW);
+                }
+                9 => drop(t.inbox.markers_mut(&MessageKey { account: a.clone(), message: id.as_str().into() }).map(Vec::clear)),
+                10 => drop(t.inbox.thread_mut(&k).map(|t| t.class_override = [None, Some(MailClass::Critical)][d(2)])),
+                _ => drop(t.undo(NOW)),
+            }
+            twice += usize::from(t.inbox.id_in_two_accounts(&key(a.as_str(), &thread)));
+            // Asked only now and then, so that several changes are taken at once.
+            if d(3) == 0 {
+                let before = t.inbox.times_counted();
+                for f in [AccountFilter::All, AccountFilter::one(PERSONAL), AccountFilter::Only([PERSONAL.into(), CLIENT.into()].into_iter().collect())] {
+                    assert_eq!(t.inbox.sidebar_counts(&f), counts_view_by_view(&t.inbox, &f), "seed {seed}, step {step}, {f:?}");
+                }
+                few += usize::from(t.inbox.times_counted() - before < t.inbox.thread_keys().count());
+                let c = t.inbox.sidebar_counts(&AccountFilter::All);
+                let figures = c.views.values().chain(c.accounts.values()).chain([&c.critical]);
+                above_zero.iter_mut().zip(figures).for_each(|(seen, n)| *seen += usize::from(*n > 0));
+            }
+        }
+    }
+    assert!(above_zero.iter().all(|n| *n > 50) && few > 300 && twice > 300, "figures {above_zero:?}, kept {few}, ids used twice {twice}");
+}
+
+/// A change looks at its own thread, whatever the filter; no change, at none.
+#[test]
+fn tri_28_a_change_counts_only_its_own_thread() {
+    let mut t = triage();
+    for i in 0..60 {
+        t.ingest(important(PERSONAL, &format!("t{i}"), NOW + i), NOW);
+    }
+    let looked = |t: &Triage| {
+        for f in [AccountFilter::All, AccountFilter::one(PERSONAL), AccountFilter::one(CLIENT)] {
+            t.inbox.sidebar_counts(&f);
+        }
+        t.inbox.times_counted()
+    };
+    let start = looked(&t);
+    assert_eq!(looked(&t), start, "nothing changed");
+    let unread = |t: &Triage| t.inbox.sidebar_counts(&AccountFilter::All).view(&View::Important);
+    assert_eq!(unread(&t), 60);
+    t.act(TriageAction::Done, &[key(PERSONAL, "t7")], NOW);
+    assert_eq!((looked(&t), unread(&t)), (start + 1, 59), "a Done");
+    t.ingest(important(CLIENT, "t7", NOW), NOW);
+    assert_eq!((looked(&t), unread(&t)), (start + 2, 60), "new mail, under an id another account uses too");
+}
+
+/// Mail that looks urgent counts for the badge while it waits in the Screener:
+/// not once it has left the inbox, though the thread still waits.
+#[test]
+fn tri_28_urgent_mail_that_left_the_inbox_counts_no_more() {
+    let mut t = triage();
+    t.inbox.account_mut(&PERSONAL.into()).unwrap().account.screener_on = true;
+    t.ingest(msg(PERSONAL, "t", "m1", "s@new.example", "hello", NOW).attach("Services Agreement.pdf"), NOW);
+    t.ingest(msg(PERSONAL, "t", "m2", "s@new.example", "hello", NOW + 1), NOW);
+    let count = |t: &Triage| {
+        let c = t.inbox.sidebar_counts(&AccountFilter::All);
+        assert_eq!(c, counts_view_by_view(&t.inbox, &AccountFilter::All));
+        (c.view(&View::Screener), c.screener_possibly_critical)
+    };
+    assert_eq!(count(&t), (1, 1));
+    t.inbox.apply_delta(&PERSONAL.into(), &fini_core::LabelDelta { message: "m1".into(), add: Default::default(), remove: [Label::Inbox].into() });
+    assert_eq!(count(&t), (1, 0));
 }

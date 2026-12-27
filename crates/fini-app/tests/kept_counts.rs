@@ -573,3 +573,188 @@ fn one_pass_brings_the_list_and_the_sidebar_together(cx: &mut TestAppContext) {
     assert_eq!(numbers(&mut app, 0), (2, 1), "something wrote to the window's copy only");
     assert_eq!(numbers(&mut app, 1), (2, 2), "one pass later it is the hub's again");
 }
+
+/// What the user does in an open window takes only the threads it touches,
+/// also while a reply waits as a draft.
+#[gpui::test]
+fn a_command_takes_only_the_threads_it_changes(cx: &mut TestAppContext) {
+    let hub = Hub::new(Triage::with_defaults());
+    {
+        let mut t = hub.triage.lock().unwrap();
+        t.add_account(info("a", false));
+        for i in 0..40 {
+            let mut m = Message::fixture(&format!("m{i}"), &format!("t{i}"), "a");
+            m.date_ms = NOW - i as i64 * 60_000;
+            t.ingest(fini_rules::MailItem::new(m), NOW);
+        }
+    }
+    let mut app = App::new(cx, hub.clone());
+    app.with(0, |v, _, cx| {
+        v.model.go(View::AllMail);
+        cx.notify();
+    });
+    app.settle();
+    for reply in [false, true] {
+        if reply {
+            let draft = fini_app::compose::engine::KnownDraft {
+                account: AccountId::new("a"),
+                draft: "d".into(),
+                message: "dm".into(),
+                thread: Some("t5".into()),
+                raw: vec![],
+            };
+            fini_app::compose::engine(&app.shared).borrow_mut().known_drafts.push(draft);
+            app.settle();
+            let s = app.shared.borrow();
+            assert_eq!(s.mailbox.messages.values().filter(|m| m.labels.contains(&Label::Draft)).count(), 1, "the reply's marker is on");
+        }
+        for command in ["fini.star", "fini.done", "fini.undo"] {
+            app.with(1, |v, _, cx| {
+                v.model.go(View::AllMail);
+                v.model.cursor = 20;
+                v.model.run(command);
+                cx.notify();
+            });
+            let taken = app.shared.borrow().mailbox.threads_taken();
+            assert_eq!(taken, 1, "{command}, a reply waits: {reply}");
+            app.settle();
+            assert!(app.shared.borrow().mailbox.threads_taken() <= 1, "{command}: nor does the app's loop take more");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// A mailbox of `n` threads, newest first `t0`, `t1`, …, all Important; those
+/// `unread` says are unread.
+fn important_mail(n: usize, unread: impl Fn(usize) -> bool) -> Arc<Hub> {
+    let hub = Hub::new(Triage::with_defaults());
+    hub.triage.lock().unwrap().add_account(info("a", false));
+    for i in 0..n {
+        important(&hub, &format!("t{i}"), NOW - i as i64 * 60_000, unread(i));
+    }
+    hub
+}
+
+fn important(hub: &Hub, thread: &str, date_ms: i64, unread: bool) {
+    let mut m = Message::fixture(&format!("m-{thread}"), thread, "a");
+    m.date_ms = date_ms;
+    let mut t = hub.triage.lock().unwrap();
+    t.ingest(fini_rules::MailItem::new(m), NOW);
+    let mut add: BTreeSet<Label> = [Label::Inbox, Label::Class(MailClass::Important)].into();
+    let mut remove: BTreeSet<Label> = CLASSES.iter().cloned().map(Label::Class).filter(|l| !add.contains(l)).collect();
+    if unread { &mut add } else { &mut remove }.insert(Label::Unread);
+    t.inbox.apply_delta(&AccountId::new("a"), &LabelDelta { message: MessageId::new(format!("m-{thread}")), add, remove });
+}
+
+/// While rows move, the cursor and the selection stay with their threads: when
+/// mail comes in above, when the other window is done with a thread above or
+/// below, and when that is undone.
+#[gpui::test]
+fn the_cursor_and_the_selection_hold_on_to_their_threads(cx: &mut TestAppContext) {
+    let hub = important_mail(12, |_| false);
+    let mut app = App::new(cx, hub.clone());
+    for w in 0..2 {
+        app.with(w, |v, _, cx| {
+            v.model.go(View::Important);
+            cx.notify();
+        });
+    }
+    app.with(0, |v, _, cx| {
+        v.model.put_cursor(6);
+        v.model.selection = ["t4", "t8"].map(ThreadId::new).into();
+        cx.notify();
+    });
+    app.settle();
+    let mut holds = |app: &mut App, at: &str, row: usize, len: usize| {
+        app.settle();
+        app.with(0, |v, _, _| {
+            let m = &mut v.model;
+            assert_eq!(m.focused_thread(), Some(ThreadId::new("t6")), "{at}: the thread under the cursor");
+            assert_eq!((m.list().iter().position(|r| r.thread.as_str() == "t6"), m.list().len()), (Some(row), len), "{at}: its row moved");
+            assert_eq!(m.selection, ["t4", "t8"].map(ThreadId::new).into(), "{at}: the selection");
+            assert_eq!(m.targets().iter().map(|t| t.as_str()).collect::<Vec<_>>(), ["t4", "t8"], "{at}: what a key acts on");
+        });
+    };
+    holds(&mut app, "at first", 6, 12);
+    important(&hub, "new", NOW + 60_000, true);
+    holds(&mut app, "new mail above", 7, 13);
+    let done = |app: &mut App, thread: &str| {
+        app.with(1, |v, _, cx| {
+            let at = v.model.list().iter().position(|r| r.thread.as_str() == thread).unwrap();
+            v.model.put_cursor(at);
+            v.model.run("fini.done");
+            cx.notify();
+        })
+    };
+    done(&mut app, "t2");
+    holds(&mut app, "a Done above", 6, 12);
+    done(&mut app, "t9");
+    holds(&mut app, "a Done below", 6, 11);
+    let undo = |app: &mut App| app.with(1, |v, _, cx| {
+        v.model.run("fini.undo");
+        cx.notify();
+    });
+    undo(&mut app);
+    holds(&mut app, "the Done below undone", 6, 12);
+    undo(&mut app);
+    holds(&mut app, "the Done above undone", 7, 13);
+    // An older thread gets an answer: it moves over the cursor.
+    important(&hub, "t10", NOW + 120_000, true);
+    holds(&mut app, "a thread moves above", 8, 13);
+    close(app);
+}
+
+fn close(app: App) {
+    for w in app.windows {
+        w.update(app.vcx, |_, w, _| w.remove_window()).unwrap();
+    }
+    app.vcx.run_until_parked();
+    integration::runtime::uninstall();
+}
+
+/// The lists of two windows are put right from the threads that changed, not
+/// from all the mail: for a Done, for the unread thread it lands on, which is
+/// marked read, and for new mail.
+#[gpui::test]
+fn a_change_looks_only_at_its_own_threads_for_the_lists(cx: &mut TestAppContext) {
+    let hub = important_mail(60, |i| i % 2 == 0);
+    let mut app = App::new(cx, hub.clone());
+    for (w, view) in [View::Important, View::AllMail].into_iter().enumerate() {
+        app.with(w, |v, _, cx| {
+            v.model.go(view);
+            cx.notify();
+        });
+    }
+    app.settle();
+    let looked = |app: &App| app.shared.borrow().mailbox.threads_looked_at();
+    let mut last = looked(&app);
+    let mut since = |app: &mut App| {
+        app.settle();
+        let now = looked(app);
+        now - std::mem::replace(&mut last, now)
+    };
+    assert_eq!(since(&mut app), 0, "nothing changed");
+    let run = |app: &mut App, c: &str| app.with(0, |v, _, cx| {
+        v.model.run(c);
+        cx.notify();
+    });
+    // The cursor is on t0, just marked read; t1 is read, t2 is not.
+    run(&mut app, "fini.done");
+    let n = since(&mut app);
+    assert!((1..=2).contains(&n), "a Done that lands on a read thread: {n}");
+    run(&mut app, "fini.done");
+    let n = since(&mut app);
+    assert!((2..=4).contains(&n), "a Done that lands on an unread thread: {n}");
+    run(&mut app, "fini.next");
+    assert_eq!(since(&mut app), 0, "a step onto a read thread");
+    run(&mut app, "fini.next");
+    let n = since(&mut app);
+    assert!((1..=2).contains(&n), "a step onto an unread thread: {n}");
+    important(&hub, "new", NOW + 60_000, true);
+    let n = since(&mut app);
+    assert!((1..=2).contains(&n), "new mail: {n}");
+    important(&hub, "t40", NOW + 120_000, true);
+    let n = since(&mut app);
+    assert!((1..=2).contains(&n), "an answer that brings an old thread to the top: {n}");
+    close(app);
+}

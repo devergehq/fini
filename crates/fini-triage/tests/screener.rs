@@ -462,3 +462,162 @@ fn tri_19_two_senders_of_one_thread_are_one_change() {
         assert_eq!(t.undo_len(), 0);
     }
 }
+
+/// How the names and the waiting count were worked out before they were kept:
+/// from all the mail, on every call.
+fn senders_from_nothing(t: &Triage) -> (Vec<(fini_core::AccountId, String, Option<String>)>, Vec<usize>) {
+    use std::collections::{BTreeSet, HashMap};
+    let mut names: HashMap<(fini_core::AccountId, SenderKey), (i64, fini_core::ids::MessageId, String)> = HashMap::new();
+    for (k, m) in t.inbox.messages().filter(|(_, m)| !m.labels.contains(&Label::Sent)) {
+        let Some(name) = m.from.name.clone().filter(|n| !n.trim().is_empty()) else { continue };
+        for key in [t.inbox.meta(k).unwrap().sender_key.clone(), SenderKey::Address(m.from.email.trim().to_ascii_lowercase())] {
+            let n = (m.date_ms, m.id.clone(), name.clone());
+            let e = names.entry((k.account.clone(), key)).or_insert_with(|| n.clone());
+            if (n.0, &n.1) > (e.0, &e.1) {
+                *e = n;
+            }
+        }
+    }
+    let mut allowed = vec![];
+    for a in t.inbox.accounts.keys() {
+        for (key, _) in t.screener.allowed(a) {
+            allowed.push((a.clone(), format!("{key:?}"), names.get(&(a.clone(), key)).map(|n| n.2.clone())));
+        }
+    }
+    allowed.sort();
+    let waiting = |a: &fini_core::AccountId| {
+        let screener = t.inbox.view_threads(&View::Screener, &AccountFilter::one(a.clone()));
+        let mail = screener.iter().flat_map(|k| t.inbox.meta_for_thread(k));
+        mail.filter(|(m, _)| m.in_inbox() && m.labels.contains(&Label::Screener)).map(|(_, meta)| meta.sender_key.clone()).collect::<BTreeSet<_>>().len()
+    };
+    (allowed, t.inbox.accounts.keys().map(waiting).collect())
+}
+
+/// Over mail and changes made by chance, the kept names and count are what
+/// working them out from all the mail gives, and nobody is told to keep what
+/// they have when either changed.
+#[test]
+fn tri_49_kept_senders_are_what_all_the_mail_gives() {
+    use fini_core::{LabelDelta, TriageAction as A};
+    let mut seen = [0usize; 4];
+    for seed in 1..=30u64 {
+        let mut x = seed * 0x9E37_79B9;
+        let mut d = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        let mut t = triage();
+        let accounts = [PERSONAL, DEVERGE, CLIENT];
+        let mut asked: Option<(_, _)> = None;
+        for step in 0..80 {
+            let a: fini_core::AccountId = accounts[d(3)].into();
+            let (thread, id) = (format!("{}-t{}", a.as_str(), d(8)), format!("m{}", d(60)));
+            let sender = SenderKey::Address(format!("s{}@new.example", d(6)));
+            match d(10) {
+                // Now and then a message that is here already: in another thread, from another sender, of another date.
+                0..=3 => {
+                    let mut it = msg(a.as_str(), &thread, &id, &format!("s{}@new.example", d(6)), "Hello", NOW - d(5) as i64 * MIN);
+                    it.message.from.name = ["Ann", "Ann Lee", "Bob", " "].get(d(5)).map(|n| n.to_string());
+                    t.ingest(it, NOW);
+                }
+                4 | 5 => {
+                    let labels = [Label::Inbox, Label::Sent, Label::Screener, Label::Unread, Label::Trash];
+                    let (add, remove) = (labels[d(5)].clone(), labels[d(5)].clone());
+                    t.inbox.apply_delta(&a, &LabelDelta { message: id.as_str().into(), add: [add].into(), remove: [remove].into() });
+                }
+                6 => drop(t.act([A::Done, A::Reclassify(MailClass::Critical), A::Trash][d(3)].clone(), &[key(a.as_str(), &thread)], NOW)),
+                7 => drop(t.screen_in(&a, &sender, MailClass::Important, NOW)),
+                8 => drop(t.screen_out(&a, &sender, NOW)),
+                _ => drop(t.undo(NOW)),
+            }
+            // Asked only now and then, so that several changes are taken at once.
+            if d(3) == 0 {
+                let want = senders_from_nothing(&t);
+                let mut allowed: Vec<_> = t.allowed_senders(&AccountFilter::All).into_iter().map(|s| (s.account, format!("{:?}", s.key), s.name)).collect();
+                allowed.sort();
+                let waiting: Vec<_> = t.inbox.accounts.keys().map(|a| t.inbox.screener_senders(&AccountFilter::one(a.clone()))).collect();
+                assert_eq!((&allowed, &waiting), (&want.0, &want.1), "seed {seed}, step {step}");
+                let rev = t.senders_rev();
+                if let Some((was, had)) = asked.replace((rev, want.clone())) {
+                    let had: (Vec<_>, Vec<_>) = had;
+                    assert!(was.0 != rev.0 || had.0 == want.0, "seed {seed}, step {step}: a name changed unsaid");
+                    assert!(was.1 != rev.1 || had.1 == want.1, "seed {seed}, step {step}: the count changed unsaid");
+                    seen[0] += usize::from(was.0 == rev.0);
+                    seen[1] += usize::from(was.1 == rev.1);
+                }
+                seen[2] += want.0.iter().filter(|s| s.2.is_some()).count();
+                seen[3] += want.1.iter().sum::<usize>();
+            }
+        }
+    }
+    assert!(seen.iter().all(|n| *n > 50), "names kept, count kept, names, waiting: {seen:?}");
+}
+
+/// New mail and a decision look at the threads they touch, not at all the mail.
+#[test]
+fn tri_49_a_change_looks_only_at_its_own_thread_for_the_senders() {
+    let mut t = triage();
+    let mail = |t: &mut Triage, i: usize, who: &str| drop(t.ingest(msg(PERSONAL, &format!("t{i}"), &format!("m{i}"), who, "Hello", NOW + i as i64), NOW));
+    for i in 0..60 {
+        mail(&mut t, i, &format!("s{i}@new.example"));
+    }
+    let looked = |t: &Triage| {
+        t.senders_rev();
+        t.inbox.times_looked_for_senders()
+    };
+    let start = looked(&t);
+    assert_eq!(looked(&t), start, "nothing changed");
+    mail(&mut t, 60, "s60@new.example");
+    assert_eq!(looked(&t), start + 1, "new mail");
+    t.act(fini_core::TriageAction::Done, &[key(PERSONAL, "t7")], NOW);
+    assert_eq!(looked(&t), start + 2, "a Done in the Screener");
+    assert_eq!(t.inbox.screener_senders(&AccountFilter::All), 60);
+    t.screen_in(&PERSONAL.into(), &SenderKey::Address("s8@new.example".into()), MailClass::Important, NOW);
+    assert_eq!(looked(&t), start + 3, "Allow");
+    assert_eq!(t.inbox.screener_senders(&AccountFilter::All), 59);
+    // Named by later mail in another thread, the first thread names them no more.
+    let named = |i: usize| {
+        let mut it = msg(PERSONAL, &format!("t{i}"), &format!("m{i}"), "s8@new.example", "Hello", NOW + i as i64);
+        it.message.from.name = Some("Ann".into());
+        it
+    };
+    t.ingest(named(70), NOW);
+    t.ingest(named(71), NOW);
+    let start = looked(&t);
+    t.inbox.apply_delta(&PERSONAL.into(), &fini_core::LabelDelta { message: "m70".into(), add: [Label::Sent].into(), remove: Default::default() });
+    assert_eq!(looked(&t), start + 1, "the older of two threads");
+}
+
+/// The name shown is the one on the latest mail they sent, so an older one
+/// counts again when that mail is gone from it. A list has a name too.
+#[test]
+fn tri_49_an_older_name_counts_again_and_a_list_has_one() {
+    let mut t = triage();
+    let a: fini_core::AccountId = PERSONAL.into();
+    let list = SenderKey::ListId("news.studio.example".into());
+    let own = SenderKey::Address("ann@studio.example".into());
+    for k in [&list, &own] {
+        t.screener.account_mut(&a).screened_in.insert(k.clone());
+    }
+    let mail = |t: &mut Triage, i: i64, name: &str, headers: &[(&str, &str)]| {
+        let mut it = msg(PERSONAL, &format!("t{i}"), &format!("m{i}"), "ann@studio.example", "Hello", NOW + i);
+        it.message.from.name = Some(name.into());
+        it.headers.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        t.ingest(it, NOW);
+    };
+    let name = |t: &Triage, k: &SenderKey| t.allowed_senders(&AccountFilter::All).into_iter().find(|s| s.key == *k).unwrap().name;
+    mail(&mut t, 1, "Ann", &[]);
+    mail(&mut t, 2, "Ann Lee", &[]);
+    assert_eq!((name(&t, &own).as_deref(), name(&t, &list)), (Some("Ann Lee"), None));
+    let sent = |t: &mut Triage, on: bool| {
+        let label = || [Label::Sent].into();
+        let d = fini_core::LabelDelta { message: "m2".into(), add: if on { label() } else { Default::default() }, remove: if on { Default::default() } else { label() } };
+        t.inbox.apply_delta(&PERSONAL.into(), &d);
+    };
+    sent(&mut t, true);
+    assert_eq!(name(&t, &own).as_deref(), Some("Ann"), "the later mail is the user's own");
+    sent(&mut t, false);
+    assert_eq!(name(&t, &own).as_deref(), Some("Ann Lee"));
+    mail(&mut t, 3, "Studio News", &[("List-Id", "Studio <news.studio.example>")]);
+    assert_eq!(name(&t, &list).as_deref(), Some("Studio News"));
+}

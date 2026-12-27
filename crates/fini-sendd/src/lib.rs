@@ -129,23 +129,6 @@ fn outcome_kind(o: &ScheduledOutcome) -> &'static str {
     }
 }
 
-/// `~/Library/Application Support/Fini`, or `FINI_STORE_DIR`.
-pub fn store_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("FINI_STORE_DIR") {
-        return Some(d.into());
-    }
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Application Support/Fini"))
-}
-
-/// `~/Library/Caches/Fini`, or `FINI_CACHE_DIR` (the store's blob and decrypt
-/// directories; fini-sendd reads neither, but the store opens with both paths).
-pub fn cache_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("FINI_CACHE_DIR") {
-        return Some(d.into());
-    }
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Caches/Fini"))
-}
-
 /// An in-memory queue (tests, and the shape `fini-store`'s queue implements).
 #[derive(Default, Debug)]
 pub struct MemoryQueue {

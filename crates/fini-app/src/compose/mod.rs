@@ -15,9 +15,11 @@ pub mod composer;
 pub mod contacts;
 pub mod engine;
 pub mod identity;
+pub mod kept;
 pub mod markdown;
 pub mod mime;
 pub mod original;
+pub mod quit;
 pub mod quote;
 pub mod quote_remote;
 pub mod signature;
@@ -75,15 +77,19 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
         install_human(h);
     }
     use_file_store(shared, crate::settings::support_dir().join("outbox.json"));
+    let results = keep_drafts(cx, shared, crate::settings::support_dir().join("drafts.json"));
     let acx = cx.to_async();
     let weak = Rc::downgrade(shared);
     crate::views::compose::set_driver(Rc::new(move |eng: &EngineRef| {
         for f in job_futures(eng) {
-            let handle = crate::integration::runtime::spawn(f);
+            let handle = results.run(f);
+            let results = results.clone();
             let eng = eng.clone();
             let weak = weak.clone();
             acx.spawn(async move |cx| {
-                if let Ok(Some(done)) = handle.await {
+                let _ = handle.await;
+                // One the quit hook took already is not here any more.
+                while let Some(done) = results.take() {
                     eng.borrow_mut().apply(done);
                     // A send-as list seeds Settings at once, whether or not a
                     // composer is open (D174); the settings poll writes it.
@@ -120,6 +126,61 @@ pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
     e.set_signatures(rows);
     e.set_from_names(names);
     changed
+}
+
+/// Open what the last quit kept in `path`, and save or keep every unsaved
+/// draft at this one (REQ-CMP-56). Before the hooks that save the windows
+/// and install an update, which run in the order they were added.
+pub fn keep_drafts(cx: &mut gpui::App, shared: &SharedRef, path: std::path::PathBuf) -> Rc<quit::Results> {
+    let read = engine(shared).borrow_mut().keep_drafts_in(path);
+    if !read {
+        crate::views::main::model::notice(shared, kept::UNREADABLE.into());
+    }
+    let results = results(cx);
+    let (at_quit, r) = (shared.clone(), results.clone());
+    cx.on_app_quit(move |cx| {
+        if let Err(e) = quit::before_quit(cx, &at_quit, &r, quit::WAIT) {
+            tracing::error!(kind = ?e.kind(), "quit: a draft was neither saved nor kept");
+        }
+        async {}
+    })
+    .detach();
+    results
+}
+
+struct ResultsGlobal(Rc<quit::Results>);
+impl gpui::Global for ResultsGlobal {}
+
+/// Where the app's provider calls for compose arrive.
+fn results(cx: &mut gpui::App) -> Rc<quit::Results> {
+    if !cx.has_global::<ResultsGlobal>() {
+        cx.set_global(ResultsGlobal(Rc::default()));
+    }
+    cx.global::<ResultsGlobal>().0.clone()
+}
+
+/// The drafts the last quit left on this Mac, each with the name its window
+/// was saved under, ready to be shown.
+pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let s = shared.borrow();
+    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).is_some());
+    ids.into_iter()
+        .filter_map(|id| {
+            let c = e.get(id)?;
+            let (key, d) = (c.message_id.clone(), host_draft(c));
+            e.hosts.insert(d.id, id);
+            Some((key, d))
+        })
+        .collect()
+}
+
+/// The name a window's unsaved draft is kept under.
+pub fn kept_key(shared: &SharedRef, host: &HostDraft) -> Option<String> {
+    let eng = engine(shared);
+    let e = eng.borrow();
+    e.kept_key(*e.hosts.get(&host.id)?)
 }
 
 pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
@@ -207,6 +268,24 @@ pub fn paste_image(w: &mut WindowModel, mime: &str, bytes: Vec<u8>) -> Option<St
     .flatten()
 }
 
+/// After a key press: what was typed reaches the composer behind the window,
+/// so it is saved in time (REQ-CMP-09), whether or not a command ran.
+pub fn typed(w: &mut WindowModel) {
+    let eng = engine(&w.shared);
+    let changed = {
+        let e = eng.borrow();
+        let Some(host) = &w.compose else { return };
+        let Some(c) = e.hosts.get(&host.draft.id).and_then(|id| e.get(*id)) else { return };
+        c.body != host.draft.body.text || c.field_text(c.field) != host.draft.recipients.text
+    };
+    if !changed {
+        return;
+    }
+    crate::areas::with_area(w, |a: &mut ComposeArea, w| a.link(w, &eng));
+    crate::views::compose::kick(&eng);
+    eng.borrow().wake();
+}
+
 /// Take the composer's request for the system file picker
 /// (`fini.compose.attach` with no paths).
 pub fn take_file_picker_request(w: &WindowModel) -> bool {
@@ -258,6 +337,32 @@ pub fn from_address(w: &WindowModel) -> Option<String> {
     let eng = engine(&w.shared);
     let e = eng.borrow();
     e.hosts.get(&host.draft.id).and_then(|id| e.get(*id)).map(|c| c.from.clone())
+}
+
+/// A draft filled from a `mailto:` link, for a window to show. `None`: the
+/// link cannot be read.
+pub fn from_link(shared: &SharedRef, url: &str, account: &AccountId) -> Option<HostDraft> {
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let id = e.mailto(url, account)?;
+    let d = host_draft(e.get(id)?);
+    e.hosts.insert(d.id, id);
+    Some(d)
+}
+
+/// The account a link from macOS is written from: the default for new mail
+/// once it is there, or, when that takes too `long`, another one.
+pub fn link_account(shared: &SharedRef, long: bool) -> Option<AccountId> {
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let s = shared.borrow();
+    let there = |a: &AccountId| s.mailbox.accounts.iter().any(|x| x.id() == a);
+    let first = s.mailbox.registry.default_compose_account().map(|a| a.id.clone());
+    let wanted = e.settings.default_account.clone().or_else(|| first.clone());
+    let account = wanted.filter(there).or_else(|| if long { first.filter(there).or_else(|| s.mailbox.accounts.first().map(|a| a.id().clone())) } else { None })?;
+    // No window may have shown the engine this account yet.
+    e.sync_accounts(&s.mailbox.accounts);
+    Some(account)
 }
 
 pub fn host_draft(c: &composer::Composer) -> HostDraft {
@@ -391,6 +496,11 @@ impl ComposeArea {
             e.save_now(id);
         }
         self.was_focused.set(focused);
+        let stale = e.stale(id);
+        drop(e);
+        if stale {
+            self.close_host(w);
+        }
     }
 
     /// Copy the composer back into the shell's buffers after compose changed it.
@@ -418,7 +528,7 @@ impl ComposeArea {
         let full = w.full_screen && inline.is_none();
         if (inline.is_some() || full) && w.kind != WindowKind::Compose {
             if let Some(t) = &inline {
-                if let Some(i) = w.rows().iter().position(|r| &r.thread == t) {
+                if let Some(i) = w.list().iter().position(|r| &r.thread == t) {
                     w.put_cursor(i);
                 }
                 eng.borrow_mut().parked.remove(t);
@@ -599,7 +709,7 @@ impl ComposeArea {
         self.close_host(w);
         countdown(w, eng, true);
         if done.is_some() {
-            let n = w.rows().len();
+            let n = w.list().len();
             if w.cursor >= n {
                 w.cursor = n.saturating_sub(1);
             }
@@ -836,10 +946,7 @@ impl ComposeArea {
                     eng.borrow().settings.default_account.clone().or_else(|| s.mailbox.registry.default_compose_account().map(|a| a.id.clone()))
                 };
                 let (Some(a), Some(url)) = (account, arg) else { return false };
-                let id = eng.borrow_mut().mailto(url, &a);
-                if let Some(id) = id {
-                    let d = host_draft(eng.borrow().get(id).unwrap());
-                    eng.borrow_mut().hosts.insert(d.id, id);
+                if let Some(d) = from_link(&w.shared, url, &a) {
                     w.requests.push(Request::OpenCompose(Box::new(d)));
                 }
                 true
@@ -884,6 +991,7 @@ impl ComposeArea {
                     _ => placement != Some(Placement::Inline) || w.kind == WindowKind::Compose,
                 };
                 let mut e = eng.borrow_mut();
+                e.person_saves(id);
                 e.save_now(id);
                 if closes {
                     let thread = e.get(id).and_then(|c| c.reply_thread.clone());

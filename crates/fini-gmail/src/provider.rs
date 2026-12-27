@@ -521,6 +521,11 @@ pub fn plan_batch_modify(ops: &[m::LabelOp]) -> Vec<BatchModifyRequest> {
     out
 }
 
+fn message_page(r: ListMessagesResponse) -> m::Page<m::MessageRef> {
+    let items = r.messages.into_iter().map(|x| m::MessageRef { provider_message_id: x.id, provider_thread_id: x.thread_id }).collect();
+    m::Page { items, next_page_token: r.next_page_token }
+}
+
 #[async_trait]
 impl Provider for GmailProvider {
     fn kind(&self) -> m::ProviderKind {
@@ -549,14 +554,7 @@ impl Provider for GmailProvider {
             q.push(("pageToken", t.to_string()));
         }
         let r: ListMessagesResponse = self.get_json("messages", &q).await?;
-        Ok(m::Page {
-            items: r
-                .messages
-                .into_iter()
-                .map(|x| m::MessageRef { provider_message_id: x.id, provider_thread_id: x.thread_id })
-                .collect(),
-            next_page_token: r.next_page_token,
-        })
+        Ok(message_page(r))
     }
 
     async fn list_messages_matching(&self, query: Option<&str>, page_token: Option<&str>, page_size: u32) -> ProviderResult<m::Page<m::MessageRef>> {
@@ -568,14 +566,7 @@ impl Provider for GmailProvider {
             q.push(("pageToken", t.to_string()));
         }
         let r: ListMessagesResponse = self.get_json("messages", &q).await?;
-        Ok(m::Page {
-            items: r
-                .messages
-                .into_iter()
-                .map(|x| m::MessageRef { provider_message_id: x.id, provider_thread_id: x.thread_id })
-                .collect(),
-            next_page_token: r.next_page_token,
-        })
+        Ok(message_page(r))
     }
 
     async fn message_total(&self) -> ProviderResult<Option<u64>> {
@@ -589,28 +580,34 @@ impl Provider for GmailProvider {
     }
 
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<m::MessageMeta>> {
-        let results: Vec<Option<m::MessageMeta>> = stream::iter(ids.iter().cloned())
-            .map(|id| async move {
-                let q = [
-                    ("format", "metadata".to_string()),
-                    ("metadataHeaders", "From".into()),
-                    ("metadataHeaders", "To".into()),
-                    ("metadataHeaders", "Cc".into()),
-                    ("metadataHeaders", "Subject".into()),
-                    ("metadataHeaders", "Message-ID".into()),
-                    ("metadataHeaders", "Delivered-To".into()),
-                ];
-                match self.get_json::<Message>(&format!("messages/{id}"), &q).await {
-                    Ok(msg) => message_meta(&msg).map(Some),
-                    // Deleted between listing and fetching: skip.
-                    Err(ProviderError::NotFound) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            })
-            .buffered(METADATA_CONCURRENCY)
-            .try_collect()
-            .await?;
+        // Deleted between listing and fetching: skip.
+        let results: Vec<Option<m::MessageMeta>> =
+            stream::iter(ids.iter().cloned()).map(|id| async move { self.look_up(&id).await }).buffered(METADATA_CONCURRENCY).try_collect().await?;
         Ok(results.into_iter().flatten().collect())
+    }
+
+    async fn look_up(&self, id: &str) -> ProviderResult<Option<m::MessageMeta>> {
+        let q = [
+            ("format", "metadata".to_string()),
+            ("metadataHeaders", "From".into()),
+            ("metadataHeaders", "To".into()),
+            ("metadataHeaders", "Cc".into()),
+            ("metadataHeaders", "Subject".into()),
+            ("metadataHeaders", "Message-ID".into()),
+            ("metadataHeaders", "Delivered-To".into()),
+        ];
+        match self.get_json::<Message>(&format!("messages/{id}"), &q).await {
+            Ok(msg) => message_meta(&msg).map(Some),
+            Err(ProviderError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn list_labelled(&self, label: &str, page_token: Option<&str>) -> ProviderResult<m::Page<m::MessageRef>> {
+        let mut q = vec![("maxResults", LIST_PAGE_SIZE.to_string()), ("labelIds", label.to_string()), ("includeSpamTrash", "true".into())];
+        q.extend(page_token.map(|t| ("pageToken", t.to_string())));
+        let r: ListMessagesResponse = self.get_json("messages", &q).await?;
+        Ok(message_page(r))
     }
 
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
@@ -778,6 +775,12 @@ impl Provider for GmailProvider {
     async fn delete_draft(&self, draft_id: &str) -> ProviderResult<()> {
         self.call(Method::DELETE, &format!("drafts/{draft_id}"), &[], None).await?;
         Ok(())
+    }
+
+    async fn get_draft(&self, draft_id: &str) -> ProviderResult<(m::Draft, Vec<u8>)> {
+        let d: Draft = self.get_json(&format!("drafts/{draft_id}"), &[("format", "raw".into())]).await?;
+        let raw = decode_b64url(d.message.raw.as_deref().ok_or_else(|| ProviderError::Protocol("no raw".into()))?)?;
+        Ok((draft_model(&d), raw))
     }
 
     async fn list_send_as(&self) -> ProviderResult<Vec<m::SendAsAlias>> {

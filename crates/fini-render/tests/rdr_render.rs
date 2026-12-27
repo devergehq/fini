@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 fn settings() -> ReaderSettings {
-    ReaderSettings { width: 400, scale: 1.0, ..Default::default() }
+    ReaderSettings { width: 400, scale: 1.0, deadline: common::PATIENT, ..Default::default() }
 }
 
 fn paint_all(b: &mut OpenedBody) -> Bitmap {
@@ -491,7 +491,7 @@ const TALL_WITH_LINK: &str = r#"<div style="height:1500px">Tall</div><a href="ht
 fn open_at(html: &str, width: u32, scale: f32, fetcher: &CountingFetcher) -> OpenedBody {
     let t = trackers();
     let svc = Services { engine: &BlitzEngine, fetcher, trackers: &t };
-    OpenedBody::open(&ParsedMessage::parse(&html_message("a@example.com", html)), &ReaderSettings { width, scale, ..Default::default() }, &RemotePolicy::default(), &svc)
+    OpenedBody::open(&ParsedMessage::parse(&html_message("a@example.com", html)), &ReaderSettings { width, scale, deadline: common::PATIENT, ..Default::default() }, &RemotePolicy::default(), &svc)
 }
 
 #[test]
@@ -526,7 +526,7 @@ fn set_width_relayouts_in_place_without_fetching_again() {
     let t = trackers();
     let svc = Services { engine: &BlitzEngine, fetcher: &f, trackers: &t };
     let mut policy = RemotePolicy::default();
-    let mut b = OpenedBody::open(&ParsedMessage::parse(&html_message("a@example.com", &html)), &ReaderSettings { width: 900, scale: 2.0, ..Default::default() }, &policy, &svc);
+    let mut b = OpenedBody::open(&ParsedMessage::parse(&html_message("a@example.com", &html)), &ReaderSettings { width: 900, scale: 2.0, deadline: common::PATIENT, ..Default::default() }, &policy, &svc);
     b.choose(RemoteChoice::LoadOnce, &mut policy, &svc);
     let fetched = f.count();
     assert_eq!(fetched, 1);

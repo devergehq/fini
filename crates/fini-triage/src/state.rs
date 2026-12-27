@@ -135,12 +135,12 @@ impl Triage {
     pub fn restore_labels(&mut self, account: &AccountId, saved: Vec<(MessageId, Vec<String>)>) {
         for (message, names) in saved {
             let k = MessageKey { account: account.clone(), message };
-            let Some(m) = self.inbox.message_mut(&k) else {
+            let Some(labels) = self.inbox.labels_mut(&k) else {
                 self.pending_local.insert((k.account.0, k.message.0), names);
                 continue;
             };
-            m.labels.retain(|l| !fini_core::label::is_fini_name(&l.name()));
-            m.labels.extend(names.iter().map(|n| Label::parse(n)));
+            labels.retain(|l| !fini_core::label::is_fini_name(&l.name()));
+            labels.extend(names.iter().map(|n| Label::parse(n)));
             if let Some(u) = self.unsaved.get_mut(account) {
                 u.labels.remove(&k.message);
             }
