@@ -801,6 +801,17 @@ impl ComposeEngine {
         }
     }
 
+    /// A reply as it was opened: nothing to keep.
+    pub(super) fn untouched(&self, id: ComposerId) -> bool {
+        self.composers.get(&id).is_some_and(|c| !c.dirty() && !c.saving && c.draft_id.is_none()) && !self.kept.contains_key(&id)
+    }
+
+    pub(super) fn drop_untouched(&mut self, id: ComposerId) {
+        self.composers.remove(&id);
+        self.parked.retain(|_, v| *v != id);
+        self.hosts.retain(|_, v| *v != id);
+    }
+
     /// Discard (REQ-CMP-46): the provider draft is deleted; the composer is
     /// kept while its undo entry lives. Returns the undo key.
     pub fn discard(&mut self, id: ComposerId) -> Option<String> {

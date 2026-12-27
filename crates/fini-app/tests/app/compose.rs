@@ -2497,6 +2497,9 @@ fn cmp_47_existing_draft_opens_in_its_surface() {
     });
     crate::compose::sync_all(&env.eng);
     env.pump();
+    // Its conversation is in Drafts, as Gmail lists it.
+    env.shared.borrow_mut().mailbox.messages.get_mut(&MessageId::new("t1-m1")).unwrap().labels.insert(Label::Draft);
+    env.shared.borrow_mut().mailbox.touch();
     let mut w = env.window();
     w.go(View::Drafts);
     env.open_draft(&mut w, &r.provider_draft_id);
@@ -4027,4 +4030,76 @@ fn sec_29_messages_carry_their_pictures_whatever_becomes_of_the_files() {
     for raw in &sent {
         assert_eq!(logo(raw).as_deref(), Some(LOGO));
     }
+}
+
+/// A reply whose conversation this list does not have opens in a window, not
+/// under the conversation that happens to be shown (REQ-CMP-04, D205).
+#[test]
+fn cmp_47_a_reply_is_not_opened_under_another_conversation() {
+    let env = env();
+    let reply = "From: pat@example.com\r\nTo: kate@client.example\r\nSubject: Re: Invoice 42\r\nIn-Reply-To: <orig-42@client.example>\r\nContent-Type: text/plain\r\n\r\nWeb reply\r\n";
+    env.original("t1", HTML_ORIGINAL);
+    let r = env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: reply.as_bytes().to_vec(), thread_id: None })).unwrap();
+    crate::compose::sync_all(&env.eng);
+    env.pump();
+    let mut w = env.window();
+    w.filter = vec![AccountId::new("dev")];
+    assert_eq!(w.rows().iter().map(|r| r.thread.to_string()).collect::<Vec<_>>(), ["t2"]);
+    env.open_draft(&mut w, &r.provider_draft_id);
+    assert!(w.compose.is_none());
+    let cw = env.compose_window(&mut w);
+    assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Web reply");
+}
+
+/// Undo Send while another reply is being written: both are kept, each with
+/// its own conversation.
+#[test]
+fn cmp_04_undo_send_keeps_the_reply_that_was_open() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t1");
+    w.run("fini.reply");
+    env.type_body(&mut w, "First");
+    w.run("fini.send");
+    env.select(&mut w, "t3");
+    w.run("fini.reply");
+    env.type_body(&mut w, "Second");
+    w.run("fini.undo_send");
+    assert_eq!(w.focused_thread(), Some(ThreadId::new("t1")));
+    assert_eq!(w.compose.as_ref().unwrap().draft.reply_to, Some(ThreadId::new("t1")));
+    env.select(&mut w, "t3");
+    assert_eq!(w.compose.as_ref().map(|c| (c.draft.reply_to.clone(), c.draft.body.text.clone())), Some((Some(ThreadId::new("t3")), "Second".into())));
+}
+
+/// Done in a conversation's own window closes that window: the reply in it is
+/// kept, and opens with the conversation in the main window.
+#[test]
+fn cmp_04_done_in_a_conversation_window_keeps_its_reply() {
+    let env = env();
+    let mut w = WindowModel::thread_window(env.shared.clone(), ThreadId::new("t1"));
+    w.run("fini.reply");
+    env.type_body(&mut w, "From the window");
+    w.run("fini.done");
+    assert!(w.compose.is_none() && w.requests.contains(&Request::Close));
+    let mut main = env.window();
+    main.go(View::AllMail);
+    env.select(&mut main, "t1");
+    assert_eq!(main.compose.as_ref().unwrap().draft.body.text, "From the window");
+}
+
+/// Mark All Done takes the conversation of an open reply too.
+#[test]
+fn cmp_04_mark_all_done_keeps_the_open_reply() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t1");
+    w.run("fini.reply");
+    env.type_body(&mut w, "Half-written");
+    let others: Vec<ThreadId> = w.rows().into_iter().map(|r| r.thread).collect();
+    w.dialog = Some(fini_app::views::main::model::Dialog::MarkAllDone { critical: vec![], others, include_critical: false });
+    assert!(w.dialog_confirm());
+    assert!(w.compose.is_none() && w.rows().is_empty(), "{:?}", w.rows());
+    w.go(View::AllMail);
+    env.select(&mut w, "t1");
+    assert_eq!(w.compose.as_ref().unwrap().draft.body.text, "Half-written");
 }

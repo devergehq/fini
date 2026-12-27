@@ -304,6 +304,31 @@ pub fn asks(w: &WindowModel) -> bool {
     w.compose.as_ref().and_then(|h| e.hosts.get(&h.draft.id)).and_then(|id| e.get(*id)).is_some_and(|c| c.asks())
 }
 
+/// The person left the conversation an inline reply is for: the reply is
+/// saved and closes, to open again with its conversation (REQ-CMP-04).
+/// False when it stays, as its text would be nowhere else.
+pub fn leave_reply(w: &mut WindowModel) -> bool {
+    let eng = engine(&w.shared);
+    crate::areas::with_area(w, |a: &mut ComposeArea, w| {
+        a.link(w, &eng);
+        a.leave(w, &eng)
+    })
+    .unwrap_or(false)
+}
+
+/// The conversation an inline reply is for is gone for good: the reply goes
+/// on in a window of its own (D205).
+pub fn reply_alone(w: &mut WindowModel) {
+    let eng = engine(&w.shared);
+    crate::areas::with_area(w, |a: &mut ComposeArea, w| {
+        a.link(w, &eng);
+        if let Some(draft) = a.pop_out(w, &eng) {
+            let typing = std::mem::replace(&mut w.focus, Pane::List) == Pane::Compose;
+            w.requests.push(Request::ReplyAlone { draft, typing });
+        }
+    });
+}
+
 /// ⌘V with an image on the pasteboard: an inline `cid:` part at the cursor of
 /// the window's active composer (REQ-CMP-22). Returns the cid.
 pub fn paste_image(w: &mut WindowModel, mime: &str, bytes: Vec<u8>) -> Option<String> {
@@ -592,6 +617,11 @@ impl ComposeArea {
             None => return,
         };
         let full = w.full_screen && inline.is_none();
+        // Under its own conversation or in a window: never under another
+        // (D205), and never in the place of a reply that has to stay.
+        let listed = inline.as_ref().is_some_and(|t| w.list().iter().any(|r| &r.thread == t));
+        let other = inline.is_some() && self.active.get().is_some_and(|a| a != id) && w.compose.as_ref().is_some_and(|c| c.placement == Placement::Inline);
+        let inline = inline.filter(|_| listed && (!other || self.leave(w, eng)));
         if (inline.is_some() || full) && w.kind != WindowKind::Compose {
             if let Some(t) = &inline {
                 if let Some(i) = w.list().iter().position(|r| &r.thread == t) {
@@ -608,6 +638,71 @@ impl ComposeArea {
             eng.borrow_mut().hosts.insert(draft.id, id);
             w.requests.push(Request::OpenCompose(Box::new(draft)));
         }
+    }
+
+    /// Close the inline reply and keep it for its conversation. False when an
+    /// edit waits for an answer: it is saved nowhere, so the reply stays.
+    fn leave(&self, w: &mut WindowModel, eng: &EngineRef) -> bool {
+        let (Some(id), true) = (self.active.get(), w.compose.is_some()) else { return true };
+        if eng.borrow().picker.as_ref().is_some_and(|p| p.composer == id) {
+            eng.borrow_mut().picker = None;
+            self.close_picker(w);
+        }
+        if !self.save_and_close(w, eng, id, true) {
+            return false;
+        }
+        // The keyboard goes on where the person took it.
+        let focus = w.focus;
+        w.close_compose();
+        if focus != Pane::Compose {
+            w.focus = focus;
+        }
+        true
+    }
+
+    /// Save a composer and let go of it. False, and still open, when it asks.
+    fn save_and_close(&self, w: &mut WindowModel, eng: &EngineRef, id: ComposerId, inline: bool) -> bool {
+        let mut e = eng.borrow_mut();
+        e.person_saves(id);
+        e.save_now(id);
+        let Some(c) = e.get(id) else { return true };
+        if c.asks() {
+            return false;
+        }
+        self.active.set(None);
+        self.was_focused.set(false);
+        if inline && e.untouched(id) {
+            // Not a word written: no draft, and no marker.
+            e.drop_untouched(id);
+            drop(e);
+            w.compose = None;
+            w.close_compose();
+            return true;
+        }
+        if let (Some(t), true) = (c.reply_thread.clone(), inline && c.has_content()) {
+            e.parked.insert(t, id);
+        }
+        e.closed.insert(id);
+        true
+    }
+
+    /// Take the composer out of this window, for a compose window.
+    fn pop_out(&self, w: &mut WindowModel, eng: &EngineRef) -> Option<Box<HostDraft>> {
+        let id = self.active.get()?;
+        let host = w.compose.take_if(|c| c.placement != Placement::Window)?;
+        {
+            let mut e = eng.borrow_mut();
+            if let Some(c) = e.get_mut(id) {
+                c.cursor = host.draft.body.cursor;
+            }
+            if let Some(t) = &host.draft.reply_to {
+                e.parked.remove(t);
+            }
+            e.hosts.insert(host.draft.id, id);
+        }
+        self.active.set(None);
+        self.was_focused.set(false);
+        Some(Box::new(host.draft))
     }
 
     /// Fetch a draft from the provider; [`Self::tick`] shows it.
@@ -1115,21 +1210,8 @@ impl ComposeArea {
             "fini.reply_all" => self.reply(w, &eng, Kind::ReplyAll, arg),
             "fini.forward" => self.reply(w, &eng, Kind::Forward, arg),
             "fini.compose.pop_out" => {
-                let Some(id) = self.active.get() else { return false };
-                let Some(host) = w.compose.take_if(|c| c.placement != Placement::Window) else { return false };
-                {
-                    let mut e = eng.borrow_mut();
-                    if let Some(c) = e.get_mut(id) {
-                        c.cursor = host.draft.body.cursor;
-                    }
-                    if let Some(t) = &host.draft.reply_to {
-                        e.parked.remove(t);
-                    }
-                    e.hosts.insert(host.draft.id, id);
-                }
-                self.active.set(None);
-                self.was_focused.set(false);
-                w.requests.push(Request::OpenCompose(Box::new(host.draft)));
+                let Some(draft) = self.pop_out(w, &eng) else { return false };
+                w.requests.push(Request::OpenCompose(draft));
                 w.focus = Pane::Reader;
                 true
             }
@@ -1150,24 +1232,13 @@ impl ComposeArea {
                     "fini.compose.close" => placement != Some(Placement::Window),
                     _ => placement != Some(Placement::Inline) || w.kind == WindowKind::Compose,
                 };
+                if closes {
+                    // Its text may be nowhere else yet: the question first.
+                    return !self.save_and_close(w, &eng, id, placement == Some(Placement::Inline));
+                }
                 let mut e = eng.borrow_mut();
                 e.person_saves(id);
                 e.save_now(id);
-                if closes && e.get(id).is_some_and(|c| c.asks()) {
-                    // The text is nowhere else yet: the question first.
-                    return true;
-                }
-                if closes {
-                    let thread = e.get(id).and_then(|c| c.reply_thread.clone());
-                    let has = e.get(id).is_some_and(|c| c.has_content());
-                    if let (Some(t), true) = (thread, has && placement == Some(Placement::Inline)) {
-                        e.parked.insert(t, id);
-                    }
-                    e.closed.insert(id);
-                    drop(e);
-                    self.active.set(None);
-                    self.was_focused.set(false);
-                }
                 false
             }
             "fini.compose.discard" => {

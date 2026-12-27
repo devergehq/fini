@@ -12,7 +12,7 @@ use fini_app::state::fixture::Builder;
 use fini_app::state::compose::ComposeFocus;
 use fini_app::state::layout::WindowKind;
 use fini_app::state::mailbox::View;
-use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
+use fini_app::views::main::model::{Pane, Shared, SharedRef, WindowModel};
 use fini_app::views::main::MainView;
 use fini_app::views::settings as sv;
 use fini_core::ids::ThreadId;
@@ -658,7 +658,29 @@ impl Rig<'_> {
         }
     }
     fn body(&mut self) -> String {
-        self.view.update(self.vcx, |v, _| v.model.compose.as_ref().expect("a composer").draft.body.text.clone())
+        self.in_reply(|v, _, _| v.model.compose.as_ref().unwrap().draft.body.text.clone())
+    }
+    /// The one window with a composer: the main one, or the reply's own once
+    /// its conversation is gone for good (D205).
+    fn in_reply<T>(&mut self, f: impl FnOnce(&mut MainView, &mut gpui::Window, &mut gpui::Context<MainView>) -> T) -> T {
+        self.vcx.run_until_parked();
+        let own = self.compose_windows();
+        let here = self.view.read_with(self.vcx, |v, _| v.model.compose.is_some());
+        assert_eq!(own.len() + here as usize, 1, "one composer");
+        let r = match own.first() {
+            Some(w) => TestAppContext::update(self.vcx, |cx| w.update(cx, f)).unwrap(),
+            None => self.view.update_in(self.vcx, f),
+        };
+        self.vcx.run_until_parked();
+        r
+    }
+    /// Type into the reply, and save it.
+    fn write(&mut self, text: &str) {
+        self.in_reply(|v, w, cx| {
+            v.model.edit(Some(text));
+            v.run("fini.compose.tick", None, w, cx);
+            v.run("fini.compose.save", None, w, cx);
+        });
     }
     fn on_phone(&self, draft: &str, thread: &ThreadId, text: &str) {
         let rfc822 = format!("From: {ADDRESS}\r\nTo: kate@client.example\r\nSubject: Re: Plans\r\n\r\n{text}\r\n").into_bytes();
@@ -792,16 +814,13 @@ fn a_reply_outlives_the_conversation_it_answers(cx: &mut TestAppContext) {
     r.clock.advance(60_000);
     r.tick();
     assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "the conversation is gone");
-    let text = r.view.update(r.vcx, |v, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone()));
-    assert_eq!(text.as_deref(), Some("Half-written reply"));
+    assert_eq!((r.body().as_str(), r.compose_windows().len()), ("Half-written reply", 1), "in its own window");
     for status in [404, 400] {
         // Google does not document which of the two it answers.
         if status == 400 {
             r.mock.script(Some("PUT"), "/drafts", 400, "{}", None, 1);
         }
-        r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
-        r.run("fini.compose.tick", None);
-        r.run("fini.compose.save", None);
+        r.write(", more");
         pump(&r);
     }
     let saved = r.mock.with(|s| s.messages.values().filter(|m| String::from_utf8_lossy(&m.raw).contains("Half-written reply, more")).count());
@@ -842,9 +861,7 @@ fn cmp_10_a_draft_without_its_conversation_is_still_the_same_draft(cx: &mut Test
     let mut draft = None;
     let eng = fini_app::compose::engine(&r.shared);
     for n in 0..3 {
-        r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
-        r.run("fini.compose.tick", None);
-        r.run("fini.compose.save", None);
+        r.write(", more");
         pump(&r);
         r.synced(&mut ui);
         let e = eng.borrow();
@@ -896,10 +913,9 @@ fn cmp_10_an_open_draft_stays_when_its_old_message_leaves(cx: &mut TestAppContex
     let eng = fini_app::compose::engine(&r.shared);
     assert_eq!(eng.borrow().composers.len(), 1);
     // The next edit keeps it, as a draft again.
-    r.view.update(r.vcx, |v, _| v.model.edit(Some(", and on")));
+    r.write(", and on");
     for _ in 0..2 {
-        r.run("fini.compose.tick", None);
-        r.run("fini.compose.save", None);
+        r.write("");
         r.settled(&mut ui);
     }
     assert!(r.body().ends_with(", and on"));
@@ -939,8 +955,7 @@ fn prv_13_mail_deleted_while_fini_was_away_leaves_and_an_open_reply_stays(cx: &m
     r.away_too_long(5);
     assert!(r.shared.borrow().mailbox.thread(&t).is_none());
     assert_eq!(r.shared.borrow().mailbox.threads.len(), others, "nothing else left");
-    let text = r.view.update(r.vcx, |v, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone()));
-    assert_eq!(text.as_deref(), Some("Half-written reply"));
+    assert_eq!((r.body().as_str(), r.compose_windows().len()), ("Half-written reply", 1), "in its own window");
     assert_eq!(r.questions(), 0);
 }
 
@@ -1305,4 +1320,357 @@ fn sec_29_a_send_as_list_read_before_the_removal_brings_no_signature_back(cx: &m
     r.run("fini.compose.tick", None);
     let left: Vec<String> = r.shared.borrow().settings.compose.signatures.iter().map(|x| x.address.clone()).collect();
     assert_eq!(left, [SAM]);
+}
+
+// ---------------- an open reply and its conversation (REQ-CMP-04, D205)
+
+/// A reply being written in the Inbox, its text in the field, and the
+/// conversation under it.
+fn inbox_reply<'a>(cx: &'a mut TestAppContext) -> (Rig<'a>, Idle, ThreadId, ThreadId) {
+    let mut r = rig(cx);
+    let (t, next) = r.view.update(r.vcx, |v, _| {
+        v.model.go(View::Screener);
+        v.model.run("fini.select_all");
+        v.model.run("fini.screener.allow");
+        v.model.go(View::Inbox);
+        v.model.put_cursor(1);
+        let l = v.model.list();
+        assert!(l.len() > 3 && !l[1].critical_band);
+        (l[1].thread.clone(), l[2].thread.clone())
+    });
+    r.run("fini.reply", None);
+    r.typed("Half-written reply");
+    r.run("fini.compose.tick", None);
+    let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+    r.settled(&mut ui);
+    assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())));
+    (r, ui, t, next)
+}
+
+impl Rig<'_> {
+    fn typed(&mut self, text: &str) {
+        self.view.update(self.vcx, |v, _| v.model.compose.as_mut().expect("a composer").draft.focus = ComposeFocus::Body);
+        self.vcx.simulate_input(text);
+        self.vcx.run_until_parked();
+    }
+    /// The conversation on screen, and the one the reply under it is for.
+    fn shows(&mut self) -> (Option<ThreadId>, Option<ThreadId>) {
+        let of = self.view.update(self.vcx, |v, cx| {
+            cx.notify();
+            (v.model.focused_thread(), v.model.compose.as_ref().and_then(|c| c.draft.reply_to.clone()))
+        });
+        self.vcx.run_until_parked();
+        assert_eq!(self.vcx.debug_bounds("compose-inline-header").is_some(), of.1.is_some(), "drawn as it is");
+        of
+    }
+    /// Its sends go to a local mock from now on.
+    fn sends(&mut self) -> fini_send::mock::MockGmail {
+        fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+        let server = fini_send::mock::MockGmail::start();
+        let eng = fini_app::compose::engine(&self.shared);
+        eng.borrow_mut().backends.get_mut(&self.account).unwrap().send =
+            Arc::new(fini_send::GmailSendProvider::with_base_url(server.url.clone(), Arc::new(fini_send::mock::StaticTokens("ya29.test"))));
+        server
+    }
+    /// The whole conversation, the reply's draft included.
+    fn deleted_for_good(&self, t: &ThreadId) {
+        let ids: Vec<String> = self.mock.with(|s| s.messages.values().filter(|m| m.thread_id == t.as_str()).map(|m| m.id.clone()).collect());
+        ids.iter().for_each(|id| self.mock.external_delete(id));
+    }
+    fn drafts_in(&self, t: &ThreadId) -> usize {
+        self.mock.with(|s| s.messages.values().filter(|m| m.thread_id == t.as_str() && m.labels.contains("DRAFT")).count())
+    }
+    fn in_list(&mut self, t: &ThreadId) -> bool {
+        self.view.update(self.vcx, |v, _| v.model.list().iter().any(|r| r.thread == *t))
+    }
+    fn archived_elsewhere(&mut self, t: &ThreadId, ui: &mut Idle) {
+        self.mail_of(t).iter().for_each(|id| self.mock.external_modify(id, &[], &["INBOX"]));
+        self.synced(ui);
+        assert!(!self.shared.borrow().mailbox.in_inbox(t), "it left the inbox");
+    }
+    fn click(&mut self, t: &ThreadId) {
+        self.view.update_in(self.vcx, |v, window, cx| {
+            let i = v.model.list().iter().position(|r| r.thread == *t).expect("its row");
+            v.model.click_row(i, false);
+            v.after_change(window, cx);
+        });
+        self.vcx.run_until_parked();
+    }
+    /// The replies kept for `t`.
+    fn replies(&self, t: &ThreadId) -> Vec<String> {
+        let eng = fini_app::compose::engine(&self.shared);
+        let e = eng.borrow();
+        e.composers.values().filter(|c| c.reply_thread.as_ref() == Some(t)).map(|c| c.body.clone()).collect()
+    }
+    fn compose_windows(&mut self) -> Vec<gpui::WindowHandle<MainView>> {
+        TestAppContext::update(self.vcx, |cx| {
+            let all: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<MainView>()).collect();
+            all.into_iter().filter(|h| h.read(cx).is_ok_and(|v| v.model.kind == WindowKind::Compose)).collect()
+        })
+    }
+}
+
+/// Archived on the phone: the conversation stays on screen while its reply is
+/// open, and what is typed goes into the reply.
+#[gpui::test]
+fn cmp_04_a_conversation_a_sync_takes_away_stays_until_its_reply_closes(cx: &mut TestAppContext) {
+    let (mut r, mut ui, t, next) = inbox_reply(cx);
+    let counts = |r: &mut Rig| r.view.update(r.vcx, |v, _| v.model.sidebar_counts());
+    r.run("fini.toggle_read", None); // unread, so that it counts
+    let before = counts(&mut r);
+    r.archived_elsewhere(&t, &mut ui);
+    assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())));
+    assert_ne!(counts(&mut r), before, "it is not counted any more");
+    let row = r.view.update(r.vcx, |v, _| v.model.list().iter().position(|x| x.thread == t));
+    assert_eq!(row, Some(1), "in its place");
+    r.typed(" e, and on");
+    assert!(r.body().ends_with("Half-written reply e, and on"));
+    assert!(r.shared.borrow().mailbox.in_inbox(&next), "no letter was a command");
+    r.synced(&mut ui);
+    assert_eq!(r.shows().0, Some(t.clone()), "after another sync too");
+    r.run("fini.compose.close", None);
+    assert!(!r.in_list(&t));
+    assert_eq!(r.shows(), (Some(next), None));
+    assert_eq!(r.replies(&t), ["Half-written reply e, and on"]);
+}
+
+/// Sent while its conversation is out of the view: into its own thread.
+#[gpui::test]
+fn cmp_05_a_reply_goes_into_its_own_conversation_after_a_sync_took_that_away(cx: &mut TestAppContext) {
+    for cmd in ["fini.send", "fini.send_and_done"] {
+        let cx = &mut cx.new_app();
+        let (mut r, mut ui, t, next) = inbox_reply(cx);
+        let server = r.sends();
+        r.archived_elsewhere(&t, &mut ui);
+        r.run(cmd, None);
+        assert_eq!(r.shows(), (Some(next.clone()), None), "{cmd}");
+        assert!(!r.in_list(&t), "{cmd}");
+        let eng = fini_app::compose::engine(&r.shared);
+        eng.borrow_mut().advance(60_000);
+        for _ in 0..4 {
+            r.run("fini.compose.tick", None);
+            r.settled(&mut ui);
+        }
+        let sent = server.sent();
+        assert_eq!(sent.len(), 1, "{cmd}: {:?}", eng.borrow().sends.iter().map(|s| s.state.clone()).collect::<Vec<_>>());
+        assert_eq!(sent[0].body["threadId"], t.as_str(), "{cmd}");
+        let raw = String::from_utf8(server.sent_raw().remove(0)).unwrap();
+        let (to, id) = r.mock.with(|s| {
+            let m = s.messages.values().find(|m| m.thread_id == t.as_str()).unwrap();
+            let raw = String::from_utf8_lossy(&m.raw).to_string();
+            let of = |h: &str| raw.lines().find_map(|l| l.strip_prefix(h)).unwrap_or_else(|| panic!("{h} in {raw}")).trim().to_string();
+            (of("From:"), of("Message-ID:"))
+        });
+        let address = to.rsplit(['<', ' ']).next().unwrap().trim_end_matches('>').to_string();
+        assert!(raw.lines().any(|l| l.starts_with("To:") && l.contains(&address)), "{cmd}: to {address}: {raw}");
+        assert!(raw.contains(&format!("In-Reply-To: {id}")), "{cmd}: {raw}");
+        assert!(raw.contains("Half-written reply"), "{cmd}");
+        assert!(r.shared.borrow().mailbox.in_inbox(&next), "{cmd}: the next one was not touched");
+    }
+}
+
+/// A click, Next, another view: the reply closes, saved, and opens again with
+/// its conversation, once.
+#[gpui::test]
+fn cmp_04_going_to_another_conversation_closes_the_reply_and_keeps_it(cx: &mut TestAppContext) {
+    for how in ["click", "next", "view", "search"] {
+        let cx = &mut cx.new_app();
+        let (mut r, mut ui, t, next) = inbox_reply(cx);
+        match how {
+            "click" => r.click(&next),
+            "next" => r.run("fini.next", None),
+            "view" => r.run("fini.go_to.sent", None),
+            _ => {
+                r.run("fini.search", None);
+                r.vcx.simulate_input("subject:report");
+                r.vcx.run_until_parked();
+            }
+        }
+        let (shown, reply) = r.shows();
+        assert!(shown != Some(t.clone()) && reply.is_none(), "{how}: {shown:?}, {reply:?}");
+        assert_ne!(r.view.update(r.vcx, |v, _| v.model.focus), Pane::Compose, "{how}");
+        assert_eq!(r.replies(&t), ["Half-written reply"], "{how}");
+        r.settled(&mut ui);
+        assert!(marked(&mut r, &t), "{how}: its row has the marker");
+        assert_eq!(r.drafts_in(&t), 1, "{how}: saved in Gmail");
+        if how == "search" {
+            r.run("fini.search.close", None);
+        }
+        r.view.update(r.vcx, |v, _| v.model.go(View::Inbox));
+        r.click(&t);
+        r.run("fini.open", None);
+        assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())), "{how}");
+        assert!(r.body().contains("Half-written reply"), "{how}");
+    }
+}
+
+/// R on another conversation, then back and R: the first text, once, and no
+/// second reply.
+#[gpui::test]
+fn cmp_04_a_reply_to_another_conversation_leaves_the_first_one_findable(cx: &mut TestAppContext) {
+    let (mut r, mut ui, t, next) = inbox_reply(cx);
+    r.click(&next);
+    r.run("fini.reply", None);
+    r.typed("The other one");
+    assert_eq!(r.shows(), (Some(next.clone()), Some(next.clone())));
+    r.click(&t);
+    r.run("fini.reply", None);
+    assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())));
+    assert_eq!(r.body(), "Half-written reply");
+    r.click(&next);
+    r.run("fini.reply", None);
+    assert_eq!(r.body(), "The other one");
+    r.settled(&mut ui);
+    assert_eq!((r.replies(&t).len(), r.replies(&next).len()), (1, 1));
+    assert_eq!((r.drafts_in(&t), r.drafts_in(&next)), (1, 1));
+}
+
+/// Nothing was written: nothing is saved.
+#[gpui::test]
+fn cmp_04_a_reply_left_without_a_word_is_no_draft(cx: &mut TestAppContext) {
+    let (mut r, mut ui, _, next) = inbox_reply(cx);
+    r.click(&next);
+    r.run("fini.reply", None);
+    let first = r.view.update(r.vcx, |v, _| v.model.list()[3].thread.clone());
+    r.click(&first);
+    r.settled(&mut ui);
+    assert_eq!(r.shows().1, None);
+    assert_eq!(r.drafts_in(&next), 0);
+    assert!(!marked(&mut r, &next));
+}
+
+/// What the person does to the conversation takes it out of the view at once,
+/// and Undo brings it back with its reply.
+#[gpui::test]
+fn cmp_04_done_with_a_reply_open_saves_the_reply_and_undo_brings_both_back(cx: &mut TestAppContext) {
+    for cmd in ["fini.done", "fini.trash", "fini.spam", "fini.mute"] {
+        let cx = &mut cx.new_app();
+        let (mut r, mut ui, t, next) = inbox_reply(cx);
+        r.run(cmd, None);
+        assert!(!r.in_list(&t), "{cmd}: the row goes");
+        assert_eq!(r.shows(), (Some(next.clone()), None), "{cmd}");
+        assert_eq!(r.replies(&t), ["Half-written reply"], "{cmd}");
+        r.settled(&mut ui);
+        assert_eq!(r.drafts_in(&t), 1, "{cmd}: in Drafts");
+        r.run("fini.undo", None);
+        r.settled(&mut ui);
+        assert!(r.in_list(&t) && marked(&mut r, &t), "{cmd}: back, with its marker");
+        r.click(&t);
+        r.run("fini.open", None);
+        assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())), "{cmd}");
+        assert!(r.body().contains("Half-written reply"), "{cmd}");
+    }
+}
+
+/// Done on another conversation leaves the reply alone.
+#[gpui::test]
+fn cmp_04_done_elsewhere_leaves_the_reply_open(cx: &mut TestAppContext) {
+    let (mut r, _ui, t, next) = inbox_reply(cx);
+    r.view.update(r.vcx, |v, _| v.model.selection.insert(next.clone()));
+    r.run("fini.done", None);
+    assert!(!r.in_list(&next));
+    assert_eq!(r.shows(), (Some(t.clone()), Some(t)));
+}
+
+/// A change that is saved nowhere yet waits for the person: the reply, its
+/// conversation and the view stay, and the window says why.
+#[gpui::test]
+fn cmp_04_a_reply_that_cannot_be_saved_stays_with_its_conversation(cx: &mut TestAppContext) {
+    let (mut r, _ui, t, next) = inbox_reply(cx);
+    let eng = fini_app::compose::engine(&r.shared);
+    {
+        let mut e = eng.borrow_mut();
+        let id = *e.parked.values().chain(e.hosts.values()).next().unwrap();
+        let c = e.get_mut(id).unwrap();
+        c.formatted = Some(Box::new(fini_app::compose::composer::Formatted { opened: c.clone(), raw: vec![], unsaved: false }));
+        c.rev = c.saved_rev + 1;
+    }
+    for how in ["next", "click", "done", "view"] {
+        match how {
+            "next" => r.run("fini.next", None),
+            "click" => r.click(&next),
+            "done" => r.run("fini.done", None),
+            _ => r.run("fini.go_to.sent", None),
+        }
+        assert_eq!(r.shows(), (Some(t.clone()), Some(t.clone())), "{how}");
+        assert!(r.shared.borrow().mailbox.in_inbox(&t), "{how}: not done");
+        let (view, focus, hint) = r.view.update(r.vcx, |v, _| (v.model.view.clone(), v.model.focus, v.model.hint.clone()));
+        assert_eq!((view, focus), (View::Inbox, Pane::Compose), "{how}");
+        assert!(hint.is_some_and(|h| h.contains("not saved")), "{how}");
+        assert!(r.vcx.debug_bounds("compose-formatting").is_some(), "{how}: the question is there");
+    }
+}
+
+/// Deleted for good while its reply is written: the reply goes on in its own
+/// window, with the keyboard, and no letter reaches the main window.
+#[gpui::test]
+fn cmp_05_a_reply_whose_conversation_is_gone_goes_on_in_its_own_window(cx: &mut TestAppContext) {
+    let (mut r, mut ui, t, next) = inbox_reply(cx);
+    let main: gpui::AnyWindowHandle = r.vcx.update(|w, _| {
+        w.activate_window();
+        w.window_handle()
+    });
+    r.vcx.run_until_parked();
+    r.deleted_for_good(&t);
+    r.synced(&mut ui);
+    assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "gone");
+    assert_eq!(r.shows(), (Some(next.clone()), None));
+    let w = r.compose_windows();
+    assert_eq!(w.len(), 1, "one window");
+    let active = TestAppContext::update(r.vcx, |cx| cx.active_window());
+    assert!(active.is_some() && active != Some(main), "it has the keyboard");
+    let mut its = VisualTestContext::from_window(w[0].into(), r.vcx);
+    its.simulate_input(" e#");
+    its.run_until_parked();
+    let text = w[0].update(&mut its, |v, _, _| v.model.compose.as_ref().unwrap().draft.body.text.clone()).unwrap();
+    assert_eq!(text, "Half-written reply e#");
+    assert!(r.shared.borrow().mailbox.in_inbox(&next));
+    assert_eq!(r.replies(&t).len(), 1);
+}
+
+/// A letter typed after the conversation went and before the window has drawn
+/// that goes into the reply, and is no command.
+#[gpui::test]
+fn cmp_05_a_letter_typed_as_the_conversation_goes_is_in_the_reply(cx: &mut TestAppContext) {
+    let (mut r, _ui, t, next) = inbox_reply(cx);
+    r.deleted_for_good(&t);
+    r.clock.advance(60_000);
+    runtime::runtime().block_on(r.integ.tick(NOW as i64));
+    r.seen = runtime::mirror_if_changed(&r.integ.hub, &r.shared, r.seen);
+    assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "gone, and not drawn yet");
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.compose.is_some()));
+    // One before the window has drawn that, one while the other window opens,
+    // and one after.
+    let main = r.vcx.update(|w, _| w.window_handle());
+    for _ in 0..2 {
+        r.vcx.dispatch_keystroke(main, gpui::Keystroke::parse("e").unwrap());
+        r.vcx.update(|w, _| w.refresh());
+    }
+    r.vcx.run_until_parked();
+    r.vcx.dispatch_keystroke(main, gpui::Keystroke::parse("e").unwrap());
+    assert_eq!((r.body().as_str(), r.compose_windows().len()), ("Half-written replyeee", 1));
+    assert!(r.shared.borrow().mailbox.in_inbox(&next), "no letter was a command");
+    // Back in the main window, a letter is a command again.
+    let b = r.vcx.debug_bounds("list-rows").expect("the list");
+    r.vcx.simulate_click(gpui::point(b.center().x, b.top() + px(40.)), Modifiers::none());
+    let shown = r.view.update(r.vcx, |v, _| v.model.focused_thread()).unwrap();
+    r.vcx.simulate_input("e");
+    assert!(!r.shared.borrow().mailbox.in_inbox(&shown));
+    assert_eq!(r.body(), "Half-written replyeee");
+}
+
+/// The same while the person was reading, not typing: they keep the keyboard.
+#[gpui::test]
+fn cmp_05_that_window_leaves_the_keyboard_to_who_was_not_typing(cx: &mut TestAppContext) {
+    let (mut r, mut ui, t, _) = inbox_reply(cx);
+    let main: gpui::AnyWindowHandle = r.vcx.update(|w, _| {
+        w.activate_window();
+        w.window_handle()
+    });
+    r.view.update(r.vcx, |v, _| v.model.focus = Pane::List);
+    r.vcx.run_until_parked();
+    r.deleted_for_good(&t);
+    r.synced(&mut ui);
+    assert_eq!(r.compose_windows().len(), 1);
+    assert_eq!(TestAppContext::update(r.vcx, |cx| cx.active_window()), Some(main));
 }

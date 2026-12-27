@@ -54,6 +54,8 @@ pub struct MainView {
     question: Option<(String, std::time::Instant)>,
     /// Enter is down: a key held since before a question came must not answer it.
     enter_down: bool,
+    /// Where key presses go while the reply typed here gets its own window.
+    pub reply_keys: Option<app::ReplyKeys>,
     /// Frames drawn, for tests.
     pub frames: usize,
     _subs: Vec<Subscription>,
@@ -126,6 +128,10 @@ impl MainView {
                 this.hide_hints(cx);
                 return;
             }
+            // The person is back here.
+            if matches!(this.reply_keys, Some(app::ReplyKeys::To(_))) {
+                this.reply_keys = None;
+            }
             app::default_mail_again(cx);
             // The menu bar is this window's now: which windows are open may have
             // changed while another had it.
@@ -150,6 +156,7 @@ impl MainView {
             minimised: false,
             question: None,
             enter_down: false,
+            reply_keys: None,
             frames: 0,
             _subs: vec![appearance, bounds, activation],
         }
@@ -253,6 +260,7 @@ impl MainView {
 
     /// Called after every state change: run requests, retitle, refresh menus.
     pub fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.settle_reply();
         crate::search::follow(&mut self.model);
         crate::views::attachments::sheet::follow(&mut self.model, window, cx);
         crate::compose::typed(&mut self.model);
@@ -402,6 +410,11 @@ impl Render for MainView {
         let t = self.theme();
         window.set_window_title(&self.model.title());
         self.model.refresh_derived();
+        // A reply whose conversation is gone goes to its window in this same
+        // step: no key press comes between (D205).
+        if self.model.requests.iter().any(|r| matches!(r, model::Request::ReplyAlone { .. })) {
+            app::handle_requests(self, window, cx);
+        }
         let bar_changed = self.model.follow_shortcut_bar();
         self.ensure_blink(cx);
         self.ensure_toast_ends(cx);
@@ -423,6 +436,7 @@ impl Render for MainView {
             .text_color(h(&t, "text.primary"))
             .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, a.arg.as_deref(), window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| this.modifiers_changed(e.modifiers, window, cx)))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.reply_keys = None))
             .capture_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, _| {
                 if e.keystroke.key == "enter" {
                     this.enter_down = false;
@@ -2466,7 +2480,8 @@ impl MainView {
                         .on_click(cx.listener(|this, _, window, cx| question::press(this, "dialog-confirm", window, cx))),
                 )),
         );
-        Some(div().absolute().inset_0().bg(t.hsla("bg.overlay.scrim")).flex().items_center().justify_center().child(sheet).into_any_element())
+        // A click on a button is not one on the row behind it.
+        Some(div().absolute().inset_0().occlude().bg(t.hsla("bg.overlay.scrim")).flex().items_center().justify_center().child(sheet).into_any_element())
     }
 }
 
