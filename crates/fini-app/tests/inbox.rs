@@ -5032,6 +5032,34 @@ fn tri_47_labels_kept_here_go_to_the_account_once_and_newer_decisions_hold() {
     integration::runtime::uninstall();
 }
 
+/// Fini is cut off half way through: the labels are in the outbox, and the saved ones
+/// are not dropped yet. The next launch does the rest, a mute included.
+#[test]
+fn tri_47_a_hand_over_cut_off_half_way_is_finished_at_the_next_launch() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    mute(&world, "l1", View::Notifications);
+    world.tick();
+    let (me, saved) = (AccountId::new("me"), all_saved(&world));
+    world.gmail("me").offline.store(true, Ordering::SeqCst);
+    world.own(Ownership::Mine);
+    world.tick();
+    let waiting = world.integ.outbox_len(&me);
+    assert!(waiting > 0 && world.label_rows().is_empty());
+    for (k, v) in saved.iter().filter(|(k, _)| k.starts_with("triage.labels:")) {
+        world.accts[0].store.save_state(&me, k, Some(v)).unwrap();
+    }
+    world.restart();
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    assert_eq!(world.integ.outbox_len(&me), waiting, "nothing is lost, and nothing queued twice");
+    world.gmail("me").offline.store(false, Ordering::SeqCst);
+    world.settle();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Muted", "Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    integration::runtime::uninstall();
+}
+
 /// The account was Local only, was not for a while, and is not again: what was
 /// decided last is on this Mac, and takes the place of Gmail's older labels.
 #[test]
