@@ -24,6 +24,7 @@ pub mod contain;
 pub mod credsplit;
 pub mod dirs;
 pub mod fake;
+pub mod fonts;
 pub mod identity;
 pub mod ipc;
 pub mod lock;
