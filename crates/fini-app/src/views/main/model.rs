@@ -759,6 +759,18 @@ impl WindowModel {
                 "fini.search",
                 "fini.palette",
             ],
+            // The frame's bar (REQ-WIN-28).
+            "Calendar" => &[
+                "fini.calendar.today",
+                "fini.calendar.previous_day",
+                "fini.calendar.next_day",
+                "fini.calendar.open",
+                "fini.calendar.yes",
+                "fini.calendar.maybe",
+                "fini.calendar.no",
+                "fini.search",
+                "fini.palette",
+            ],
             "Palette" => &["palette.run", "palette.next", "palette.previous", "palette.close"],
             "Overlay" => &["overlay.close", "fini.palette", "fini.search", "fini.compose"],
             // The inbox design frame's shortcut bar (D135).
@@ -793,6 +805,9 @@ impl WindowModel {
     /// Footer right side: sync state, offline badge, last agent action.
     pub fn footer_status(&self) -> String {
         let s = self.shared.borrow();
+        if self.view == View::Calendar && self.kind == WindowKind::Viewer {
+            return crate::calendar::live::footer(&s.settings);
+        }
         let mut parts = Vec::new();
         if s.mailbox.offline_by_choice {
             // Go Offline holds only what is sent; mail still arrives.
@@ -881,6 +896,11 @@ impl WindowModel {
         }
         for q in &s.mailbox.saved_searches {
             out.push((q.clone(), Some(View::Search(q.clone()))));
+        }
+        // While an account's calendar is on (REQ-WIN-27). Its heading is drawn
+        // with the row: no entry here, for an account may be named Calendar.
+        if crate::calendar::live::offered(&s.settings) {
+            out.push((View::Calendar.title(), Some(View::Calendar)));
         }
         // Account rows carry the account's name, as the sidebar frame does
         // ("Personal", "Deverge", "Client"; D158).
@@ -1071,6 +1091,7 @@ impl WindowModel {
     /// Refresh what the frame draws from the areas: search highlight terms
     /// (also handed to the reader, REQ-SRC-12) and saved-search counts (REQ-SRC-20).
     pub fn refresh_derived(&mut self) {
+        crate::calendar::area::settle(self);
         // The field shows the list's query, unless one is being typed (D177).
         crate::search::area(self, |a, w| a.settle(w));
         // The highlighted row follows its thread when the list moved (D162).
@@ -2002,6 +2023,10 @@ impl WindowModel {
 
     pub fn go(&mut self, v: View) {
         self.nothing_open = false;
+        if v == View::Calendar {
+            // What is on screen is at most a minute old.
+            crate::calendar::live::read_again(60_000);
+        }
         if v != self.view {
             // Each list opens on All (D169).
             self.unread_only = false;
@@ -2037,7 +2062,7 @@ impl WindowModel {
             p.push(Pane::Sidebar);
         }
         p.push(Pane::List);
-        if self.layout.reader != ReaderPosition::Off && self.mode() != Mode::Stacked {
+        if self.layout.reader != ReaderPosition::Off && self.mode() != Mode::Stacked && self.view != View::Calendar {
             p.push(Pane::Reader);
         }
         // 10 "Focus": sidebar → list → reader → account banner when one shows.
@@ -2307,6 +2332,7 @@ impl WindowModel {
                     Some(View::Snoozed) => Some(c.view(&TView::Snoozed)),
                     Some(View::Muted) => Some(c.view(&TView::Muted)),
                     Some(View::Outbox) => Some(self.outbox_len()),
+                    Some(View::Calendar) => Some(self.invites_to_answer()),
                     Some(_) => None,
                     None => self.sidebar_account(i).map(|a| c.accounts.get(&a).copied().unwrap_or(0)),
                 })
@@ -2315,7 +2341,17 @@ impl WindowModel {
         // No hub, no counts: the shell's mailbox is a mirror of the hub and
         // never a second source (docs/design/PARITY.md: one data path).
         // The Outbox counts compose's sends, which the hub does not hold.
-        rows.iter().map(|(_, v)| (v == &Some(View::Outbox)).then(|| self.outbox_len())).collect()
+        let own = |v: &Option<View>| match v {
+            Some(View::Outbox) => Some(self.outbox_len()),
+            Some(View::Calendar) => Some(self.invites_to_answer()),
+            _ => None,
+        };
+        rows.iter().map(|(_, v)| own(v)).collect()
+    }
+
+    /// The Calendar row's count (REQ-WIN-27).
+    fn invites_to_answer(&self) -> usize {
+        crate::calendar::live::summary(self.shared.borrow().clock_ms()).asks
     }
 
     /// The Critical row of the sidebar: unread critical threads in the filter,
@@ -2379,6 +2415,10 @@ impl WindowModel {
         let mut out = Vec::new();
         for info in commands::registry().values() {
             if !info.in_palette() || UNSHIPPED.contains(&info.id.as_str()) {
+                continue;
+            }
+            // They act on the Calendar view only.
+            if info.id.starts_with("fini.calendar.") && self.view != View::Calendar {
                 continue;
             }
             let aliases: Vec<&str> = info.aliases.to_vec();

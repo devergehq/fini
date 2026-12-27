@@ -112,6 +112,7 @@ pub fn view_from_key(k: &str) -> View {
         View::AllMail,
         View::Outbox,
         View::Attachments,
+        View::Calendar,
     ]
     .into_iter()
     .find(|v| v.title() == k)

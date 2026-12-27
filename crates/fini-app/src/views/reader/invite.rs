@@ -430,7 +430,7 @@ pub fn sheet(w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> 
     let body = match s.step {
         Step::Explain => {
             let (heading, pending) = asks(s, &who);
-            explain(&t, heading, Some(pending), &who, b("consent-not-now"), b("consent-continue"))
+            explain(&t, heading, pending, &who, b("consent-not-now"), b("consent-continue"))
         }
         Step::Waiting => waiting(&t, b("consent-cancel")),
         Step::Declined => declined(&t, refused(s), b("consent-open-google"), b("consent-try-again")),
@@ -532,11 +532,12 @@ fn sheet_button(t: &Theme, id: &'static str, label: &str, primary: bool, trail: 
 }
 
 /// The explanation's heading, and what waits on the permission.
-fn asks(s: &Sheet, who: &Who) -> (String, String) {
-    let title = s.invite.summary.trim();
+fn asks(s: &Sheet, who: &Who) -> (String, Option<String>) {
+    let title = s.about.as_ref().map_or("", |(_, i)| i.summary.trim());
     match s.want {
-        Want::Answer(a) => (format!("Answer invites from Fini on {}?", who.label), format!("Your {} to {title} is sent as soon as you're back.", a.label())),
-        Want::Add => (format!("Use {}'s calendar in Fini?", who.label), format!("{title} is added as soon as you're back.")),
+        Want::Answer(a) => (format!("Answer invites from Fini on {}?", who.label), Some(format!("Your {} to {title} is sent as soon as you're back.", a.label()))),
+        Want::Add => (format!("Use {}'s calendar in Fini?", who.label), Some(format!("{title} is added as soon as you're back."))),
+        Want::Show => (format!("Show {}'s calendar in Fini?", who.label), None),
     }
 }
 
@@ -696,9 +697,11 @@ fn refused(s: &Sheet) -> String {
     let not = match s.want {
         Want::Answer(_) => "Your answer wasn't sent.",
         Want::Add => "The event wasn't added.",
+        Want::Show => "The calendar isn't connected.",
     };
     match &s.why {
         Some(why) => format!("{not} {why}"),
+        None if s.want == Want::Show => format!("{not} Fini will ask again when you choose Connect."),
         None => format!("{not} Fini will ask again next time you answer."),
     }
 }

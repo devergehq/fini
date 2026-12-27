@@ -64,6 +64,10 @@ fn render_with(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f3
             .into()
         }
         "invites" => cx.open_window(size(px(w), px(h)), move |_, cx| cx.new(|_| fini_app::design_capture::InviteBoard::new(dark))).unwrap().into(),
+        "calendar-states" => {
+            let s3 = shared.clone();
+            cx.open_window(size(px(w), px(h)), move |window, cx| cx.new(|cx| fini_app::design_capture::CalendarBoard::new(&s3, window, cx))).unwrap().into()
+        }
         "compose" => {
             let s3 = shared.clone();
             cx.open_window(size(px(w), px(h)), move |window, cx| cx.new(|cx| MainView::new(fini_app::design_capture::compose_window(&s3), None, window, cx))).unwrap().into()
@@ -230,6 +234,26 @@ fn pixels_settings_calendar_light() {
 #[test]
 fn pixels_settings_calendar_dark() {
     gate("settings-calendar-dark");
+}
+
+#[test]
+fn pixels_calendar_agenda_light() {
+    gate("calendar-agenda-light");
+}
+
+#[test]
+fn pixels_calendar_agenda_dark() {
+    gate("calendar-agenda-dark");
+}
+
+#[test]
+fn pixels_calendar_states_light() {
+    gate("calendar-states-light");
+}
+
+#[test]
+fn pixels_calendar_states_dark() {
+    gate("calendar-states-dark");
 }
 
 /// Every thresholds entry has a test above, so a frame added to the gate is checked.

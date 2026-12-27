@@ -93,5 +93,6 @@ pub fn all() -> Vec<Box<dyn Area>> {
         Box::new(crate::reader::ReaderArea::default()),
         Box::new(crate::inbox::InboxArea::default()),
         Box::new(crate::help::HelpArea::default()),
+        Box::new(crate::calendar::area::CalendarArea::default()),
     ]
 }

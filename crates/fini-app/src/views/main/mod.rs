@@ -578,7 +578,8 @@ impl MainView {
             title = title.child(div().debug_selector(|| "thread-breadcrumb".into()).child(text(crumb, h(t, "text.tertiary"), 400.0).probe("toolbar-scope")));
         } else if m.kind == WindowKind::Viewer {
             // A search's title is "Search"; its query stays in the search box (window-search-results).
-            let name = if self.raw_open() {
+            let calendar = m.view == View::Calendar;
+            let name = if self.raw_open() && !calendar {
                 "Raw source".to_string()
             } else if matches!(m.view, View::Search(_)) {
                 "Search".to_string()
@@ -587,8 +588,14 @@ impl MainView {
             };
             title = title.child(text(name, h(t, "text.primary"), 600.0).probe("view-title"));
             let tokens = m.filter_tokens();
-            if tokens.is_empty() {
-                title = title.child(text("All accounts".into(), h(t, "text.tertiary"), 400.0).probe("toolbar-scope"));
+            // The Calendar says how far ahead it shows.
+            let ahead = calendar.then(|| match crate::areas::area_ref::<crate::calendar::area::CalendarArea>(m) {
+                Some(a) if a.is_month() => "next 30 days",
+                _ => "next 7 days",
+            });
+            let scope = [tokens.is_empty().then_some("All accounts"), ahead].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            if !scope.is_empty() {
+                title = title.child(text(scope, h(t, "text.tertiary"), 400.0).probe("toolbar-scope"));
             }
             for (i, (tok, color)) in tokens.into_iter().enumerate() {
                 title = title.child(
@@ -727,9 +734,13 @@ impl MainView {
         let mode = m.mode();
         let mut row = div().size_full().flex();
         let sw = m.layout.sidebar_drawn(m.width);
-        let raw = self.raw_open();
+        // The Calendar takes the list's and the reader's place.
+        let calendar = m.view == View::Calendar;
+        let raw = self.raw_open() && !calendar;
         if mode == Mode::Stacked {
-            let pane = if m.stacked_open || raw { self.reader(t, cx) } else { self.list_column(t, cx).into_any_element() };
+            let pane = if calendar {
+                crate::views::calendar::pane(self, t, m.width - sw, cx)
+            } else if m.stacked_open || raw { self.reader(t, cx) } else { self.list_column(t, cx).into_any_element() };
             if sw > 0.0 {
                 let rail = m.layout.mode_ignoring_reader(m.width) == Mode::IconRail;
                 row = row.child(self.sidebar(t, sw, rail, cx));
@@ -744,6 +755,9 @@ impl MainView {
             if mode == Mode::ThreePane {
                 row = row.child(self.divider(t, Column::Sidebar, cx));
             }
+        }
+        if calendar {
+            return row.child(div().flex_1().min_w_0().h_full().child(crate::views::calendar::pane(self, t, m.width - sw, cx))).into_any_element();
         }
         if raw {
             return row.child(div().debug_selector(|| "raw-full".into()).flex_1().min_w_0().h_full().child(self.reader(t, cx))).into_any_element();
@@ -822,6 +836,7 @@ impl MainView {
             let aria = match (count.clone(), crit) {
                 (Some(n), _) if view == Some(View::Outbox) => format!("{label_text}, {n} waiting to send"),
                 (Some(n), _) if view == Some(View::Screener) => format!("{label_text}, {n} waiting"),
+                (Some(n), _) if view == Some(View::Calendar) => format!("{label_text}, {n} waiting for your answer"),
                 (Some(n), Some(c)) => format!("{label_text}, {n} unread, {c} critical"),
                 (Some(n), None) => format!("{label_text}, {n} unread"),
                 _ => label_text.clone(),
@@ -860,6 +875,9 @@ impl MainView {
                 }
                 continue;
             }
+            if view == Some(View::Calendar) && !rail {
+                col = col.child(div().h(px(24.))).child(heading("Calendar"));
+            }
             let (icon, indent, short) = match &view {
                 Some(View::Inbox) => (Some("inbox"), 8.0, "Inbox".to_string()),
                 Some(View::Important) => (Some("zap"), 22.0, "Important".into()),
@@ -874,6 +892,7 @@ impl MainView {
                 Some(View::Outbox) => (Some("clock-4"), 8.0, "Outbox".into()),
                 Some(View::AgentDrafts) => (Some("sparkles"), 8.0, "Agent drafts".into()),
                 Some(View::Search(_)) => (Some("search"), 8.0, label_text.clone()),
+                Some(View::Calendar) => (Some("calendar"), 8.0, "Calendar".into()),
                 _ => (None, 8.0, label_text.clone()),
             };
             // ⌘ held: the key that reaches this row, from the live keymap (D161).
@@ -968,6 +987,30 @@ impl MainView {
                 this.after_change(window, cx);
             }));
             col = col.child(row);
+            // The next meeting, under the Calendar row (REQ-WIN-27).
+            let next = (view == Some(View::Calendar) && !rail).then(|| crate::views::calendar::next_row(self.model.shared.borrow().clock_ms())).flatten();
+            if let Some((entry, name, sub)) = next {
+                let line = |s: String, c: &str, size: f32| text(s, h(t, c), size, 400.0).whitespace_nowrap().overflow_hidden().text_ellipsis();
+                col = col.child(
+                    div()
+                        .id("sidebar-next-meeting")
+                        .debug_selector(|| "sidebar-next-meeting".into())
+                        .role(Role::Link)
+                        .aria_label(format!("{name}, {sub}"))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .pl(px(32.))
+                        .pr(px(4.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .rounded(px(6.))
+                        .hover(|d| d.bg(h(t, "bg.row.hover")))
+                        .child(line(name, "text.secondary", 12.0).probe("sidebar-next-label"))
+                        .child(line(sub, "text.tertiary", 11.0).probe("sidebar-next-sub"))
+                        .on_click(cx.listener(move |this, _, window, cx| crate::views::calendar::open_next(this, entry, window, cx))),
+                );
+            }
         }
         if !rail {
             col = col.child(self.agents_card(t, cx));

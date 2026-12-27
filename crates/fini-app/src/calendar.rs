@@ -6,6 +6,7 @@
 //! goes to the invite card's own `Desk`, which needs the human caller.
 
 pub mod agenda;
+pub mod area;
 pub mod book;
 pub mod live;
 

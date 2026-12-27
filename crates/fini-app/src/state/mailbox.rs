@@ -94,6 +94,8 @@ pub enum View {
     AllMail,
     Outbox,
     Attachments,
+    /// The accounts' calendars (REQ-WIN-28): no mail.
+    Calendar,
     Search(String),
     Folder { account: AccountId, folder: String },
 }
@@ -138,6 +140,7 @@ impl View {
             View::AllMail => "All Mail".into(),
             View::Outbox => "Outbox".into(),
             View::Attachments => "Attachments".into(),
+            View::Calendar => "Calendar".into(),
             View::Search(q) => q.clone(),
             View::Folder { folder, .. } => folder.clone(),
         }
@@ -219,6 +222,7 @@ impl View {
             View::Screener | View::Allowed | View::ScreenedOut => "Screener",
             View::AgentDrafts => "AgentDrafts",
             View::Attachments => "AttachmentLibrary",
+            View::Calendar => "Calendar",
             _ => "List",
         }
     }
@@ -911,7 +915,7 @@ impl Mailbox {
                     }
             }
             View::Search(q) => self.matches_query(t, &q.to_lowercase()),
-            View::Allowed | View::AgentDrafts | View::Outbox | View::Attachments => false,
+            View::Allowed | View::AgentDrafts | View::Outbox | View::Attachments | View::Calendar => false,
         }
     }
 

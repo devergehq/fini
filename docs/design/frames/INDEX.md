@@ -45,3 +45,7 @@ Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = 
 - `calendar-consent-dark.png`: Calendar — Google Consent — Dark [Bwu8P]
 - `settings-calendar-light.png`: Settings — Calendar — Light [MF8le]
 - `settings-calendar-dark.png`: Settings — Calendar — Dark [U5FGPY]
+- `calendar-agenda-light.png`: Calendar — Agenda — Light [vxcnP]
+- `calendar-agenda-dark.png`: Calendar — Agenda — Dark [BMz2z]
+- `calendar-states-light.png`: Calendar — States — Light [RnLv6]
+- `calendar-states-dark.png`: Calendar — States — Dark [Oq1wu]

@@ -567,7 +567,7 @@ impl CalendarLoop {
         let mut under = Some(thread.clone());
         match d.sheet.as_mut().filter(|_| asks) {
             // One question at a time: the open one stays, and is brought back.
-            Some(s) if s.key != key => {
+            Some(s) if !s.is_for(&key) => {
                 drop(d);
                 self.post(&crate::calendar::not_sent(&settings, &thread, &key.uid, &i.summary, format!("Fini is still asking for permission to use your calendar, so your {said} wasn't sent. Finish that, then answer in the message.")));
                 under = None;
@@ -632,7 +632,7 @@ impl CalendarLoop {
         self.answering.retain(|w| {
             let mut d = desk.borrow_mut();
             let said = w.answer.label();
-            let why = match d.sheet.as_ref().filter(|x| x.key == w.key) {
+            let why = match d.sheet.as_ref().filter(|x| x.is_for(&w.key)) {
                 Some(x) if s.account(x.calendar.as_str()).is_none() => {
                     d.consent_close();
                     Some(format!("This account is no longer in Fini, so your {said} wasn't sent."))

@@ -158,6 +158,8 @@ pub struct Entry {
 pub enum Want {
     Answer(Answer),
     Add,
+    /// Connect in the Calendar view: the events, and nothing after that.
+    Show,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,8 +172,8 @@ pub enum Step {
 /// The consent sheet (REQ-PRV-31): one per account, before Google's own page.
 #[derive(Clone, Debug)]
 pub struct Sheet {
-    pub key: Key,
-    pub invite: Rc<Invite>,
+    /// The invite clicked on; `None` when the Calendar view asks (`Want::Show`).
+    pub about: Option<(Key, Rc<Invite>)>,
     /// The account whose calendar needs the permission.
     pub calendar: AccountId,
     pub want: Want,
@@ -179,6 +181,12 @@ pub struct Sheet {
     /// Why it was not given, when it was not simply refused.
     pub why: Option<String>,
     ticket: u64,
+}
+
+impl Sheet {
+    pub fn is_for(&self, key: &Key) -> bool {
+        self.about.as_ref().is_some_and(|(k, _)| k == key)
+    }
 }
 
 /// A click on a card or the sheet.
@@ -874,7 +882,7 @@ impl Desk {
         let who = accounts.iter().find(|w| w.id == calendar);
         if !who.is_some_and(|w| w.granted) {
             self.tickets += 1;
-            self.sheet = Some(Sheet { key: key.clone(), invite: invite.clone(), calendar, want, step: Step::Explain, why: None, ticket: self.tickets });
+            self.sheet = Some(Sheet { about: Some((key.clone(), invite.clone())), calendar, want, step: Step::Explain, why: None, ticket: self.tickets });
             return;
         }
         let me = who.map(|w| w.address.clone()).unwrap_or_default();
@@ -890,8 +898,15 @@ impl Desk {
                 Job::Answer { key: key.clone(), calendar, event, answer, start: stamp(&invite.start) }
             }
             Want::Add => Job::Add { key: key.clone(), calendar, event: new_event(invite, &me) },
+            Want::Show => return,
         };
         self.jobs.push(job);
+    }
+
+    /// Connect in the Calendar view: the permission alone, to show the events.
+    pub fn ask_to_show(&mut self, calendar: &AccountId) {
+        self.tickets += 1;
+        self.sheet = Some(Sheet { about: None, calendar: calendar.clone(), want: Want::Show, step: Step::Explain, why: None, ticket: self.tickets });
     }
 
     /// Continue to Google, or Try again.
@@ -985,7 +1000,9 @@ impl Desk {
                     Consent::Granted => {
                         let Some(s) = self.sheet.take() else { return };
                         let who = Who { address: address(&calendar), id: calendar.clone(), label: String::new(), colour: 1, granted: true };
-                        self.want(&s.key, &s.invite, &[who], calendar, s.want);
+                        if let Some((key, invite)) = &s.about {
+                            self.want(key, invite, &[who], calendar, s.want);
+                        }
                     }
                     Consent::Declined => s.step = Step::Declined,
                     Consent::WrongAccount(other) => (s.step, s.why) = (Step::Declined, Some(format!("You signed in as {other}. Choose {} on Google's page.", address(&calendar)))),
@@ -1096,7 +1113,7 @@ pub fn forget(account: &AccountId, others: &[AccountId]) {
     let desk = desk();
     let mut d = desk.borrow_mut();
     let here = |k: &Key, calendar: &AccountId| k.account == *account || calendar == account;
-    d.sheet.take_if(|s| here(&s.key, &s.calendar));
+    d.sheet.take_if(|s| s.calendar == *account || s.about.as_ref().is_some_and(|(k, _)| k.account == *account));
     d.jobs.retain(|j| match j {
         Job::Lookup { key, calendar } | Job::Answer { key, calendar, .. } | Job::Add { key, calendar, .. } => !here(key, calendar),
         Job::Consent { calendar, .. } => calendar != account,

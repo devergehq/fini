@@ -344,9 +344,9 @@ pub const CONTROLS: &[Control] = &[
     later(h(SignaturesCompose, "Warn before sending outside the client's domain", "compose.warn_external_client", Toggle, "Only for Client's Workspace accounts.")),
     later(c(SignaturesCompose, "Suggest a link instead of attaching files above", "compose.large_file_mb", Popup(&[("10", "10 MB"), ("25", "25 MB"), ("0", "Never")]))),
     // 7a. Calendar (D180, D182)
-    later(c(Calendar, "Show Calendar in the sidebar", "calendar.show_in_sidebar", Toggle)),
+    c(Calendar, "Show Calendar in the sidebar", "calendar.show_in_sidebar", Toggle),
     later(c(Calendar, "Week starts on", "calendar.week_start", Popup(&[("\"monday\"", "Monday"), ("\"sunday\"", "Sunday"), ("\"saturday\"", "Saturday")]))),
-    later(c(Calendar, "Show events you declined", "calendar.show_declined", Toggle)),
+    c(Calendar, "Show events you declined", "calendar.show_declined", Toggle),
     x(Calendar, "Time zone", Info),
     x(Calendar, "Accounts", Table),
     x(Calendar, "Calendar permission", Table),

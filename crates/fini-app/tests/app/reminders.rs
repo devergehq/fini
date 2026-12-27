@@ -515,7 +515,7 @@ fn set_28_a_second_invite_does_not_replace_an_open_question(cx: &mut TestAppCont
     r.window(cx);
     r.answer(cx, "yes");
     r.tick(cx, clock("09:00"));
-    let first = fini_app::reader::invite::desk().borrow().sheet.clone().unwrap().key;
+    let first = fini_app::reader::invite::desk().borrow().sheet.clone().unwrap().about.unwrap().0;
     let raw = String::from_utf8(INVITES[0].raw()).unwrap().replace("UID:quarterly", "UID:other");
     fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(Arrived { raw: raw.into_bytes(), ..arrived(0) });
     r.tick(cx, clock("09:00"));
@@ -525,7 +525,7 @@ fn set_28_a_second_invite_does_not_replace_an_open_question(cx: &mut TestAppCont
     r.tick(cx, clock("09:00"));
     let f = r.failures();
     assert!(f.len() == 1 && f[0].contains("your No wasn't sent"), "{f:?}");
-    assert_eq!(fini_app::reader::invite::desk().borrow().sheet.clone().unwrap().key, first, "the first answer still waits");
+    assert_eq!(fini_app::reader::invite::desk().borrow().sheet.clone().unwrap().about.unwrap().0, first, "the first answer still waits");
 }
 
 #[gpui::test]

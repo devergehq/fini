@@ -18,6 +18,10 @@ const frames = {
   "calendar-consent-dark": "Bwu8P",
   "settings-calendar-light": "MF8le",
   "settings-calendar-dark": "U5FGPY",
+  "calendar-agenda-light": "vxcnP",
+  "calendar-agenda-dark": "BMz2z",
+  "calendar-states-light": "RnLv6",
+  "calendar-states-dark": "Oq1wu",
 };
 for (const [slug, id] of Object.entries(frames)) {
   const rows = [];

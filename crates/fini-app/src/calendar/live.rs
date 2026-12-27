@@ -121,6 +121,16 @@ pub fn accounts(s: &Settings) -> Vec<Account> {
     s.accounts.iter().filter(|a| calendar_on(s, &a.id)).map(account).collect()
 }
 
+/// The footer's right side in the Calendar view.
+pub fn footer(s: &Settings) -> String {
+    let n = LIVE.with_borrow(|l| l.status.iter().filter(|x| matches!(x.state, State::Shown { failed: None, .. })).count());
+    let synced = format!("{n} calendar{} synced", if n == 1 { "" } else { "s" });
+    match &s.calendar.reminders {
+        r if r.enabled => format!("{synced} · reminders {} min before", r.lead_minutes),
+        _ => synced,
+    }
+}
+
 /// How each account stands: those shown, and those that could be connected.
 /// An account whose calendar the user turned off is not mentioned.
 pub fn states(s: &Settings, agenda: impl Fn(&AccountId) -> Option<Agenda>, fetched: impl Fn(&AccountId) -> usize, failed: impl Fn(&AccountId) -> Option<CalendarError>) -> Vec<Status> {

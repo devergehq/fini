@@ -165,5 +165,49 @@
    900,
    831
   ]
+ },
+ "calendar-agenda-light": {
+  "scene": "calendar",
+  "appearance": "light",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.0,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-agenda-dark": {
+  "scene": "calendar",
+  "appearance": "dark",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.0,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-states-light": {
+  "scene": "calendar-states",
+  "appearance": "light",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.0,
+  "window": "calendar-states",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-states-dark": {
+  "scene": "calendar-states",
+  "appearance": "dark",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.0,
+  "window": "calendar-states",
+  "size": [
+   1440,
+   944
+  ]
  }
 }
