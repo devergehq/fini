@@ -195,7 +195,8 @@ fn store_applies_and_reverts_triage_deltas() {
 
 /// REQ-SEC-06: a cached PDF attachment and the raw source are sealed: the
 /// PDF does not start `%PDF`, and no cache file contains the Message-ID or
-/// subject, nor names the account.
+/// subject, nor names the account. The app keeps raw source in a second cache:
+/// fini-app's `sec_06_…` test has both.
 #[test]
 fn sec_06_blob_cache_encrypted_pdf_and_raw_source() {
     let (e, s) = seeded();
@@ -206,16 +207,25 @@ fn sec_06_blob_cache_encrypted_pdf_and_raw_source() {
     let pdf_path = s.blobs().put(&a, &m, &BlobKind::Attachment("2".into()), &pdf).unwrap();
     s.blobs().put(&a, &m, &BlobKind::RawSource, &raw).unwrap();
     s.blobs().put(&a, &m, &BlobKind::RenderedHtml, format!("<h1>{SUBJECT}</h1>").as_bytes()).unwrap();
+    s.blobs().put(&a, &m, &BlobKind::Body, format!("{SUBJECT}: hello").as_bytes()).unwrap();
+    let files = files_under(&e.paths.cache_dir);
+    assert_eq!(files.len(), 4, "one for each kind: {files:?}");
     assert_ne!(&std::fs::read(&pdf_path).unwrap()[..4], b"%PDF");
-    for needle in [mid.as_bytes(), SUBJECT.as_bytes(), b"m1.unique-msgid"] {
+    for needle in [mid.as_bytes(), SUBJECT.as_bytes(), b"m1.unique-msgid", b"%PDF", b"hello"] {
         assert_eq!(any_file_contains(&[&e.paths.cache_dir], needle), None);
     }
-    for f in files_under(&e.paths.cache_dir) {
-        let p = f.to_string_lossy();
+    for f in &files {
+        // Below the cache folder only: the folder it is in may have any name.
+        let p = f.strip_prefix(&e.paths.cache_dir).unwrap().to_string_lossy();
         assert!(!p.contains("acct-p") && !p.contains("m1"), "{p}");
     }
-    // Round trip, and tampering is detected.
-    assert_eq!(&**s.blobs().get(&a, &m, &BlobKind::Attachment("2".into())).unwrap().unwrap(), &pdf[..]);
+    // Only the key from this root opens them.
+    let other = BlobCache::new(s.blobs().root().into(), StoreKeys { names: s.keys.names, ..StoreKeys::derive(&[9u8; 32]) }).unwrap();
+    for (kind, plain) in [(BlobKind::Attachment("2".into()), &pdf), (BlobKind::RawSource, &raw)] {
+        assert_eq!(&**s.blobs().get(&a, &m, &kind).unwrap().unwrap(), &plain[..]);
+        assert!(matches!(other.get(&a, &m, &kind), Err(StoreError::Crypto)));
+    }
+    // Tampering is detected.
     let mut bytes = std::fs::read(&pdf_path).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;

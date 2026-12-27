@@ -120,7 +120,8 @@ impl UiLoop {
     /// asked for a redraw.
     pub fn pass(&mut self, cx: &mut gpui::App, tz_offset_min: i32) -> bool {
         // Settings changed (the window or the file): re-apply them.
-        if self.shared.borrow().settings != self.applied {
+        let changed = self.shared.borrow().settings != self.applied;
+        if changed {
             let now = self.shared.borrow().settings.clone();
             let before = std::mem::replace(&mut self.applied, now);
             apply_settings(&self.hub, &self.applied);
@@ -164,6 +165,10 @@ impl UiLoop {
         if redraw {
             open_threads(cx, &opens);
             cx.refresh_windows();
+        }
+        if redraw || changed {
+            // A mail link may wait for an account that is here now.
+            crate::launch::links::look(cx);
         }
         redraw
     }

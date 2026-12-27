@@ -46,12 +46,16 @@ fn tri_40_screener_possibly_critical_counts_in_badge_until_screened() {
     deliver(&mut t, &mut g, critical(DEVERGE, "c1", NOW - 2 * MIN), NOW);
     deliver(&mut t, &mut g, critical(DEVERGE, "c2", NOW - MIN), NOW);
     deliver(&mut t, &mut g, msg(PERSONAL, "agr", "agr1", "new.person@unknown.example", "Docs", NOW).attach("Services Agreement.pdf"), NOW);
-    for src in [BadgeSource::CriticalOnly, BadgeSource::CriticalAndImportant] {
+    let sources = [BadgeSource::CriticalOnly, BadgeSource::CriticalAndImportant, BadgeSource::AllInbox];
+    for src in sources {
         assert_eq!(badge(&mut t, src), 3, "{src:?}");
     }
+    assert_eq!(badge(&mut t, BadgeSource::None), 0);
     // Read but still waiting: still counted.
     t.act(TriageAction::MarkRead, &[key(PERSONAL, "agr")], NOW);
-    assert_eq!(badge(&mut t, BadgeSource::CriticalOnly), 3);
+    for src in sources {
+        assert_eq!(badge(&mut t, src), 3, "read, {src:?}");
+    }
     t.screen_in(&PERSONAL.into(), &SenderKey::Address("new.person@unknown.example".into()), MailClass::Important, NOW);
     assert_eq!(badge(&mut t, BadgeSource::CriticalOnly), 2);
     assert!(!t.inbox.row(&key(PERSONAL, "agr")).markers.possibly_critical, "screening clears the marker");

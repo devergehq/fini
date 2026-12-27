@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// and no more than this many wait.
 pub const MOST: usize = 5;
 pub const WITHIN: Duration = Duration::from_secs(10);
-/// How often waiting links look for their account and window.
+/// How often a link looks whether the main window it waits for has opened.
 const LOOK: Duration = Duration::from_millis(100);
 /// An account Settings names may not come back (its sign-in ended): after this
 /// a link opens from another one.
@@ -63,6 +63,10 @@ struct Links {
     /// The windows of this start are open.
     ready: Option<Instant>,
     looking: bool,
+    /// A timer runs for the end of [`ACCOUNT_WITHIN`].
+    timed: bool,
+    /// How often [`step`] ran.
+    looks: usize,
     /// Add Account was opened for the links that wait.
     asked: bool,
 }
@@ -70,7 +74,7 @@ impl Global for Links {}
 
 /// Take links from `queue` for as long as Fini runs.
 pub fn watch(cx: &mut App, mut queue: Queue) {
-    cx.set_global(Links { post: queue.post, waiting: vec![], came: vec![], ready: None, looking: false, asked: false });
+    cx.set_global(Links { post: queue.post, waiting: vec![], came: vec![], ready: None, looking: false, timed: false, looks: 0, asked: false });
     cx.on_app_quit(|cx| {
         ending(cx);
         async {}
@@ -136,48 +140,82 @@ fn arrived(cx: &mut App) {
     look(cx);
 }
 
-/// Open what waits, one window per turn, until nothing does.
-fn look(cx: &mut App) {
+/// What the links that wait need next.
+enum Next {
+    /// Nothing: none waits.
+    Nothing,
+    /// Another look in a moment: a window opens, or more links wait.
+    Soon,
+    /// An account. The app's loop calls [`look`] when one may have come.
+    Account,
+}
+
+/// How often waiting links were looked at since the start: never while none
+/// waits, and only after a change while they wait for an account.
+pub fn looks(cx: &App) -> usize {
+    cx.try_global::<Links>().map_or(0, |l| l.looks)
+}
+
+/// Open what waits, one window per turn, until nothing does or there is no
+/// account to write from. Called again when mail or settings changed.
+pub fn look(cx: &mut App) {
+    if !cx.has_global::<Links>() {
+        return;
+    }
     let l = cx.global_mut::<Links>();
     if l.looking || l.ready.is_none() || l.waiting.is_empty() {
         return;
     }
     l.looking = true;
     cx.spawn(async move |cx| {
-        while cx.update(step) {
+        while let Next::Soon = cx.update(step) {
             cx.background_executor().timer(LOOK).await;
         }
     })
     .detach();
 }
 
-/// Whether links still wait.
-fn step(cx: &mut App) -> bool {
+/// Look again when a link need not wait for the default account any more.
+fn look_after(cx: &mut App, left: Duration) {
+    if std::mem::replace(&mut cx.global_mut::<Links>().timed, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(left).await;
+        cx.update(look);
+    })
+    .detach();
+}
+
+fn step(cx: &mut App) -> Next {
+    let now = cx.background_executor().now();
     let l = cx.global_mut::<Links>();
+    l.looks += 1;
     if l.waiting.is_empty() {
         l.looking = false;
-        return false;
+        return Next::Nothing;
     }
+    let left = l.ready.map_or(ACCOUNT_WITHIN, |r| ACCOUNT_WITHIN.saturating_sub(now.duration_since(r)));
     let shared = app::shared(cx);
-    let late = {
-        let now = cx.background_executor().now();
-        cx.global::<Links>().ready.is_some_and(|r| now.duration_since(r) >= ACCOUNT_WITHIN)
-    };
-    let Some(account) = compose::link_account(&shared, late) else {
+    let Some(account) = compose::link_account(&shared, left.is_zero()) else {
+        cx.global_mut::<Links>().looking = false;
+        if !left.is_zero() {
+            look_after(cx, left);
+        }
         let none = shared.borrow().settings.accounts.is_empty();
         if none && !std::mem::replace(&mut cx.global_mut::<Links>().asked, true) {
             crate::views::settings::open_add_account(cx);
             cx.activate(true);
         }
-        return true;
+        return Next::Account;
     };
     let Some(main) = app::viewer_windows(cx).into_iter().next() else {
         app::show_main(cx, "a mail link");
-        return true;
+        return Next::Soon;
     };
     // The main window comes to the front once more when it has opened.
     if cx.global::<app::FiniGlobal>().reopening {
-        return true;
+        return Next::Soon;
     }
     let url = cx.global_mut::<Links>().waiting.remove(0);
     if let Some(d) = compose::from_link(&shared, &url, &account) {
@@ -191,5 +229,5 @@ fn step(cx: &mut App) -> bool {
         })
         .detach();
     }
-    true
+    Next::Soon
 }
