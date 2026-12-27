@@ -292,3 +292,18 @@ fn set_27_an_idle_pane_follows_the_permission_and_the_time_zone(cx: &mut TestApp
     idle(&mut r);
     assert!(width(&mut r, "calendar-zone") < melbourne, "Tokyo (JST), from macOS");
 }
+
+/// The account is removed from the main window while Settings asks about its
+/// calendar: the sheet goes, and Settings has its keys back.
+#[gpui::test]
+fn sec_29_the_sheet_of_a_removed_account_leaves_settings_usable(cx: &mut TestAppContext) {
+    let mut r = open(cx, "removed", OfflineCalendar::new(false, vec![]));
+    r.click("calendar-on-client");
+    assert!(r.drawn("calendar-consent"));
+    r.shared.borrow_mut().settings.remove_account("client");
+    r.vcx.update(|_, cx| cx.refresh_windows());
+    r.settle();
+    assert!(!r.drawn("calendar-consent"));
+    r.key("d");
+    assert_eq!(r.view.update(&mut r.vcx, |v, _, _| v.query.text.clone()).unwrap(), "d", "a letter searches again");
+}

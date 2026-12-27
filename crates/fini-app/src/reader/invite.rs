@@ -1056,6 +1056,9 @@ fn remember(key: &Key, r: &Remembered) {
 }
 
 fn put(account: &AccountId, state: &str, r: &Remembered) {
+    if is_gone(account) {
+        return;
+    }
     if let (Some(s), Ok(b)) = (crate::storage::installed(), serde_json::to_vec(r)) {
         if let Err(e) = s.store.put_state(account, state, &b) {
             tracing::warn!(error = %e, "invite: answer not remembered");
@@ -1067,6 +1070,51 @@ thread_local! {
     static DESK: Rc<RefCell<Desk>> = Rc::default();
     /// Ended sends the desk has not taken yet.
     static ENDED: RefCell<Vec<MailEnd>> = const { RefCell::new(Vec::new()) };
+    /// Accounts removed since the launch: nothing is stored for them any more.
+    static GONE: RefCell<BTreeSet<AccountId>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Whether the account was removed. What Google or the Outbox answers after
+/// that must not write a row the wipe has already passed.
+pub fn is_gone(account: &AccountId) -> bool {
+    GONE.with_borrow(|g| g.contains(account))
+}
+
+/// The account is connected.
+pub fn connected(account: &AccountId) {
+    GONE.with_borrow_mut(|g| g.remove(account));
+}
+
+/// An account is being removed: its invites go, and so does the open question
+/// about it. An invite in the mail of `others` whose event is in its calendar
+/// is as new again: that calendar cannot be asked any more. (The removed
+/// account's own rows go with the wipe.)
+pub fn forget(account: &AccountId, others: &[AccountId]) {
+    GONE.with_borrow_mut(|g| g.insert(account.clone()));
+    let desk = desk();
+    let mut d = desk.borrow_mut();
+    let here = |k: &Key, calendar: &AccountId| k.account == *account || calendar == account;
+    d.sheet.take_if(|s| here(&s.key, &s.calendar));
+    d.jobs.retain(|j| match j {
+        Job::Lookup { key, calendar } | Job::Answer { key, calendar, .. } | Job::Add { key, calendar, .. } => !here(key, calendar),
+        Job::Consent { calendar, .. } => calendar != account,
+    });
+    d.grants.retain(|(a, _)| a != account);
+    d.entries.retain(|k, e| !here(k, &e.remembered.calendar_of(&k.account)));
+    let Some(s) = crate::storage::installed() else { return };
+    for a in others {
+        let stored = s.store.state_with_prefix(a, STATE).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "invite: answers in a removed calendar not looked up");
+            vec![]
+        });
+        for (state, bytes) in stored {
+            let Ok(r) = serde_json::from_slice::<Remembered>(&bytes) else { continue };
+            if r.calendar.as_deref() == Some(account.as_str()) {
+                // The emailed answer stays: it went to the organiser.
+                put(a, &state, &Remembered { email: r.email, ..Default::default() });
+            }
+        }
+    }
 }
 
 /// The app's invites (GPUI runs on one thread).

@@ -849,7 +849,8 @@ impl SettingsView {
     /// windows' questions. A field being edited keeps its own keys.
     pub fn question(&self) -> Option<Question> {
         use crate::accounts::Step;
-        if let Some(a) = &self.asking {
+        // Not drawn any more once its account is removed.
+        if let Some(a) = self.asking.as_ref().filter(|a| self.shared.borrow().settings.account(&a.account).is_some()) {
             return Some(crate::views::reader::invite::question(&a.step));
         }
         if self.recording.is_some() || !self.query.text.trim().is_empty() {

@@ -405,6 +405,9 @@ impl CalendarLoop {
             all.extend(back);
             all.extend(new);
             all.retain(|k| {
+                if crate::reader::invite::is_gone(&k.account) {
+                    return false;
+                }
                 // Not loaded yet since the launch: still to be judged.
                 let keep = t.inbox.thread(k).is_none() || t.inbox.is_unread(k);
                 if !keep {

@@ -885,3 +885,21 @@ fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut
     assert_eq!(r.questions(), 0);
     assert!(r.store.messages(&r.account).is_empty());
 }
+
+/// Its calendar goes too: the connection, what was read of it, the answers
+/// given to its invites, and the reminders already posted.
+#[gpui::test]
+fn sec_29_the_calendar_of_a_removed_account_goes_with_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let id = r.account.clone();
+    assert!(r.integ.hub.calendars.lock().unwrap().contains_key(&id), "connected with its mail");
+    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:reminded", "calendar:badged"] {
+        r.store.put_state(&id, k, b"[]").unwrap();
+    }
+    r.remove(ADDRESS);
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    r.tick();
+    assert!(!r.integ.hub.calendars.lock().unwrap().contains_key(&id));
+    assert!(fini_app::reader::invite::is_gone(&id), "what comes late is not stored");
+    assert!(r.store.state_with_prefix(&id, "").unwrap().is_empty());
+}

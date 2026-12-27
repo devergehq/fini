@@ -327,6 +327,7 @@ pub fn connect(account: &AccountId, settings: &Settings, hub: &Hub, compose: &En
     let colour = settings.account_colour_token(id).unwrap_or("account.1");
     let core = settings.core_account(id).ok_or("account not in settings")?;
     hub.connect(NewAccount { info: fini_triage::AccountInfo::new(core, &label, colour), provider: l.provider.clone(), store: l.store, auth: l.auth, clock: l.clock });
+    crate::reader::invite::connected(account);
     if let Some(c) = l.calendar {
         hub.calendars.lock().unwrap().insert(account.clone(), c);
     }
@@ -359,6 +360,8 @@ pub fn remove(
     compose.borrow_mut().unregister(account);
     hub.disconnect(account.clone());
     hub.calendars.lock().unwrap().remove(account);
+    let others: Vec<_> = settings.accounts.iter().map(|a| a.account_id()).collect();
+    crate::reader::invite::forget(account, &others);
     hub.bump();
     let (store, secrets, origin, account) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone());
     async move {

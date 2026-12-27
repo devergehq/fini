@@ -230,6 +230,39 @@ fn set_28_with_the_preview_off_nothing_of_the_event_is_shown() {
     fini_app::storage::uninstall();
 }
 
+/// An account is removed with a meeting ahead, one snoozed, a read of its
+/// calendar out and an invite waiting: nothing reminds, nothing is posted, and
+/// nothing is stored for it after the wipe.
+#[test]
+fn sec_29_a_removed_account_reminds_and_stores_nothing_more() {
+    let (mut s, zone) = (settings(), dc::melbourne());
+    s.calendar.accounts.insert("client".into(), true);
+    let client = AccountId::new("client");
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    let store = Arc::new(fini_store::Store::open(paths, &fini_core::secret::MemorySecretStore::new()).unwrap());
+    fini_app::storage::Storage::new(store.clone(), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), dir.path().join("dl")).install(None);
+    let rows = || store.state_with_prefix(&client, "").unwrap();
+    let mut c = center(vec![meeting("m", "10:30"), meeting("n", "11:00")], &s);
+    let lead = run(&mut c, &s, "10:15", "10:15");
+    c.click(&lead[0].1.id, Some("snooze"), clock("10:16"));
+    assert!(!rows().is_empty(), "what was read and reminded is kept");
+
+    s.remove_account("client");
+    fini_app::reader::invite::forget(&client, &[]);
+    for (k, _) in rows() {
+        store.delete_state(&client, &k).unwrap();
+    }
+    c.loaded(&client, vec![meeting("late", "10:40")]);
+    assert_eq!(c.arrived(arrived(0), &s, clock("10:17"), &zone), Post::Nothing);
+    fini_app::calendar::keep_badged(&client, &Default::default());
+    assert!(c.refresh(clock("10:17"), &s).is_empty(), "nor is its calendar read again");
+    assert!(run(&mut c, &s, "10:17", "12:00").is_empty(), "neither the snoozed one nor the next");
+    assert!(rows().is_empty(), "{:?}", rows());
+    assert!(!s.calendar.accounts.contains_key("client"), "nor in Settings");
+    fini_app::storage::uninstall();
+}
+
 /// Notifications off, for all or for one account, holds for its calendar too
 /// (D198). Turned on again, what is still ahead reminds.
 #[test]

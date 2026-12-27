@@ -115,6 +115,9 @@ fn read<T: serde::de::DeserializeOwned + Default>(a: &AccountId, key: &str) -> T
 }
 
 fn write<T: serde::Serialize>(a: &AccountId, key: &str, v: &T) {
+    if invite::is_gone(a) {
+        return;
+    }
     if let (Some(s), Ok(b)) = (crate::storage::installed(), serde_json::to_vec(v)) {
         if let Err(e) = s.store.put_state(a, key, &b) {
             tracing::warn!(error = %e, key, "calendar: not stored");
@@ -260,6 +263,10 @@ impl Center {
 
     /// What newly arrived mail with a calendar part posts.
     pub fn arrived(&mut self, a: Arrived, s: &Settings, now: i64, zone: &TimeZone) -> Post {
+        // Removed while its mail waited here.
+        if invite::is_gone(&a.account) {
+            return Post::Nothing;
+        }
         let mail = a.mail.map_or(Post::Nothing, Post::AsMail);
         if s.calendar.accounts.get(a.account.as_str()) == Some(&false) {
             return mail;
