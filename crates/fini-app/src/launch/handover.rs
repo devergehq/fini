@@ -38,7 +38,8 @@ pub struct Waiting {
 }
 impl Global for Waiting {}
 
-type Clicks = Arc<Mutex<Vec<String>>>;
+/// A clicked notification's id, and the button pressed on it.
+type Clicks = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 /// Run `start` with the lock of `dir`: at once if it is free, otherwise as
 /// soon as its holder lets go, however long that takes. If the lock cannot be
@@ -55,7 +56,7 @@ pub fn when_free_on(cx: &mut App, platform: &dyn PlatformServices, dir: PathBuf,
     let clicks = Clicks::default();
     let held = clicks.clone();
     // The start puts its own handler in this one's place.
-    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str| held.lock().unwrap().push(id.into())));
+    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str, action: Option<&str>| held.lock().unwrap().push((id.into(), action.map(String::from)))));
     cx.set_global(Waiting::default());
     cx.on_action(|_: &Quit, cx| end(cx));
     cx.on_action(|_: &Close, cx| end(cx));
@@ -123,10 +124,16 @@ fn end(cx: &mut App) {
     }
 }
 
-/// Hand clicked notifications to the hub once their mail is there.
-fn open_clicked(cx: &mut App, ids: Vec<String>) {
-    let mut keys: Vec<_> = ids.iter().filter_map(|id| thread_of_notification(id)).collect();
-    if keys.is_empty() {
+/// Hand clicked notifications to the hub once their mail is there. A meeting
+/// reminder's has no mail to wait for.
+fn open_clicked(cx: &mut App, clicks: Vec<(String, Option<String>)>) {
+    use crate::calendar::{is_calendar_notification, thread_of_invite};
+    let mut held: Vec<_> = clicks
+        .into_iter()
+        .map(|c| (thread_of_invite(&c.0).or_else(|| thread_of_notification(&c.0)), c))
+        .filter(|(key, (id, _))| key.is_some() || is_calendar_notification(id))
+        .collect();
+    if held.is_empty() {
         return;
     }
     let until = cx.background_executor().now() + THREAD_WITHIN;
@@ -139,12 +146,17 @@ fn open_clicked(cx: &mut App, ids: Vec<String>) {
             }
             let late = cx.background_executor().now() >= until;
             let shared = crate::app::shared(cx);
-            let ready: Vec<_> = keys.extract_if(.., |k| late || shared.borrow().mailbox.thread(&k.thread).is_some()).collect();
-            if !ready.is_empty() {
-                hub.open_requests.lock().unwrap().extend(ready);
+            let there = |k: &fini_triage::ThreadKey| shared.borrow().mailbox.thread(&k.thread).is_some();
+            let ready: Vec<_> = held.extract_if(.., |(key, _)| late || key.as_ref().is_none_or(there)).collect();
+            for (key, click) in ready {
+                if is_calendar_notification(&click.0) {
+                    hub.calendar_clicks.lock().unwrap().push(click);
+                } else {
+                    hub.open_requests.lock().unwrap().extend(key);
+                }
                 hub.bump();
             }
-            keys.is_empty()
+            held.is_empty()
         });
         if over {
             return;

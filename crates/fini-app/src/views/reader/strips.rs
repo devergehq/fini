@@ -3,6 +3,7 @@
 //! let go. How long an email is changes neither how fast it opens nor how
 //! much memory its picture takes.
 
+use crate::reader::pictures::Drawn;
 use crate::reader::state::ReaderState;
 use gpui::prelude::*;
 use gpui::{canvas, point, px, AnyElement, Bounds, Corners};
@@ -42,6 +43,17 @@ pub fn layer(state: &Rc<RefCell<ReaderState>>, i: usize, rows: u32, per_pt: f32)
                 let y1 = y0.saturating_add(STRIP_ROWS).min(rows);
                 let at = Bounds::from_corners(point(b.left(), edge(y0)), point(b.right(), edge(y1)));
                 let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
+            }
+            let old = {
+                let zoom = crate::reader::shared().borrow().scale.max(0.01) / per_pt;
+                let mut s = state.borrow_mut();
+                s.cards.get_mut(i).map(|c| {
+                    c.drawn = Some(Drawn { top: f32::from(b.origin.y), zoom });
+                    std::mem::take(&mut c.old_strips)
+                })
+            };
+            for image in old.into_iter().flatten() {
+                cx.drop_image(image, Some(window));
             }
             let near = if on_screen.is_empty() { 0..0 } else { on_screen.start.saturating_sub(NEAR)..on_screen.end.saturating_add(NEAR) };
             for image in state.borrow_mut().keep_strips(i, near) {

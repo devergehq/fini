@@ -1,0 +1,137 @@
+{
+ "scene": "inbox",
+ "appearance": "light",
+ "size": [
+  1440,
+  1183
+ ],
+ "window": "invites",
+ "nodes": {
+  "New Invite Card": "invite-new",
+  "New Date Badge": "invite-new-badge",
+  "New Badge Month": "invite-new-month",
+  "New Badge Day": "invite-new-day",
+  "New Card Title": "invite-new-title",
+  "New Card Time": {
+   "selector": "invite-new-time",
+   "check": "xywh"
+  },
+  "New Card Sub": {
+   "selector": "invite-new-sub",
+   "check": "xywh"
+  },
+  "New Status Chip": "invite-new-chip",
+  "New Status Label": "invite-new-chip-label",
+  "New Note Text": "invite-new-note",
+  "Updated Invite Card": "invite-updated",
+  "Updated Date Badge": "invite-updated-badge",
+  "Updated Badge Month": "invite-updated-month",
+  "Updated Badge Day": "invite-updated-day",
+  "Updated Card Title": "invite-updated-title",
+  "Updated Card Time": {
+   "selector": "invite-updated-time",
+   "check": "xywh"
+  },
+  "Updated Card Sub": {
+   "selector": "invite-updated-sub",
+   "check": "xywh"
+  },
+  "Updated Status Chip": "invite-updated-chip",
+  "Updated Status Label": "invite-updated-chip-label",
+  "Updated Note Text": "invite-updated-note",
+  "Cancelled Invite Card": "invite-cancelled",
+  "Cancelled Date Badge": "invite-cancelled-badge",
+  "Cancelled Badge Month": "invite-cancelled-month",
+  "Cancelled Badge Day": "invite-cancelled-day",
+  "Cancelled Card Title": "invite-cancelled-title",
+  "Cancelled Card Time": {
+   "selector": "invite-cancelled-time",
+   "check": "xywh"
+  },
+  "Cancelled Card Sub": {
+   "selector": "invite-cancelled-sub",
+   "check": "xywh"
+  },
+  "Cancelled Status Chip": "invite-cancelled-chip",
+  "Cancelled Status Label": "invite-cancelled-chip-label",
+  "Cancelled Note Text": "invite-cancelled-note",
+  "Consent Invite Card": "invite-consent",
+  "Consent Date Badge": "invite-consent-badge",
+  "Consent Badge Month": "invite-consent-month",
+  "Consent Badge Day": "invite-consent-day",
+  "Consent Card Title": "invite-consent-title",
+  "Consent Card Time": {
+   "selector": "invite-consent-time",
+   "check": "xywh"
+  },
+  "Consent Card Sub": {
+   "selector": "invite-consent-sub",
+   "check": "xywh"
+  },
+  "Consent Status Chip": "invite-consent-chip",
+  "Consent Status Label": "invite-consent-chip-label",
+  "Consent Note Text": "invite-consent-note",
+  "Missing Invite Card": "invite-missing",
+  "Missing Date Badge": "invite-missing-badge",
+  "Missing Badge Month": "invite-missing-month",
+  "Missing Badge Day": "invite-missing-day",
+  "Missing Card Title": "invite-missing-title",
+  "Missing Card Time": {
+   "selector": "invite-missing-time",
+   "check": "xywh"
+  },
+  "Missing Card Sub": {
+   "selector": "invite-missing-sub",
+   "check": "xywh"
+  },
+  "Missing Status Chip": "invite-missing-chip",
+  "Missing Status Label": "invite-missing-chip-label",
+  "Missing Note Text": "invite-missing-note",
+  "Answered Invite Card": "invite-answered",
+  "Answered Date Badge": "invite-answered-badge",
+  "Answered Badge Month": "invite-answered-month",
+  "Answered Badge Day": "invite-answered-day",
+  "Answered Card Title": "invite-answered-title",
+  "Answered Card Time": {
+   "selector": "invite-answered-time",
+   "check": "xywh"
+  },
+  "Answered Card Sub": {
+   "selector": "invite-answered-sub",
+   "check": "xywh"
+  },
+  "Answered Status Chip": "invite-answered-chip",
+  "Answered Status Label": "invite-answered-chip-label",
+  "Answered Note Text": "invite-answered-note",
+  "New Yes Button": "invite-new-button-0",
+  "New Yes Label": "invite-new-button-0-label",
+  "New Maybe Button": "invite-new-button-1",
+  "New Maybe Label": "invite-new-button-1-label",
+  "New No Button": "invite-new-button-2",
+  "New No Label": "invite-new-button-2-label",
+  "Updated Yes Button": "invite-updated-button-0",
+  "Updated Yes Label": "invite-updated-button-0-label",
+  "Updated Maybe Button": "invite-updated-button-1",
+  "Updated Maybe Label": "invite-updated-button-1-label",
+  "Updated No Button": "invite-updated-button-2",
+  "Updated No Label": "invite-updated-button-2-label",
+  "Consent Yes Button": "invite-consent-button-0",
+  "Consent Yes Label": "invite-consent-button-0-label",
+  "Consent Maybe Button": "invite-consent-button-1",
+  "Consent Maybe Label": "invite-consent-button-1-label",
+  "Consent No Button": "invite-consent-button-2",
+  "Consent No Label": "invite-consent-button-2-label",
+  "Updated Was Time": "invite-updated-was",
+  "New Join Link": "invite-new-join",
+  "New Join Label": "invite-new-join-label",
+  "Answered Join Link": "invite-answered-join",
+  "Cancelled Open Button": "invite-cancelled-button-0",
+  "Cancelled Open Label": "invite-cancelled-button-0-label",
+  "Missing Add Button": "invite-missing-button-0",
+  "Missing Add Label": "invite-missing-button-0-label",
+  "Missing Account Picker": "invite-missing-picker",
+  "Missing Picker Label": "invite-missing-picker-label",
+  "Answered Change Button": "invite-answered-button-0",
+  "Answered Change Label": "invite-answered-button-0-label"
+ }
+}

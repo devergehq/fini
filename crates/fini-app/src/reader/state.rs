@@ -13,8 +13,9 @@ use fini_mime::ParsedMessage;
 use fini_provider::model::ProviderKind;
 use fini_render::darkmode::DarkToggle;
 use fini_render::export::BrowserExport;
-use fini_render::fetch::{Fetcher, HttpFetcher};
+use fini_render::fetch::{Answer, Fetcher, HttpFetcher};
 use fini_render::links::{classify, LinkAction};
+use fini_render::pictures::{Limits, Loader, Pictures};
 use fini_render::reader::{Body, OpenedBody, ReaderSettings, Services};
 use fini_render::readstate::{MarkRead, ReadTracker};
 use fini_render::remote::{RemoteChoice, RemotePolicy, TrackerList};
@@ -22,7 +23,7 @@ use fini_render::render::{BlitzEngine, HtmlEngine, RENDER_DEADLINE};
 use fini_render::thread::{layout, CardState};
 use gpui::RenderImage;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -35,7 +36,12 @@ pub struct ReaderShared {
     pub policy: RemotePolicy,
     pub trackers: TrackerList,
     pub engine: Box<dyn HtmlEngine>,
-    pub fetcher: Box<dyn Fetcher>,
+    pub fetcher: Arc<dyn Fetcher>,
+    /// What downloads the remote pictures, and how much per message.
+    pub loader: Loader,
+    pub limits: Limits,
+    /// The pictures of the messages shown last.
+    pub recent: super::pictures::Recent,
     /// The REQ-SEC-07 per-session directory "Open in browser" writes to.
     pub export_dir: PathBuf,
     pub export: BrowserExport,
@@ -87,7 +93,10 @@ impl ReaderShared {
             policy: RemotePolicy::default(),
             trackers: TrackerList::bundled(),
             engine: Box::new(BlitzEngine),
-            fetcher: Box::new(HttpFetcher::default()),
+            fetcher: Arc::new(HttpFetcher::default()),
+            loader: Loader::default(),
+            limits: Limits::default(),
+            recent: Default::default(),
             export: BrowserExport::new(export_dir.clone()),
             export_dir,
             mark_read: MarkRead::default(),
@@ -172,6 +181,13 @@ pub struct Card {
     /// those on screen and next to it ([`ReaderState::keep_strips`]). None
     /// for one that could not be painted.
     pub strips: BTreeMap<u32, Option<Arc<RenderImage>>>,
+    /// Strips no longer drawn, for the window to let go of.
+    pub old_strips: Vec<Arc<RenderImage>>,
+    /// The remote pictures of this message (REQ-RDR-39).
+    pub pictures: Arc<Pictures>,
+    pub taken: super::pictures::Taken,
+    /// Where the body was drawn in the last frame.
+    pub drawn: Option<super::pictures::Drawn>,
     pub text: Option<String>,
     /// The body's sideways scroll in a column narrower than [`MIN_BODY_WIDTH`].
     pub scroll_x: gpui::ScrollHandle,
@@ -180,6 +196,8 @@ pub struct Card {
     /// The attachment chips as drawn (label, size, invite, risk of the file
     /// itself), worked out once from the raw source rather than on every frame.
     pub chips: Option<Vec<(String, u64, bool, crate::attachments::risk::Assessment)>>,
+    /// The invite it carries (REQ-ATT-22), read once from the raw source.
+    pub invite: Option<Option<Rc<fini_mime::invite::Invite>>>,
 }
 
 /// The raw source view (REQ-RDR-25).
@@ -295,6 +313,8 @@ pub struct ReaderState {
     pub paints: u64,
     /// Where a drag over a text body started: (card, paragraph).
     pub drag: Option<(usize, usize)>,
+    /// A task looks for pictures that landed.
+    pub looking: bool,
     /// Text selected in the reader; R/A/F quote only it (REQ-CMP-21).
     pub selection: Option<String>,
     /// The same selection when it is in an HTML body, and where it is drawn
@@ -343,26 +363,31 @@ fn settings(s: &ReaderShared, dark: bool) -> ReaderSettings {
 /// renderer asks for. The renderer's own tracker and policy decisions still
 /// apply first; this only narrows them.
 struct PlanGate<'a> {
-    inner: &'a dyn Fetcher,
+    pictures: &'a Arc<Pictures>,
     allow: std::collections::HashSet<String>,
 }
 
 impl PlanGate<'_> {
-    fn new<'a>(inner: &'a dyn Fetcher, parsed: &ParsedMessage) -> PlanGate<'a> {
+    fn new<'a>(pictures: &'a Arc<Pictures>, parsed: &ParsedMessage) -> PlanGate<'a> {
         let html = parsed.html_bodies.join("\n");
         // `allowed: true`: the plan's upper bound. Whether this message may
         // load at all is the renderer's policy decision, made before it asks.
         let plan = fini_core::security::remote::plan_remote_loads(&html, true, &fini_core::security::remote::TrackerList::default());
-        PlanGate { inner, allow: plan.fetch.into_iter().collect() }
+        PlanGate { pictures, allow: plan.fetch.into_iter().collect() }
     }
 }
 
 impl Fetcher for PlanGate<'_> {
+    /// The window never waits for a server (REQ-RDR-39).
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("not on the window's thread: {url}"))
+    }
+
+    fn ask(&self, url: &str) -> Answer {
         if self.allow.contains(url) {
-            self.inner.get(url)
+            self.pictures.ask(url)
         } else {
-            Err(format!("not in RemotePlan.fetch: {url}"))
+            Answer::No
         }
     }
 }
@@ -372,21 +397,24 @@ fn services<'a>(s: &'a ReaderShared, gate: &'a PlanGate<'a>) -> Services<'a> {
 }
 
 impl Card {
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.generation += 1;
-        self.strips.clear();
+        self.old_strips.extend(std::mem::take(&mut self.strips).into_values().flatten());
         self.text = None;
+        self.drawn = None;
     }
 
     fn open(&mut self, dark: bool) {
         if self.body.is_none() {
             let sh = shared();
             let s = sh.borrow();
-            let gate = PlanGate::new(s.fetcher.as_ref(), &self.parsed);
+            let gate = PlanGate::new(&self.pictures, &self.parsed);
             let policy = s.policy_for(self.account.as_str());
+            let landed = self.pictures.landed();
             let b = OpenedBody::open(&self.parsed, &settings(&s, dark), &policy, &services(&s, &gate));
             self.toggle = s.dark_default;
             self.body = Some(b);
+            self.taken.landed = landed;
             self.invalidate();
         }
     }
@@ -501,7 +529,17 @@ impl ReaderState {
         // is not the user opening it again.
         let opened = self.shown != thread;
         let finding = self.find_keep(thread.as_ref());
-        *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
+        // What this message has downloaded stays; what it may ask for is
+        // decided again.
+        let mut kept: HashMap<_, _> = self.cards.drain(..).map(|c| ((c.account, c.id), c.pictures)).collect();
+        kept.values().for_each(|p| p.stop());
+        if opened {
+            let sh = shared();
+            let recent = &mut sh.borrow_mut().recent;
+            recent.leave(kept.drain());
+            kept.extend(messages.iter().filter_map(|m| recent.back(&(m.account_id.clone(), m.id.clone()))));
+        }
+        *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, looking: self.looking, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
         self.thread = thread.clone();
         let Some(thread) = thread else { return vec![] };
         let sh = shared();
@@ -543,10 +581,15 @@ impl ReaderState {
                     toggle: s.dark_default,
                     generation: 0,
                     strips: BTreeMap::new(),
+                    old_strips: vec![],
+                    pictures: kept.remove(&(m.account_id.clone(), m.id.clone())).unwrap_or_else(|| Pictures::new(s.fetcher.clone(), &s.loader, s.limits)),
+                    taken: Default::default(),
+                    drawn: None,
                     text: None,
                     scroll_x: Default::default(),
                     hover: Default::default(),
                     chips: None,
+                    invite: None,
                 });
             }
         }
@@ -765,12 +808,15 @@ impl ReaderState {
         let mut s = sh.borrow_mut();
         let s = &mut *s;
         let Some(parsed) = self.cards.get(i).map(|c| &c.parsed) else { return };
-        let gate = PlanGate::new(s.fetcher.as_ref(), parsed);
+        let pictures = self.cards[i].pictures.clone();
+        let gate = PlanGate::new(&pictures, parsed);
         let svc = Services { engine: s.engine.as_ref(), fetcher: &gate, trackers: &s.trackers };
         let mut policy = s.policy_for(self.cards[i].account.as_str());
         if let Some(c) = self.cards.get_mut(i) {
             if let Some(b) = c.body.as_mut() {
+                let landed = pictures.landed();
                 f(b, &mut policy, &svc);
+                c.taken.landed = landed;
                 c.invalidate();
             }
         }

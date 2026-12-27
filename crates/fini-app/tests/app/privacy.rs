@@ -86,7 +86,7 @@ fn sec_12_reader_runs_no_script_posts_no_form_and_loads_no_file_url() {
     let f2 = fetched.clone();
     reader::configure(|s| {
         s.source = Box::new(src);
-        s.fetcher = Box::new(f2);
+        s.fetcher = std::sync::Arc::new(f2);
         s.scale = 1.0;
         s.deadline = Duration::from_secs(30);
     });
@@ -106,11 +106,13 @@ fn sec_12_reader_runs_no_script_posts_no_form_and_loads_no_file_url() {
         let e = st.click(0, 20.0, y as f32);
         assert!(matches!(e, fini_app::reader::state::Effect::None), "{e:?}");
     }
+    st.downloads_done();
     assert!(fetched.0.lock().unwrap().is_empty(), "blocked by default: nothing fetched");
 
     // The user allows remote content: only the plan's http(s) URL is fetched.
     st.choose(0, RemoteChoice::LoadOnce);
     let _ = paint_body(&mut st, 0);
+    st.downloads_done();
     let urls = fetched.0.lock().unwrap().clone();
     assert!(urls.iter().all(|u| u.starts_with("https://") || u.starts_with("http://")), "{urls:?}");
     assert!(!urls.iter().any(|u| u.contains("etc/hosts") || u.contains("etc/passwd") || u.starts_with("fini") || u.contains("/collect")), "{urls:?}");
@@ -251,7 +253,7 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
     let f2 = fetched.clone();
     reader::configure(|s| {
         s.source = Box::new(Cached { raw, local });
-        s.fetcher = Box::new(f2);
+        s.fetcher = std::sync::Arc::new(f2);
         s.scale = 1.0;
         s.deadline = Duration::from_secs(30);
     });
@@ -270,6 +272,7 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
             st.expand(i, false);
             let _ = paint_body(&mut st, i);
         }
+        st.downloads_done();
     }
     assert!(fetched.0.lock().unwrap().is_empty(), "remote content blocked by default: {:?}", fetched.0.lock().unwrap());
     assert_eq!(gmail.requests().len(), before_open, "opening cached mail asks the provider for nothing");
@@ -328,6 +331,7 @@ fn sec_27_usr_10_fixture_session_connects_only_to_providers_and_sync_time_dns() 
     st.show(Some(sale), msgs, false, Instant::now());
     st.choose(0, RemoteChoice::AlwaysFromSender);
     let _ = paint_body(&mut st, 0);
+    st.downloads_done();
     let remote: BTreeSet<String> = fetched.0.lock().unwrap().iter().map(|u| host(u)).collect();
     assert!(remote.contains("cdn.shop.example"), "{remote:?}");
     for h in &remote {

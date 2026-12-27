@@ -7,6 +7,7 @@
 //! comes from `crate::theme` (REQ-APP-01).
 
 mod find;
+pub mod invite;
 mod select;
 pub mod strips;
 
@@ -150,6 +151,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         crate::reader::sender::refresh(&mut s, &w.shared);
         marked.extend(s.tick(now));
         s.set_dark(dark);
+        s.take_pictures(now);
         // The launch's first conversation, whole: its sources are there, and
         // the pictures are painted with this frame.
         let whole = !s.cards.is_empty() && !s.cards.iter().any(|c| c.missing && c.state == CardState::Expanded);
@@ -189,6 +191,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         s.find_settle();
         find::read_on(&area.state, &mut s, cx);
     }
+    look_for_pictures(&area.state, cx);
 
     // Layout from the inbox design frame ("Reading Pane", D134): the
     // message scrolls in a 28/40-padded column; the metadata panel (H) docks
@@ -240,7 +243,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             // The thread-reading frame: the newest message's from-row under
             // the subject, the summary, the earlier messages, then its body.
             let lift = n > 0 && area.state.borrow().cards[n - 1].state == CardState::Expanded;
-            let from_row = lift.then(|| card(area, n - 1, &t, dark, clock, (body_max, html_w), Part::Header, cx));
+            let from_row = lift.then(|| card(area, w, n - 1, &t, dark, clock, (body_max, html_w), Part::Header, cx));
             col = col.child(message_header(w, tid, &t, from_row));
             let summary = w.shared.borrow().mailbox.summaries.get(tid).cloned();
             if let Some(sm) = summary {
@@ -253,12 +256,12 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             if earlier > 0 {
                 let mut stack = div().id("thread-stack").debug_selector(|| "thread-stack".into()).flex().flex_col().gap(px(8.));
                 for i in 0..earlier {
-                    stack = stack.child(card(area, i, &t, dark, clock, (body_max, html_w), Part::Whole, cx));
+                    stack = stack.child(card(area, w, i, &t, dark, clock, (body_max, html_w), Part::Whole, cx));
                 }
                 col = col.child(stack);
             }
             if lift {
-                col = col.child(card(area, n - 1, &t, dark, clock, (body_max, html_w), Part::Body, cx));
+                col = col.child(card(area, w, n - 1, &t, dark, clock, (body_max, html_w), Part::Body, cx));
             }
             // The full-width thread's reply prompt; the inbox frame's
             // reading pane draws none (D140).
@@ -335,6 +338,34 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         .into_any_element()
 }
 
+/// While messages on screen wait for remote pictures, draw again whenever a
+/// group of them is there.
+fn look_for_pictures(state: &Rc<std::cell::RefCell<crate::reader::state::ReaderState>>, cx: &mut Context<MainView>) {
+    {
+        let mut s = state.borrow_mut();
+        if s.looking || !s.waits_for_pictures() {
+            return;
+        }
+        s.looking = true;
+    }
+    let state = Rc::downgrade(state);
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(crate::reader::pictures::LOOK).await;
+            let Some(state) = state.upgrade() else { return };
+            let waits = state.borrow().waits_for_pictures();
+            if waits && state.borrow().pictures_due(Instant::now()) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+            if !waits {
+                state.borrow_mut().looking = false;
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
 /// Laid over a card the reader was sent to: once the card's place is known, the
 /// column scrolls to put its top at the top.
 fn bring_to_top(st: std::rc::Rc<std::cell::RefCell<crate::reader::state::ReaderState>>) -> impl IntoElement {
@@ -380,7 +411,7 @@ fn notice(t: &Theme, selector: String, line: String, failed: bool) -> gpui::Stat
 }
 
 /// Text in the design's own type: Inter, or JetBrains Mono for header values.
-fn tx(s: impl Into<SharedString>, size: f32, line: f32, weight: f32, colour: Hsla, mono: bool) -> gpui::Div {
+pub(crate) fn tx(s: impl Into<SharedString>, size: f32, line: f32, weight: f32, colour: Hsla, mono: bool) -> gpui::Div {
     div()
         .font_family(if mono { "JetBrains Mono" } else { "Inter" })
         .text_size(px(size))
@@ -545,7 +576,7 @@ fn ensure_quit_hook(cx: &mut Context<MainView>) {
 
 #[allow(clippy::too_many_arguments)]
 /// `widths` is (text body max, HTML column width or 0 before the first measure).
-fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), widths: (f32, f32), part: Part, cx: &mut Context<MainView>) -> AnyElement {
+fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clock: (i64, i32), widths: (f32, f32), part: Part, cx: &mut Context<MainView>) -> AnyElement {
     let (body_max, html_w) = widths;
     let st = area.state.clone();
     let mut s = area.state.borrow_mut();
@@ -785,13 +816,14 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         card = card.child(notice(t, format!("reader-load-failed-{i}"), LOAD_FAILED.into(), true));
     }
     let body_text = c.body_text();
+    let invite = invite::for_message(&mut s, i, &w.shared, t, cx);
     // In a thread every card keeps room for the focus ring's indent, so
     // moving focus never lays an email out again.
     let html_w = if multi && html_w > 0.0 { html_w - FOCUS_RING_INDENT } else { html_w };
     let body = body_view(&mut s, i, t, area, body_text, (body_max, html_w), cx);
     let file_note = s.file_note.clone().filter(|n| n.message == msg_id);
     drop(s);
-    let mut body_col = div().flex().flex_col().gap(px(14.)).child(body);
+    let mut body_col = div().flex().flex_col().gap(px(14.)).children(invite).child(body);
     if !atts.is_empty() {
         let mut row = div().flex().flex_wrap().gap(px(8.));
         for (k, (name, size, invite, risk)) in atts.into_iter().enumerate() {

@@ -158,6 +158,9 @@ pub struct Composer {
     /// an edit answers it.
     pub refused: Option<(u64, String)>,
     pub conflict: Option<Conflict>,
+    /// "Email my answer" (REQ-ATT-41): the iTIP `REPLY` this message carries.
+    /// Such a message is never shown in a composer; undoing it drops it.
+    pub calendar_reply: Option<String>,
     /// The draft came with formatting Markdown cannot keep, and the person
     /// has not said yet that it may go: nothing is saved (REQ-CMP-55).
     pub formatted: Option<Box<Formatted>>,
@@ -235,6 +238,7 @@ impl Composer {
             confirm_pending: None,
             refused: None,
             conflict: None,
+            calendar_reply: None,
             formatted: None,
         }
     }

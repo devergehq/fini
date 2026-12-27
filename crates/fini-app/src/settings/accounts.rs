@@ -183,6 +183,7 @@ impl Settings {
     /// Remove Account: the row goes; the rest keep their order and colours.
     pub fn remove_account(&mut self, id: &str) -> Option<AccountSettings> {
         let i = self.accounts.iter().position(|a| a.id == id)?;
+        self.calendar.accounts.remove(id);
         Some(self.accounts.remove(i))
     }
 

@@ -1278,11 +1278,11 @@ fn integration_new_mail_posts_notifications_per_class_policy() {
     let posted = world.notes.0.lock().unwrap().clone();
     assert_eq!(posted.len(), 2, "{posted:?}");
     let c = posted.iter().find(|n| n.thread.thread.as_str() == "th-c").unwrap();
-    assert!(c.sound);
+    assert!(c.sound.is_some());
     assert_eq!(c.account, "DEV");
     assert!(c.subject.contains("Security alert"));
     let i = posted.iter().find(|n| n.thread.thread.as_str() == "th-i").unwrap();
-    assert!(!i.sound);
+    assert!(i.sound.is_none());
     integration::runtime::uninstall();
 }
 
@@ -1353,11 +1353,20 @@ fn tri_42_platform_notification_names_mail_and_click_opens_thread(cx: &mut TestA
     let posted = fake.state.lock().unwrap().posted.clone();
     assert_eq!(posted.len(), 2, "{posted:?}");
     let crit = posted.iter().find(|n| n.body.contains("Security alert c1")).expect("critical posted");
-    assert!(crit.sound, "critical: banner + sound");
+    assert_eq!(crit.sound, Some(fini_platform::Sound::Named("Glass".into())), "critical: banner + sound");
     assert_eq!(crit.title, "Google");
     assert_eq!(crit.subtitle.as_deref(), Some("DEV"));
     let imp = posted.iter().find(|n| n.body.contains("Important i1")).expect("important posted");
-    assert!(!imp.sound, "important: banner only");
+    assert_eq!(imp.sound, None, "important: banner only");
+    // Settings › Notifications › Sound names what the next one plays.
+    let mut s = fini_app::settings::Settings::default();
+    for (id, name, sound) in [("c2", "Ping", Some(fini_platform::Sound::Named("Ping".into()))), ("c3", "none", None)] {
+        s.notify.sound = name.into();
+        integration::runtime::apply_settings(&w.hub(), &s);
+        w.deliver("dev", id, MailClass::Critical);
+        w.tick();
+        assert_eq!(fake.state.lock().unwrap().posted.last().unwrap().sound, sound, "{name}");
+    }
     // Click the critical one with a window open on another view.
     let hub = w.hub();
     let (view, vcx) = window(cx, &hub);
@@ -2475,6 +2484,27 @@ fn tri_49_allowed_tab_lists_senders_and_moves_or_blocks_them_on_the_live_hub() {
     world.tick();
     assert!(!world.gmail("me").label_names("a1").contains("INBOX"));
     integration::runtime::uninstall();
+}
+
+/// An invite tells the UI loop whether to keep quiet: its sender waits in the
+/// Screener, or is blocked (D185).
+#[test]
+fn set_28_an_arriving_invite_says_whether_to_keep_quiet() {
+    let _shared = timing_shared();
+    let mut world = World::with(&[("dev", "DEV")], |a| a.account.screener_on = true);
+    world.tick();
+    let hub = world.hub();
+    hub.wants_invites.store(true, Ordering::SeqCst);
+    hub.triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("known@senders.example".into()), MailClass::Important);
+    hub.triage.lock().unwrap().screen_out(&AccountId::new("dev"), &SenderKey::Address("blocked@elsewhere.example".into()), 0);
+    for (id, from) in [("s", "stranger@elsewhere.example"), ("k", "known@senders.example"), ("b", "blocked@elsewhere.example")] {
+        world.next_date += 1000;
+        let raw = format!("From: Sam <{from}>\r\nTo: {ME}\r\nSubject: Lunch\r\nMessage-ID: <{id}@mock.example>\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
+        world.gmail("dev").deliver(id, ("Sam", from), "Lunch", "", Some(raw), world.next_date);
+    }
+    world.tick();
+    let got: BTreeMap<String, bool> = hub.invites_arrived.lock().unwrap().iter().map(|a| (a.thread.as_str().to_string(), a.quiet)).collect();
+    assert_eq!(got.into_values().collect::<Vec<_>>(), [true, false, true], "th-b is blocked, th-k is known, th-s is a stranger");
 }
 
 // ───────────────────────── triage state across a relaunch (REQ-TRI-47, D187) ─────────────────────────
@@ -4204,7 +4234,7 @@ impl World {
         self.tick();
         let mut n = std::mem::take(&mut *self.notes.0.lock().unwrap());
         assert!(n.len() < 2, "{n:?}");
-        n.pop().map(|n| (n.subject, n.sound))
+        n.pop().map(|n| (n.subject, n.sound.is_some()))
     }
     /// Sleep until the next tick is at `hour`:`min` UTC.
     fn sleep_until(&mut self, hour: i64, min: i64) {
@@ -4324,12 +4354,12 @@ fn set_15_no_preview_hides_the_mail_and_the_click_still_opens_it(cx: &mut TestAp
         assert_eq!((n.title.as_str(), n.subtitle.as_deref(), n.body), ("Important", Some("DEV"), format!("Important i-{stored}")));
     }
     idle.set("notify.preview", "never".into());
-    for (id, class, sound) in [("c1", MailClass::Critical, true), ("i1", MailClass::Important, false)] {
+    for (id, class, sound) in [("c1", MailClass::Critical, Some(fini_platform::Sound::Named("Glass".into()))), ("i1", MailClass::Important, None)] {
         let n = posted(&mut w, id, class);
         // The id is not shown; it says which thread the click opens.
         let want = thread_of_notification(&n.id).unwrap();
         assert_eq!(want.thread.as_str(), format!("th-{id}"));
-        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound });
+        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound, actions: vec![] });
         idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
         assert!(fake.click_notification(&n.id));
         idle.pass();
