@@ -239,12 +239,17 @@ pub fn google_client_file_candidates() -> Vec<std::path::PathBuf> {
     v
 }
 
-/// An id no configured account uses: `google-1`, `google-2`, …
+/// The id of a new account. It is random, so no account ever gets the id of
+/// one that was here before, with what may still be stored under it.
 pub fn new_account_id(settings: &Settings) -> AccountId {
-    let hub = crate::integration::runtime::hub();
-    let busy = |id: &str| hub.as_ref().is_some_and(|h| h.is_removing(&AccountId::new(id)));
-    let id = (1..).map(|n| format!("google-{n}")).find(|id| settings.account(id).is_none() && !busy(id));
-    AccountId::new(id.expect("unbounded"))
+    loop {
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).expect("OS randomness");
+        let id = format!("google-{:016x}", u64::from_be_bytes(b));
+        if settings.account(&id).is_none() {
+            return AccountId::new(id);
+        }
+    }
 }
 
 fn spec(c: &Connector, account: &AccountId, address: &str) -> Result<GoogleAccountSpec, String> {
@@ -300,7 +305,6 @@ fn now_ms() -> i64 {
 pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &Hub, compose: &EngineRef) -> Result<(), String> {
     let id = form.account.as_str().to_string();
     if settings.account(&id).is_none() {
-        compose.borrow_mut().set_apart(&form.account);
         settings.add_account(&id, ProviderKind::Gmail, &form.address, &form.name, form.ownership);
     }
     settings.set_account_colour(&id, form.colour)?;
@@ -374,7 +378,7 @@ pub fn remove_within(
     hub.bump();
     let (store, secrets, origin, account, hub) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone(), hub.clone());
     async move {
-        let r = match store {
+        match store {
             Some(s) => wipe(&s, &secrets, &origin, &hub, &account, wait).await.map(|mut rep| {
                 rep.drafts_deleted = texts.unsent.drafts;
                 rep.unsent_deleted = texts.unsent.messages;
@@ -385,9 +389,7 @@ pub fn remove_within(
                 let _ = secrets.delete_account(&account);
                 Ok(None)
             }
-        };
-        hub.removal_ended(&account);
-        r
+        }
     }
 }
 

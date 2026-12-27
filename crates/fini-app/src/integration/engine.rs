@@ -175,17 +175,6 @@ pub struct NewAccount {
     pub clock: Arc<dyn Clock>,
 }
 
-/// A removal that is not finished.
-#[derive(Default)]
-struct Removing {
-    /// What to do once sync lets go of the account, if it did not in time.
-    late: Option<Box<dyn FnOnce() + Send>>,
-    /// `late` waits, or is running.
-    waits: bool,
-    /// All the rest is done.
-    wiped: bool,
-}
-
 /// State both halves read. Lock order: `saved`, then `triage`, then `badge`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
@@ -212,9 +201,9 @@ pub struct Hub {
     pub mirrored: std::sync::atomic::AtomicBool,
     /// Accounts removed since launch: the mirror drops them from the shell.
     pub removed: Mutex<BTreeSet<AccountId>>,
-    /// Accounts whose removal is not finished: their ids are not given to a
-    /// new account, whose mail and token it would delete.
-    removing: Mutex<BTreeMap<AccountId, Removing>>,
+    /// What to do once sync lets go of an account that was removed, for one
+    /// it did not let go of in time.
+    late: Mutex<BTreeMap<AccountId, Box<dyn FnOnce() + Send>>>,
     /// Bumped to have the window mirror and redraw. A change to what
     /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
@@ -277,7 +266,7 @@ impl Hub {
             removes: Mutex::default(),
             mirrored: Default::default(),
             removed: Mutex::default(),
-            removing: Mutex::default(),
+            late: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
             aliases: Mutex::default(),
@@ -311,7 +300,6 @@ impl Hub {
     /// Ask the sync side to drop an account. Its triage state is not written
     /// from here on: the store is about to be wiped.
     pub fn disconnect(&self, id: AccountId) {
-        self.removing.lock().unwrap().insert(id.clone(), Removing::default());
         self.raw.close(&id);
         self.saved.lock().unwrap().remove(&id);
         self.adds.lock().unwrap().retain(|a| a.info.account.id != id);
@@ -334,43 +322,17 @@ impl Hub {
     /// Run `f` when sync lets go of the account. Not at all if it just has:
     /// then it writes nothing any more.
     pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
-        let mut removing = self.removing.lock().unwrap();
+        let mut late = self.late.lock().unwrap();
         if !self.removed.lock().unwrap().contains(id) {
-            let r = removing.entry(id.clone()).or_default();
-            r.late = Some(Box::new(f));
-            r.waits = true;
+            late.insert(id.clone(), Box::new(f));
         }
-    }
-
-    /// The account is wiped. Its id is free once sync has let go of it too.
-    pub fn removal_ended(&self, id: &AccountId) {
-        let mut removing = self.removing.lock().unwrap();
-        match removing.get_mut(id) {
-            Some(r) if r.waits => r.wiped = true,
-            _ => {
-                removing.remove(id);
-            }
-        }
-    }
-
-    /// Its removal is not finished.
-    pub fn is_removing(&self, id: &AccountId) -> bool {
-        self.removing.lock().unwrap().contains_key(id)
     }
 
     /// Sync let go of the account.
     fn finish_late(&self, id: &AccountId) {
-        let late = self.removing.lock().unwrap().get_mut(id).and_then(|r| r.late.take());
-        if let Some(f) = late {
+        let f = self.late.lock().unwrap().remove(id);
+        if let Some(f) = f {
             f();
-            // Only now: `f` deletes what has this id.
-            let mut removing = self.removing.lock().unwrap();
-            if let Some(r) = removing.get_mut(id) {
-                r.waits = false;
-                if r.wiped {
-                    removing.remove(id);
-                }
-            }
         }
     }
 

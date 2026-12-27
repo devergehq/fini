@@ -3863,3 +3863,119 @@ fn sec_29_late_answers_bring_nothing_back() {
     assert!(!e.busy(), "nothing is left to do for it");
     assert_eq!(env.drafts(&env.me).len(), 1, "the draft that got there stays");
 }
+
+/// The app's next start on the same Outbox file, with "me" and "dev" in
+/// Settings; `aliases` are me's.
+fn next_start(env: &Env, aliases: &[&str]) {
+    let store = env.store.clone();
+    let mut s = env.shared.borrow_mut();
+    if s.settings.account("me").is_none() {
+        for (id, address) in [("me", "pat@example.com"), ("dev", "pat@deverge.example")] {
+            s.settings.add_account(id, fini_core::ProviderKind::Gmail, address, id, fini_core::Ownership::Mine);
+        }
+    }
+    let alias = |e: &&str| fini_provider::model::SendAsAlias { email: e.to_string(), display_name: None, reply_to: None, signature_html: None, is_primary: false, is_default: false, verified: true };
+    s.settings.apply_send_as("me", &aliases.iter().map(alias).collect::<Vec<_>>());
+    drop(s);
+    env.eng.borrow_mut().set_store(Box::new(store));
+}
+
+/// A message that was waiting at the last start goes only from an address of
+/// the account it is stored under. Else it waits for the person, who can
+/// edit or discard it, and an edit is saved in no account until they choose
+/// a From address.
+#[test]
+fn cmp_31_a_waiting_message_goes_only_from_its_own_account() {
+    // The stored From, me's aliases, whether it may go.
+    let cases: [(&str, &[&str], bool); 5] = [
+        ("Pat@Example.com", &[], true),
+        ("sales@example.com", &["sales@example.com"], true),
+        ("sales@example.com", &[], false),
+        ("old@other.example", &["sales@example.com"], false),
+        ("", &[], false),
+    ];
+    for (from, aliases, goes) in cases {
+        for was in [SendState::Sending, SendState::Held, SendState::Queued { error: "x".into() }] {
+            let env = env();
+            let mut w = env.window();
+            send_titled(&env, &mut w, "Left", "words-left");
+            env.pump();
+            {
+                let mut stored = env.store.0.borrow_mut();
+                assert_eq!(stored.len(), 1);
+                (stored[0].state, stored[0].snapshot.from, stored[0].draft) = (was.clone(), from.into(), None);
+            }
+            env.eng.borrow_mut().composers.clear();
+            next_start(&env, aliases);
+            let there = env.drafts(&env.me).len();
+            let what = format!("{from:?} {aliases:?} {was:?}");
+            for _ in 0..3 {
+                tick(&env);
+                env.advance(60_000);
+            }
+            assert_eq!(env.sent(&env.me).len(), goes as usize, "{what}");
+            assert!(env.sent(&env.dev).is_empty(), "{what}");
+            if goes {
+                continue;
+            }
+            let key = {
+                let mut e = env.eng.borrow_mut();
+                assert_eq!(e.outbox_status(&e.sends[0]), "Not sent: its From address is not one of this account. Edit or Discard", "{what}");
+                assert!(e.cannot_go(&e.sends[0]) && !e.busy(), "{what}");
+                let key = e.sends[0].key.clone();
+                e.outbox_action(&key, "send_now");
+                e.release_due(true);
+                key
+            };
+            tick(&env);
+            assert!(env.sent(&env.me).is_empty(), "nor by Send now: {what}");
+            let id = env.eng.borrow_mut().outbox_action(&key, "edit").expect("Edit brings it back");
+            {
+                let e = env.eng.borrow();
+                let c = e.get(id).unwrap();
+                assert!(c.body.contains("words-left") && e.needs_from(id), "{what}");
+            }
+            env.advance(60_000);
+            tick(&env);
+            assert_eq!(env.drafts(&env.me).len(), there, "it is saved nowhere yet: {what}");
+            assert!(env.eng.borrow_mut().set_from(id, "pat@example.com"));
+            env.advance(60_000);
+            tick(&env);
+            assert_eq!(env.drafts(&env.me).len(), there + 1, "the person chose: {what}");
+        }
+    }
+}
+
+/// The same for the drafts a quit kept on this Mac.
+#[test]
+fn cmp_56_a_kept_draft_is_saved_only_in_its_own_account() {
+    for (from, own) in [("sales@example.com", true), ("old@other.example", false)] {
+        let env = env();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("drafts.json");
+        env.eng.borrow_mut().keep_drafts_in(file.clone());
+        let id = draft(&env, "me", "words-kept");
+        {
+            let mut e = env.eng.borrow_mut();
+            e.get_mut(id).unwrap().from = from.into();
+            // The save its edit asked for never got to Gmail.
+            e.jobs.clear();
+            e.keep_unsaved().unwrap();
+            e.composers.clear();
+            e.keep_drafts_in(file);
+        }
+        next_start(&env, &["sales@example.com"]);
+        let hosts = compose::kept_hosts(&env.shared);
+        assert_eq!(hosts.len(), 1, "it is shown either way");
+        let shown = *env.eng.borrow().composers.keys().next().unwrap();
+        assert_eq!(env.eng.borrow().needs_from(shown), !own, "nor can it be sent before Gmail is asked");
+        for _ in 0..3 {
+            env.advance(60_000);
+            tick(&env);
+        }
+        assert_eq!(env.drafts(&env.me).len(), own as usize, "{from}");
+        let e = env.eng.borrow();
+        let c = e.composers.values().next().unwrap();
+        assert_eq!((c.body.contains("words-kept"), e.needs_from(c.id)), (true, !own), "{from}");
+    }
+}

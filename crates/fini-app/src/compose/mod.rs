@@ -175,7 +175,7 @@ pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
     let eng = engine(shared);
     let mut e = eng.borrow_mut();
     let s = shared.borrow();
-    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).is_some());
+    let ids = e.kept_drafts(|a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
     ids.into_iter()
         .filter_map(|id| {
             let c = e.get(id)?;
@@ -206,7 +206,7 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     let (resume, released) = {
         let mut e = eng.borrow_mut();
         let s = shared.borrow();
-        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).is_some());
+        e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
         drop(s);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();

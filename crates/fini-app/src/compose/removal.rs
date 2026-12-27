@@ -134,26 +134,6 @@ impl ComposeEngine {
         }
     }
 
-    /// A new account is about to take the id `account`. A text still under
-    /// that id is of an account removed earlier: it must not be sent or saved
-    /// through the new one, so it goes on under an id no account gets.
-    pub fn set_apart(&mut self, account: &AccountId) {
-        let apart = AccountId::new(format!("{}-removed", account.as_str()));
-        let mut found = false;
-        for s in self.sends.iter_mut().filter(|s| s.account == account.as_str()) {
-            s.account = apart.as_str().into();
-            found = true;
-        }
-        for c in self.composers.values_mut().chain(self.held.values_mut()).filter(|c| c.account == *account) {
-            c.account = apart.clone();
-            found = true;
-        }
-        if found {
-            self.persist();
-            self.keep_kept();
-        }
-    }
-
     /// The composer went with its account: its window closes.
     pub(super) fn has_ended(&self, id: ComposerId) -> bool {
         self.ended.contains(&id)

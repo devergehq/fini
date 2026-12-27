@@ -248,6 +248,10 @@ pub struct ComposeEngine {
     unreachable: HashSet<AccountId>,
     /// Accounts of sends here that are no longer in Settings.
     removed: HashSet<AccountId>,
+    /// Sends that were in the file at the start, and those of them whose From
+    /// is none of their account's addresses: they are of another account.
+    from_file: HashSet<String>,
+    strangers: HashSet<String>,
     /// Accounts removed in this run ([`Self::remove_account`]), the sends of
     /// theirs that were on their way, and the composers that went with them.
     pub(super) left: HashSet<AccountId>,
@@ -315,12 +319,14 @@ impl ComposeEngine {
     /// Use another store (the app's file store at startup). Entries it holds are loaded.
     pub fn set_store(&mut self, store: Box<dyn SendStore>) {
         self.sends = store.load();
+        self.from_file = self.sends.iter().map(|s| s.key.clone()).collect();
         self.store = store;
         self.recovered = false;
     }
 
     pub fn with_store(store: Box<dyn SendStore>) -> ComposeEngine {
         let sends = store.load();
+        let from_file = sends.iter().map(|s| s.key.clone()).collect();
         ComposeEngine {
             identities: Identities::default(),
             backends: HashMap::new(),
@@ -353,6 +359,8 @@ impl ComposeEngine {
             online: true,
             unreachable: HashSet::new(),
             removed: HashSet::new(),
+            from_file,
+            strangers: HashSet::new(),
             left: HashSet::new(),
             doomed: HashSet::new(),
             ended: HashSet::new(),
@@ -390,7 +398,7 @@ impl ComposeEngine {
     /// true, whether or not any composer is drawn (D168). An overdue send
     /// waits on the person, not on time, and does not keep it ticking.
     pub fn busy(&self) -> bool {
-        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.account_removed(s))
+        self.sends.iter().any(|s| s.state != SendState::Overdue && !self.cannot_go(s))
             || self.composers.values().any(|c| c.dirty() && (!c.asks() || c.unsaved_raw().is_some()) && !self.waits_for_person(c.id))
             || self.looks()
             || self.drops()
@@ -1079,7 +1087,7 @@ impl ComposeEngine {
 
     /// The newest send in its hold that can still go out.
     pub fn counting_down(&self) -> Option<&StoredSend> {
-        self.sends.iter().filter(|s| s.state == SendState::Held && !self.account_removed(s)).max_by_key(|s| s.release_at_ms)
+        self.sends.iter().filter(|s| s.state == SendState::Held && !self.cannot_go(s)).max_by_key(|s| s.release_at_ms)
     }
 
     /// What a window that followed the send `key` says once its hold is over
@@ -1123,7 +1131,7 @@ impl ComposeEngine {
                 _ => false,
             };
             // At launch the engine can look before the account is connected.
-            let due = due && self.backends.contains_key(&AccountId::new(s.account.clone()));
+            let due = due && self.backends.contains_key(&AccountId::new(s.account.clone())) && !self.strangers.contains(&s.key);
             if due && !self.online {
                 // The hold is over, but the user is offline by choice.
                 let s = &mut self.sends[i];
@@ -1238,6 +1246,7 @@ impl ComposeEngine {
                 None
             }
             "edit" => {
+                let homeless = self.cannot_go(&self.sends[pos]);
                 let s = self.sends.remove(pos);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
                 self.persist();
@@ -1250,6 +1259,9 @@ impl ComposeEngine {
                 }
                 self.closed.remove(&id);
                 self.composers.insert(id, c);
+                if homeless {
+                    self.lose_account(id);
+                }
                 self.save_now(id);
                 Some(id)
             }
@@ -1272,15 +1284,17 @@ impl ComposeEngine {
             .collect()
     }
 
-    /// The send's account is gone from Settings: it can never go out.
-    pub fn account_removed(&self, s: &StoredSend) -> bool {
-        s.state != SendState::Sending && self.removed.contains(&AccountId::new(s.account.clone()))
+    /// The send's account is gone from Settings, or it is of another account:
+    /// it can never go out.
+    pub fn cannot_go(&self, s: &StoredSend) -> bool {
+        s.state != SendState::Sending && (self.removed.contains(&AccountId::new(s.account.clone())) || self.strangers.contains(&s.key))
     }
 
     /// One send's line in the Outbox (D168).
     pub fn outbox_status(&self, s: &StoredSend) -> String {
         match &s.state {
-            _ if self.account_removed(s) => "Not sent: its account was removed. Edit or Discard".into(),
+            _ if s.state != SendState::Sending && self.strangers.contains(&s.key) => "Not sent: its From address is not one of this account. Edit or Discard".into(),
+            _ if self.cannot_go(s) => "Not sent: its account was removed. Edit or Discard".into(),
             SendState::Held => {
                 let secs = ((s.release_at_ms - self.now()).max(0) + 999) / 1000;
                 format!("Sending in {secs} s")
@@ -1323,10 +1337,17 @@ impl ComposeEngine {
     /// Take the network's state from the mailbox, at each tick and before
     /// anything is released: the user's choice, and the accounts sync cannot
     /// reach. An account that returns makes its waiting sends due at once.
-    /// `in_settings`: whether Settings lists an account. One that has no
-    /// backend yet but is listed is still being connected.
-    pub fn follow(&mut self, mb: &crate::state::mailbox::Mailbox, in_settings: impl Fn(&AccountId) -> bool) {
-        self.removed = self.sends.iter().map(|s| AccountId::new(s.account.clone())).filter(|a| !self.backends.contains_key(a) && !in_settings(a)).collect();
+    /// `addresses`: an account's own addresses and aliases, `None` for one
+    /// that is not in Settings. One that has no backend yet but is listed is
+    /// still being connected.
+    pub fn follow(&mut self, mb: &crate::state::mailbox::Mailbox, addresses: impl Fn(&AccountId) -> Option<Vec<String>>) {
+        self.strangers = self
+            .sends
+            .iter()
+            .filter(|s| self.from_file.contains(&s.key) && addresses(&AccountId::new(s.account.clone())).is_some_and(|own| !own.iter().any(|a| addr::same(a, &s.snapshot.from))))
+            .map(|s| s.key.clone())
+            .collect();
+        self.removed = self.sends.iter().map(|s| AccountId::new(s.account.clone())).filter(|a| !self.backends.contains_key(a) && addresses(a).is_none()).collect();
         if self.online == mb.offline_by_choice {
             self.set_online(!mb.offline_by_choice);
         }
