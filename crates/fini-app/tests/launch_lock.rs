@@ -328,8 +328,8 @@ fn plt_25_a_draft_kept_during_the_wait_is_opened_by_the_second_fini(cx: &mut Tes
     over(cx);
 }
 
-/// A link that starts Fini, and one that comes while it waits for the lock:
-/// macOS delivers both before there is a window or an account.
+/// macOS delivers the link that starts Fini before there is a window or an
+/// account. It opens after the start, also when that first waits for the lock.
 #[gpui::test]
 fn plt_10_a_link_that_comes_during_the_start_opens_after_it(cx: &mut TestAppContext) {
     for waits in [false, true] {

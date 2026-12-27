@@ -17,10 +17,10 @@ use super::verify;
 /// and read at the next launch.
 pub const FAILURE_FILE: &str = "last-update-failure";
 
-/// Where updates are downloaded and staged: `~/Library/Caches/<bundle id>/updates`.
+/// Where updates are downloaded and staged: `~/Library/Caches/<bundle id>/updates`,
+/// or `cache/updates` in `FINI_SUPPORT_DIR` ([`crate::dirs`]).
 pub fn cache_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Caches").join(crate::identity::BUNDLE_ID).join("updates"))
+    crate::dirs::current()?.updates
 }
 
 /// Record why an install failed, for the next launch to show.

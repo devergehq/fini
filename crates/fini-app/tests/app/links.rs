@@ -4,6 +4,8 @@
 
 use fini_app::app;
 use fini_app::compose;
+use fini_app::integration::engine::{Hub, Integration};
+use fini_app::integration::runtime::{UiLoop, UI_TICK};
 use fini_app::keymap::{Keymap, Platform, Preset};
 use fini_app::launch::links;
 use fini_app::platform::default_mail;
@@ -16,6 +18,7 @@ use fini_app::views::main::MainView;
 use fini_app::views::settings as sv;
 use fini_platform::fake::FakePlatform;
 use fini_platform::MailHandler;
+use fini_triage::{AccountInfo, Triage};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -73,6 +76,31 @@ impl Mac {
         all.sort_by_key(|(id, _)| **id);
         all.into_iter().map(|(_, c)| [c.to.clone(), c.cc.clone(), c.subject.clone(), c.body.clone(), c.from.clone()]).collect()
     }
+}
+
+/// The app's own loop, as it runs from the start on.
+fn app_loop(cx: &mut TestAppContext, m: &Mac) -> Arc<Hub> {
+    let hub = Integration::new(Triage::with_defaults()).hub.clone();
+    let mut ui = UiLoop::new(hub.clone(), m.shared.clone());
+    cx.update(|cx| {
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(UI_TICK).await;
+            cx.update(|cx| ui.pass(cx, 0));
+        })
+        .detach()
+    });
+    hub
+}
+
+/// Sync has the account now; the window gets it from there.
+fn account_comes(hub: &Hub, id: &str) {
+    let a = fini_core::account::Account::new(id.into(), format!("{id}@x.example"), fini_core::account::ProviderKind::Gmail, fini_core::account::Ownership::Mine);
+    hub.triage.lock().unwrap().add_account(AccountInfo::new(a, id, "account.1"));
+    hub.bump();
+}
+
+fn looks(cx: &mut TestAppContext) -> usize {
+    cx.update(|cx| links::looks(cx))
 }
 
 fn wait(cx: &mut TestAppContext, d: Duration) {
@@ -143,6 +171,7 @@ fn plt_10_a_link_waits_for_the_main_window_that_is_opening(cx: &mut TestAppConte
 #[gpui::test]
 fn plt_10_without_an_account_a_link_opens_add_account_and_is_kept(cx: &mut TestAppContext) {
     let mut m = mac(cx, Mailbox::empty(), true);
+    let hub = app_loop(cx, &m);
     let adding = |cx: &mut TestAppContext| cx.update(|cx| sv::window(cx).is_some_and(|w| w.read(cx).is_ok_and(|v| v.adding.is_some())));
     m.link(cx, &[&format!("mailto:{}@x.example", "a".repeat(200_000)), "https://x.example/"]);
     assert!(!adding(cx), "a link that is not opened asks for nothing");
@@ -164,25 +193,79 @@ fn plt_10_without_an_account_a_link_opens_add_account_and_is_kept(cx: &mut TestA
     }
 
     // The account is there: the link still is too.
-    m.shared.borrow_mut().mailbox = fixture::demo();
+    account_comes(&hub, "me");
     wait(cx, Duration::from_secs(2));
     assert_eq!(windows(cx, WindowKind::Compose).len(), links::MOST);
     assert_eq!(m.drafts()[0][0], "a@x.com");
     assert_eq!(in_front(cx), Some(WindowKind::Compose));
 }
 
+/// Fini does not wake up for a link that has nothing new to look at: with no
+/// account it may wait for days.
+#[gpui::test]
+fn plt_10_a_link_that_waits_for_an_account_costs_nothing_and_opens_once(cx: &mut TestAppContext) {
+    let mut m = mac(cx, Mailbox::empty(), true);
+    let hub = app_loop(cx, &m);
+    wait(cx, Duration::from_secs(60));
+    assert_eq!(looks(cx), 0, "no link, nothing to look at");
+    m.link(cx, &[LINK]);
+    wait(cx, Duration::from_secs(60));
+    let before = looks(cx);
+    assert!(before <= 4, "{before} looks in the first minute");
+    for _ in 0..60 {
+        wait(cx, Duration::from_secs(60));
+    }
+    assert_eq!(looks(cx), before, "none in the next hour");
+    assert!(m.drafts().is_empty());
+
+    account_comes(&hub, "me");
+    wait(cx, Duration::from_secs(1));
+    let me = "me@x.example".to_string();
+    assert_eq!(m.drafts(), [["a@x.com".to_string(), "b@x.com".into(), "Hi there".into(), "Line1\nLine2".into(), me]]);
+    let opened = looks(cx);
+    // More comes in, and nothing waits any more.
+    account_comes(&hub, "other");
+    wait(cx, Duration::from_secs(60));
+    assert_eq!((windows(cx, WindowKind::Viewer).len(), windows(cx, WindowKind::Compose).len()), (1, 1));
+    assert_eq!((m.drafts().len(), looks(cx)), (1, opened));
+}
+
 /// The accounts Settings names come from sync a moment after the start.
 #[gpui::test]
 fn plt_10_a_link_waits_for_the_default_account_but_not_for_ever(cx: &mut TestAppContext) {
     let mut m = mac(cx, fixture::demo(), true);
+    let started = cx.executor().now();
     compose::engine(&m.shared).borrow_mut().settings.default_account = Some("late".into());
     m.shared.borrow_mut().settings.accounts.push(serde_json::from_value(serde_json::json!({"id": "late"})).unwrap());
     m.link(cx, &[LINK]);
-    wait(cx, Duration::from_secs(10));
+    wait(cx, Duration::from_millis(13_900));
+    assert_eq!(cx.executor().now() - started, Duration::from_millis(14_900));
     assert!(m.drafts().is_empty() && cx.update(|cx| sv::window(cx).is_none()), "it waits, and asks for no other account");
-    wait(cx, Duration::from_secs(6));
-    assert_eq!(m.drafts().len(), 1);
+    assert!(looks(cx) <= 2, "{} looks", looks(cx));
+    wait(cx, Duration::from_millis(500));
+    assert_eq!(m.drafts().len(), 1, "15 s after the start");
     assert!(!m.drafts()[0][4].is_empty(), "from an account that is there");
+    wait(cx, Duration::from_secs(60));
+    assert_eq!((m.drafts().len(), windows(cx, WindowKind::Compose).len()), (1, 1), "once");
+}
+
+/// It comes in time: the link opens from it, and not again when the time is up.
+#[gpui::test]
+fn plt_10_a_link_opens_from_the_default_account_that_comes_in_time(cx: &mut TestAppContext) {
+    let mut m = mac(cx, Mailbox::empty(), true);
+    let hub = app_loop(cx, &m);
+    compose::engine(&m.shared).borrow_mut().settings.default_account = Some("late".into());
+    m.shared.borrow_mut().settings.accounts.push(serde_json::from_value(serde_json::json!({"id": "late"})).unwrap());
+    account_comes(&hub, "first");
+    m.link(cx, &[LINK]);
+    wait(cx, Duration::from_secs(4));
+    assert!(m.drafts().is_empty(), "another account is there, and it waits");
+    account_comes(&hub, "late");
+    wait(cx, Duration::from_secs(1));
+    let from = |m: &Mac| m.drafts().into_iter().map(|d| d[4].clone()).collect::<Vec<_>>();
+    assert_eq!(from(&m), ["late@x.example"]);
+    wait(cx, Duration::from_secs(60));
+    assert_eq!((from(&m).len(), windows(cx, WindowKind::Compose).len()), (1, 1));
 }
 
 #[gpui::test]
