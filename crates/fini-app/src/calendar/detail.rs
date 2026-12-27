@@ -3,11 +3,12 @@
 
 use super::book::{self, Entry};
 use crate::reader::invite::city;
-use fini_core::ids::{AccountId, ThreadId};
+use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_provider::calendar::{Event, Person, Response, When};
 use jiff::tz::TimeZone;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// `Today, Tue 22 Dec · 10:30 – 11:30 am (Melbourne)`
 pub fn time_line(e: &Entry, now: i64, zone: &TimeZone) -> String {
@@ -133,6 +134,7 @@ pub fn looked(e: Uid, thread: Option<ThreadId>) {
 
 /// The account is gone, and its mail with it.
 pub fn forget(a: &AccountId) {
+    SEEN.lock().unwrap().remove(a);
     MAILS.with_borrow_mut(|m| {
         m.found.retain(|(x, _), _| x != a);
         m.wanted.retain(|(x, _)| x != a);
@@ -144,6 +146,12 @@ pub fn mail(a: &AccountId, uid: &str) -> Option<ThreadId> {
     MAILS.with_borrow(|m| m.found.get(&(a.clone(), uid.to_string())).cloned().flatten())
 }
 
+/// The meeting each mail with a calendar file invites to, so that a mail is
+/// read once. `None`: it is no invite.
+type Seen = Arc<Mutex<HashMap<MessageId, Option<String>>>>;
+
+static SEEN: Mutex<BTreeMap<AccountId, Seen>> = Mutex::new(BTreeMap::new());
+
 /// The newest mail that invites to `uid`. This reads mail from the disk: not
 /// on the window's thread.
 pub fn find(s: &fini_store::Store, raw: &fini_render::rawcache::RawSourceCache, (account, uid): &Uid, zone: &TimeZone) -> Option<ThreadId> {
@@ -151,12 +159,21 @@ pub fn find(s: &fini_store::Store, raw: &fini_render::rawcache::RawSourceCache, 
         tracing::warn!(error = %e, "calendar: invite's mail not looked for");
         vec![]
     });
-    files.into_iter().find_map(|(message, thread)| {
+    // An account removed meanwhile takes this away: what comes late goes nowhere.
+    let seen = SEEN.lock().unwrap().entry(account.clone()).or_default().clone();
+    let invites_to = |message: &MessageId| -> Option<String> {
+        if let Some(u) = seen.lock().unwrap().get(message) {
+            return u.clone();
+        }
+        // Its source may still be on the way: then the next look reads it.
         let source = raw.get(message.as_str()).ok().flatten()?;
         let (parts, _) = fini_mime::message::parts_and_html(&source);
-        let i = fini_mime::invite::parse(&parts.iter().find(|p| p.mime_type == "text/calendar")?.bytes, zone)?;
-        (i.uid == *uid && i.method == fini_mime::invite::Method::Request).then_some(thread)
-    })
+        let i = parts.iter().find(|p| p.mime_type == "text/calendar").and_then(|p| fini_mime::invite::parse(&p.bytes, zone));
+        let u = i.filter(|i| i.method == fini_mime::invite::Method::Request).map(|i| i.uid);
+        seen.lock().unwrap().insert(message.clone(), u.clone());
+        u
+    };
+    files.into_iter().find_map(|(message, thread)| (invites_to(&message)? == *uid).then_some(thread))
 }
 
 
@@ -166,7 +183,6 @@ mod tests {
     use super::super::book::{Account, Accounts, Book};
     use super::*;
     use fini_provider::calendar::{CalendarInfo, Guest};
-    use std::sync::Arc;
 
     fn melbourne() -> TimeZone {
         TimeZone::get("Australia/Melbourne").unwrap()

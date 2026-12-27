@@ -298,6 +298,163 @@ fn win_30_a_waiting_answer_survives_a_relaunch_and_goes_with_the_calendar(cx: &m
     fini_app::storage::uninstall();
 }
 
+/// Offline: Yes to the series in the strip, then No to its second date.
+fn yes_but_not_tomorrow(cx: &mut TestAppContext) -> (Win, Arc<OfflineCalendar>, [String; 2]) {
+    let (mut w, cal) = started(cx, vec![weekly(LATER), weekly(LATER + DAY)]);
+    cut(&mut w, &cal);
+    w.click("cal-ask-0-yes");
+    let l = line(&w, "Weekly", 1);
+    w.click(&l);
+    w.click("cal-answer-0-no");
+    assert_eq!((waiting(&w), sent(&cal).len()), (2, 0));
+    (w, cal, [format!("answer weekly {ME} accepted"), format!("answer {} {ME} declined", weekly(LATER + DAY).id)])
+}
+
+fn relaunch(w: &mut Win) {
+    let hub = fini_app::integration::hub().unwrap();
+    answers::forget(&client());
+    *fini_app::reader::invite::desk().borrow_mut() = Default::default();
+    fini_app::reader::invite::desk().borrow_mut().set_zone(dc::melbourne());
+    w.ui = Some(fini_app::integration::runtime::UiLoop::new(hub.clone(), w.shared.clone()).with_calendar(CalendarLoop::new(&hub, Arc::new(fini_platform::fake::FakePlatform::default()))));
+}
+
+/// D208: Fini's own answer to the series, sent just before, is no answer given
+/// somewhere else. The date's own answer is the last word on that date.
+#[gpui::test]
+fn win_30_a_dates_answer_goes_after_its_series(cx: &mut TestAppContext) {
+    let (mut w, cal, both) = yes_but_not_tomorrow(cx);
+    restore(&mut w, &cal);
+    assert_eq!((sent(&cal), notices(&w).len()), (both.to_vec(), 1));
+    assert!(notices(&w)[0].starts_with("You said No to"), "{:?}", notices(&w));
+    let there = cal.agenda.lock().unwrap()[PRIMARY].iter().map(|e| e.answer()).collect::<Vec<_>>();
+    assert_eq!(there, [Some(Response::Accepted), Some(Response::Declined)]);
+}
+
+/// Google has the series' answer already: Fini quit before it heard so.
+#[gpui::test]
+fn win_30_a_dates_answer_goes_when_google_has_the_series(cx: &mut TestAppContext) {
+    let (mut w, cal, both) = yes_but_not_tomorrow(cx);
+    for e in cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap() {
+        e.guests[1].answer = Response::Accepted;
+    }
+    restore(&mut w, &cal);
+    assert_eq!(sent(&cal), both[1..]);
+    assert_eq!(answers::count(|_| true), 0);
+}
+
+/// What the person said of that date somewhere else still counts.
+#[gpui::test]
+fn win_30_a_date_answered_elsewhere_keeps_that_answer(cx: &mut TestAppContext) {
+    let (mut w, cal, both) = yes_but_not_tomorrow(cx);
+    restore_when(&mut w, &cal, |cal| sent(cal).len() == 1, |cal| cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap()[1].guests[1].answer = Response::Tentative);
+    assert_eq!(sent(&cal), both[..1]);
+    assert_eq!(notices(&w), ["You answered “Weekly” somewhere else since: Maybe. Your No wasn't sent."]);
+}
+
+/// The network comes back, and at the first pass after `when` something happens.
+fn restore_when(w: &mut Win, cal: &OfflineCalendar, when: impl Fn(&OfflineCalendar) -> bool, then: impl FnOnce(&OfflineCalendar)) {
+    *cal.failing.lock().unwrap() = None;
+    let hub = fini_app::integration::hub().unwrap();
+    hub.status.lock().unwrap().entry(client()).or_default().last_ok_ms = Some(77);
+    for _ in 0..400 {
+        if when(cal) {
+            then(cal);
+            return w.settle();
+        }
+        w.pass();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        w.vcx.executor().advance_clock(std::time::Duration::from_millis(60));
+        w.vcx.run_until_parked();
+    }
+    panic!("it did not happen");
+}
+
+/// Quit between the two: the date's answer goes after the relaunch.
+#[gpui::test]
+fn win_30_a_dates_answer_goes_after_a_relaunch_in_between(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    let store = Arc::new(fini_store::Store::open(paths, &fini_core::secret::MemorySecretStore::new()).unwrap());
+    store.upsert_account(&fini_core::Account::new(client(), ME, fini_core::ProviderKind::Gmail, fini_core::Ownership::Client)).unwrap();
+    fini_app::storage::Storage::new(store, Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), dir.path().join("dl")).install(None);
+    let (mut w, cal, both) = yes_but_not_tomorrow(cx);
+    // The series has gone and Fini knows it; then the network goes again.
+    restore_when(&mut w, &cal, |_| answers::count(|_| true) == 1, |cal| *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into())));
+    assert_eq!((sent(&cal), answers::count(|_| true)), (both[..1].to_vec(), 1));
+    relaunch(&mut w);
+    w.settle();
+    assert_eq!(answers::count(|_| true), 1);
+    restore(&mut w, &cal);
+    assert_eq!(sent(&cal), both);
+    fini_app::storage::uninstall();
+}
+
+/// The series' answer waits, and Fini no longer counts as offline: an answer
+/// to one date goes behind it, not before it.
+#[gpui::test]
+fn win_30_no_answer_overtakes_one_that_waits(cx: &mut TestAppContext) {
+    let (mut w, cal) = started(cx, vec![weekly(LATER), weekly(LATER + DAY)]);
+    cut(&mut w, &cal);
+    w.click("cal-ask-0-yes");
+    *cal.failing.lock().unwrap() = Some(CalendarError::Busy { retry_after_ms: Some(MIN as u64) });
+    mail_came(&mut w);
+    assert!(!matches!(w.panel(), Some(Panel::Offline { .. })) && answers::count(|_| true) == 1, "{:?}", w.panel());
+    *cal.failing.lock().unwrap() = None;
+    let l = line(&w, "Weekly", 1);
+    w.click(&l);
+    w.click("cal-answer-0-no");
+    let now = w.shared.borrow().now_ms;
+    w.clock(now + 6 * MIN);
+    w.settle();
+    assert_eq!(sent(&cal), [format!("answer weekly {ME} accepted"), format!("answer {} {ME} declined", weekly(LATER + DAY).id)]);
+}
+
+/// The series' answer waits; one date has another answer already. Clicking that
+/// one keeps it for the date, and takes nothing back from the series.
+#[gpui::test]
+fn win_30_keeping_a_dates_answer_leaves_the_series_alone(cx: &mut TestAppContext) {
+    let mut maybe = weekly(LATER + DAY);
+    maybe.guests[1].answer = Response::Tentative;
+    let (mut w, cal) = started(cx, vec![weekly(LATER), maybe]);
+    cut(&mut w, &cal);
+    w.click("cal-ask-0-yes");
+    let l = line(&w, "Weekly", 1);
+    w.click(&l);
+    w.click("cal-answer-0-maybe");
+    assert_eq!(waiting(&w), 2);
+    restore(&mut w, &cal);
+    let there = cal.agenda.lock().unwrap()[PRIMARY].iter().map(|e| e.answer()).collect::<Vec<_>>();
+    assert_eq!(there, [Some(Response::Accepted), Some(Response::Tentative)]);
+}
+
+/// Nor does a click on the card of that date's mail: it says what waits.
+#[gpui::test]
+fn att_23_a_card_does_not_overtake_an_answer_that_waits(cx: &mut TestAppContext) {
+    use fini_app::reader::invite::{desk, Act, Job, Key, Who};
+    use fini_mime::invite::Answer;
+    let (mut w, cal) = started(cx, vec![weekly(LATER), weekly(LATER + DAY)]);
+    cut(&mut w, &cal);
+    w.click("cal-ask-0-yes");
+    let at = |ms: i64| jiff::Timestamp::from_millisecond(ms).unwrap().strftime("%Y%m%dT%H%M%SZ").to_string();
+    let ics = |one: &str| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:weekly@example.test\r\nDTSTAMP:20261221T000000Z\r\n{one}DTSTART:{}\r\nDTEND:{}\r\nSUMMARY:Weekly\r\nORGANIZER:mailto:ava@northwind.example\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:{ME}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", at(LATER + DAY), at(LATER + DAY + HOUR));
+    let who = [Who { id: client(), label: "Client".into(), address: ME.into(), colour: 1, granted: true }];
+    let answers_out = |ics: String| {
+        let i = std::rc::Rc::new(fini_mime::invite::parse(ics.as_bytes(), &dc::melbourne()).unwrap());
+        let key = Key::new(&client(), &i);
+        let d = desk();
+        let mut d = d.borrow_mut();
+        d.click(&key, &i, &who, Act::Answer(Answer::No));
+        let out = d.take_jobs().iter().filter(|j| matches!(j, Job::Answer { .. })).count();
+        (out, d.entry(&key).error.clone())
+    };
+    let (out, why) = answers_out(ics(&format!("RECURRENCE-ID:{}\r\n", at(LATER + DAY))));
+    assert_eq!((out, why.as_deref()), (0, Some("Your Yes to “Weekly” still waits to be sent, so your No wasn't sent. Answer again once it has gone, or take it back in Calendar.")));
+    assert_eq!(answers::count(|_| true), 1);
+    // To the whole series it is the new last word.
+    assert_eq!(answers_out(ics("")), (1, None));
+    assert_eq!(answers::count(|_| true), 0);
+}
+
 /// D204: the same meeting on two accounts is one row. The detail names both,
 /// and each keeps its own answer.
 #[gpui::test]
@@ -395,6 +552,14 @@ fn win_29_the_invites_mail_is_found_by_its_uid() {
     assert_eq!(find("client", "u-1"), Some(ThreadId::new("t-1")));
     assert_eq!(find("client", "u-2"), Some(ThreadId::new("t-2")));
     assert_eq!((find("client", "u-3"), find("personal", "u-1")), (None, None));
+    // Each mail was read once: the next look needs none of them.
+    for n in 1..4 {
+        s.raw.remove(&format!("m-{n}")).unwrap();
+    }
+    assert_eq!((find("client", "u-1"), find("client", "u-3")), (Some(ThreadId::new("t-1")), None));
+    // Gone with the account.
+    detail::forget(&client());
+    assert_eq!(find("client", "u-1"), None);
 }
 
 /// REQ-WIN-31: narrow, the detail has the pane, and Back finds the list as it was.

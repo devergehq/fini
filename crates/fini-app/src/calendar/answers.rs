@@ -33,6 +33,10 @@ pub struct Ask {
     pub title: String,
     me: String,
     was: Response,
+    /// What Fini has answered to the whole series since: that is no answer given
+    /// somewhere else.
+    #[serde(default)]
+    series: Option<Response>,
     pub answer: Response,
     when: When,
     pub start_ms: i64,
@@ -81,6 +85,7 @@ impl Ask {
             title: e.title.to_string(),
             me,
             was,
+            series: None,
             answer: to,
             when: ev.when.clone(),
             start_ms: e.start_ms,
@@ -89,6 +94,11 @@ impl Ask {
 
     pub fn key(&self) -> Key {
         Key { account: self.account.clone(), uid: self.uid.clone(), instance: self.instance.clone() }
+    }
+
+    /// To every date of a series.
+    pub fn whole(&self) -> bool {
+        self.target != self.event
     }
 
     /// As the invite's card would have found it.
@@ -157,7 +167,7 @@ pub async fn check(api: &dyn CalendarApi, a: &Ask) -> Result<bool, Kept> {
     match e.answer() {
         _ if !same => Err(Kept::Changed),
         Some(r) if r == a.answer => Ok(true),
-        Some(r) if r == a.was => Ok(false),
+        Some(r) if r == a.was || Some(r) == a.series => Ok(false),
         Some(r) => Err(Kept::Elsewhere(r)),
         None => Err(Kept::Changed),
     }
@@ -284,14 +294,26 @@ pub fn due() -> Vec<Ask> {
     STATE.with_borrow(|w| w.asks.iter().filter(|(a, _)| !w.away.contains(*a)).filter_map(|(_, x)| x.first().cloned()).collect())
 }
 
-/// It is not waiting any more: sent, or not to be sent.
+/// It is not to be sent any more.
 pub fn ended(x: &Ask) {
     change(&x.account, |all| all.retain(|y| y != x));
 }
 
-/// Whether it still waits: it was not taken back, and nothing took its place.
-pub fn still(x: &Ask) -> bool {
-    STATE.with_borrow(|w| w.asks.get(&x.account).is_some_and(|all| all.contains(x)))
+/// Google has it. Answers to dates of the same series that still wait learn of
+/// it in the same write, so a quit in between leaves them nothing to mistake.
+pub fn went(x: &Ask) {
+    change(&x.account, |all| {
+        all.retain(|y| y != x);
+        if x.whole() {
+            all.iter_mut().filter(|y| y.uid == x.uid).for_each(|y| y.series = Some(x.answer));
+        }
+    });
+}
+
+/// An older answer to the same meeting that still waits: a new one may not
+/// overtake it, or it would be written over.
+pub fn before(k: &Key) -> Option<Ask> {
+    STATE.with_borrow(|w| w.asks.get(&k.account)?.iter().find(|x| x.uid == k.uid).cloned())
 }
 
 /// Those whose event has begun: they are not sent any more.

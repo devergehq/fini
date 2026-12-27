@@ -160,6 +160,7 @@ impl Draw<'_> {
         let (p, b, ev) = (self.p, &self.p.book, c.event());
         let account = &b.accounts[c.account];
         let stand = answers::stand(&account.id, ev);
+        let series = answers::before(&answers::keys(&account.id, ev)[0]).is_some_and(|x| x.whole());
         let now = stand.waits.as_ref().map(|w| w.answer).or(c.answer());
         let parts = [Response::Accepted, Response::Tentative, Response::Declined].map(|r| {
             let l = answers::label(r);
@@ -168,8 +169,10 @@ impl Draw<'_> {
             let (weight, fg) = if given { (600., self.c("accent.on")) } else { (500., self.c("text.primary")) };
             let part = button(id.clone(), format!("{l}: {}", e.title)).aria_selected(given).px(px(14.)).py(px(4.)).rounded(px(5.)).when(given, |d| d.bg(self.accent(AccentRole::DefaultButton))).child(text(l, 12., weight, fg).probe(format!("{id}-label")));
             let ask = Ask::new(&account.id, e, c, false, r).filter(|_| !given && !stand.busy);
-            // Back to the answer Google has: nothing is left to send.
-            let undo = stand.waits.clone().filter(|_| c.answer() == Some(r));
+            // Back to the answer Google has: nothing is left to send. Not when
+            // the series' answer waits: this date keeps its own, which goes after it.
+            let alone = |w: &Ask| c.answer() == Some(r) && !w.whole() && !series;
+            let undo = stand.waits.clone().filter(alone);
             part.when_some(ask, |d, ask| {
                 d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
                     match &undo {
@@ -198,7 +201,7 @@ impl Draw<'_> {
 
     /// `Yes waits: it goes when Fini is back online`
     pub(super) fn waits(&self, w: &Ask) -> String {
-        format!("{} waits, and goes when Google can be reached", answers::label(w.answer))
+        format!("{}{} waits, and goes when Google can be reached", answers::label(w.answer), if w.whole() { " to every date" } else { "" })
     }
 
     pub(super) fn take_back(&self, id: String, w: Ask, cx: &mut Context<MainView>) -> Stateful<Div> {

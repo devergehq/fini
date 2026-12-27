@@ -902,7 +902,7 @@ impl Desk {
         }
         self.entry(&key).error = None;
         answers::superseded(&key);
-        if offline {
+        if offline || answers::before(&key).is_some() {
             return self.keep(ask, now_ms);
         }
         let Some(answer) = said(ask.answer) else { return };
@@ -970,12 +970,16 @@ impl Desk {
     /// A person clicked on an invite's card. `accounts` is [`Facts::accounts`].
     pub fn click(&mut self, key: &Key, invite: &Rc<Invite>, accounts: &[Who], act: Act) -> Next {
         let calendar = self.calendar(key);
-        if self.sending(&Key { account: calendar.clone(), ..key.clone() }) {
-            return Next::Redraw;
-        }
+        let out = self.sending(&Key { account: calendar.clone(), ..key.clone() });
         let e = self.entry(key);
         if e.busy {
             return Next::Redraw;
+        }
+        if let Act::Answer(a) = &act {
+            if out {
+                e.error = Some(format!("Fini is still sending another answer to this meeting, so your {} wasn't sent. Try again in a moment.", a.label()));
+                return Next::Redraw;
+            }
         }
         e.error = None;
         match act {
@@ -1012,8 +1016,14 @@ impl Desk {
             return;
         }
         let me = who.map(|w| w.address.clone()).unwrap_or_default();
-        if let Want::Answer(_) = want {
-            answers::superseded(&Key { account: calendar.clone(), ..key.clone() });
+        if let Want::Answer(a) = want {
+            let there = Key { account: calendar.clone(), ..key.clone() };
+            answers::superseded(&there);
+            if let Some(x) = answers::before(&there) {
+                let why = format!("Your {} to “{}” still waits to be sent, so your {} wasn't sent. Answer again once it has gone, or take it back in Calendar.", answers::label(x.answer), x.title, a.label());
+                self.entry(key).error = Some(why);
+                return;
+            }
         }
         let e = self.entry(key);
         e.busy = true;
@@ -1109,7 +1119,7 @@ impl Desk {
                 self.entry(&key).busy = false;
                 match result {
                     Ok(ev) => {
-                        answers::ended(&ask);
+                        answers::went(&ask);
                         self.answered.push(Answered { account: ask.account.clone(), event: ask.target.clone(), to: ask.answer, title: Some(ask.title.clone()) });
                         let e = self.entry(&key);
                         e.remembered.answer = said(ask.answer).map(|a| word(a).into());
