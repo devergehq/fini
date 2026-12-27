@@ -985,7 +985,7 @@ fn sec_29_the_calendar_of_a_removed_account_goes_with_it(cx: &mut TestAppContext
     let mut r = rig(cx);
     let id = r.account.clone();
     assert!(r.integ.hub.calendars.lock().unwrap().contains_key(&id), "connected with its mail");
-    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:reminded", "calendar:badged"] {
+    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:list", "calendar:events|near|primary", "calendar:events|later|primary", "calendar:reminded", "calendar:badged"] {
         r.store.put_state(&id, k, b"[]").unwrap();
     }
     r.remove(ADDRESS);

@@ -5,7 +5,7 @@ use fini_core::secret::MemorySecretStore;
 use fini_core::HumanCaller;
 use fini_gmail::mock::MockGmail;
 use fini_gmail::oauth::{BASE_SCOPES, CALENDAR_SCOPES};
-use fini_provider::calendar::{CalendarError, Consent, EventTime, NewEvent, Response};
+use fini_provider::calendar::{CalendarError, Consent, EventTime, NewEvent, Response, When};
 use fini_provider::AccountId;
 use fini_sync::{google_account_parts, BrowserOpener, GoogleAccount, GoogleAccountSpec, GoogleOrigin, SystemClock};
 use serde_json::json;
@@ -211,33 +211,94 @@ async fn a_disabled_calendar_api_is_named() {
     assert!(a.calendar.granted(), "the permission itself is fine");
 }
 
+/// Its own calendars, ticked or not, and the shared ones ticked in Google
+/// Calendar; never one that shares only free or busy (D204).
 #[tokio::test]
-async fn upcoming_reads_owned_calendars_and_timed_events_only() {
+async fn the_calendars_read_are_my_own_and_the_ticked_shared_ones() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    mock.with(|s| {
+        s.calendar_page = Some(2);
+        s.calendar_list = Some(vec![
+            json!({"id": ME, "summary": ME, "summaryOverride": "Work\nday", "primary": true, "accessRole": "owner"}),
+            json!({"id": "side", "summary": "Side", "accessRole": "owner"}),
+            json!({"id": "team", "summary": "Team", "accessRole": "reader", "selected": true}),
+            json!({"id": "write", "summary": "Write", "accessRole": "writer", "selected": true}),
+            json!({"id": "unticked", "summary": "Unticked", "accessRole": "reader"}),
+            json!({"id": "busy", "summary": "Busy", "accessRole": "freeBusyReader", "selected": true}),
+        ]);
+    });
+    let got = a.calendar.calendars().await.unwrap();
+    let row = |c: &fini_provider::calendar::CalendarInfo| (c.id.clone(), c.name.clone(), c.primary, c.owned, c.shown);
+    assert_eq!(
+        got.iter().map(row).collect::<Vec<_>>(),
+        [
+            (ME.into(), "Work day".into(), true, true, true),
+            ("side".into(), "Side".into(), false, true, false),
+            ("team".into(), "Team".into(), false, false, true),
+            ("write".into(), "Write".into(), false, false, true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn events_are_read_whole_and_by_the_range_asked_for() {
     let (mock, a) = account().await;
     a.calendar.request_access().await;
     let ev = |id: &str, extra: serde_json::Value| {
-        let mut e = json!({"id": id, "summary": id, "start": {"dateTime": "2026-12-22T10:30:00+11:00"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}, "organizer": {"email": "kenji@example.com"}});
+        let mut e = json!({"id": id, "iCalUID": format!("{id}@google.com"), "summary": id, "start": {"dateTime": "2026-12-22T10:30:00+11:00", "timeZone": "Australia/Melbourne"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}, "organizer": {"email": "kenji@example.com"}});
         e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         e
     };
+    let guests = json!([
+        {"email": "kenji@example.com", "displayName": "Kenji\nMori", "organizer": true, "responseStatus": "accepted"},
+        {"email": ME, "self": true, "responseStatus": "declined"},
+        {"email": "lena@example.com", "optional": true, "responseStatus": "tentative"},
+        {"email": "room@example.com", "resource": true, "responseStatus": "accepted"},
+    ]);
     mock.with(|s| {
+        s.calendar_page = Some(2);
         s.events = vec![
-            ev("own", json!({"summary": "Board\r\n\u{2028} pack\u{7}", "location": "Level 2\nRoom 5", "organizer": {"email": "kenji@example.com", "displayName": "Kenji\nMori"}, "hangoutLink": "https://meet.google.com/abc-defg-hij"})),
-            ev("said-no", json!({"attendees": [{"email": ME, "self": true, "responseStatus": "declined"}]})),
-            ev("unanswered", json!({"attendees": [{"email": ME, "self": true, "responseStatus": "needsAction"}], "location": "https://evil.example/zoom.us"})),
+            ev("own", json!({"summary": "Board\r\n\u{2028} pack\u{7}", "location": "Level 2\nRoom 5", "organizer": {"email": ME, "self": true}, "hangoutLink": "https://meet.google.com/abc-defg-hij", "htmlLink": "https://www.google.com/calendar/event?eid=1"})),
+            ev("guest_20261222", json!({"recurringEventId": "guest", "attendees": guests, "location": "https://evil.example/zoom.us", "htmlLink": "https://evil.example/", "description": "<p>Agenda &amp; notes</p>One\nTwo\u{7}<br>Three"})),
+            ev("long", json!({"attendeesOmitted": true, "attendees": [{"email": ME, "self": true, "responseStatus": "needsAction"}], "description": "a < b\nc"})),
             ev("day", json!({"start": {"date": "2026-12-22"}, "end": {"date": "2026-12-23"}})),
             ev("off", json!({"status": "cancelled"})),
-        ]
+            ev("home", json!({"eventType": "workingLocation"})),
+            ev("tomorrow", json!({"start": {"dateTime": "2026-12-23T10:30:00+11:00"}, "end": {"dateTime": "2026-12-23T11:30:00+11:00"}})),
+        ];
+        s.other_events.insert("en.holidays#holiday@example.com".into(), vec![ev("theirs", json!({}))]);
     });
     mock.clear_requests();
     let from = 1_797_890_400_000;
-    let got = a.calendar.upcoming(from, from + 3_600_000).await.unwrap();
-    let row = |e: &fini_provider::calendar::Upcoming| (e.id.clone(), e.declined, e.accepted, e.join.is_some());
-    assert_eq!(got.iter().map(row).collect::<Vec<_>>(), [("own".into(), false, true, true), ("said-no".into(), true, false, false), ("unanswered".into(), false, false, false)]);
-    assert_eq!((&*got[0].title, &*got[0].location, &*got[0].organizer), ("Board pack", "Level 2 Room 5", "Kenji Mori"), "each on one line, for the reminder");
-    let asked: Vec<String> = mock.requests().iter().map(|r| r.path.clone()).collect();
-    assert_eq!(asked, ["/calendar/v3/users/me/calendarList", "/calendar/v3/calendars/primary/events"], "a colleague's calendar is not read");
-    assert!(mock.requests()[1].query.contains("singleEvents=true"));
+    let got = a.calendar.events("primary", from, from + 4 * 3_600_000).await.unwrap();
+    assert_eq!(got.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["own", "guest_20261222", "long", "day"], "from every page");
+    assert_eq!(mock.requests().len(), 3, "six in range, two to a page");
+    assert!(mock.requests()[0].query.contains("singleEvents=true"));
+    let at = When::At { start_ms: 1_797_895_800_000, end_ms: 1_797_899_400_000, zone: Some("Australia/Melbourne".into()) };
+    let own = &got[0];
+    assert_eq!((&*own.title, &*own.location, &own.when, own.mine, own.answer()), ("Board pack", "Level 2 Room 5", &at, true, None), "each on one line");
+    assert_eq!((own.join.as_ref().map(|j| &*j.0), own.link.as_deref()), (Some("Google Meet"), Some("https://www.google.com/calendar/event?eid=1")));
+    let e = &got[1];
+    assert_eq!((e.series.as_deref(), &*e.ical_uid, e.mine, e.answer()), (Some("guest"), "guest_20261222@google.com", false, Some(Response::Declined)));
+    assert_eq!((&e.join, &e.link), (&None, &None), "only a known service and Google's own page");
+    let row = |g: &fini_provider::calendar::Guest| (g.person.name.clone(), g.person.address.clone(), g.answer, g.organizer, g.optional, g.me);
+    assert_eq!(
+        e.guests.iter().map(row).collect::<Vec<_>>(),
+        [
+            ("Kenji Mori".into(), "kenji@example.com".into(), Response::Accepted, true, false, false),
+            (String::new(), ME.into(), Response::Declined, false, false, true),
+            (String::new(), "lena@example.com".into(), Response::Tentative, false, true, false),
+        ],
+        "a room is not a guest"
+    );
+    let words: Vec<&str> = e.description.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert_eq!(words, ["Agenda & notes", "One", "Two", "Three"]);
+    assert_eq!((&*got[2].description, got[2].guests_omitted), ("a < b\nc", true));
+    assert_eq!(got[3].when, When::Days { from: "2026-12-22".into(), to: "2026-12-23".into() });
+    let theirs = a.calendar.events("en.holidays#holiday@example.com", from, from + 4 * 3_600_000).await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert!(matches!(a.calendar.events("gone@example.com", from, from + 1).await, Err(CalendarError::Other(_))));
 }
 
 /// Too many calls is not a lost permission, whichever way Google says it, and
@@ -259,14 +320,14 @@ async fn a_limit_is_a_wait_and_not_a_lost_permission() {
     ] {
         mock.script(None, "/calendar/", status, &body, secs, 1);
         let busy = CalendarError::Busy { retry_after_ms: secs.map(|s| s * 1000) };
-        assert_eq!(a.calendar.upcoming(0, 1).await, Err(busy), "{status} {body}");
+        assert_eq!(a.calendar.events("primary", 0, 1).await, Err(busy), "{status} {body}");
         assert!(a.calendar.granted(), "{status} {body}");
     }
     mock.script(None, "/calendar/", 503, "{}", None, 1);
-    assert!(matches!(a.calendar.upcoming(0, 1).await, Err(CalendarError::Other(_))));
+    assert!(matches!(a.calendar.events("primary", 0, 1).await, Err(CalendarError::Other(_))));
     mock.script(None, "/calendar/", 403, &reason("usageLimits", "accessNotConfigured"), None, 1);
-    assert_eq!(a.calendar.upcoming(0, 1).await, Err(CalendarError::ApiDisabled));
+    assert_eq!(a.calendar.events("primary", 0, 1).await, Err(CalendarError::ApiDisabled));
     mock.script(None, "/calendar/", 403, &reason("global", "insufficientPermissions"), None, 1);
-    assert_eq!(a.calendar.upcoming(0, 1).await, Err(CalendarError::NotGranted));
+    assert_eq!(a.calendar.events("primary", 0, 1).await, Err(CalendarError::NotGranted));
     assert!(!a.calendar.granted(), "gone is still seen");
 }

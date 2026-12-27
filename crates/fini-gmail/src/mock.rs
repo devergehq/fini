@@ -120,6 +120,13 @@ pub struct MockState {
     pub consent_email: Option<String>,
     /// The primary calendar's events, as the API returns them.
     pub events: Vec<serde_json::Value>,
+    /// The account's calendar list as the API returns it; its own calendar and
+    /// a colleague's, not ticked, when unset.
+    pub calendar_list: Option<Vec<serde_json::Value>>,
+    /// The events of the other calendars, by calendar id.
+    pub other_events: HashMap<String, Vec<serde_json::Value>>,
+    /// Calendar lists end their page after this many items.
+    pub calendar_page: Option<usize>,
     codes: HashMap<String, AuthCode>,
     authorize_error: Option<String>,
     refresh_token_expires_in: Option<u64>,
@@ -739,10 +746,12 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         if !s.token_scopes.get(token).is_some_and(|sc| crate::oauth::has_scope(sc, crate::oauth::CALENDAR_SCOPES[1])) {
             return json(403, r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#);
         }
-        return ok(&serde_json::json!({ "items": [{"id": "primary", "accessRole": "owner"}, {"id": "colleague@example.com", "accessRole": "reader"}] }));
+        let all = s.calendar_list.clone().unwrap_or_else(|| vec![serde_json::json!({"id": "primary", "primary": true, "selected": true, "accessRole": "owner"}), serde_json::json!({"id": "colleague@example.com", "accessRole": "reader"})]);
+        return ok(&calendar_page(all, s.calendar_page, &q));
     }
 
-    if let Some(rest) = path.strip_prefix("/calendar/v3/calendars/primary/events") {
+    if let Some((calendar, rest)) = path.strip_prefix("/calendar/v3/calendars/").and_then(|p| p.split_once("/events")) {
+        let calendar = calendar.replace("%23", "#").replace("%40", "@");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
         if !s.access_tokens.contains(token) {
             return json(401, fixtures::ERROR_401);
@@ -753,9 +762,11 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         return match (method.as_str(), rest) {
             ("GET", "") => {
-                let items: Vec<_> = s.events.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str())).map(calendar_view).collect();
-                ok(&serde_json::json!({ "items": items }))
+                let Some(held) = (if calendar == "primary" { Some(&s.events) } else { s.other_events.get(&calendar) }) else { return json(404, fixtures::ERROR_404) };
+                let items: Vec<_> = held.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str()) && in_range(e, &q)).map(calendar_view).collect();
+                ok(&calendar_page(items, s.calendar_page, &q))
             }
+            _ if calendar != "primary" => json(403, fixtures::ERROR_404),
             ("POST", "/import") => {
                 let mut e = sent;
                 e["id"] = s.next("imported").into();
@@ -1011,6 +1022,26 @@ fn calendar_view(e: &serde_json::Value) -> serde_json::Value {
         }
     }
     e
+}
+
+/// Whether an event overlaps `timeMin..timeMax`; a day counts in UTC.
+fn in_range(e: &serde_json::Value, q: &HashMap<String, String>) -> bool {
+    let at = |k: &str| match e[k]["date"].as_str() {
+        Some(d) => crate::calendar::rfc3339_ms(&format!("{d}T00:00:00Z")),
+        None => e[k]["dateTime"].as_str().and_then(crate::calendar::rfc3339_ms),
+    };
+    let bound = |k: &str| q.get(k).and_then(|t| crate::calendar::rfc3339_ms(t));
+    bound("timeMin").is_none_or(|min| at("end").is_some_and(|t| t > min)) && bound("timeMax").is_none_or(|max| at("start").is_some_and(|t| t < max))
+}
+
+fn calendar_page(all: Vec<serde_json::Value>, size: Option<usize>, q: &HashMap<String, String>) -> serde_json::Value {
+    let from = q.get("pageToken").and_then(|t| t.parse::<usize>().ok()).unwrap_or(0);
+    let size = size.unwrap_or(all.len().max(1));
+    let mut page = serde_json::json!({ "items": all.iter().skip(from).take(size).collect::<Vec<_>>() });
+    if from + size < all.len() {
+        page["nextPageToken"] = (from + size).to_string().into();
+    }
+    page
 }
 
 #[cfg(test)]

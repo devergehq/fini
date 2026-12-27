@@ -866,7 +866,7 @@ fn set_28_a_calendar_that_goes_off_leaves_nothing_behind(cx: &mut TestAppContext
             r.tick(cx, clock("10:15"));
         }
         assert_eq!(r.posted().len(), 3, "{how}: the mail, the reminder and the invite");
-        assert_eq!(kept("client", "calendar:"), ["calendar:badged", "calendar:reminded", "calendar:upcoming"]);
+        assert_eq!(kept("client", "calendar:"), ["calendar:badged", "calendar:events|later|primary", "calendar:events|near|primary", "calendar:list", "calendar:reminded"]);
         assert_eq!(dock(&r), before + 1);
         let invites = kept("client", "invite");
         assert_eq!(invites.len(), 2, "{invites:?}");
@@ -970,6 +970,28 @@ fn set_28_reads_google_refuses_wait_longer_each_time() {
     assert_eq!(read_at(&mut Center::default(), &s, &other, 20, |_| Some(None)), [0, 5, 10, 15, 20]);
 }
 
+/// A read that Google refuses half way keeps what came, and is a refusal all
+/// the same: the waits still grow.
+#[test]
+fn set_28_a_read_refused_half_way_does_not_end_the_wait() {
+    let (s, client) = (settings(), AccountId::new("client"));
+    let mut c = Center::default();
+    let mut read = vec![];
+    for m in 0..=40 {
+        let now = clock("08:00") + m * 60_000;
+        if c.refresh(now, &s).is_empty() {
+            continue;
+        }
+        read.push(m);
+        let near = fini_app::calendar::agenda::Read { read_ms: now, to_ms: now, events: vec![event("own", "09:00")] };
+        let out = Outcome { calendars: Some(vec![info("primary", true)]), reads: vec![(Range::Near, "primary".into(), near)], failed: Some(CalendarError::Busy { retry_after_ms: None }) };
+        c.read_ended(&client, out, now);
+        c.refused(&client, now, None);
+    }
+    assert_eq!(read, [0, 5, 15, 35]);
+    assert_eq!(times(&run(&mut c, &s, "08:41", "08:50")), ["08:45"]);
+}
+
 /// While Google asks to wait, the calendar stays connected, what was read
 /// reminds, and an answer the user clicks goes out. A permission that is gone
 /// is seen by the read after the wait.
@@ -1001,4 +1023,174 @@ fn set_28_reminders_and_answers_do_not_wait_with_the_reads(cx: &mut TestAppConte
     to(&mut i, "10:26");
     assert!(!connected(&r));
     assert_eq!(notices(&r), [WITHDRAWN]);
+}
+
+// ---- the calendars read (D204) ---------------------------------------------
+
+use fini_app::calendar::agenda::{read as read_agenda, Agenda, Ask, Outcome, Range};
+use fini_provider::calendar::{CalendarInfo, Event, When};
+
+fn info(id: &str, owned: bool) -> CalendarInfo {
+    CalendarInfo { id: id.into(), name: id.into(), primary: id == "primary", owned, shown: true }
+}
+
+fn event(id: &str, start: &str) -> Event {
+    let s = clock(start);
+    Event {
+        id: id.into(),
+        ical_uid: format!("{id}@google.com"),
+        series: None,
+        when: When::At { start_ms: s, end_ms: s + 3_600_000, zone: None },
+        title: id.into(),
+        location: String::new(),
+        description: String::new(),
+        organizer: Default::default(),
+        mine: true,
+        guests: vec![],
+        guests_omitted: false,
+        join: None,
+        link: None,
+    }
+}
+
+/// Reads until everything asked for has come, on this thread.
+fn whole(cal: &OfflineCalendar, ask: Ask, now: i64) -> Outcome {
+    futures::executor::block_on(read_agenda(cal, ask, now, &dc::melbourne()))
+}
+
+fn background(cal: &OfflineCalendar) -> Vec<String> {
+    std::mem::take(&mut *cal.background.lock().unwrap())
+}
+
+/// Today and the next 7 days every five minutes; the list and the days up to
+/// 30 every hour, and those days again after midnight.
+#[test]
+fn win_28_the_near_days_are_read_often_and_the_rest_hourly() {
+    let s = settings();
+    let cal = OfflineCalendar::new(true, vec![]);
+    cal.calendars.lock().unwrap().push(info("team", false));
+    let mut c = Center::default();
+    let mut pass = |now: i64| {
+        for (a, ask) in c.refresh(now, &s) {
+            c.read_ended(&a, whole(&cal, ask, now), now);
+        }
+        (std::mem::take(&mut *cal.calls.lock().unwrap()).len(), background(&cal))
+    };
+    assert_eq!(pass(clock("08:00")), (1, ["calendars", "near team", "later primary", "later team"].map(String::from).to_vec()));
+    assert_eq!(pass(clock("08:04")), (0, vec![]));
+    assert_eq!(pass(clock("08:05")), (1, vec!["near team".to_string()]));
+    assert_eq!(pass(clock("08:59")), (1, vec!["near team".to_string()]));
+    assert_eq!(pass(clock("09:04")).1.len(), 4, "an hour after the first");
+    assert_eq!(pass(clock("23:58")).1.len(), 4);
+    assert_eq!(pass(clock("23:58") + 6 * 60_000).1, ["near team", "later primary", "later team"], "a new day");
+}
+
+/// Each range ends at a local midnight, also over a change of the clocks.
+#[test]
+fn win_28_the_days_read_are_local_days() {
+    let cal = OfflineCalendar::new(true, vec![]);
+    // 30 March 2027, 20:00 in Melbourne; the clocks go back on 4 April.
+    let now = at("2027-03-30T20:00:00+11:00");
+    let out = whole(&cal, Ask::default(), now);
+    let ends: Vec<i64> = out.reads.iter().map(|r| r.2.to_ms).collect();
+    assert_eq!(ends, [at("2027-04-07T00:00:00+10:00"), at("2027-04-30T00:00:00+10:00")]);
+    let mut a = Agenda::default();
+    a.take(out, now);
+    assert_eq!(a.ask(now + 60_000).fresh.len(), 1);
+}
+
+/// With reminders off the calendar is read all the same.
+#[test]
+fn win_28_the_calendar_is_read_with_reminders_off() {
+    let mut s = settings();
+    s.calendar.reminders.enabled = false;
+    let mut c = Center::default();
+    assert_eq!(c.refresh(clock("08:00"), &s).len(), 1);
+    c.loaded(&AccountId::new("client"), vec![meeting("m", "10:30")]);
+    assert!(run(&mut c, &s, "09:00", "11:00").is_empty());
+}
+
+/// A shared calendar is read and never reminds, nor does an all-day event.
+/// The user's own calendar reminds though it is not ticked.
+#[test]
+fn set_28_only_timed_events_of_owned_calendars_remind() {
+    let (s, client) = (settings(), AccountId::new("client"));
+    let cal = OfflineCalendar::new(true, vec![]);
+    cal.calendars.lock().unwrap().extend([info("team", false), CalendarInfo { shown: false, ..info("side", true) }]);
+    let day = Event { when: When::Days { from: "2026-12-22".into(), to: "2026-12-23".into() }, ..event("day", "10:00") };
+    cal.agenda.lock().unwrap().extend([("primary".to_string(), vec![event("own", "10:30"), day]), ("team".into(), vec![event("theirs", "10:30")]), ("side".into(), vec![event("side", "10:40"), event("own", "10:30")])]);
+    let mut c = Center::default();
+    let ask = c.refresh(clock("09:00"), &s).pop().unwrap().1;
+    let out = whole(&cal, ask, clock("09:00"));
+    assert_eq!(out.reads.iter().filter(|r| r.0 == Range::Near).map(|r| r.2.events.len()).collect::<Vec<_>>(), [2, 1, 2]);
+    c.read_ended(&client, out, clock("09:00"));
+    let r = run(&mut c, &s, "09:00", "10:29");
+    assert_eq!(r.iter().map(|x| (x.0.as_str(), x.1.title.as_str())).collect::<Vec<_>>(), [("10:15", "own"), ("10:25", "side")]);
+}
+
+/// One calendar that Google refuses leaves the others as fresh as ever and its
+/// own events as they were. A calendar that is no longer listed goes.
+#[gpui::test]
+fn win_28_one_calendar_in_trouble_does_not_stop_the_others(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    r.cal.calendars.lock().unwrap().insert(0, info("team", false));
+    r.cal.agenda.lock().unwrap().insert("team".into(), vec![event("theirs", "10:30")]);
+    let client = AccountId::new("client");
+    // What an earlier version stored goes with the first read.
+    store().put_state(&client, "calendar:upcoming", b"[]").unwrap();
+    r.tick(cx, clock("10:00"));
+    let all = ["calendar:events|later|primary", "calendar:events|later|team", "calendar:events|near|primary", "calendar:events|near|team", "calendar:list"];
+    assert_eq!(kept("client", "calendar:"), all);
+    r.cal.broken.lock().unwrap().push("team".into());
+    r.tick(cx, clock("10:06"));
+    let a = Agenda::stored(&client);
+    let near = |id: &str| a.read(Range::Near, id).unwrap();
+    assert_eq!((near("primary").read_ms, near("team").read_ms), (clock("10:06"), clock("10:00")));
+    assert_eq!(near("team").events[0].title, "theirs");
+    r.cal.calendars.lock().unwrap().remove(0);
+    r.tick(cx, clock("11:01"));
+    assert_eq!(kept("client", "calendar:"), ["calendar:events|later|primary", "calendar:events|near|primary", "calendar:list"]);
+}
+
+/// Launched without a connection: the stored events remind, those of an
+/// earlier version too. A row that cannot be read is as if it were not there.
+#[gpui::test]
+fn set_28_a_launch_without_a_connection_reminds_from_the_store(cx: &mut TestAppContext) {
+    let client = AccountId::new("client");
+    for old in [false, true] {
+        let mut r = Rig::new(cx, true);
+        r.shared.borrow_mut().settings = settings();
+        if old {
+            store().put_state(&client, "calendar:upcoming", &serde_json::to_vec(&[meeting("m", "10:30")]).unwrap()).unwrap();
+        } else {
+            r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+            r.tick(cx, clock("10:00"));
+            store().put_state(&client, "calendar:events|later|primary", b"not json").unwrap();
+        }
+        // Google has not answered yet.
+        let mut c = Center::default();
+        c.refresh(clock("10:01"), &settings());
+        assert_eq!(c.due(clock("10:15"), &settings(), &dc::melbourne()).len(), 1, "earlier version: {old}");
+        store().delete_state(&client, "calendar:reminded").unwrap();
+        *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+        r.calendar = CalendarLoop::new(&fini_app::integration::hub().unwrap(), r.platform.clone());
+        r.tick(cx, clock("10:15"));
+        assert_eq!(r.posted().len(), 1, "earlier version: {old}");
+    }
+}
+
+/// A read that ends after its account was removed stores nothing.
+#[gpui::test]
+fn sec_29_a_calendar_read_that_ends_after_the_removal_is_not_stored(cx: &mut TestAppContext) {
+    let _r = Rig::new(cx, true);
+    let (s, client) = (settings(), AccountId::new("client"));
+    let cal = OfflineCalendar::new(true, vec![]);
+    let mut c = Center::default();
+    let ask = c.refresh(clock("09:00"), &s).pop().unwrap().1;
+    let out = whole(&cal, ask, clock("09:00"));
+    fini_app::reader::invite::forget(&client, &[]);
+    c.read_ended(&client, out, clock("09:01"));
+    fini_app::reader::invite::connected(&client);
+    assert!(kept("client", "calendar:").is_empty(), "{:?}", kept("client", "calendar:"));
 }

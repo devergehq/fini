@@ -289,8 +289,7 @@ pub struct CalendarLoop {
     center: crate::calendar::Center,
     platform: Arc<dyn fini_platform::PlatformServices>,
     /// Reads that finished.
-    #[allow(clippy::type_complexity)]
-    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, Result<Vec<fini_provider::calendar::Upcoming>, fini_provider::calendar::CalendarError>)>>>,
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, crate::calendar::agenda::Outcome)>>>,
     answering: Vec<Waiting>,
     show: Option<ShowSheet>,
     /// The accounts whose badged invites were read back since the launch.
@@ -311,11 +310,13 @@ impl CalendarLoop {
         let zone = crate::reader::invite::desk().borrow().zone();
         let loaded = std::mem::take(&mut *self.loaded.lock().unwrap());
         for (account, read) in loaded {
-            match read {
-                Ok(events) => self.center.loaded(&account, events),
-                Err(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
-                Err(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
-                Err(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
+            let failed = read.failed.clone();
+            self.center.read_ended(&account, read, now);
+            match failed {
+                None => {}
+                Some(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
+                Some(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
+                Some(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: events not read"),
             }
         }
         let settings = shared.borrow().settings.clone();
@@ -330,11 +331,11 @@ impl CalendarLoop {
                 crate::views::main::model::notice(shared, crate::calendar::withdrawn(&settings, &a));
             }
         }
-        for (account, from, to) in self.center.refresh(now, &settings) {
+        for (account, ask) in self.center.refresh(now, &settings) {
             let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
-            let slot = self.loaded.clone();
+            let (slot, zone) = (self.loaded.clone(), zone.clone());
             spawn(async move {
-                let read = api.upcoming(from, to).await;
+                let read = crate::calendar::agenda::read(api.as_ref(), ask, now, &zone).await;
                 slot.lock().unwrap().push((account, read));
             });
         }

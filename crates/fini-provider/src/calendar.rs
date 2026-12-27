@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use fini_core::HumanCaller;
 
 /// An attendee's answer, as Google names it (`responseStatus`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Response {
     NeedsAction,
     Accepted,
@@ -75,6 +76,79 @@ pub struct Upcoming {
     pub join: Option<(String, String)>,
 }
 
+/// A calendar of the account's Google list that Fini reads: its own, and
+/// those shared with it that are ticked in Google Calendar (D204). One that
+/// shares only free or busy is not read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CalendarInfo {
+    pub id: String,
+    pub name: String,
+    /// The calendar invites come to, and the only one Fini answers on.
+    pub primary: bool,
+    /// The account owns it. Only these remind (REQ-SET-28).
+    pub owned: bool,
+    /// Ticked in Google Calendar, or the primary one. The user's own calendar
+    /// that is not ticked still reminds, but the Calendar view leaves it out.
+    pub shown: bool,
+}
+
+/// When an event is.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum When {
+    /// Instants, Unix ms, and the zone the event was made in.
+    At { start_ms: i64, end_ms: i64, zone: Option<String> },
+    /// Dates (`YYYY-MM-DD`), the same in every zone. `to` is not included.
+    Days { from: String, to: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Person {
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Guest {
+    pub person: Person,
+    pub answer: Response,
+    pub organizer: bool,
+    pub optional: bool,
+    /// The calendar's own row.
+    pub me: bool,
+}
+
+/// An event as the Calendar view shows it; read-only (REQ-WIN-32).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Event {
+    /// Of this date alone, when the event repeats.
+    pub id: String,
+    pub ical_uid: String,
+    /// The whole series, when the event repeats.
+    pub series: Option<String>,
+    pub when: When,
+    pub title: String,
+    pub location: String,
+    /// Plain text.
+    pub description: String,
+    pub organizer: Person,
+    /// This calendar's owner organises it.
+    pub mine: bool,
+    pub guests: Vec<Guest>,
+    /// Google left guests out: a long list, or one the organiser hides.
+    pub guests_omitted: bool,
+    /// The meeting service and its https link.
+    pub join: Option<(String, String)>,
+    /// Opens the event in Google Calendar.
+    pub link: Option<String>,
+}
+
+impl Event {
+    /// The calendar's own answer; `None` when it is not a guest.
+    pub fn answer(&self) -> Option<Response> {
+        self.guests.iter().find(|g| g.me).map(|g| g.answer)
+    }
+}
+
 /// A start or end in the shape the API takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventTime {
@@ -138,11 +212,11 @@ pub trait CalendarApi: Send + Sync {
     /// The primary calendar's events with this iCalendar `UID`: the event, or
     /// a series and its changed instances. Empty when the calendar has none.
     async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError>;
-    /// The timed events that overlap `from_ms..to_ms` on the calendars the
-    /// account owns, each date of a series on its own, earliest first. A
-    /// calendar someone else shares is left out: its events are theirs, and one
-    /// the user is invited to is on their own calendar too.
-    async fn upcoming(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Upcoming>, CalendarError>;
+    /// The calendars Fini reads.
+    async fn calendars(&self) -> Result<Vec<CalendarInfo>, CalendarError>;
+    /// The events of one calendar that overlap `from_ms..to_ms`, each date of
+    /// a series on its own. Cancelled ones and working locations are left out.
+    async fn events(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, CalendarError>;
     /// Set the account's own answer on an event; Google tells the guests it tells.
     async fn answer(&self, human: &HumanCaller, event: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError>;
     /// Add an invite to the primary calendar.
