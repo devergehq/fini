@@ -8,6 +8,7 @@ use fini_app::design_capture as dc;
 use fini_app::integration::offline::OfflineCalendar;
 use fini_app::integration::runtime::CalendarLoop;
 use fini_app::state::mailbox::View;
+use fini_app::views::calendar::block_note;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_provider::calendar::{CalendarError, Event, Guest, Person, Response, When};
 use gpui::{point, px, size, TestAppContext};
@@ -166,6 +167,9 @@ fn win_30_an_answer_waits_offline_and_goes_once(cx: &mut TestAppContext) {
     w.click("cal-ask-0-yes");
     assert_eq!((waiting(&w), asks()), (1, 2));
     assert!(w.has("cal-ask-0-back") && !w.has("cal-ask-0-yes") && w.has("cal-line-2-tag"));
+    let p = w.page();
+    let notes: Vec<_> = p.drawn.blocks.iter().map(|b| block_note(&p, p.entry((p.day, b.item))).unwrap()).collect();
+    assert_eq!(notes, ["Yes waits", "needs your answer", "needs your answer"], "the grid says it too");
     // Another word before it went: only the last counts.
     let l = line(&w, "A", 0);
     w.click(&l);

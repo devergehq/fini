@@ -115,6 +115,17 @@ struct Draw<'a> {
     narrow: bool,
 }
 
+/// `Yes waits`: an answer to the event that is not sent yet.
+fn waits(p: &Page, e: &Entry) -> Option<String> {
+    let mut shown = e.copies.iter().filter(|c| p.shown.has(c.account));
+    shown.find_map(|c| answers::waiting(&p.book.accounts[c.account].id, c.event())).map(|w| format!("{} waits", answers::label(w.answer)))
+}
+
+/// What an event's block in the day grid says of its answer.
+pub fn block_note(p: &Page, e: &Entry) -> Option<String> {
+    waits(p, e).or_else(|| (e.answer(p.shown) == Some(Response::NeedsAction)).then(|| "needs your answer".into()))
+}
+
 impl Draw<'_> {
     fn c(&self, token: &str) -> Hsla {
         self.t.hsla(token)
@@ -405,9 +416,9 @@ impl Draw<'_> {
             Line::Event { day, item, overlaps } => {
                 let (i, e) = (&b.days[day].items[item], p.entry((day, item)));
                 let (ev, over) = (e.copy(p.shown).event(), i.end_ms <= p.now);
-                let waits = e.copies.iter().filter(|c| p.shown.has(c.account)).find_map(|c| answers::waiting(&b.accounts[c.account].id, c.event()));
+                let waits = waits(p, e);
                 let tag = match e.answer(p.shown) {
-                    _ if waits.is_some() => Some((format!("{} waits", waits.map_or("", |w| answers::label(w.answer))), "warning.text")),
+                    _ if waits.is_some() => waits.map(|w| (w, "warning.text")),
                     Some(Response::NeedsAction) => Some(("Needs answer".into(), "warning.text")),
                     Some(Response::Tentative) => Some(("Maybe".into(), "text.secondary")),
                     Some(Response::Declined) => Some(("Declined".into(), "text.secondary")),
@@ -533,15 +544,16 @@ impl Draw<'_> {
         let high = y(i.end_ms.max(i.start_ms + book::SHORTEST)) - y(i.start_ms) - 2.;
         let each = (wide - 4. * (x.columns - 1) as f32) / x.columns as f32;
         let fg = self.c(if over { "text.tertiary" } else { "text.primary" });
+        let note = block_note(p, e);
         let mut title = e.title.to_string();
         let mut sub = None;
         if high >= 35. {
-            let parts = [Some(i.time.to_string()), book::at_short(ev).map(str::to_string), asked.then(|| "needs your answer".into())];
+            let parts = [Some(i.time.to_string()), book::at_short(ev).map(str::to_string), note];
             sub = Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" · "));
         } else {
             title = format!("{title} · {}", if e.start_ms < day.start_ms { i.time.to_string() } else { book::short_clock(i.start_ms, &b.zone) });
-            if asked {
-                title += " · needs your answer";
+            if let Some(n) = note {
+                title = format!("{title} · {n}");
             }
         }
         let n = x.item;
