@@ -385,11 +385,17 @@ pub async fn read(api: &dyn CalendarApi, have: &Agenda, now: i64, zone: &TimeZon
         },
     };
     let [from, week, end] = [0, NEAR_DAYS, ALL_DAYS].map(|d| midnight(now, d, zone));
+    let mut refused = vec![];
     for (range, from_ms, to_ms) in [(Range::Near, from, week), (Range::Later, week, end)] {
         for c in &calendars {
             let before = have.read(range, &c.id);
             // After midnight the later days end a day further on.
             if range == Range::Later && before.is_some_and(|r| fresh(now, r.read_ms) && r.to_ms == to_ms) {
+                continue;
+            }
+            // Without the new near days they stay as they are, or the day that
+            // goes from one to the other at midnight would be in neither.
+            if range == Range::Later && before.is_some() && refused.contains(&&c.id) {
                 continue;
             }
             match api.events(&c.id, from_ms, to_ms).await {
@@ -400,7 +406,10 @@ pub async fn read(api: &dyn CalendarApi, have: &Agenda, now: i64, zone: &TimeZon
                 // This calendar's own trouble, such as one no longer shared.
                 // Google's words are not logged: they may name the calendar,
                 // and its id is often someone's address.
-                Err(CalendarError::Other(_)) => tracing::warn!("calendar: one calendar not read"),
+                Err(CalendarError::Other(_)) => {
+                    tracing::warn!("calendar: one calendar not read");
+                    refused.push(&c.id);
+                }
                 Err(e) => return Outcome { failed: Some(e), ..out },
             }
         }

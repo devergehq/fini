@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 /// Today and the next 30 days.
 pub const DAYS: usize = 31;
-/// Today and the next 7 days.
-pub const WEEK: usize = 8;
 const HOUR: i64 = 60 * 60_000;
 const MIN: i64 = 60_000;
 

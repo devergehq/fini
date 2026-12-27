@@ -5,7 +5,7 @@ mod detail;
 
 use crate::calendar::answers::{self, Ask};
 use crate::calendar::area::{names, CalendarArea, Page, Panel, GRID_TOP, HOUR, LIST_TOP, NARROW};
-use crate::calendar::book::{self, Copy, Entry, Line, WEEK};
+use crate::calendar::book::{self, Copy, Entry, Line, DAYS};
 use crate::calendar::live::{self, Attempt};
 use crate::reader::invite;
 use crate::state::mailbox::View;
@@ -609,9 +609,9 @@ pub fn words(p: &Panel, now: i64) -> Words {
     let tried_at = |ms: i64| if book::date(ms, &zone) == book::date(now, &zone) { format!("at {}", clock(ms)) } else { clock(ms) };
     let tried = |a: &Attempt| a.tried.map(|t| format!("Tried again {}.", tried_at(t)));
     match p {
-        Panel::Empty { names: n, month } => {
+        Panel::Empty { names: n } => {
             let on = if n.is_empty() { String::new() } else { format!(" on {}", names(n, "or")) };
-            let title = format!("Nothing in the next {} days", if *month { 30 } else { WEEK - 1 });
+            let title = format!("Nothing in the next {} days", DAYS - 1);
             let body = format!("No events{on}. Invites that need an answer still show here when they arrive.");
             Words { kicker: "EMPTY", icon: "calendar-check-2", colour: Some("success.text"), short: title.clone(), title, body, detail: None }
         }
@@ -669,7 +669,6 @@ fn buttons(t: &Theme, p: &Panel, small: bool, cx: &mut Context<MainView>) -> Vec
         button(id, label.clone()).px(px(x)).py(px(y)).rounded(px(6.)).bg(bg).child(text(label, size, 600., fg).probe(format!("{id}-label")))
     };
     match p {
-        Panel::Empty { month: false, .. } => vec![push("cal-thirty", "Show next 30 days".into(), false).cursor_pointer().on_click(on(cx, |a, _| a.thirty_days()))],
         // Fini tries by itself when Google lets it.
         Panel::Failed { attempt: Attempt { next: Some(_), .. }, .. } => vec![],
         Panel::Offline { attempt, .. } | Panel::Failed { attempt, .. } if attempt.trying => vec![push("cal-trying", "Trying…".into(), false).opacity(0.6)],

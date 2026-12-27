@@ -1214,7 +1214,7 @@ impl gpui::Render for CalendarBoard {
         let t = self.main.read(cx).model.shared.borrow().theme();
         let names = |n: &[&str]| n.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let panels = [
-            Panel::Empty { names: names(&["Personal", "Deverge", "Client"]), month: false },
+            Panel::Empty { names: names(&["Personal", "Deverge", "Client"]) },
             Panel::Loading { name: "Deverge".into(), fetched: 42, others: true },
             Panel::Offline { as_of: Some(CALENDAR_NOW - 7 * 60_000), waiting: 1, attempt: Default::default() },
             Panel::Connect { account: fini_core::AccountId::new("client"), name: "Client".into(), connected: names(&["Personal", "Deverge"]) },
