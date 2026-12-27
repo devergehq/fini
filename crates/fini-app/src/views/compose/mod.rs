@@ -1255,7 +1255,7 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
             let send = if s.asks_about_draft() { "Send anyway" } else { "Send now" };
             for (name, text, cmd) in [("discard", "Discard", "fini.outbox.discard"), ("edit", "Edit", "fini.outbox.edit"), ("send", send, "fini.outbox.send_now")] {
                 // Nothing can send it: its account is gone.
-                if name == "send" && e.account_removed(s) {
+                if name == "send" && e.cannot_go(s) {
                     continue;
                 }
                 let key = s.key.clone();
@@ -1320,7 +1320,7 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
         return Some(sheet.into_any_element());
     }
     // Nothing can send it once its account is gone, as in the Outbox.
-    let sendable = e.overdue_asked().is_some_and(|s| !e.account_removed(s));
+    let sendable = e.overdue_asked().is_some_and(|s| !e.cannot_go(s));
     if question::draws(w, "draft-gone-sheet") {
         // Its draft is no longer in Gmail (REQ-CMP-54).
         let s = e.overdue_asked()?;

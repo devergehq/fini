@@ -2392,11 +2392,16 @@ impl MainView {
         // Not under the quit question: one at a time.
         let d = self.model.dialog.as_ref().filter(|_| !question::draws(&self.model, "quit-sheet"))?;
         let enabled = d.confirm_enabled();
+        // What goes for good with the account, said before it does.
+        let unsent = match d {
+            Dialog::Revoke { account, .. } => crate::compose::engine(&self.model.shared).borrow().unsent_of(account).line(),
+            _ => None,
+        };
         let mut sheet = div()
             .id("dialog")
             .debug_selector(|| "dialog".into())
             .role(Role::AlertDialog)
-            .aria_label(d.title())
+            .aria_label(unsent.iter().fold(d.title(), |t, l| format!("{t} {l}")))
             .w(px(420.))
             .p(px(SPACING[4]))
             .rounded(px(RADIUS_CARD))
@@ -2404,7 +2409,8 @@ impl MainView {
             .flex()
             .flex_col()
             .gap(px(SPACING[3]))
-            .child(label(t, d.title(), "text.primary", "font.ui"));
+            .child(label(t, d.title(), "text.primary", "font.ui"))
+            .children(unsent.map(|l| div().debug_selector(|| "dialog-unsent".into()).child(label(t, l, "text.primary", "font.ui"))));
         if let Some(cb) = d.checkbox() {
             sheet = sheet.child(div().id("dialog-checkbox").role(Role::CheckBox).aria_label(cb.clone()).child(label(t, cb, "text.primary", "font.ui")).on_click(cx.listener(|this, _, _, cx| {
                 this.model.dialog_toggle_checkbox();

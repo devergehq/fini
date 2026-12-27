@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 pub const CHANGED: &str = "This draft was changed on another device. This is your text from this Mac. If you edit, save or close it, it becomes a new draft.";
 pub const GONE: &str = "This draft was sent or deleted on another device. This is your text from this Mac. If you edit, save or close it, it becomes a new draft.";
 pub const NO_ACCOUNT: &str = "The account of this draft is no longer in Fini. Choose a From address to save or send it.";
+/// The account of a draft that has none here: no account gets this id.
+const NO_LONGER_HERE: &str = "removed";
 pub const UNREADABLE: &str = "Fini could not read the drafts it kept on this Mac. Their file was set aside, not deleted.";
 /// A look at Gmail that failed is tried again after this long.
 const AGAIN_MS: i64 = 30_000;
@@ -73,6 +75,9 @@ pub(super) struct Kept {
     /// The revision it was opened at: a later one is the person's edit.
     opened_rev: u64,
     pub(super) check: Check,
+    /// Its From is none of its account's addresses. That account keeps it
+    /// only if Gmail has it there.
+    strange: bool,
 }
 
 /// Bytes as base64 in the file.
@@ -163,15 +168,20 @@ fn write(path: &Path, f: &File) -> io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    write_private(&tmp, &serde_json::to_vec(f).map_err(io::Error::other)?)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Written as a new file that only this user can read.
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let _ = std::fs::remove_file(path);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut out = o.open(&tmp)?;
-    out.write_all(&serde_json::to_vec(f).map_err(io::Error::other)?)?;
-    out.sync_all()?;
-    std::fs::rename(tmp, path)
+    let mut out = o.open(path)?;
+    out.write_all(bytes)?;
+    out.sync_all()
 }
 
 fn read(path: &Path) -> io::Result<File> {
@@ -240,7 +250,7 @@ impl ComposeEngine {
                 }
             }
             let check = if e.ask { Check::Ask } else { Check::Due(now) };
-            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check });
+            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check, strange: false });
             self.composers.insert(id, c);
         }
         if !self.kept.is_empty() {
@@ -261,12 +271,13 @@ impl ComposeEngine {
 
     /// Drafts from the file, to show at a start. Those of an account no
     /// longer in Settings wait for another From, if Gmail never got them.
-    pub fn kept_drafts(&mut self, in_settings: impl Fn(&AccountId) -> bool) -> Vec<ComposerId> {
+    /// `addresses`: as for [`Self::follow`].
+    pub fn kept_drafts(&mut self, addresses: impl Fn(&AccountId) -> Option<Vec<String>>) -> Vec<ComposerId> {
         let mut ids: Vec<ComposerId> = self.kept.keys().copied().collect();
         ids.sort();
         ids.retain(|id| {
             let c = &self.composers[id];
-            let show = c.dirty() || in_settings(&c.account);
+            let show = c.dirty() || addresses(&c.account).is_some();
             if !show {
                 self.kept.remove(id);
                 self.composers.remove(id);
@@ -274,15 +285,26 @@ impl ComposeEngine {
             show
         });
         for id in &ids {
-            let Some(c) = self.composers.get_mut(id) else { continue };
-            if !in_settings(&c.account) {
-                c.draft_id = None;
-                c.thread = None;
-                line(c, Some(NO_ACCOUNT));
-                self.kept.get_mut(id).unwrap().check = Check::NoAccount;
+            let Some(c) = self.composers.get(id) else { continue };
+            match addresses(&c.account) {
+                None => self.lose_account(*id),
+                Some(own) => self.kept.get_mut(id).unwrap().strange = !c.from.is_empty() && !own.iter().any(|a| addr::same(a, &c.from)),
             }
         }
         ids
+    }
+
+    /// Its account is not in Fini: it is saved and sent nowhere until the
+    /// person chooses a From address.
+    pub(super) fn lose_account(&mut self, id: ComposerId) {
+        let Some(c) = self.composers.get_mut(&id) else { return };
+        c.account = AccountId::new(NO_LONGER_HERE);
+        c.draft_id = None;
+        c.base = None;
+        c.thread = None;
+        line(c, Some(NO_ACCOUNT));
+        let opened_rev = c.rev;
+        self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev, check: Check::NoAccount, strange: false }).check = Check::NoAccount;
     }
 
     /// Write every unsaved draft to the file, and the saved ones a window
@@ -301,14 +323,16 @@ impl ComposeEngine {
         })
     }
 
-    /// The file follows its own drafts while Fini runs.
-    pub(super) fn keep_kept(&mut self) {
+    /// The file follows its own drafts while Fini runs. Whether it does.
+    pub(super) fn keep_kept(&mut self) -> bool {
         let unsaved = self.unsaved();
         let ids = self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect();
-        if let Err(e) = self.keep(ids) {
+        let r = self.keep(ids);
+        if let Err(e) = &r {
             // The old entry stays: at the next start Gmail is looked at first.
             tracing::warn!(kind = ?e.kind(), "kept drafts: the file could not be written");
         }
+        r.is_ok()
     }
 
     fn keep(&mut self, ids: Vec<ComposerId>) -> io::Result<()> {
@@ -376,7 +400,7 @@ impl ComposeEngine {
 
     /// Its account is gone, and no other From is chosen yet.
     pub fn needs_from(&self, id: ComposerId) -> bool {
-        self.kept.get(&id).is_some_and(|k| k.check == Check::NoAccount)
+        self.kept.get(&id).is_some_and(|k| k.check == Check::NoAccount || k.strange && matches!(k.check, Check::Due(_) | Check::Asked))
     }
 
     /// The window that shows it, with all that was typed there in it, is to
@@ -445,6 +469,12 @@ impl ComposeEngine {
                 return;
             }
         };
+        if found.is_none() && k.strange && c.dirty() {
+            // Of an account that had this id before.
+            self.lose_account(id);
+            self.keep_kept();
+            return;
+        }
         let why = match found {
             Some((d, raw)) => {
                 let there = fingerprint(&raw);

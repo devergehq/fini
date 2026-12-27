@@ -24,7 +24,7 @@ use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
@@ -117,20 +117,33 @@ pub enum Cmd {
 
 /// The raw-source cache sync and the reader share (REQ-PRV-40). In memory until the
 /// app opens the store and installs the encrypted cache (`Storage::install`).
-pub struct SharedRaw(Mutex<Arc<dyn RawCache>>);
+///
+/// Every source is written through here, so this is where an account that was
+/// removed is refused: a fetch that was under way writes nothing after it.
+pub struct SharedRaw {
+    cache: Mutex<Arc<dyn RawCache>>,
+    closed: RwLock<BTreeSet<AccountId>>,
+}
 
 impl Default for SharedRaw {
     fn default() -> Self {
-        SharedRaw(Mutex::new(Arc::new(MemoryRawCache::new())))
+        SharedRaw { cache: Mutex::new(Arc::new(MemoryRawCache::new())), closed: RwLock::default() }
     }
 }
 
 impl SharedRaw {
     pub fn install(&self, cache: Arc<dyn RawCache>) {
-        *self.0.lock().unwrap() = cache;
+        *self.cache.lock().unwrap() = cache;
     }
     fn current(&self) -> Arc<dyn RawCache> {
-        self.0.lock().unwrap().clone()
+        self.cache.lock().unwrap().clone()
+    }
+    /// Refuse the account's sources from here on. A write under way ends first.
+    fn close(&self, account: &AccountId) {
+        self.closed.write().unwrap().insert(account.clone());
+    }
+    fn open(&self, account: &AccountId) {
+        self.closed.write().unwrap().remove(account);
     }
 }
 
@@ -139,7 +152,13 @@ impl RawCache for SharedRaw {
         self.current().get(account, id)
     }
     fn put(&self, account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
-        self.current().put(account, id, raw)
+        let closed = self.closed.read().unwrap();
+        if !closed.contains(&AccountId::new(account.as_str())) {
+            self.current().put(account, id, raw)
+        }
+    }
+    fn remove(&self, account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        self.current().remove(account, id)
     }
     fn contains(&self, account: &fini_provider::AccountId, id: &str) -> bool {
         self.current().contains(account, id)
@@ -184,6 +203,9 @@ pub struct Hub {
     pub mirrored: std::sync::atomic::AtomicBool,
     /// Accounts removed since launch: the mirror drops them from the shell.
     pub removed: Mutex<BTreeSet<AccountId>>,
+    /// What to do once sync lets go of an account that was removed, for one
+    /// it did not let go of in time.
+    late: Mutex<BTreeMap<AccountId, Box<dyn FnOnce() + Send>>>,
     /// Bumped to have the window mirror and redraw. A change to what
     /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
@@ -247,6 +269,7 @@ impl Hub {
             removes: Mutex::default(),
             mirrored: Default::default(),
             removed: Mutex::default(),
+            late: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
             aliases: Mutex::default(),
@@ -292,14 +315,47 @@ impl Hub {
 
     /// Hand a connected account to the sync side (the next `tick` adds it).
     pub fn connect(&self, a: NewAccount) {
+        self.raw.open(&a.info.account.id);
         self.adds.lock().unwrap().push(a);
     }
 
     /// Ask the sync side to drop an account. Its triage state is not written
     /// from here on: the store is about to be wiped.
     pub fn disconnect(&self, id: AccountId) {
+        self.raw.close(&id);
         self.saved.lock().unwrap().remove(&id);
+        self.adds.lock().unwrap().retain(|a| a.info.account.id != id);
         self.removes.lock().unwrap().push(id);
+    }
+
+    /// Wait until sync has let go of a disconnected account, at most `wait`.
+    /// Whether it has.
+    pub async fn let_go(&self, id: &AccountId, wait: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + wait;
+        while !self.removed.lock().unwrap().contains(id) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Run `f` when sync lets go of the account. Not at all if it just has:
+    /// then it writes nothing any more.
+    pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
+        let mut late = self.late.lock().unwrap();
+        if !self.removed.lock().unwrap().contains(id) {
+            late.insert(id.clone(), Box::new(f));
+        }
+    }
+
+    /// Sync let go of the account.
+    fn finish_late(&self, id: &AccountId) {
+        let f = self.late.lock().unwrap().remove(id);
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// Push the Dock badge for the current model (REQ-TRI-29).
@@ -611,6 +667,7 @@ impl Integration {
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
         self.hub.triage.lock().unwrap().remove_account(id);
+        self.hub.finish_late(id);
         self.hub.bump();
     }
 

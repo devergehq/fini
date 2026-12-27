@@ -262,6 +262,9 @@ impl ComposeEngine {
     /// Delete a draft if it is still what Fini knows, as soon as Gmail can be
     /// asked. Every delete of a draft goes this way.
     pub(super) fn drop_later(&mut self, account: AccountId, draft: String, seen: Seen, why: Why, after: Option<String>) {
+        if self.left.contains(&account) {
+            return;
+        }
         let due_ms = self.now();
         self.losers.retain(|l| !l.is(&account, &draft));
         self.losers.push(Loser { account, draft, seen, why, after, due_ms, asked: false, told: false });

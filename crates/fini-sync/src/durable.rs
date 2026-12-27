@@ -20,7 +20,7 @@ use fini_provider::AccountId;
 use fini_store::{Store, StoreError};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const CURSOR: &str = "sync.cursor";
 const FULL_SYNC: &str = "sync.full_sync";
@@ -54,6 +54,27 @@ fn put<T: Serialize>(s: &Store, a: &AccountId, key: &str, v: Option<&T>) {
     if let Err(e) = r {
         log("write", e);
     }
+}
+
+/// The ids of an account's messages, to delete what is kept for them elsewhere.
+pub fn message_ids(s: &Store, a: &AccountId) -> Result<HashSet<String>, StoreError> {
+    s.message_ids(a, MSG)
+}
+
+/// The ids of every account's messages.
+pub fn all_message_ids(s: &Store) -> Result<HashSet<String>, StoreError> {
+    s.all_message_ids(MSG)
+}
+
+/// Those of `ids` that some account has.
+pub fn held_ids<'a>(s: &Store, ids: impl IntoIterator<Item = &'a str>) -> Result<HashSet<String>, StoreError> {
+    s.held_ids(ids, MSG)
+}
+
+/// The account's first full sync is done and no other is under way: what the
+/// provider has, the store has. `false` for an account the store does not know.
+pub fn fully_synced(s: &Store, a: &AccountId) -> Result<bool, StoreError> {
+    Ok(s.get_state(a, CURSOR)?.is_some() && s.get_state(a, FULL_SYNC)?.is_none())
 }
 
 impl SyncStore for Store {
