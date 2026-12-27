@@ -81,6 +81,8 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
     let mut boot = crate::integration::runtime::boot(cx, shared.clone(), integration, l.lock);
     // Compose: the HumanCaller for sends, the on-disk Outbox, the provider driver.
     crate::compose::boot(cx, &shared, boot.human.take());
+    // A removal that was cut off: its texts go before anything can be sent.
+    let left = crate::accounts::leaving::texts(&shared, &l.dir);
     match l.mail {
         MailSource::Google => {
             // A Google client JSON, when present, makes Add Account › Google go
@@ -104,6 +106,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
                 }
                 let compose = crate::compose::engine(&shared);
                 crate::accounts::reconnect_all(&c, &settings, &boot.hub, &compose);
+                crate::accounts::leaving::finish(cx, &shared, &c, &boot.hub, left, crate::accounts::leaving::AFTER);
                 crate::accounts::install(c);
             }
         }

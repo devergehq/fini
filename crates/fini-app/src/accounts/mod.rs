@@ -30,10 +30,14 @@ use fini_sync::auth::Clock;
 use fini_sync::{google_account_parts, AccessTokenError, BrowserOpener, GoogleAccessTokens, GoogleAccountSpec, GoogleOrigin, SyncStore};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+pub mod leaving;
 
 /// Where new accounts are connected: the OAuth origin, the secret store, the
 /// browser, the sync store and (for Remove) the store to wipe.
+#[derive(Clone)]
 pub struct Connector {
     pub origin: GoogleOrigin,
     pub secrets: Arc<dyn SecretStore>,
@@ -355,69 +359,73 @@ pub fn has_row(mb: &Mailbox, account: &AccountId) -> bool {
 /// How long a removal waits for sync to let go of the account.
 pub const LET_GO: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Remove an account: out of Settings, compose and the integration at once,
-/// with the drafts and unsent messages that are only on this Mac. Then (when
-/// the connector has the store) wait until sync has let go of it, revoke the
-/// Google grant and wipe its mail and Keychain items (REQ-SEC-28, REQ-SEC-29).
-/// Returns the wipe's future, to run on the app's runtime.
-pub fn remove(
-    account: &AccountId,
-    c: &Connector,
-    settings: &mut Settings,
-    hub: &Arc<Hub>,
-    compose: &EngineRef,
-) -> impl std::future::Future<Output = Removal> + Send + 'static {
-    remove_within(account, c, settings, hub, compose, LET_GO)
+/// Remove an account that has just left Settings: out of compose and the
+/// integration at once, with the drafts and unsent messages that are only on
+/// this Mac. Then (when the connector has the store) wait until sync has let
+/// go of it, revoke the Google grant and wipe its mail and Keychain items
+/// (REQ-SEC-28, REQ-SEC-29). Returns the wipe's future, to run on the app's
+/// runtime.
+pub fn remove(account: &AccountId, address: &str, c: &Connector, hub: &Arc<Hub>, compose: &EngineRef) -> impl std::future::Future<Output = Removal> + Send + 'static {
+    remove_within(account, address, c, hub, compose, LET_GO)
 }
 
 /// [`remove`], waiting at most `wait` for sync.
 pub fn remove_within(
     account: &AccountId,
+    address: &str,
     c: &Connector,
-    settings: &mut Settings,
     hub: &Arc<Hub>,
     compose: &EngineRef,
     wait: std::time::Duration,
 ) -> impl std::future::Future<Output = Removal> + Send + 'static {
-    settings.remove_account(account.as_str());
     let texts = compose.borrow_mut().remove_account(account);
     hub.disconnect(account.clone());
     hub.calendars.lock().unwrap().remove(account);
-    let others: Vec<_> = settings.accounts.iter().map(|a| a.account_id()).collect();
-    crate::reader::invite::forget(account, &others);
+    crate::reader::invite::forget(account, &hub.others(account));
     crate::reader::pictures::forget(Some(account));
     hub.bump();
-    let (store, secrets, origin, account, hub) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone(), hub.clone());
+    let (c, account, address, hub) = (c.clone(), account.clone(), address.to_string(), hub.clone());
     async move {
-        match store {
-            Some(s) => wipe(&s, &secrets, &origin, &hub, &account, wait).await.map(|mut rep| {
-                rep.drafts_deleted = texts.unsent.drafts;
-                rep.unsent_deleted = texts.unsent.messages;
-                rep.texts_left = !texts.written;
-                Some(rep)
-            }),
-            None => {
-                let _ = secrets.delete_account(&account);
-                Ok(None)
+        // The mark in Settings goes when both parts are done: the wipe, and
+        // what sync wrote after it. Files that could not be rewritten are
+        // tried again at the next start.
+        let parts = Arc::new(AtomicUsize::new(1 + !texts.written as usize));
+        let (h, a, p) = (hub.clone(), account.clone(), parts.clone());
+        let part_done = move || {
+            if p.fetch_sub(1, Ordering::SeqCst) == 1 {
+                h.wiped.lock().unwrap().insert(a.clone());
             }
+        };
+        let Some(store) = c.wipe.clone() else {
+            // Its mail is still in the store: the mark stays.
+            let _ = c.secrets.delete_account(&account);
+            return Ok(None);
+        };
+        if !hub.let_go(&account, wait).await {
+            // Sync is held up, on the network perhaps. The removal goes on,
+            // and what that pass still writes goes when it ends.
+            tracing::warn!(account = %account.as_str(), "account removal: sync is still busy with it");
+            parts.fetch_add(1, Ordering::SeqCst);
+            let (s, a, done) = (store.clone(), account.clone(), part_done.clone());
+            hub.when_let_go(&account, move || match s.wipe_late(&a) {
+                Ok(()) => done(),
+                Err(e) => tracing::error!(account = %a.as_str(), error = %e, "account removal: what sync wrote last is still here"),
+            });
         }
+        let mut rep = wipe(&store, &c, &hub, &account, &address).await?;
+        part_done();
+        rep.drafts_deleted = texts.unsent.drafts;
+        rep.unsent_deleted = texts.unsent.messages;
+        rep.texts_left = !texts.written;
+        Ok(Some(rep))
     }
 }
 
-async fn wipe(store: &Arc<fini_store::Store>, secrets: &Arc<dyn SecretStore>, origin: &GoogleOrigin, hub: &Arc<Hub>, account: &AccountId, wait: std::time::Duration) -> Result<WipeReport, String> {
-    if !hub.let_go(account, wait).await {
-        // Sync is held up, on the network perhaps. The removal goes on, and
-        // what that pass still writes goes when it ends.
-        tracing::warn!(account = %account.as_str(), "account removal: sync is still busy with it");
-        let (s, a) = (store.clone(), account.clone());
-        hub.when_let_go(account, move || {
-            if let Err(e) = s.wipe_late(&a) {
-                tracing::error!(account = %a.as_str(), error = %e, "account removal: what sync wrote last is still here");
-            }
-        });
-    }
+/// Everything Fini keeps for the account outside Settings and compose. Each
+/// step may have been done before (`leaving`).
+async fn wipe(store: &Arc<fini_store::Store>, c: &Connector, hub: &Arc<Hub>, account: &AccountId, address: &str) -> Result<WipeReport, String> {
     let ids = fini_sync::durable::message_ids(store, account);
-    let mut rep = fini_sync::remove_google_account(store, secrets.as_ref(), origin, account).await.map_err(|e| e.to_string())?;
+    let mut rep = fini_sync::remove_google_account(store, c.secrets.as_ref(), &c.origin, account, hub.has_address(address, account)).await.map_err(|e| e.to_string())?;
     // The rows went first. Cut off here, a source has no message any more,
     // and goes at a later start (`storage::sweep`).
     let ids = ids.map_err(|e| format!("its message sources are still on this Mac: {e}"))?;
@@ -450,12 +458,20 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
         return Err("Sync is not running".into());
     };
     let compose = crate::compose::engine(shared);
-    let mut wipe = None;
+    // Settings first, in one write: the account out, its mark in. From then
+    // on the removal is finished whatever happens (`leaving`); before, and if
+    // the write fails, nothing is touched.
+    let before = shared.borrow().settings.clone();
+    let mut address = String::new();
     let saved = crate::views::settings::change(cx, shared, |s| {
-        wipe = Some(remove(account, &c, s, &hub, &compose));
+        address = s.remove_account(account.as_str()).ok_or("it is not in Settings")?.address;
         Ok(())
     });
-    let Some(wipe) = wipe else { return saved };
+    if let Err(e) = saved {
+        shared.borrow_mut().settings = before;
+        return Err(format!("The account was not removed: {e}"));
+    }
+    let wipe = remove(account, &address, &c, &hub, &compose);
     shared.borrow_mut().mailbox.undo.remove_texts_of(account);
     // The windows of its drafts close now, not when something next waits.
     let windows = shared.clone();
@@ -463,7 +479,7 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
         crate::views::compose::tick_app(cx, &windows);
     });
     crate::integration::runtime::then(cx, wipe, move |r, cx| {
-        done(r.and_then(|rep| saved.map(|_| rep)), cx);
+        done(r, cx);
         cx.refresh_windows();
     });
     cx.refresh_windows();

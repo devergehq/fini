@@ -413,6 +413,20 @@ impl Default for AppearanceMore {
     }
 }
 
+/// An account that was removed, until the last of it is gone from this Mac.
+/// Its address is only for what the person is told, and is never logged.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Leaving {
+    /// The id it had in `accounts`.
+    pub id: String,
+    pub address: String,
+    /// A message was on its way when Fini closed, and the person has not been
+    /// told yet that Fini does not know what became of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
+}
+
 // ---------------------------------------------------------------- Signatures & Compose
 
 /// One From address's signature (D174): Fini's own, in Markdown (plain

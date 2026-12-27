@@ -3,7 +3,7 @@
 //! A draft Gmail has stays in Gmail.
 
 use super::composer::ComposerId;
-use super::engine::{ComposeEngine, Done, Job};
+use super::engine::{ComposeEngine, Done, Job, UNREACHED};
 use super::store::{SendState, StoredSend};
 use fini_core::ids::AccountId;
 use fini_core::SendError;
@@ -109,6 +109,31 @@ impl ComposeEngine {
         }
         let drafts = self.keep_kept();
         Removed { unsent, written: sends.is_ok() && drafts }
+    }
+
+    /// A message of this account is in the Outbox: on its way, or found there
+    /// at the start.
+    pub fn has_sends(&self, account: &AccountId) -> bool {
+        self.sends.iter().any(|s| s.account == account.as_str())
+    }
+
+    /// At a start: the last run ended while the provider had, or was getting,
+    /// a message of this account.
+    pub fn was_sending(&self, account: &AccountId) -> bool {
+        let sending = |s: &SendState| match s {
+            SendState::Sending => true,
+            // What `recover` made of it, at a start that could not say so.
+            SendState::Queued { error } => error == UNREACHED,
+            _ => false,
+        };
+        self.sends.iter().any(|s| s.account == account.as_str() && sending(&s.state))
+    }
+
+    /// At a start, for an account whose removal was cut off: what was on its
+    /// way then goes too. Nobody will answer for it.
+    pub fn finish_removal(&mut self, account: &AccountId) -> Removed {
+        self.sends.retain(|s| s.account != account.as_str());
+        self.remove_account(account)
     }
 
     /// An answer for an account removed since it was asked for says nothing
