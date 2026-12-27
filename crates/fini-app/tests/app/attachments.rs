@@ -1192,3 +1192,72 @@ fn att_01_a_file_opens_from_the_stored_source() {
     assert_eq!(std::fs::read(path).unwrap(), pdf("q3"));
     assert!(r.w.requests.is_empty(), "nothing asked for");
 }
+
+/// Everything the app caches of a message is sealed (REQ-SEC-06): the source
+/// sync hands over and a file that was opened, written where the app writes
+/// them, under keys from the root key in the Keychain.
+#[test]
+fn sec_06_what_the_app_caches_of_a_message_is_sealed() {
+    use fini_core::secret::{SecretKey, SecretStore, SecretValue};
+    use fini_render::rawcache::RawSourceCache;
+    use fini_sync::RawCache;
+    const SUBJECT: &str = "Quarterly zanzibarite figures";
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    let root = |byte: u8| {
+        let s = MemorySecretStore::new();
+        s.put(&SecretKey::cache_root(), &SecretValue::new(vec![byte; 32])).unwrap();
+        s
+    };
+    let store = Arc::new(Store::open(paths.clone(), &root(7)).unwrap());
+    let storage = fini_app::storage::Storage::new(store.clone(), Arc::new(RecordingDesktop::default()), dir.path().join("Downloads"));
+    let hub = fini_app::integration::engine::Integration::new(fini_triage::Triage::with_defaults()).hub.clone();
+    storage.install(Some(&hub));
+    fini_app::storage::uninstall();
+
+    let (account, id) = (AccountId::new("a"), "t1-m1");
+    let mut m = fini_core::Message::fixture(id, "t1", "a");
+    m.subject = SUBJECT.into();
+    store.upsert_synced_message(&m).unwrap();
+    let file = pdf(SUBJECT);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&file);
+    let raw = format!(
+        "Message-ID: <unique-msgid@mail.example>\r\nFrom: bea@vendor.example\r\nSubject: {SUBJECT}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nPlease see the file.\r\n--m\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"figures.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--m--\r\n"
+    )
+    .into_bytes();
+    // As sync does it, then as opening the file does.
+    hub.raw.put(&account, id, &raw);
+    cache::from_source(&storage.cache, &account, id, &raw).unwrap();
+    let mut records = store.attachments_for_message(&account, &MessageId::new(id)).unwrap();
+    assert_eq!(records.len(), 1);
+    storage.cache.put(&mut records[0], &file, NOW).unwrap();
+
+    let files = files_under(&paths.cache_dir);
+    assert_eq!(files.len(), 2, "the source and the file: {files:?}");
+    let needles = ["unique-msgid", SUBJECT, "zanzibarite", "bea@vendor", "figures.pdf", "Please see", "%PDF", &encoded[..24]];
+    for f in &files {
+        let bytes = std::fs::read(f).unwrap();
+        for n in needles {
+            assert!(!bytes.windows(n.len()).any(|w| w == n.as_bytes()), "{n:?} is in {f:?}");
+            assert!(!f.strip_prefix(&paths.cache_dir).unwrap().to_string_lossy().contains(n), "{n:?} names {f:?}");
+        }
+    }
+
+    // Both open again, the source with a key that comes from the root key and no
+    // other. fini-store's `sec_06_…` test says the same of the file.
+    assert_eq!(hub.raw.get(&account, id).as_deref(), Some(&raw[..]));
+    assert_eq!(storage.cache.get(&mut records[0], NOW).unwrap().unwrap().to_vec(), file);
+    let source = |byte: u8| {
+        let keys = fini_store::StoreKeys::load_or_create(&root(byte)).unwrap();
+        RawSourceCache::new(paths.cache_dir.join("raw"), &keys.raw_source_key()).get(id)
+    };
+    assert_eq!(source(7).unwrap().unwrap(), raw);
+    assert!(source(8).is_err());
+
+    // A changed file is refused.
+    let sealed = files.iter().find(|f| f.starts_with(paths.cache_dir.join("raw"))).unwrap();
+    let mut bytes = std::fs::read(sealed).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(sealed, bytes).unwrap();
+    assert!(storage.raw.get(id).is_err());
+}

@@ -16,6 +16,9 @@ pub struct Dirs {
     pub cache: PathBuf,
     /// `None` without a home folder.
     pub logs: Option<PathBuf>,
+    /// Where updates are downloaded and staged. `None` without a
+    /// home folder.
+    pub updates: Option<PathBuf>,
 }
 
 /// This process's folders. `None` when nothing says where they are.
@@ -82,7 +85,7 @@ mod in_tests {
 fn resolve(var: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<Dirs> {
     let var = |name| var(name).map(PathBuf::from);
     if let Some(own) = var("FINI_SUPPORT_DIR") {
-        return Some(Dirs { cache: own.join("cache"), logs: Some(own.join("logs")), support: own });
+        return Some(Dirs { cache: own.join("cache"), logs: Some(own.join("logs")), updates: Some(own.join("cache/updates")), support: own });
     }
     let library = var("HOME").map(|h| h.join("Library"));
     let app_data = if windows { var("APPDATA") } else { None };
@@ -92,7 +95,8 @@ fn resolve(var: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<Dirs
         (None, None) => return None,
     };
     let cache = library.as_ref().map_or_else(|| support.join("cache"), |l| l.join("Caches/Fini"));
-    Some(Dirs { cache, logs: library.map(|l| l.join("Logs/Fini")), support })
+    let updates = library.as_ref().map(|l| l.join("Caches").join(crate::identity::BUNDLE_ID).join("updates"));
+    Some(Dirs { cache, logs: library.map(|l| l.join("Logs/Fini")), updates, support })
 }
 
 #[cfg(test)]
@@ -102,27 +106,28 @@ mod tests {
     fn with(vars: &[(&str, &str)], windows: bool) -> Option<Dirs> {
         resolve(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.into()), windows)
     }
-    fn dirs(support: &str, cache: &str, logs: Option<&str>) -> Option<Dirs> {
-        Some(Dirs { support: support.into(), cache: cache.into(), logs: logs.map(Into::into) })
+    fn dirs(support: &str, cache: &str, logs: Option<&str>, updates: Option<&str>) -> Option<Dirs> {
+        Some(Dirs { support: support.into(), cache: cache.into(), logs: logs.map(Into::into), updates: updates.map(Into::into) })
     }
 
     /// The installed app's folders: moving one would lose what is in it.
     #[test]
     fn plt_15_plt_23_the_usual_folders() {
-        let usual = dirs("/h/Library/Application Support/Fini", "/h/Library/Caches/Fini", Some("/h/Library/Logs/Fini"));
+        let updates = Some("/h/Library/Caches/au.com.deverge.fini/updates");
+        let usual = dirs("/h/Library/Application Support/Fini", "/h/Library/Caches/Fini", Some("/h/Library/Logs/Fini"), updates);
         assert_eq!(with(&[("HOME", "/h")], false), usual);
         assert_eq!(with(&[("HOME", "/h"), ("APPDATA", "/a")], false), usual, "APPDATA is Windows' own");
-        assert_eq!(with(&[("APPDATA", "/a")], true), dirs("/a/Fini", "/a/Fini/cache", None));
-        assert_eq!(with(&[("HOME", "/h"), ("APPDATA", "/a")], true), dirs("/a/Fini", "/h/Library/Caches/Fini", Some("/h/Library/Logs/Fini")));
+        assert_eq!(with(&[("APPDATA", "/a")], true), dirs("/a/Fini", "/a/Fini/cache", None, None));
+        assert_eq!(with(&[("HOME", "/h"), ("APPDATA", "/a")], true), dirs("/a/Fini", "/h/Library/Caches/Fini", Some("/h/Library/Logs/Fini"), updates));
         assert_eq!(with(&[], false), None);
     }
 
     #[test]
     fn plt_15_plt_23_a_folder_of_its_own_holds_everything() {
         for windows in [false, true] {
-            assert_eq!(with(&[("FINI_SUPPORT_DIR", "/own"), ("HOME", "/h"), ("APPDATA", "/a")], windows), dirs("/own", "/own/cache", Some("/own/logs")));
+            assert_eq!(with(&[("FINI_SUPPORT_DIR", "/own"), ("HOME", "/h"), ("APPDATA", "/a")], windows), dirs("/own", "/own/cache", Some("/own/logs"), Some("/own/cache/updates")));
         }
-        assert_eq!(with(&[("FINI_SUPPORT_DIR", "/own")], false), dirs("/own", "/own/cache", Some("/own/logs")));
+        assert_eq!(with(&[("FINI_SUPPORT_DIR", "/own")], false), dirs("/own", "/own/cache", Some("/own/logs"), Some("/own/cache/updates")));
     }
 
     /// Not a test by itself: what the next one starts. It only asks where the
