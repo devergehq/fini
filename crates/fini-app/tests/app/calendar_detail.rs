@@ -194,6 +194,7 @@ fn win_30_an_answer_waits_offline_and_goes_once(cx: &mut TestAppContext) {
     restore(&mut w, &cal);
     assert_eq!(sent(&cal), [format!("answer A {ME} tentative")]);
     assert_eq!((w.panel(), answers::count(|_| true), asks()), (None, 0, 2));
+    assert!(!w.has("cal-bar") && !w.has("cal-ask-0-back") && w.has("cal-ask-1"), "drawn again by itself");
     assert_eq!(answer_of(&w, "A", 0), Some(Response::Tentative));
     w.settle();
     mail_came(&mut w);
@@ -243,6 +244,7 @@ fn win_30_an_answer_that_waited_too_long_is_not_sent(cx: &mut TestAppContext) {
         assert!(sent(&cal).is_empty(), "{what}");
         assert_eq!(answers::count(|_| true), 0, "{what}");
         assert_eq!(notices(&w), [says], "{what}");
+        assert!(!w.has("cal-ask-0-back"), "{what}: drawn again by itself");
         answers::forget(&client());
         *fini_app::reader::invite::desk().borrow_mut() = Default::default();
         fini_app::reader::invite::desk().borrow_mut().set_zone(dc::melbourne());
