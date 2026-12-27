@@ -66,6 +66,7 @@ fn start(cx: &mut App, lock: fini_platform::lock::WriterLock) {
     fini_app::views::settings::init(cx);
     app::watch_keymap(cx, file);
     app::open_windows(cx, &shared, &dir);
+    fini_app::platform::fonts::install();
     let _ = session::view_key;
     // No accounts yet: the onboarding picker (10 "No accounts", D151).
     if first_launch {
