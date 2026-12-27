@@ -385,6 +385,7 @@ pub fn remove_within(
     hub.calendars.lock().unwrap().remove(account);
     let others: Vec<_> = settings.accounts.iter().map(|a| a.account_id()).collect();
     crate::reader::invite::forget(account, &others);
+    crate::reader::pictures::forget(Some(account));
     hub.bump();
     let (store, secrets, origin, account, hub) = (c.wipe.clone(), c.secrets.clone(), c.origin.clone(), account.clone(), hub.clone());
     async move {

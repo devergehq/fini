@@ -24,6 +24,7 @@ mod offered;
 mod parity;
 mod pixels;
 mod privacy;
+mod remote_pictures;
 mod quit;
 mod reopen;
 mod find;
