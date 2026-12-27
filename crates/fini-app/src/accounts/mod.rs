@@ -300,6 +300,7 @@ fn now_ms() -> i64 {
 pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &Hub, compose: &EngineRef) -> Result<(), String> {
     let id = form.account.as_str().to_string();
     if settings.account(&id).is_none() {
+        compose.borrow_mut().set_apart(&form.account);
         settings.add_account(&id, ProviderKind::Gmail, &form.address, &form.name, form.ownership);
     }
     settings.set_account_colour(&id, form.colour)?;

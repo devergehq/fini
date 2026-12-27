@@ -6,6 +6,7 @@ use super::composer::ComposerId;
 use super::engine::{ComposeEngine, Done, Job};
 use super::store::{SendState, StoredSend};
 use fini_core::ids::AccountId;
+use fini_core::SendError;
 
 /// An account's text that is only on this Mac.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,10 +115,12 @@ impl ComposeEngine {
     /// new. A message that was on its way and did not arrive goes too.
     pub(super) fn after_removal(&mut self, done: Done) -> Option<Done> {
         match done {
-            Done::Sent { key, result } if self.doomed.remove(&key) && result.is_err() => {
-                tracing::warn!(key = %key, "send: failed after its account was removed; deleted");
+            Done::Sent { key, result: Err(e) } if self.doomed.remove(&key) => {
+                let retried = self.sends.iter().any(|s| s.key == key && s.attempts > 1);
+                let sure = never_sent(&e, retried);
+                tracing::warn!(key = %key, sure, "send: failed after its account was removed; deleted");
                 self.sends.retain(|s| s.key != key);
-                self.notices.push(NOT_SENT.into());
+                self.notices.push(if sure { NOT_SENT } else { NOT_CONFIRMED }.into());
                 self.persist();
                 self.quit_if_sent();
                 None
@@ -131,11 +134,44 @@ impl ComposeEngine {
         }
     }
 
+    /// A new account is about to take the id `account`. A text still under
+    /// that id is of an account removed earlier: it must not be sent or saved
+    /// through the new one, so it goes on under an id no account gets.
+    pub fn set_apart(&mut self, account: &AccountId) {
+        let apart = AccountId::new(format!("{}-removed", account.as_str()));
+        let mut found = false;
+        for s in self.sends.iter_mut().filter(|s| s.account == account.as_str()) {
+            s.account = apart.as_str().into();
+            found = true;
+        }
+        for c in self.composers.values_mut().chain(self.held.values_mut()).filter(|c| c.account == *account) {
+            c.account = apart.clone();
+            found = true;
+        }
+        if found {
+            self.persist();
+            self.keep_kept();
+        }
+    }
+
     /// The composer went with its account: its window closes.
     pub(super) fn has_ended(&self, id: ComposerId) -> bool {
         self.ended.contains(&id)
     }
 }
 
+/// Whether this error proves that the provider never took the message. One
+/// that was tried before is looked for in Sent first: refused after that, it
+/// is not there, but a sign-in error can come from the look itself.
+fn never_sent(e: &SendError, retried: bool) -> bool {
+    match e {
+        SendError::Rejected(_) | SendError::DraftGone => true,
+        SendError::AuthExpired => !retried,
+        // Its answer may have been lost on the way back.
+        SendError::Transient(_) => false,
+    }
+}
+
 const NOT_OPENED: &str = "The draft was not opened: its account was removed.";
 const NOT_SENT: &str = "A message was not sent before its account was removed. It was deleted with the account.";
+const NOT_CONFIRMED: &str = "Fini could not confirm that a message was sent before its account was removed. Check Sent in Gmail.";

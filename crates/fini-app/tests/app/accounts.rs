@@ -415,3 +415,78 @@ async fn prv_29_an_id_is_not_given_out_while_its_account_is_being_removed() {
     r.unwrap();
     assert_eq!(accounts::new_account_id(&s.settings), s.account);
 }
+
+/// The wipe ends while the last clean-up runs: the id stays taken until that
+/// is done too, whichever of the two ends first.
+#[test]
+fn sec_29_an_id_is_free_only_after_the_last_clean_up() {
+    for wiped_first in [false, true] {
+        let mut integ = Integration::new(fini_triage::Triage::with_defaults());
+        let id = fini_core::ids::AccountId::new("google-1");
+        integ.hub.disconnect(id.clone());
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (hub, a, n) = (integ.hub.clone(), id.clone(), ran.clone());
+        integ.hub.when_let_go(&id, move || {
+            hub.removal_ended(&a);
+            assert!(hub.is_removing(&a), "free while the clean-up still runs");
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+        if wiped_first {
+            integ.hub.removal_ended(&id);
+        }
+        assert!(integ.hub.is_removing(&id));
+        integ.remove_account(&id);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(!integ.hub.is_removing(&id));
+    }
+}
+
+/// Fini ended while a message of an account just removed was on its way. The
+/// next account added gets the free id, and must not send that message or
+/// save that draft.
+#[tokio::test]
+async fn cmp_31_a_new_account_does_not_send_what_an_old_one_left() {
+    use fini_app::compose::store::{SendState, StoredSend};
+    let e = env().await;
+    let (shared, _w) = window();
+    let mut settings = Settings::default();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    let compose = fini_app::compose::engine(&shared);
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let mut flow = AddAccount::new();
+    let account = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+    let old = fini_core::ids::AccountId::new(account.as_str());
+    {
+        let mut c = compose.borrow_mut();
+        c.sends.push(StoredSend {
+            key: "k".into(),
+            account: account.as_str().into(),
+            draft: None,
+            thread: None,
+            rfc822: b"From: old@example.com\r\nTo: kate@example.net\r\nSubject: Left\r\n\r\nx".to_vec(),
+            release_at_ms: 0,
+            state: SendState::Sending,
+            done_thread: None,
+            snapshot: Default::default(),
+            attempts: 1,
+            next_try_ms: 0,
+            draft_gone: false,
+            send_anyway: false,
+            seen: Default::default(),
+        });
+        c.recover();
+        let id = c.new_message(&old);
+        c.get_mut(id).unwrap().body = "Left too".into();
+        c.edited(id);
+    }
+    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings);
+    let form = flow.form_mut().unwrap().clone();
+    accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &compose).unwrap();
+    assert_eq!(form.account, account);
+    let mut c = compose.borrow_mut();
+    c.follow(&shared.borrow().mailbox, |a| settings.account(a.as_str()).is_some());
+    c.release_due(false);
+    assert_ne!(c.sends[0].state, SendState::Sending, "it goes out through the new account");
+    assert_eq!(c.outbox()[0].1, "Not sent: its account was removed. Edit or Discard");
+    assert!(c.composers.values().all(|c| c.account != old), "the draft is the new account's");
+}

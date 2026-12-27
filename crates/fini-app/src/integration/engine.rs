@@ -180,6 +180,8 @@ pub struct NewAccount {
 struct Removing {
     /// What to do once sync lets go of the account, if it did not in time.
     late: Option<Box<dyn FnOnce() + Send>>,
+    /// `late` waits, or is running.
+    waits: bool,
     /// All the rest is done.
     wiped: bool,
 }
@@ -334,7 +336,9 @@ impl Hub {
     pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
         let mut removing = self.removing.lock().unwrap();
         if !self.removed.lock().unwrap().contains(id) {
-            removing.entry(id.clone()).or_default().late = Some(Box::new(f));
+            let r = removing.entry(id.clone()).or_default();
+            r.late = Some(Box::new(f));
+            r.waits = true;
         }
     }
 
@@ -342,7 +346,7 @@ impl Hub {
     pub fn removal_ended(&self, id: &AccountId) {
         let mut removing = self.removing.lock().unwrap();
         match removing.get_mut(id) {
-            Some(r) if r.late.is_some() => r.wiped = true,
+            Some(r) if r.waits => r.wiped = true,
             _ => {
                 removing.remove(id);
             }
@@ -359,9 +363,13 @@ impl Hub {
         let late = self.removing.lock().unwrap().get_mut(id).and_then(|r| r.late.take());
         if let Some(f) = late {
             f();
+            // Only now: `f` deletes what has this id.
             let mut removing = self.removing.lock().unwrap();
-            if removing.get(id).is_some_and(|r| r.wiped) {
-                removing.remove(id);
+            if let Some(r) = removing.get_mut(id) {
+                r.waits = false;
+                if r.wiped {
+                    removing.remove(id);
+                }
             }
         }
     }

@@ -3785,34 +3785,60 @@ impl ComposeFiles<'_> {
     }
 }
 
-/// A message on its way when its account goes is not stopped. If it does not
-/// arrive it is deleted, never tried again, and the person is told.
+/// A message on its way when its account goes is not stopped. If it fails it
+/// is deleted, never tried again, and the person is told: that it was not
+/// sent where the error proves it, else to look in Sent.
 #[test]
 fn sec_29_a_message_on_its_way_ends_with_its_account() {
-    for arrives in [true, false] {
+    const NOT: &str = "A message was not sent before its account was removed. It was deleted with the account.";
+    const UNSURE: &str = "Fini could not confirm that a message was sent before its account was removed. Check Sent in Gmail.";
+    use fini_core::SendError as E;
+    // The error, whether the message was tried before, what is said.
+    let cases: [(Option<E>, bool, Option<&str>); 9] = [
+        (None, false, None),
+        (Some(E::Rejected("Gmail 400".into())), false, Some(NOT)),
+        (Some(E::Rejected("Gmail 400".into())), true, Some(NOT)),
+        (Some(E::DraftGone), false, Some(NOT)),
+        (Some(E::DraftGone), true, Some(NOT)),
+        (Some(E::AuthExpired), false, Some(NOT)),
+        // It can come from the look in Sent for the earlier try.
+        (Some(E::AuthExpired), true, Some(UNSURE)),
+        (Some(E::Transient("network".into())), false, Some(UNSURE)),
+        (Some(E::Transient("Gmail 503".into())), true, Some(UNSURE)),
+    ];
+    for (error, retried, said) in cases {
         let env = env();
         let mut w = env.window();
         send_titled(&env, &mut w, "On its way", "x");
-        if !arrives {
-            *env.me.send.fail_status.lock().unwrap() = Some(400);
-        }
         env.advance(10_001);
         compose::tick_engine(&env.shared, &env.eng);
         let on_its_way = compose::engine::job_futures(&env.eng);
-        let r = env.eng.borrow_mut().remove_account(&AccountId::new("me"));
-        assert_eq!(r.unsent.messages, 0, "it is not said to be deleted");
-        for f in on_its_way {
-            if let Some(done) = env.rt.block_on(f) {
-                env.eng.borrow_mut().apply(done);
+        let key = {
+            let mut e = env.eng.borrow_mut();
+            assert_eq!(e.sends[0].state, SendState::Sending);
+            e.sends[0].attempts = 1 + retried as u32;
+            let r = e.remove_account(&AccountId::new("me"));
+            assert_eq!(r.unsent.messages, 0, "it is not said to be deleted");
+            e.sends[0].key.clone()
+        };
+        let what = format!("{error:?}, tried before: {retried}");
+        match error {
+            // The error comes in place of the provider's answer.
+            Some(x) => env.eng.borrow_mut().apply(compose::engine::Done::Sent { key, result: Err(x) }),
+            None => {
+                for f in on_its_way {
+                    if let Some(done) = env.rt.block_on(f) {
+                        env.eng.borrow_mut().apply(done);
+                    }
+                }
+                assert_eq!(env.sent(&env.me).len(), 1);
             }
         }
         tick(&env);
-        assert_eq!(env.sent(&env.me).len(), arrives as usize);
         let e = env.eng.borrow();
-        assert!(e.sends.is_empty() && env.store.0.borrow().is_empty(), "arrives: {arrives}");
-        let told = e.notices.iter().any(|n| n.contains("was not sent before its account was removed"));
-        assert_eq!(told, !arrives, "{:?}", e.notices);
-        assert!(!e.busy());
+        assert!(e.sends.is_empty() && env.store.0.borrow().is_empty(), "{what}");
+        assert_eq!(e.notices.iter().map(|n| n.as_str()).collect::<Vec<_>>(), said.into_iter().collect::<Vec<_>>(), "{what}");
+        assert!(!e.busy(), "{what}");
     }
 }
 
