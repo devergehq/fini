@@ -1155,7 +1155,7 @@ pub fn show_calendar(shared: &SharedRef, agendas: Vec<(&'static str, crate::cale
     let of = |a: &fini_core::AccountId| agendas.iter().find(|(id, _)| *id == a.as_str()).map(|(_, x)| x.clone());
     let with = live::accounts(&s.settings).into_iter().map(|a| (a.clone(), of(&a.id).unwrap_or_default())).collect();
     live::publish(std::sync::Arc::new(book::Book::new(with, melbourne(), book::date(CALENDAR_NOW, &melbourne()), s.settings.calendar.show_declined)));
-    live::set_status(live::states(&s.settings, of, |_| 0, |_| None));
+    live::set_status(live::states(&s.settings, |a| of(a)?.read_at(), |_| 0, |_| None, |_| Default::default()));
 }
 
 /// The frame "Calendar — States": the view's own panels and its narrow pane,
@@ -1182,12 +1182,12 @@ impl gpui::Render for CalendarBoard {
         let panels = [
             Panel::Empty { names: names(&["Personal", "Deverge", "Client"]), month: false },
             Panel::Loading { name: "Deverge".into(), fetched: 42, others: true },
-            Panel::Offline { as_of: Some(CALENDAR_NOW - 7 * 60_000), waiting: 1 },
+            Panel::Offline { as_of: Some(CALENDAR_NOW - 7 * 60_000), waiting: 1, attempt: Default::default() },
             Panel::Connect { account: fini_core::AccountId::new("client"), name: "Client".into(), connected: names(&["Personal", "Deverge"]) },
         ];
         let line = t.hsla("border.subtle");
         let put = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).overflow_hidden().rounded(px(10.)).border_1().border_color(line);
-        let (panels, pane) = self.main.update(cx, |v, cx| (panels.map(|p| calendar::panel(&t, &p, cx)), calendar::pane(v, &t, 460., cx)));
+        let (panels, pane) = self.main.update(cx, |v, cx| (panels.map(|p| calendar::panel(&t, &p, CALENDAR_NOW, cx)), calendar::pane(v, &t, 460., cx)));
         let mut out = vec![];
         for (n, p) in panels.into_iter().enumerate() {
             // Each kind of panel by itself, for the selectors.

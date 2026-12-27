@@ -921,7 +921,7 @@ impl WindowModel {
     pub fn footer_status(&self) -> String {
         let s = self.shared.borrow();
         if self.shows_calendar() {
-            return crate::calendar::live::footer(&s.settings);
+            return crate::calendar::live::footer(&s.settings, s.clock_ms(), &crate::reader::invite::desk().borrow().zone());
         }
         let mut parts = Vec::new();
         if s.mailbox.offline_by_choice {

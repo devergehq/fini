@@ -338,6 +338,13 @@ impl Center {
         }
     }
 
+    /// When an account that Google asked to wait is read next.
+    pub fn waits_until(&self, a: &AccountId, now: i64) -> Option<i64> {
+        let h = self.held.get(a).filter(|h| (0..h.wait).contains(&(now - h.since)))?;
+        let due = self.asked.get(a).copied().flatten().map_or(0, |t| t + REFRESH);
+        Some(due.max(h.since + h.wait))
+    }
+
     pub fn agenda(&self, account: &AccountId) -> Option<&Agenda> {
         self.agendas.get(account)
     }

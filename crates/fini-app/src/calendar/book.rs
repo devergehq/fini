@@ -181,6 +181,17 @@ pub fn full_clock(ms: i64, zone: &TimeZone) -> String {
     format!("{t} {}", if pm { "pm" } else { "am" })
 }
 
+/// When events were read: `9:58 am`, and another day by its name, `yesterday,
+/// 9:58 am` or `Mon 21 Dec, 9:58 am`.
+pub fn as_of(ms: i64, now: i64, zone: &TimeZone) -> String {
+    let (day, time) = (date(ms, zone), full_clock(ms, zone));
+    match (date(now, zone) - day).get_days() {
+        0 => time,
+        1 => format!("yesterday, {time}"),
+        _ => format!("{}, {time}", day.strftime("%a %-d %b")),
+    }
+}
+
 /// The frame's times: `9:00 – 9:30`, `1:00 – 2:00 pm`; the first is named too
 /// when the two are on different sides of noon.
 pub fn span(start: i64, end: i64, zone: &TimeZone) -> String {
@@ -739,5 +750,15 @@ mod tests {
         let g = Guest { person: Person::default(), answer: Response::Accepted, organizer: false, optional: false, me: false };
         (e.mine, e.guests, e.join) = (true, vec![g; 6], Some(("Google Meet".into(), "https://x".into())));
         assert_eq!(about(&e, false, false), "Google Meet · 6 people");
+    }
+
+    #[test]
+    fn a_read_is_dated_when_it_was_not_today() {
+        let zone = TimeZone::get("Australia/Melbourne").unwrap();
+        let at = |s: &str| format!("2026-12-{s}+11:00").parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let said = |s: &str| as_of(at(s), at("22T00:10:00"), &zone);
+        assert_eq!(said("22T00:05:00"), "12:05 am");
+        assert_eq!(said("21T23:58:00"), "yesterday, 11:58 pm");
+        assert_eq!(said("19T09:58:00"), "Sat 19 Dec, 9:58 am");
     }
 }

@@ -1,9 +1,9 @@
 //! Drawing for the Calendar view (frames "Calendar — Agenda" and "Calendar —
 //! States") and its rows in the sidebar.
 
-use crate::calendar::area::{names, CalendarArea, Page, Panel, GRID_TOP, HOUR, LIST_TOP, NARROW, PANEL};
+use crate::calendar::area::{names, CalendarArea, Page, Panel, GRID_TOP, HOUR, LIST_TOP, NARROW};
 use crate::calendar::book::{self, Copy, Entry, Line, WEEK};
-use crate::calendar::live;
+use crate::calendar::live::{self, Attempt};
 use crate::reader::invite;
 use crate::state::mailbox::View;
 use crate::theme::{AccentRole, Theme};
@@ -15,7 +15,7 @@ use accesskit::Role;
 use fini_core::ids::AccountId;
 use fini_provider::calendar::Response;
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, Stateful, Window};
+use gpui::{canvas, div, px, AnyElement, App, ClickEvent, Context, Div, Hsla, SharedString, Stateful, Window};
 
 const LIST: f32 = 440.;
 
@@ -73,14 +73,14 @@ pub fn pane(v: &MainView, t: &Theme, w: f32, cx: &mut Context<MainView>) -> AnyE
     let base = div().id("calendar").debug_selector(|| "calendar".into()).role(Role::Main).aria_label("Calendar").size_full().flex().flex_col().bg(t.hsla("bg.window"));
     let Some(p) = a.page(m) else {
         // The days are being made: a moment, unless an account still loads.
-        return base.children(a.first(m).map(|p| div().flex_1().child(panel(t, &p, cx)))).into_any_element();
+        return base.children(a.first(m).map(|p| div().flex_1().child(panel(t, &p, m.shared.borrow().clock_ms(), cx)))).into_any_element();
     };
     a.place(&p);
     let narrow = w < NARROW;
     let d = Draw { t, p: &p, a, narrow };
     let body = div().debug_selector(|| "cal-body".into()).flex_1().min_h_0().w_full().flex().border_t_1().border_color(t.hsla("border.subtle"));
     let body = if p.alone() {
-        body.children(p.panel.as_ref().map(|x| panel(t, x, cx)))
+        body.children(p.panel.as_ref().map(|x| panel(t, x, p.now, cx)))
     } else {
         body.child(d.list(if narrow { w } else { LIST }, m.height, cx)).when(!narrow, |b| b.child(d.grid(w - LIST, cx)))
     };
@@ -319,23 +319,32 @@ impl Draw<'_> {
         let (p, l) = (self.p, &self.p.drawn.list);
         // Only the lines in sight, and some on each side. A scroll past the
         // end is put right after this is drawn, so its lines are drawn too.
-        let high = p.lead() + l.height + LIST_TOP;
+        let high = l.height + LIST_TOP * 2.;
         let at = -f32::from(self.a.list.offset().y);
-        let seen = l.within(at.min(high - tall) - p.lead() - 200., at - p.lead() + tall + 200.);
-        let lines: Vec<_> = seen.map(|n| div().absolute().left_0().w_full().top(px(p.lead() + l.tops[n])).h(px(l.lines[n].height())).child(self.line(n, l.lines[n], cx))).collect();
-        let head = p.panel.as_ref().map(|x| div().absolute().left_0().top(px(LIST_TOP)).w_full().h(px(PANEL)).px(px(16.)).pb(px(8.)).child(panel(self.t, x, cx)));
-        div()
+        let seen = l.within(at.min(high - tall) - LIST_TOP - 200., at - LIST_TOP + tall + 200.);
+        let lines: Vec<_> = seen.map(|n| div().absolute().left_0().w_full().top(px(LIST_TOP + l.tops[n])).h(px(l.lines[n].height())).child(self.line(n, l.lines[n], cx))).collect();
+        let fit = self.a.fit(p);
+        let bar = p.panel.as_ref().map(|x| bar(self.t, x, p.now, cx));
+        let list = div()
             .id("cal-list")
             .debug_selector(|| "cal-list".into())
             .role(Role::List)
             .aria_label("Agenda")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.a.list)
+            .child(div().relative().w_full().h(px(high)).children(lines));
+        // The first child is laid out first: the list is drawn as it left it.
+        let room = canvas(move |b, _, _| fit(f32::from(b.size.height)), |_, _, _, _| ()).absolute().size_full();
+        div()
             .w(px(w))
             .flex_none()
             .h_full()
+            .flex()
+            .flex_col()
             .when(!self.narrow, |d| d.border_r_1().border_color(self.c("border.subtle")))
-            .overflow_y_scroll()
-            .track_scroll(&self.a.list)
-            .child(div().relative().w_full().h(px(high)).children(head).children(lines))
+            .children(bar)
+            .child(div().relative().flex_1().min_h_0().w_full().child(room).child(list))
             .into_any_element()
     }
 
@@ -535,61 +544,144 @@ impl Draw<'_> {
     }
 }
 
-/// A state's panel, in the middle of the room it has.
-pub fn panel(t: &Theme, p: &Panel, cx: &mut Context<MainView>) -> AnyElement {
-    let as_of = |ms: &Option<i64>| ms.map(|ms| format!("Showing events as of {}.", book::full_clock(ms, &live::book().zone)));
-    let (kicker, icon, colour, title, body) = match p {
+/// A state in words, as the full panel and as the bar have it.
+pub struct Words {
+    kicker: &'static str,
+    icon: &'static str,
+    /// A colour of the theme; `None` is the accent's.
+    colour: Option<&'static str>,
+    pub title: String,
+    pub body: String,
+    /// The bar's two lines.
+    pub short: String,
+    pub detail: Option<String>,
+}
+
+fn sentences(all: impl IntoIterator<Item = Option<String>>) -> String {
+    all.into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
+pub fn words(p: &Panel, now: i64) -> Words {
+    let zone = invite::desk().borrow().zone();
+    let as_of = |ms: &Option<i64>| ms.map(|ms| book::as_of(ms, now, &zone));
+    let clock = |ms: i64| book::as_of(ms, now, &zone);
+    // `at 10:11 am`, but `yesterday, 10:11 am`.
+    let tried_at = |ms: i64| if book::date(ms, &zone) == book::date(now, &zone) { format!("at {}", clock(ms)) } else { clock(ms) };
+    let tried = |a: &Attempt| a.tried.map(|t| format!("Tried again {}.", tried_at(t)));
+    match p {
         Panel::Empty { names: n, month } => {
             let on = if n.is_empty() { String::new() } else { format!(" on {}", names(n, "or")) };
+            let title = format!("Nothing in the next {} days", if *month { 30 } else { WEEK - 1 });
             let body = format!("No events{on}. Invites that need an answer still show here when they arrive.");
-            ("EMPTY", "calendar-check-2", t.hsla("success.text"), format!("Nothing in the next {} days", if *month { 30 } else { WEEK - 1 }), body)
+            Words { kicker: "EMPTY", icon: "calendar-check-2", colour: Some("success.text"), short: title.clone(), title, body, detail: None }
         }
         Panel::Loading { name, fetched, others } => {
-            let mut body = format!("Fetched {}.", plural(*fetched, "event").to_lowercase());
-            if *others {
-                body += " The other accounts are already shown.";
+            let got = format!("Fetched {}.", plural(*fetched, "event").to_lowercase());
+            let title = format!("Loading {name}'s calendar…");
+            let body = sentences([Some(got.clone()), others.then(|| "The other accounts are already shown.".into())]);
+            Words { kicker: "LOADING", icon: "loader", colour: Some("text.secondary"), short: title.clone(), title, body, detail: Some(got) }
+        }
+        Panel::Offline { as_of: at, waiting, attempt } => {
+            let seen = as_of(at).map_or("Fini has no events to show yet.".into(), |t| format!("Showing events as of {t}."));
+            let kept = format!("Answers you give are kept and sent when you reconnect{}", if *waiting > 0 { format!(": {waiting} waiting.") } else { ".".into() });
+            let queue = (*waiting > 0).then(|| format!("{} waiting.", plural(*waiting, "answer")));
+            let detail = sentences([queue, tried(attempt)]);
+            Words {
+                kicker: "OFFLINE",
+                icon: "wifi-off",
+                colour: Some("warning.text"),
+                title: "You're offline".into(),
+                body: sentences([Some(seen), Some(kept), tried(attempt)]),
+                short: as_of(at).map_or("You're offline".into(), |t| format!("You're offline · events as of {t}")),
+                detail: (!detail.is_empty()).then_some(detail),
             }
-            ("LOADING", "loader", t.hsla("text.secondary"), format!("Loading {name}'s calendar…"), body)
         }
-        Panel::Offline { as_of: at, waiting } => {
-            let seen = as_of(at).unwrap_or("Fini has no events to show yet.".into());
-            ("OFFLINE", "wifi-off", t.hsla("warning.text"), "You're offline".into(), format!("{seen} Answers you give are kept and sent when you reconnect{}", if *waiting > 0 { format!(": {waiting} waiting.") } else { ".".into() }))
-        }
-        Panel::Failed { name, why, as_of: at } => {
-            let body = [Some(why.clone()), as_of(at)].into_iter().flatten().collect::<Vec<_>>().join(" ");
-            ("NOT UPDATED", "circle-alert", t.hsla("warning.text"), format!("Couldn't read {name}'s calendar"), body)
+        Panel::Failed { name, why, as_of: at, attempt } => {
+            let title = format!("Couldn't read {name}'s calendar");
+            let why = match attempt.next {
+                Some(t) => format!("Google asked Fini to wait. Fini tries again at {}.", clock(t)),
+                None => sentences([Some(why.clone()), tried(attempt)]),
+            };
+            let body = sentences([Some(why), as_of(at).map(|t| format!("Showing events as of {t}."))]);
+            Words { kicker: "NOT UPDATED", icon: "circle-alert", colour: Some("warning.text"), short: title.clone(), title, detail: Some(body.clone()), body }
         }
         Panel::Connect { name, connected, .. } => {
-            let mut body = "Google asks once to let Fini see events and set your answers.".to_string();
-            if !connected.is_empty() {
-                body += &format!(" {} {} connected.", names(connected, "and"), if connected.len() == 1 { "is" } else { "are" });
+            let on = (!connected.is_empty()).then(|| format!("{} {} connected.", names(connected, "and"), if connected.len() == 1 { "is" } else { "are" }));
+            Words {
+                kicker: "NOT CONNECTED",
+                icon: "calendar-plus",
+                colour: None,
+                title: format!("Show {name}'s calendar?"),
+                body: sentences([Some("Google asks once to let Fini see events and set your answers.".into()), on]),
+                short: format!("{name}'s calendar isn't connected"),
+                // What Hide changes is a setting: say where it is.
+                detail: Some("Hide turns it off in Settings › Calendar.".into()),
             }
-            ("NOT CONNECTED", "calendar-plus", t.accent_hsla(AccentRole::Link), format!("Show {name}'s calendar?"), body)
         }
-    };
+    }
+}
+
+/// What can be done about a state. `small` is the bar's size.
+fn buttons(t: &Theme, p: &Panel, small: bool, cx: &mut Context<MainView>) -> Vec<Stateful<Div>> {
     let push = |id: &'static str, label: String, main: bool| {
         let (bg, fg) = if main { (t.accent_hsla(AccentRole::DefaultButton), t.hsla("accent.on")) } else { (t.hsla("bg.row.hover"), t.hsla("text.primary")) };
-        button(id, label.clone()).px(px(12.)).py(px(5.)).rounded(px(6.)).bg(bg).cursor_pointer().child(text(label, 13., 600., fg).probe(format!("{id}-label")))
+        let (x, y, size) = if small { (10., 4., 12.) } else { (12., 5., 13.) };
+        button(id, label.clone()).px(px(x)).py(px(y)).rounded(px(6.)).bg(bg).child(text(label, size, 600., fg).probe(format!("{id}-label")))
     };
-    let buttons: Vec<Stateful<Div>> = match p {
-        Panel::Empty { month: false, .. } => vec![push("cal-thirty", "Show next 30 days".into(), false).on_click(on(cx, |a, _| a.thirty_days()))],
-        Panel::Offline { .. } | Panel::Failed { .. } => vec![push("cal-retry", "Retry".into(), false).on_click(cx.listener(|_, _, _, cx| {
-            live::read_again(0);
+    match p {
+        Panel::Empty { month: false, .. } => vec![push("cal-thirty", "Show next 30 days".into(), false).cursor_pointer().on_click(on(cx, |a, _| a.thirty_days()))],
+        // Fini tries by itself when Google lets it.
+        Panel::Failed { attempt: Attempt { next: Some(_), .. }, .. } => vec![],
+        Panel::Offline { attempt, .. } | Panel::Failed { attempt, .. } if attempt.trying => vec![push("cal-trying", "Trying…".into(), false).opacity(0.6)],
+        Panel::Offline { .. } | Panel::Failed { .. } => vec![push("cal-retry", "Retry".into(), false).cursor_pointer().on_click(cx.listener(|_, _, _, cx| {
+            live::retry();
             cx.notify();
         }))],
         Panel::Connect { account, name, .. } => {
             let (a, b) = (account.clone(), account.clone());
             vec![
-                push("cal-connect", "Connect".into(), true).on_click(cx.listener(move |v, _, _, cx| connect(v, &a, cx))),
-                push("cal-hide", format!("Hide {name}"), false).on_click(cx.listener(move |v, _, window, cx| {
+                push("cal-connect", "Connect".into(), true).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| connect(v, &a, cx))),
+                push("cal-hide", if small { "Hide".into() } else { format!("Hide {name}") }, false).cursor_pointer().on_click(cx.listener(move |v, _, window, cx| {
                     v.model.shared.borrow_mut().settings.calendar.accounts.insert(b.to_string(), false);
                     v.after_change(window, cx);
                 })),
             ]
         }
         _ => vec![],
-    };
-    // What Hide changes is a setting: say where it is.
+    }
+}
+
+fn colour(t: &Theme, w: &Words) -> Hsla {
+    w.colour.map_or_else(|| t.accent_hsla(AccentRole::Link), |c| t.hsla(c))
+}
+
+/// A state above the events there are: one line, or more for a longer reason.
+fn bar(t: &Theme, p: &Panel, now: i64, cx: &mut Context<MainView>) -> Div {
+    let w = words(p, now);
+    let line = |s: String, size: f32, weight: f32, c: &str, id: &str| tx(s, size, 16., weight, t.hsla(c), false).w_full().probe(id);
+    let said = div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(line(w.short.clone(), 12.5, 500., "text.primary", "cal-bar-title")).children(w.detail.clone().map(|d| line(d, 12., 400., "text.secondary", "cal-bar-detail")));
+    div()
+        .debug_selector(|| "cal-bar".into())
+        .flex_none()
+        .w_full()
+        .min_h(px(40.))
+        .px(px(28.))
+        .py(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .bg(t.hsla("bg.sidebar"))
+        .border_b_1()
+        .border_color(t.hsla("border.subtle"))
+        .child(crate::icons::icon(w.icon, 16., colour(t, &w)))
+        .child(said)
+        .child(div().flex_none().flex().gap(px(6.)).children(buttons(t, p, true, cx)))
+}
+
+/// A state's panel, in the middle of the room it has.
+pub fn panel(t: &Theme, p: &Panel, now: i64, cx: &mut Context<MainView>) -> AnyElement {
+    let w = words(p, now);
+    let buttons = buttons(t, p, false, cx);
     let note = matches!(p, Panel::Connect { .. }).then(|| {
         let line = text("A hidden calendar is turned on again in Settings › Calendar.", 11., 400., t.hsla("text.tertiary")).probe("cal-hide-note");
         div().absolute().bottom(px(12.)).left_0().w_full().flex().justify_center().child(line)
@@ -603,10 +695,10 @@ pub fn panel(t: &Theme, p: &Panel, cx: &mut Context<MainView>) -> AnyElement {
         .items_center()
         .justify_center()
         .gap(px(10.))
-        .child(text(kicker, 11., 600., t.hsla("text.tertiary")).probe("cal-panel-kicker"))
-        .child(div().debug_selector(|| "cal-panel-icon".into()).child(crate::icons::icon(icon, 32., colour)))
-        .child(text(title, 17., 600., t.hsla("text.primary")).probe("cal-panel-title"))
-        .child(tx(body, 13., 20., 400., t.hsla("text.secondary"), false).w(px(300.)).text_center().probe("cal-panel-body"))
+        .child(text(w.kicker, 11., 600., t.hsla("text.tertiary")).probe("cal-panel-kicker"))
+        .child(div().debug_selector(|| "cal-panel-icon".into()).child(crate::icons::icon(w.icon, 32., colour(t, &w))))
+        .child(text(w.title, 17., 600., t.hsla("text.primary")).probe("cal-panel-title"))
+        .child(tx(w.body, 13., 20., 400., t.hsla("text.secondary"), false).w(px(300.)).text_center().probe("cal-panel-body"))
         .children((!buttons.is_empty()).then(|| div().flex().gap(px(8.)).pt(px(6.)).children(buttons)))
         .children(note)
         .into_any_element()

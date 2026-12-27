@@ -2,12 +2,12 @@
 //! frames' fixture and over in-memory calendars: no network, no account.
 
 use fini_app::calendar::area::{CalendarArea, Page, Panel};
-use fini_app::calendar::live;
+use fini_app::calendar::live::{self, Attempt};
 use fini_app::design_capture as dc;
 use fini_app::integration::offline::OfflineCalendar;
 use fini_app::integration::runtime::{CalendarLoop, UiLoop};
 use fini_app::state::mailbox::View;
-use fini_app::views::calendar::{next_row, subtitle};
+use fini_app::views::calendar::{next_row, subtitle, words};
 use fini_app::views::main::model::SharedRef;
 use fini_app::views::main::MainView;
 use fini_core::ids::AccountId;
@@ -60,6 +60,12 @@ impl Win {
         self.vcx.simulate_click(b.center(), Modifiers::none());
         self.settle();
     }
+    /// A click, and nothing after it.
+    fn press(&mut self, sel: &str) {
+        let b = self.at(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
+        self.vcx.simulate_click(b.center(), Modifiers::none());
+        self.vcx.run_until_parked();
+    }
     fn keys(&mut self, k: &str) {
         self.vcx.simulate_keystrokes(k);
         self.settle();
@@ -110,6 +116,11 @@ impl Win {
     fn gridded(&self) -> Vec<String> {
         let p = self.page();
         p.drawn.blocks.iter().map(|b| p.entry((p.day, b.item)).title.to_string()).collect()
+    }
+    /// The state's bar: its line, and the smaller one.
+    fn bar(&self) -> (String, String) {
+        let w = words(&self.panel().expect("a state"), self.shared.borrow().clock_ms());
+        (w.short, w.detail.unwrap_or_default())
     }
     fn footer(&self) -> (String, bool) {
         self.view.read_with(self.vcx, |v, _| (v.model.footer_status(), v.model.footer_healthy()))
@@ -472,11 +483,25 @@ fn win_30_offline_keeps_the_events_and_retry_reads_again(cx: &mut TestAppContext
     *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into()));
     w.clock(read + 6 * MIN);
     w.settle();
-    assert_eq!(w.panel(), Some(Panel::Offline { as_of: Some(read), waiting: 0 }));
+    assert_eq!(w.panel(), Some(Panel::Offline { as_of: Some(read), waiting: 0, attempt: Attempt::default() }));
+    assert_eq!(w.bar(), ("You're offline · events as of 10:05 am".into(), String::new()));
     assert_eq!(w.listed(), ["Review"]);
-    assert_eq!(w.footer(), ("0 calendars synced · reminders 15 min before".into(), false));
+    assert_eq!(w.footer(), ("Offline · calendars as of 10:05 am · reminders 15 min before".into(), false));
     assert_eq!(subtitle(&w.page()), "Today · 1 event · next: Review in 1 h 54 min");
-    assert!(w.has("cal-panel") && w.has("cal-line-2"), "the panel and the events");
+    assert!(w.has("cal-bar") && !w.has("cal-panel") && w.has("cal-line-2"), "a bar, and the events");
+    // Retry says that it is trying, and that it tried.
+    w.press("cal-retry");
+    w.pass();
+    assert!(w.has("cal-trying") && !w.has("cal-retry"));
+    w.settle();
+    assert!(w.has("cal-retry") && !w.has("cal-trying"));
+    assert_eq!(w.bar().1, "Tried again at 10:11 am.");
+    // The next night it is another day.
+    let was = w.shared.borrow().now_ms;
+    w.clock(was + 24 * HOUR);
+    assert_eq!(w.bar(), ("You're offline · events as of yesterday, 10:05 am".into(), "Tried again yesterday, 10:11 am.".into()));
+    w.clock(was);
+    w.settle();
     // Back online: nothing by itself for a while, at once on Retry.
     *cal.failing.lock().unwrap() = None;
     cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap().push(event("New", LATER + 2 * HOUR));
@@ -496,9 +521,10 @@ fn win_30_with_nothing_read_the_panel_is_alone(cx: &mut TestAppContext) {
     *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into()));
     w.settle();
     calendar(&mut w);
-    assert_eq!(w.panel(), Some(Panel::Offline { as_of: None, waiting: 0 }));
+    assert_eq!(w.panel(), Some(Panel::Offline { as_of: None, waiting: 0, attempt: Attempt::default() }));
     assert!(w.has("cal-panel") && !w.has("cal-list"));
     assert_eq!(subtitle(&w.page()), "Today", "not that there are no events");
+    assert_eq!(w.footer().0, "Offline · calendars not read yet · reminders 15 min before");
     *cal.failing.lock().unwrap() = None;
     w.click("cal-retry");
     assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: false }));
@@ -559,16 +585,16 @@ fn win_30_hide_is_the_accounts_switch_in_settings(cx: &mut TestAppContext) {
     w.shared.borrow_mut().settings.accounts.iter_mut().for_each(|a| a.calendar_access = a.id != "client");
     let again = |w: &Win| {
         let s = &w.shared.borrow().settings;
-        live::set_status(live::states(s, |a| dc::calendar_agendas().into_iter().find(|(id, _)| *id == a.as_str()).map(|x| x.1), |_| 0, |_| None));
+        live::set_status(live::states(s, |a| dc::calendar_agendas().into_iter().find(|(id, _)| *id == a.as_str())?.1.read_at(), |_| 0, |_| None, |_| Attempt::default()));
     };
     again(&w);
     w.draw();
-    assert!(w.has("cal-hide-note"), "it says where to turn it on again");
+    assert_eq!(w.bar(), ("Client's calendar isn't connected".into(), "Hide turns it off in Settings › Calendar.".into()));
     w.click("cal-hide");
     assert_eq!(w.shared.borrow().settings.calendar.accounts.get("client"), Some(&false));
     again(&w);
     w.draw();
-    assert!(!w.has("cal-panel"));
+    assert!(!w.has("cal-bar") && !w.has("cal-panel"));
     w.shared.borrow_mut().settings.calendar.accounts.remove("client");
     again(&w);
     w.draw();
@@ -632,4 +658,89 @@ fn win_28_declined_events_show_when_settings_says_so(cx: &mut TestAppContext) {
     w.settle();
     assert_eq!(w.listed().len(), 2);
     assert!(w.has("cal-line-1-tag") != w.has("cal-line-2-tag"), "one is marked Declined");
+}
+
+fn fail(w: &mut Win, account: usize, e: Option<CalendarError>, attempt: Attempt) {
+    let mut all = live::status();
+    all[account].state = live::State::Shown { as_of: dc::CALENDAR_NOW - 7 * MIN, failed: e };
+    all[account].attempt = attempt;
+    live::set_status(all);
+    w.draw();
+}
+
+/// The bar comes above the list and goes: the list stays scrolled as it was,
+/// and an event at the list's end that was chosen stays in sight.
+#[gpui::test]
+fn win_30_the_bar_leaves_the_list_where_it_was(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    w.vcx.simulate_resize(size(px(1440.), px(560.)));
+    w.draw();
+    let offset = |w: &Win| w.view.read_with(w.vcx, |v, _| area(v).list.offset().y);
+    let offline = || Some(CalendarError::Offline("no route".into()));
+    // In the middle, with the chosen event in sight either way.
+    w.keys("down down down down");
+    w.view.update(w.vcx, |v, _| area(v).list.set_offset(point(px(0.), px(-150.))));
+    w.draw();
+    let was = offset(&w);
+    fail(&mut w, 0, offline(), Attempt::default());
+    let (bar, list) = (w.at("cal-bar").unwrap(), w.at("cal-list").unwrap());
+    assert!(bar.size.height >= px(40.) && bar.size.height <= px(56.), "{bar:?}");
+    assert_eq!(bar.bottom(), list.top());
+    assert_eq!(offset(&w), was);
+    fail(&mut w, 0, None, Attempt::default());
+    assert!(!w.has("cal-bar"));
+    assert_eq!(offset(&w), was);
+    // Chosen, but scrolled away since: the bar does not bring it back.
+    w.keys("t down down down down down down down down down");
+    w.view.update(w.vcx, |v, _| area(v).list.set_offset(point(px(0.), px(0.))));
+    w.draw();
+    fail(&mut w, 0, offline(), Attempt::default());
+    assert_eq!(offset(&w), px(0.));
+    fail(&mut w, 0, None, Attempt::default());
+    // Chosen as the last one in sight: the bar would push it out.
+    w.view.update(w.vcx, |v, _| area(v).list.set_offset(point(px(0.), px(0.))));
+    w.keys("t down down down down");
+    let p = w.page();
+    let line = p.drawn.list.lines.iter().position(|l| l.item() == p.selected).unwrap();
+    let row = |w: &mut Win| w.at(&format!("cal-line-{line}")).unwrap().bottom();
+    assert!(row(&mut w) > w.at("cal-list").unwrap().bottom() - px(20.), "at the end of the list");
+    fail(&mut w, 0, offline(), Attempt::default());
+    assert!(row(&mut w) <= w.at("cal-list").unwrap().bottom() + px(0.5));
+}
+
+/// An error's reason can be read to its end, however long, and the footer says
+/// how many calendars it is about.
+#[gpui::test]
+fn win_30_an_error_is_read_in_full_and_counted(cx: &mut TestAppContext) {
+    let mut w = open(cx);
+    fail(&mut w, 1, Some(CalendarError::ApiDisabled), Attempt::default());
+    let (bar, detail) = (w.at("cal-bar").unwrap(), w.at("cal-bar-detail").unwrap());
+    assert!(detail.size.height >= px(32.), "it goes on in a second line: {detail:?}");
+    assert!(detail.top() > bar.top() && detail.bottom() < bar.bottom() && detail.right() < bar.right());
+    assert_eq!(w.bar(), ("Couldn't read Deverge's calendar".into(), "The Google Calendar API is off in your Google Cloud project. Turn it on there, then try again. Showing events as of 9:58 am.".into()));
+    assert_eq!(w.footer(), ("1 of 3 calendars not read · reminders 15 min before".into(), false));
+    // Google asked to wait: when Fini tries again, and no button that would do nothing.
+    let next = Some(dc::CALENDAR_NOW + 10 * MIN);
+    fail(&mut w, 1, Some(CalendarError::Busy { retry_after_ms: None }), Attempt { next, ..Default::default() });
+    assert_eq!(w.bar().1, "Google asked Fini to wait. Fini tries again at 10:15 am. Showing events as of 9:58 am.");
+    assert!(!w.has("cal-retry"));
+}
+
+/// The time Fini names is the time it reads.
+#[gpui::test]
+fn win_30_after_googles_wait_fini_reads_when_it_said(cx: &mut TestAppContext) {
+    let (mut w, cal) = looped(cx, true, vec![event("Review", LATER)]);
+    *cal.failing.lock().unwrap() = Some(CalendarError::Busy { retry_after_ms: Some(20 * MIN as u64) });
+    w.settle();
+    calendar(&mut w);
+    let next = live::status().iter().find_map(|s| s.attempt.next).expect("a time");
+    assert_eq!(next, dc::CALENDAR_NOW + 20 * MIN);
+    *cal.failing.lock().unwrap() = None;
+    let calls = cal.calls.lock().unwrap().len();
+    w.clock(next - 1);
+    w.settle();
+    assert_eq!(cal.calls.lock().unwrap().len(), calls);
+    w.clock(next);
+    w.settle();
+    assert_eq!(w.listed(), ["Review"]);
 }

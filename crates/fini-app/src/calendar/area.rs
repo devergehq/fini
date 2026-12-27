@@ -3,7 +3,7 @@
 //! `views/calendar`; the days come ready-made from [`super::live`].
 
 use super::book::{self, Accounts, Block, Book, Entry, Line, Shown, DAYS, WEEK};
-use super::live::{self, State};
+use super::live::{self, Attempt, State};
 use crate::areas::Area;
 use crate::reader::invite;
 use crate::state::mailbox::{Row, View};
@@ -23,9 +23,6 @@ pub const HOUR: f32 = 56.;
 pub const GRID_TOP: f32 = 12.;
 /// Above the list's first line.
 pub const LIST_TOP: f32 = 8.;
-/// A state panel at the head of the list. Every one has this height, so that
-/// where each line is stays known.
-pub const PANEL: f32 = 270.;
 /// The most that all-day events take from the grid below them.
 const BANDS: f32 = 91.;
 /// Under this the day grid is hidden (REQ-WIN-31).
@@ -65,6 +62,8 @@ pub struct CalendarArea {
     pub more: bool,
     pub list: ScrollHandle,
     pub grid: ScrollHandle,
+    /// The room the list had when it was last drawn.
+    room: Rc<Cell<f32>>,
     /// The day the grid was last scrolled for.
     placed: Cell<Option<Date>>,
     drawn: RefCell<Option<(Weak<Book>, Of, Rc<Drawn>)>>,
@@ -89,12 +88,8 @@ impl Page {
         &self.book.entries[self.book.days[day].items[item].entry]
     }
 
-    /// How far down the list's lines begin.
-    pub fn lead(&self) -> f32 {
-        LIST_TOP + if self.panel.is_some() { PANEL } else { 0. }
-    }
-
-    /// Nothing but the state panel is there to see.
+    /// Nothing but the state is there to see: it has the pane. Else it is a bar
+    /// above the list.
     pub fn alone(&self) -> bool {
         self.panel.is_some() && !self.drawn.list.lines.iter().any(|l| l.item().is_some())
     }
@@ -106,9 +101,9 @@ pub enum Panel {
     Empty { names: Vec<String>, month: bool },
     Loading { name: String, fetched: usize, others: bool },
     /// `waiting`: answers not sent yet.
-    Offline { as_of: Option<i64>, waiting: usize },
+    Offline { as_of: Option<i64>, waiting: usize, attempt: Attempt },
     /// Google answered, but not with events.
-    Failed { name: String, why: String, as_of: Option<i64> },
+    Failed { name: String, why: String, as_of: Option<i64>, attempt: Attempt },
     Connect { account: AccountId, name: String, connected: Vec<String> },
 }
 
@@ -125,17 +120,17 @@ pub fn names(all: &[String], last: &str) -> String {
 /// way, then what could be connected.
 fn panel(states: &[live::Status]) -> Option<Panel> {
     let shown = |s: &live::Status| matches!(s.state, State::Shown { .. });
-    let wrong = |s: &live::Status| match &s.state {
-        State::Shown { as_of, failed: Some(e) } => Some((Some(*as_of), e.clone())),
-        State::Failed(e) => Some((None, e.clone())),
+    let read = |s: &live::Status| match s.state {
+        State::Shown { as_of, .. } => Some(as_of),
         _ => None,
     };
-    let bad: Vec<_> = states.iter().filter_map(|s| wrong(s).map(|(at, e)| (s.account.name.clone(), at, e))).collect();
-    if bad.iter().any(|b| matches!(b.2, CalendarError::Offline(_))) {
-        return Some(Panel::Offline { as_of: bad.iter().filter_map(|b| b.1).min(), waiting: 0 });
+    let off: Vec<_> = states.iter().filter(|s| matches!(s.failed(), Some(CalendarError::Offline(_)))).collect();
+    if !off.is_empty() {
+        let attempt = Attempt { trying: off.iter().any(|s| s.attempt.trying), tried: off.iter().filter_map(|s| s.attempt.tried).max(), next: None };
+        return Some(Panel::Offline { as_of: off.iter().filter_map(|s| read(s)).min(), waiting: 0, attempt });
     }
-    if let Some((name, as_of, e)) = bad.into_iter().next() {
-        return Some(Panel::Failed { name, why: invite::trouble(&e), as_of });
+    if let Some((s, e)) = states.iter().find_map(|s| Some((s, s.failed()?))) {
+        return Some(Panel::Failed { name: s.account.name.clone(), why: invite::trouble(e), as_of: read(s), attempt: s.attempt });
     }
     let loading = states.iter().find_map(|s| match s.state {
         State::Loading { fetched } => Some(Panel::Loading { name: s.account.name.clone(), fetched, others: states.iter().any(shown) }),
@@ -246,10 +241,26 @@ impl CalendarArea {
         let line = list.lines.iter().position(|l| matches!(l, Line::Day(d) if *d >= day));
         let top = match line {
             Some(0) | None if day == p.today => 0.,
-            Some(n) => p.lead() - LIST_TOP + list.tops[n],
-            None => p.lead() + list.height,
+            Some(n) => list.tops[n],
+            None => LIST_TOP + list.height,
         };
         self.list.set_offset(point(px(0.), px(-top)));
+    }
+
+    /// What the list needs once its new room is known, before it is drawn in
+    /// it. The bar of a state takes room above the list, and a window gets
+    /// smaller: the scroll position stays, unless the chosen event was in
+    /// sight and would not be.
+    pub fn fit(&self, p: &Page) -> impl FnOnce(f32) + 'static {
+        let (s, was) = (self.list.clone(), self.room.clone());
+        let at = p.selected.and_then(|at| row(&p.drawn.list, at));
+        move |room| {
+            let was = was.replace(room);
+            let top = -f32::from(s.offset().y);
+            if let Some((from, to)) = at.filter(|(_, to)| *to <= top + was + 0.5 && *to > top + room) {
+                s.set_offset(point(px(0.), px(-(to - room).min(from))));
+            }
+        }
     }
 
     pub fn is_month(&self) -> bool {
@@ -279,11 +290,8 @@ impl CalendarArea {
         let Some(p) = self.page(w) else { return };
         let Some(at) = p.selected else { return };
         let list = &p.drawn.list;
-        if let Some(n) = list.lines.iter().position(|l| l.item() == Some(at)) {
-            // Its day's name stays in sight with a day's first event.
-            let above = if n > 0 && matches!(list.lines[n - 1], Line::Day(_)) { list.lines[n - 1].height() } else { 0. };
-            let top = p.lead() + list.tops[n];
-            reveal(&self.list, 0., top - above, top + list.lines[n].height());
+        if let Some((from, to)) = row(list, at) {
+            reveal(&self.list, 0., from, to);
         }
         self.place(&p);
         let (d, i) = (&p.book.days[at.0], &p.book.days[at.0].items[at.1]);
@@ -317,6 +325,14 @@ impl CalendarArea {
 
 fn uid(e: &fini_provider::calendar::Event) -> &str {
     if e.ical_uid.is_empty() { &e.id } else { &e.ical_uid }
+}
+
+/// Where the list draws an event, with its day's name above a day's first.
+fn row(list: &Shown, at: (usize, usize)) -> Option<(f32, f32)> {
+    let n = list.lines.iter().position(|l| l.item() == Some(at))?;
+    let above = if n > 0 && matches!(list.lines[n - 1], Line::Day(_)) { list.lines[n - 1].height() } else { 0. };
+    let top = LIST_TOP + list.tops[n];
+    Some((top - above, top + list.lines[n].height()))
 }
 
 /// Scroll so that `from` to `to` is in sight, in what was drawn last `less` the

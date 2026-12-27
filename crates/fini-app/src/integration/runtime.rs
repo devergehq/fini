@@ -298,6 +298,9 @@ pub struct CalendarLoop {
     reading: std::collections::BTreeMap<fini_core::AccountId, Arc<std::sync::atomic::AtomicUsize>>,
     /// Why each account's last read ended early.
     failed: std::collections::BTreeMap<fini_core::AccountId, fini_provider::calendar::CalendarError>,
+    /// Failed accounts whose Retry has not ended, and when it did.
+    retrying: std::collections::BTreeSet<fini_core::AccountId>,
+    tried: std::collections::BTreeMap<fini_core::AccountId, i64>,
     days: Days,
 }
 
@@ -319,7 +322,7 @@ struct Days {
 impl CalendarLoop {
     pub fn new(hub: &Hub, platform: Arc<dyn fini_platform::PlatformServices>) -> CalendarLoop {
         hub.wants_invites.store(true, std::sync::atomic::Ordering::SeqCst);
-        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), days: Default::default() }
+        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), retrying: Default::default(), tried: Default::default(), days: Default::default() }
     }
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
@@ -348,6 +351,12 @@ impl CalendarLoop {
                 None if nothing => drop(self.failed.insert(account.clone(), CalendarError::Other("Google Calendar didn't give any of this account's calendars.".into()))),
                 None => drop(self.failed.remove(&account)),
             }
+            let retried = self.retrying.remove(&account);
+            if !self.failed.contains_key(&account) {
+                self.tried.remove(&account);
+            } else if retried {
+                self.tried.insert(account.clone(), now);
+            }
             match failed {
                 None => {}
                 Some(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
@@ -366,6 +375,9 @@ impl CalendarLoop {
             for a in found {
                 crate::views::main::model::notice(shared, crate::calendar::withdrawn(&settings, &a));
             }
+        }
+        if crate::calendar::live::take_retry() {
+            self.retrying.extend(self.failed.keys().cloned());
         }
         if let Some(older) = crate::calendar::live::take_ask() {
             self.center.read_again(now, older, |a| self.reading.contains_key(a));
@@ -430,12 +442,13 @@ impl CalendarLoop {
     /// redraw when they changed or a minute has passed.
     fn show_days(&mut self, settings: &crate::settings::Settings, zone: &jiff::tz::TimeZone, now: i64, cx: &mut gpui::App) {
         use crate::calendar::{book, live};
-        let (center, reading, failed) = (&self.center, &self.reading, &self.failed);
+        let (center, reading, failed, tried) = (&self.center, &self.reading, &self.failed, &self.tried);
         let states = live::states(
             settings,
-            |a| center.agenda(a).cloned(),
+            |a| center.agenda(a)?.read_at(),
             |a| reading.get(a).map_or(0, |n| n.load(std::sync::atomic::Ordering::SeqCst)),
             |a| failed.get(a).cloned(),
+            |a| live::Attempt { trying: reading.contains_key(a), tried: tried.get(a).copied(), next: center.waits_until(a, now) },
         );
         let mut redraw = live::set_status(states);
         let d = &mut self.days;
