@@ -301,7 +301,6 @@ struct Kept {
     /// The Unread filter's rows, with the thread that stays though it is read.
     unread_rows: HashMap<Shows, (Option<ThreadId>, KeptRows)>,
     counts: HashMap<Shows, (usize, usize)>,
-    inbox: Option<usize>,
     unread_counts: Option<(Vec<View>, Vec<AccountId>, Rc<UnreadCounts>)>,
 }
 
@@ -1070,7 +1069,6 @@ impl Mailbox {
     fn put_right(&self, kept: &mut Kept, c: &Changed) -> bool {
         // Quick to work out from the lists again, or not worth it.
         kept.counts.clear();
-        kept.inbox = None;
         kept.unread_counts = None;
         let same_allowed = c.from[3] == c.to[3];
         let stays = |(view, _): &Shows, r: &mut KeptRows| {
@@ -1206,17 +1204,6 @@ impl Mailbox {
                 }
             }
             self.kept().counts.insert(key, n);
-            n
-        })
-    }
-
-    /// Threads with a message in the inbox, on every account.
-    pub fn inbox_total(&self) -> usize {
-        let kept = self.kept().inbox;
-        kept.unwrap_or_else(|| {
-            self.count_work();
-            let n = self.sorted().iter().filter(|(_, f)| f.has(INBOX)).count();
-            self.kept().inbox = Some(n);
             n
         })
     }
