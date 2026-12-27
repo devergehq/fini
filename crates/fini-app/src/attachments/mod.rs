@@ -7,12 +7,14 @@
 pub mod cache;
 pub mod cloud;
 pub mod desktop;
+pub mod drawing;
 pub mod download;
 pub mod handoff;
 pub mod meta;
 pub mod names;
 pub mod preview;
 pub mod risk;
+pub mod sheet;
 pub mod tnef;
 
 use crate::areas::{with_area, Area, Slot};
@@ -42,6 +44,9 @@ pub struct Strip {
     pub records: Vec<AttachmentRecord>,
     /// The focused chip; `None` while focus is in the body.
     pub focused: Option<usize>,
+    /// Each file's own risk where its bytes are here, by record id: what an
+    /// archive holds shows only then (REQ-ATT-14).
+    pub read: std::collections::HashMap<String, risk::Assessment>,
     /// Risk raise for this message (REQ-ATT-38).
     pub dmarc_failed: bool,
     pub in_screener: bool,
@@ -61,11 +66,8 @@ impl Strip {
     }
     /// The chip's risk, with its reasons (base assessment raised for the message).
     pub fn assessment(&self, r: &AttachmentRecord) -> risk::Assessment {
-        let mut base = risk::assess(&r.filename, &r.declared_type, None);
-        if r.risk == fini_store::attachments::Risk::Dangerous && base.level != fini_store::attachments::Risk::Dangerous {
-            base.level = r.risk;
-        }
-        risk::raised(&base, self.dmarc_failed, self.in_screener)
+        let own = self.read.get(&r.id).cloned().unwrap_or_else(|| risk::of_record(r));
+        risk::raised(&own, self.dmarc_failed, self.in_screener)
     }
 }
 
@@ -127,6 +129,12 @@ pub struct AttachmentsArea {
     /// Bytes of chips built from the message's raw source in memory, by
     /// record id (REQ-ATT-39): no cache lookup or download for these.
     pub raw: std::collections::HashMap<String, Vec<u8>>,
+    /// The HTML or SVG file shown over the reading pane (REQ-ATT-36).
+    pub sheet: Option<sheet::SharedSheet>,
+    /// Pictures of a sheet that has closed, for the window to let go.
+    pub let_go: Vec<std::sync::Arc<gpui::RenderImage>>,
+    /// The program that draws it: this one, unless a test names another.
+    pub program: Option<PathBuf>,
 }
 
 impl AttachmentsArea {
@@ -141,6 +149,7 @@ impl AttachmentsArea {
             self.strip.focused = None;
         }
         self.raw.clear();
+        self.strip.read.clear();
         self.strip.records = records.into_iter().filter(|r| r.disposition != fini_store::attachments::Disposition::CloudLink).collect();
         self.strip.html = html;
     }
@@ -152,6 +161,7 @@ impl AttachmentsArea {
         if !same {
             self.strip.focused = None;
         }
+        self.strip.read = chips.iter().map(|(r, b)| (r.id.clone(), risk::assess(&r.filename, &r.declared_type, Some(b)))).collect();
         self.raw = chips.iter().map(|(r, b)| (r.id.clone(), b.clone())).collect();
         self.strip.records = chips.into_iter().map(|(r, _)| r).collect();
         self.strip.html = html;
@@ -169,7 +179,17 @@ impl AttachmentsArea {
         let chips = meta::from_raw(&m.account_id, &m.id, thread, &sender, m.date_ms, &raw);
         let html = fini_mime::message::ParsedMessage::parse(&raw).html_bodies.into_iter().next().unwrap_or_default();
         self.show_raw(chips, html);
+        self.judge_sender(w);
         true
+    }
+
+    /// Read again what the message adds to its files' risk (REQ-ATT-38): the
+    /// sender may have been allowed since the strip was filled.
+    fn judge_sender(&mut self, w: &WindowModel) {
+        let Some(id) = self.strip.records.first().map(|r| r.message.clone()) else { return };
+        let m = w.shared.borrow().mailbox.messages.get(&id).cloned();
+        self.strip.in_screener = m.as_ref().is_some_and(crate::reader::sender::in_screener);
+        self.strip.dmarc_failed = m.and_then(|m| crate::reader::sender::facts_here(&m)).is_some_and(|f| f.auth == fini_core::security::phishing::Auth::Fail);
     }
 
     /// Load the strip for the focused thread's newest message: from its raw
@@ -321,6 +341,7 @@ impl AttachmentsArea {
     fn open(&mut self, w: &mut WindowModel, id: &str, app: Option<&str>, confirmed: bool) {
         let cmd = if app.is_some() { "fini.attachment.open_with" } else { "fini.attachment.open" };
         let Some((r, b)) = self.bytes_or_wait(w, &[id.to_string()], cmd, app).and_then(|v| v.into_iter().next()) else { return };
+        self.judge_sender(w);
         let a = self.strip.assessment(&r);
         let Some(s) = self.services.as_mut() else { return };
         let res = match app {
@@ -329,10 +350,25 @@ impl AttachmentsArea {
         };
         match res {
             Ok(Opened::NeedsConfirm(text)) => self.confirm = Some(Confirm { text, record: r.id.clone(), app: app.map(str::to_string) }),
-            Ok(Opened::Preview) => w.toast = Some(format!("Previewing {} in Fini", r.filename).into()),
+            Ok(Opened::Preview) => self.show_sheet(w, r, b),
             Ok(Opened::Opened(_)) => {}
             Err(e) => notice(&w.shared, format!("Could not open {}: {e}", r.filename)),
         }
+    }
+
+    pub fn close_sheet(&mut self) {
+        if let Some(s) = self.sheet.take() {
+            self.let_go.extend(std::mem::take(&mut s.borrow_mut().strips).into_values().flatten());
+        }
+    }
+
+    /// Show an HTML or SVG file over the reading pane; its chip has the keys.
+    fn show_sheet(&mut self, w: &mut WindowModel, r: AttachmentRecord, bytes: Vec<u8>) {
+        let Some(thread) = w.focused_thread() else { return };
+        self.strip.focused = self.strip.chips().iter().position(|c| c.id == r.id);
+        w.focus = Pane::Reader;
+        let program = self.program.clone().or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+        self.sheet = Some(std::rc::Rc::new(std::cell::RefCell::new(sheet::Sheet::new(r, thread, bytes, program))));
     }
 
     fn quick_look(&mut self, w: &mut WindowModel, start: usize, cmd: &'static str) {
@@ -345,6 +381,16 @@ impl AttachmentsArea {
                 }
                 return;
             }
+        }
+        // HTML and SVG are shown here, not by Quick Look: the file asked for, or
+        // the first when all are asked for and there is no other kind.
+        let chips = self.strip.chips();
+        let all = cmd.ends_with("_all") && chips.iter().any(|r| !preview::is_markup(r));
+        if let Some(id) = chips.get(start).filter(|r| !all && preview::is_markup(r)).map(|r| r.id.clone()) {
+            if let Some((r, b)) = self.bytes_or_wait(w, &[id], cmd, None).and_then(|v| v.into_iter().next()) {
+                self.show_sheet(w, r, b);
+            }
+            return;
         }
         let ids: Vec<String> = self.strip.chips().iter().map(|r| r.id.clone()).collect();
         let Some(items) = self.bytes_or_wait(w, &ids, cmd, None) else { return };
@@ -454,6 +500,21 @@ impl Area for AttachmentsArea {
                 }
                 "fini.attachment.confirm" => {}
                 c if c.starts_with("fini.attachment.") => return true,
+                _ => {}
+            }
+        }
+        if let Some(s) = self.sheet.clone() {
+            match cmd {
+                // Space again, Esc and Close: the chip keeps the focus.
+                "fini.attachment.quick_look" | "fini.attachment.quick_look_all" | "fini.attachment.leave" => {
+                    self.close_sheet();
+                    return true;
+                }
+                "fini.attachment.open" | "fini.attachment.open_with" | "fini.attachment.next" | "fini.attachment.previous" | "fini.attachment.focus_strip" => return true,
+                "fini.page_down" | "fini.page_up" if w.focus == Pane::Reader => {
+                    s.borrow().page(cmd == "fini.page_down");
+                    return true;
+                }
                 _ => {}
             }
         }

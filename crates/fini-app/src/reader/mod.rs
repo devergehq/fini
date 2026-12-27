@@ -10,6 +10,7 @@
 
 pub mod fetch;
 pub mod select;
+pub mod sender;
 pub mod source;
 pub mod state;
 
