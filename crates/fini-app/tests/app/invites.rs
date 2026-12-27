@@ -558,3 +558,50 @@ fn att_23_one_date_of_a_series_never_answers_the_series() {
     assert_eq!(run(vec![series.clone()]), ["list weekly"], "the series is left alone");
     assert_eq!(run(vec![series, one])[1], "answer one-date patrick@client.example declined");
 }
+
+/// What Google answers after an account was removed writes nothing for it: the
+/// wipe has passed. An open question about it goes too.
+#[gpui::test]
+fn sec_29_an_answer_that_comes_after_the_removal_stores_nothing(cx: &mut TestAppContext) {
+    let client = AccountId::new("client");
+    let mut r = open(cx, 0, OfflineCalendar::new(true, vec![event("quarterly", "patrick@client.example", Response::NeedsAction)]));
+    let store = fini_app::storage::installed().expect("the offline store").store;
+    let rows = || store.state_with_prefix(&client, "invite").unwrap().len();
+    r.click("invite-0-button-0");
+    assert_eq!(rows(), 1, "a given answer is remembered");
+    let key = invite::Key::new(&client, &INVITES[0].invite());
+    let i = INVITES[0].invite();
+    desk().borrow_mut().click(&key, &i, &[who("client", false)], Act::Answer(fini_mime::invite::Answer::No));
+    assert!(desk().borrow().sheet.is_some());
+
+    for (k, _) in store.state_with_prefix(&client, "").unwrap() {
+        store.delete_state(&client, &k).unwrap();
+    }
+    invite::forget(&client, &[]);
+    assert!(desk().borrow().sheet.is_none() && desk().borrow_mut().take_jobs().is_empty());
+    let late = invite::Done::Answered { key, answer: fini_mime::invite::Answer::No, start: String::new(), result: Ok(event("quarterly", "patrick@client.example", Response::Declined)) };
+    desk().borrow_mut().done(late, |_| String::new(), 0);
+    assert_eq!(rows(), 0, "nothing is stored for an account that is gone");
+}
+
+/// An event added to another account's calendar, and that account removed: the
+/// invite can be added and answered again, in the calendar that is left.
+#[gpui::test]
+fn sec_29_an_invite_whose_calendar_was_removed_can_be_answered_again(cx: &mut TestAppContext) {
+    let (client, other) = (AccountId::new("client"), AccountId::new("deverge"));
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    let key = invite::Key::new(&client, &INVITES[4].invite());
+    let added = invite::Done::Added { key: key.clone(), calendar: other.clone(), result: Ok(event("vendor", "pat@deverge.example", Response::NeedsAction)) };
+    desk().borrow_mut().done(added, |_| String::new(), 0);
+    assert_eq!(desk().borrow_mut().entry(&key).remembered.calendar_of(&client), other);
+    // Also after a relaunch, when only the store knows.
+    *desk().borrow_mut() = invite::Desk::default();
+    desk().borrow_mut().set_zone(dc::melbourne());
+
+    invite::forget(&other, &[client.clone()]);
+    assert_eq!(desk().borrow_mut().entry(&key).remembered.calendar_of(&client), client);
+    r.vcx.update(|_, cx| cx.refresh_windows());
+    r.settle();
+    r.click("invite-0-button-0");
+    assert_eq!(r.calls().last().unwrap(), "import vendor patrick@client.example");
+}
