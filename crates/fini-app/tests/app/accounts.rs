@@ -423,3 +423,31 @@ async fn prv_29_an_account_id_is_never_used_twice() {
         assert!(seen.insert(id), "given out twice");
     }
 }
+
+/// The calendar goes before the wipe starts, also when sync is still busy with
+/// the account and the wipe goes on without it: an answer that comes while it
+/// waits, or after it, leaves no row.
+#[tokio::test]
+async fn sec_29_the_calendar_goes_before_the_wipe_also_when_sync_is_busy() {
+    use fini_app::reader::invite::{self, desk, Done, Key};
+    use fini_mime::invite::Answer;
+    let mut s = synced().await;
+    let (id, store) = (s.account.clone(), s.e.store.clone());
+    let rows = || store.state_with_prefix(&id, "invite").unwrap().len();
+    let answered = || {
+        let key = Key { account: id.clone(), uid: "u-1".into(), instance: String::new() };
+        let event = fini_provider::calendar::CalendarEvent { id: "e-1".into(), ical_uid: "u-1".into(), cancelled: false, me: None, mine: false, link: None, imported: false, original_start_ms: None };
+        desk().borrow_mut().done(Done::Answered { key, answer: Answer::Yes, start: String::new(), result: Ok(event) }, |_| String::new(), 0);
+    };
+    answered();
+    assert_eq!(rows(), 1, "kept while the account is here");
+    let wipe = s.remove(std::time::Duration::from_millis(50));
+    assert!(invite::is_gone(&id) && !s.integ.hub.calendars.lock().unwrap().contains_key(&id), "before the wipe has started");
+    // Sync never runs here, so the wipe gives up waiting for it.
+    let (r, ()) = tokio::join!(wipe, async { answered() });
+    r.unwrap().unwrap();
+    assert_eq!(rows(), 0, "nor from the answer that came meanwhile");
+    answered();
+    s.integ.tick(1_765_400_000_000).await;
+    assert_eq!(rows(), 0, "nor from one after it");
+}

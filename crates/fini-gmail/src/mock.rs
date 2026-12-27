@@ -112,8 +112,14 @@ pub struct MockState {
     /// refresh token → client_id
     refresh_tokens: HashMap<String, String>,
     access_tokens: BTreeSet<String>,
+    /// token (refresh or access) → the scopes it was granted
+    token_scopes: HashMap<String, String>,
+    /// What the user leaves ticked on the consent page; all that was asked when unset.
+    pub consent_scope: Option<String>,
     /// The Google account the user picks on the consent page (the ID token's `email`).
     pub consent_email: Option<String>,
+    /// The primary calendar's events, as the API returns them.
+    pub events: Vec<serde_json::Value>,
     codes: HashMap<String, AuthCode>,
     authorize_error: Option<String>,
     refresh_token_expires_in: Option<u64>,
@@ -692,11 +698,14 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 // Google returns one when `openid` was asked for, naming the account when `email` was.
                 let asked = |x: &str| ac.scope.split_whitespace().any(|s| s == x);
                 let id_token = s.consent_email.as_ref().filter(|_| asked("openid") && asked("email")).map(|e| format!("h.{}.s", URL_SAFE_NO_PAD.encode(serde_json::json!({ "email": e }).to_string())));
+                let scope = s.consent_scope.clone().unwrap_or(ac.scope);
+                s.token_scopes.insert(rt.clone(), scope.clone());
+                s.token_scopes.insert(at.clone(), scope.clone());
                 return ok(&TokenResponse {
                     access_token: at,
                     expires_in: 3599,
                     refresh_token: Some(rt),
-                    scope: Some(ac.scope),
+                    scope: Some(scope),
                     token_type: Some("Bearer".into()),
                     id_token,
                     refresh_token_expires_in: expires,
@@ -708,11 +717,13 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                     return json(400, fixtures::token_error("invalid_grant"));
                 }
                 let at = s.issue_access_token();
+                let scope = s.token_scopes.get(&rt).cloned().unwrap_or_else(|| crate::oauth::BASE_SCOPES.join(" "));
+                s.token_scopes.insert(at.clone(), scope.clone());
                 return ok(&TokenResponse {
                     access_token: at,
                     expires_in: 3599,
                     refresh_token: None,
-                    scope: Some("https://www.googleapis.com/auth/gmail.modify openid email".into()),
+                    scope: Some(scope),
                     token_type: Some("Bearer".into()),
                     id_token: None,
                     refresh_token_expires_in: expires,
@@ -720,6 +731,46 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             }
             _ => return json(400, "{\"error\":\"unsupported_grant_type\"}"),
         }
+    }
+
+    if let Some(rest) = path.strip_prefix("/calendar/v3/calendars/primary/events") {
+        let token = auth.strip_prefix("Bearer ").unwrap_or("");
+        if !s.access_tokens.contains(token) {
+            return json(401, fixtures::ERROR_401);
+        }
+        if !s.token_scopes.get(token).is_some_and(|sc| crate::oauth::has_scope(sc, crate::oauth::CALENDAR_EVENTS)) {
+            return json(403, r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#);
+        }
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        return match (method.as_str(), rest) {
+            ("GET", "") => {
+                let items: Vec<_> = s.events.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str())).map(calendar_view).collect();
+                ok(&serde_json::json!({ "items": items }))
+            }
+            ("POST", "/import") => {
+                let mut e = sent;
+                e["id"] = s.next("imported").into();
+                // Google marks the calendar owner's own row.
+                e["attendees"][0]["self"] = true.into();
+                s.events.push(e.clone());
+                ok(&e)
+            }
+            ("PATCH", id) => {
+                let Some(e) = s.events.iter_mut().find(|e| e["id"] == id.trim_start_matches('/')) else { return json(404, fixtures::ERROR_404) };
+                // With `attendeesOmitted` only the rows given change; without it the array is replaced.
+                if sent["attendeesOmitted"] == true {
+                    for given in sent["attendees"].as_array().into_iter().flatten() {
+                        for row in e["attendees"].as_array_mut().into_iter().flatten().filter(|r| r["email"] == given["email"]) {
+                            row["responseStatus"] = given["responseStatus"].clone();
+                        }
+                    }
+                } else {
+                    e["attendees"] = sent["attendees"].clone();
+                }
+                ok(&calendar_view(e))
+            }
+            _ => json(404, fixtures::ERROR_404),
+        };
     }
 
     let Some(rest) = path.strip_prefix("/gmail/v1/users/me/") else {
@@ -939,6 +990,18 @@ pub fn raw_of(mock: &MockGmail, id: &str) -> Option<Vec<u8>> {
 /// Status code helper for tests.
 pub fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).expect("status")
+}
+
+/// An event as Google sends it: with `attendeesOmitted` on it (a long guest
+/// list, or one the organiser hides) only the asker's own row is there.
+fn calendar_view(e: &serde_json::Value) -> serde_json::Value {
+    let mut e = e.clone();
+    if e["attendeesOmitted"] == true {
+        if let Some(rows) = e["attendees"].as_array_mut() {
+            rows.retain(|r| r["self"] == true);
+        }
+    }
+    e
 }
 
 #[cfg(test)]

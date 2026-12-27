@@ -3,6 +3,7 @@
 //! `batchModify`, drafts, send-as import and OAuth (PKCE + loopback). **No send code**
 //! (D32): sending lives only in `fini-send`.
 
+pub mod calendar;
 pub mod credentials;
 pub mod oauth;
 pub mod onboarding;
