@@ -2,7 +2,7 @@
 //! the day looked at, the event chosen, the accounts hidden. Drawing is in
 //! `views/calendar`; the days come ready-made from [`super::live`].
 
-use super::book::{self, Accounts, Block, Book, Entry, Line, Shown, DAYS, WEEK};
+use super::book::{self, Accounts, Block, Book, Entry, Line, Shown};
 use super::answers::{self, Ask};
 use super::live::{self, Attempt, State};
 use crate::areas::Area;
@@ -49,7 +49,7 @@ pub struct Drawn {
     pub next: Option<usize>,
 }
 
-type Of = (Accounts, usize, usize, i64);
+type Of = (Accounts, usize, i64);
 
 #[derive(Default)]
 pub struct CalendarArea {
@@ -60,8 +60,6 @@ pub struct CalendarArea {
     open: bool,
     pub detail: ScrollHandle,
     hidden: BTreeSet<AccountId>,
-    /// All 30 days in the list, not just the next 7.
-    month: bool,
     /// The strip shows every invite.
     pub more: bool,
     pub list: ScrollHandle,
@@ -86,7 +84,6 @@ pub struct Page {
     /// `selected` is open.
     pub open: bool,
     pub panel: Option<Panel>,
-    pub month: bool,
 }
 
 impl Page {
@@ -104,7 +101,7 @@ impl Page {
 /// The States frame's panels (REQ-WIN-30).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Panel {
-    Empty { names: Vec<String>, month: bool },
+    Empty { names: Vec<String> },
     Loading { name: String, fetched: usize, others: bool },
     /// `waiting`: answers not sent yet.
     Offline { as_of: Option<i64>, waiting: usize, attempt: Attempt },
@@ -174,16 +171,15 @@ impl CalendarArea {
         let shown = Accounts::of(b.accounts.iter().enumerate().filter(|(_, a)| self.is_shown(w, &a.id)).map(|(n, _)| n));
         let today = b.day_of(now).unwrap_or(0);
         let day = self.day.and_then(|d| b.days.iter().position(|x| x.date == d)).filter(|d| *d >= today).unwrap_or(today);
-        let end = if self.month { DAYS } else { (today + WEEK).min(DAYS) };
-        let of: Of = (shown, day, end, now.div_euclid(60_000));
+        let of: Of = (shown, day, now.div_euclid(60_000));
         let kept = self.drawn.borrow().as_ref().filter(|(k, o, _)| *o == of && std::ptr::eq(k.as_ptr(), Arc::as_ptr(&b))).map(|(.., d)| d.clone());
         let drawn = kept.unwrap_or_else(|| {
             let next = b.next(now, shown).and_then(|e| b.entries.iter().position(|x| std::ptr::eq(x, e)));
-            let d = Rc::new(Drawn { list: Shown::new(&b, today..end, shown, now), blocks: book::grid(&b, day, shown), asks: b.asks(now, shown), next });
+            let d = Rc::new(Drawn { list: Shown::new(&b, today..b.days.len(), shown, now), blocks: book::grid(&b, day, shown), asks: b.asks(now, shown), next });
             *self.drawn.borrow_mut() = Some((Arc::downgrade(&b), of, d.clone()));
             d
         });
-        let mut page = Page { now, shown, today, day, drawn, selected: None, open: false, panel: None, month: self.month, book: b };
+        let mut page = Page { now, shown, today, day, drawn, selected: None, open: false, panel: None, book: b };
         let picked = self.picked(&page);
         // One that was cancelled or hidden meanwhile closes.
         page.open = self.open && picked.is_some();
@@ -191,7 +187,7 @@ impl CalendarArea {
         let states: Vec<_> = live::status().into_iter().filter(|s| self.is_shown(w, &s.account.id)).collect();
         page.panel = panel(&states).or_else(|| {
             let none = !page.drawn.list.lines.iter().any(|l| l.item().is_some());
-            none.then(|| Panel::Empty { names: states.into_iter().map(|s| s.account.name).collect(), month: self.month })
+            none.then(|| Panel::Empty { names: states.into_iter().map(|s| s.account.name).collect() })
         });
         Some(page)
     }
@@ -267,7 +263,6 @@ impl CalendarArea {
 
     fn look_at(&mut self, p: &Page, day: usize) {
         self.day = (day != p.today).then(|| p.book.days[day].date);
-        self.month |= day >= p.today + WEEK;
     }
 
     /// Go to a day, with none of its events chosen.
@@ -302,14 +297,6 @@ impl CalendarArea {
                 s.set_offset(point(px(0.), px(-(to - room).min(from))));
             }
         }
-    }
-
-    pub fn is_month(&self) -> bool {
-        self.month
-    }
-
-    pub fn thirty_days(&mut self) {
-        self.month = true;
     }
 
     fn step(&mut self, w: &WindowModel, by: isize) {
