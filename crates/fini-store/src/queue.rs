@@ -113,6 +113,23 @@ impl Store {
         self.writer().call(move |c| Ok(c.execute("DELETE FROM outbox WHERE account_id=?1 AND seq<=?2", params![a.as_str(), seq as i64])?))
     }
 
+    /// Give entries another payload, in their place, or take them out (`None`).
+    /// All of them or none.
+    pub fn outbox_rewrite(&self, account: &AccountId, changes: Vec<(u64, Option<Vec<u8>>)>) -> Result<(), StoreError> {
+        let a = account.clone();
+        self.writer().call(move |c| {
+            let tx = c.transaction()?;
+            for (seq, p) in &changes {
+                match p {
+                    Some(p) => tx.execute("UPDATE outbox SET payload=?3 WHERE account_id=?1 AND seq=?2", params![a.as_str(), *seq as i64, p])?,
+                    None => tx.execute("DELETE FROM outbox WHERE account_id=?1 AND seq=?2", params![a.as_str(), *seq as i64])?,
+                };
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     // ---- scheduled sends ----
 
     pub fn schedule_send(&self, row: &ScheduledRow) -> Result<(), StoreError> {

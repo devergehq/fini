@@ -16,7 +16,7 @@ use fini_core::label::Label;
 use fini_core::triage::LabelDelta;
 use fini_mime::localauth::{LocalAuthResult, TxtSource};
 use fini_platform::badge::{BadgeController, MailClass as BadgeClass, UnreadCounts};
-use fini_provider::model::LabelOp;
+use fini_provider::model::{LabelOp, MessageMeta};
 use fini_provider::{Provider, ProviderError};
 use fini_sync::auth::{AccountAuth, Clock};
 use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, RejectedOp, SharedTxtSource, SyncState, SyncStore};
@@ -511,12 +511,28 @@ impl Linked {
 
     /// Provider labels with this message's pending local changes applied over
     /// them, in the order they were made.
-    fn overlaid(&self, id: &str, mut labels: BTreeSet<Label>) -> BTreeSet<Label> {
-        for p in self.pending.iter().filter(|p| p.message.as_str() == id) {
-            labels.retain(|l| !p.remove.contains(l));
-            labels.extend(p.add.iter().cloned());
+    fn overlaid(&self, id: &str, labels: BTreeSet<Label>) -> BTreeSet<Label> {
+        overlay(labels, self.pending.iter().filter(|p| p.message.as_str() == id))
+    }
+
+    /// Hand one change of many messages to the outbox.
+    fn queue_change(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) {
+        let probe = LabelDelta { message: ids[0].clone(), add: add.clone(), remove: remove.clone() };
+        let mut op = self.sync.op_for_delta(&probe);
+        op.message_ids = ids.iter().map(|m| m.0.clone()).collect();
+        // One line per change handed to the provider; "sync: change accepted"
+        // follows when Gmail takes it, "sync: change refused" when it does not.
+        tracing::info!(
+            account = %self.sync.account.as_str(),
+            messages = ids.len(),
+            add = ?add.iter().map(Label::name).collect::<Vec<_>>(),
+            remove = ?remove.iter().map(Label::name).collect::<Vec<_>>(),
+            "triage: change queued"
+        );
+        self.sync.apply_local(vec![op]);
+        for m in ids {
+            self.pending.push(Pending { message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
         }
-        labels
     }
 
     /// Once the outbox is empty every pending change has been accepted: each
@@ -528,6 +544,23 @@ impl Linked {
         self.pending.retain(|p| p.since_accepted <= STALE_ECHO_SYNCS);
     }
 }
+
+fn overlay<'a>(mut labels: BTreeSet<Label>, pending: impl IntoIterator<Item = &'a Pending>) -> BTreeSet<Label> {
+    for p in pending {
+        labels.retain(|l| !p.remove.contains(l));
+        labels.extend(p.add.iter().cloned());
+    }
+    labels
+}
+
+/// A label Fini decides, which a Local-only account never gets. The state
+/// message's own label is no decision about a message.
+fn is_decision(l: &Label) -> bool {
+    *l != Label::State && fini_core::label::is_fini_name(&l.name())
+}
+
+/// Saved labels handed over per step: what the user does meanwhile goes between.
+pub const HAND_OVER_CHUNK: usize = 500;
 
 /// Messages added to the inbox per step of a load: the window draws after each.
 pub const LOAD_CHUNK: usize = 50;
@@ -551,22 +584,7 @@ impl LabelSink for OutboxSink<'_> {
         if ids.is_empty() {
             return Ok(());
         }
-        let probe = LabelDelta { message: ids[0].clone(), add: add.clone(), remove: remove.clone() };
-        let mut op = l.sync.op_for_delta(&probe);
-        op.message_ids = ids.iter().map(|m| m.0.clone()).collect();
-        // One line per change handed to the provider; "sync: change accepted"
-        // follows when Gmail takes it, "sync: change refused" when it does not.
-        tracing::info!(
-            account = %account.as_str(),
-            messages = ids.len(),
-            add = ?add.iter().map(Label::name).collect::<Vec<_>>(),
-            remove = ?remove.iter().map(Label::name).collect::<Vec<_>>(),
-            "triage: change queued"
-        );
-        l.sync.apply_local(vec![op]);
-        for m in ids {
-            l.pending.push(Pending { message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
-        }
+        l.queue_change(ids, add, remove);
         let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).collect();
         l.refresh_seen(&ids);
         Ok(())
@@ -789,6 +807,10 @@ impl Integration {
         self.flush(now_ms);
         let ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
         for id in ids {
+            self.hand_over(&id, now_ms);
+            if !self.keep_local(&id) {
+                continue;
+            }
             let l = self.accounts.get_mut(&id).unwrap();
             let written = std::mem::take(&mut l.late_written);
             l.sync.late_done(&written);
@@ -815,9 +837,114 @@ impl Integration {
         }
     }
 
+    /// An account that was Local only gets the `Fini/*` labels saved on this Mac,
+    /// once (D207): each goes into the outbox, and only then is the saved copy
+    /// dropped, so a quit half way loses nothing. The triage lock is never held
+    /// while the store is written.
+    fn hand_over(&mut self, id: &AccountId, now_ms: i64) {
+        let owed = self.hub.triage.lock().unwrap().owed(id);
+        let Some(l) = self.accounts.get(id).filter(|_| !owed.is_empty()) else { return };
+        let saved: HashSet<String> = match l.store.saved_states(id, super::saved::LABELS_PREFIX) {
+            Ok(rows) => rows.into_iter().map(|(k, _)| k[super::saved::LABELS_PREFIX.len()..].to_string()).collect(),
+            Err(why) => return tracing::warn!(account = %id.as_str(), %why, "triage state: saved labels not handed over yet"),
+        };
+        let names = l.names();
+        let decisions = |m: &MessageMeta| labels_of(m, &names).into_iter().filter(is_decision).collect::<BTreeSet<_>>();
+        let there: HashMap<String, BTreeSet<Label>> = l.store.messages(id).iter().map(|m| (m.provider_message_id.clone(), decisions(m))).collect();
+        // By change, so that messages with the same one follow each other: the
+        // provider takes up to 1,000 of them in one request.
+        let (mut todo, mut same) = (BTreeMap::<_, Vec<MessageId>>::new(), vec![]);
+        for part in owed.chunks(HAND_OVER_CHUNK) {
+            let here = self.hub.triage.lock().unwrap().fini_labels_now(id, part);
+            for (m, here) in part.iter().zip(here) {
+                let there = there.get(m.as_str()).cloned().unwrap_or_default();
+                if saved.contains(m.as_str()) || !there.iter().eq(here.iter().filter(|l| is_decision(l))) {
+                    todo.entry((here, there)).or_default().push(m.clone());
+                } else {
+                    same.push(m.clone());
+                }
+            }
+        }
+        let todo: Vec<MessageId> = todo.into_values().flatten().collect();
+        self.hub.triage.lock().unwrap().handed_over(id, &same, false);
+        for part in todo.chunks(HAND_OVER_CHUNK) {
+            self.flush(now_ms);
+            let here = self.hub.triage.lock().unwrap().fini_labels_now(id, part);
+            let l = self.accounts.get_mut(id).unwrap();
+            let mut groups: BTreeMap<(BTreeSet<Label>, BTreeSet<Label>), Vec<MessageId>> = BTreeMap::new();
+            for (m, here) in part.iter().zip(here) {
+                // Mail that is gone has nothing to hand over.
+                let Some(there) = l.store.message(id, m.as_str()).map(|m| decisions(&m)) else { continue };
+                let add: BTreeSet<Label> = here.iter().filter(|l| is_decision(l) && !there.contains(l)).cloned().collect();
+                let remove: BTreeSet<Label> = there.difference(&here).cloned().collect();
+                if !add.is_empty() || !remove.is_empty() {
+                    groups.entry((add, remove)).or_default().push(m.clone());
+                }
+            }
+            for ((add, remove), ids) in groups {
+                l.queue_change(&ids, &add, &remove);
+                l.refresh_seen(&ids.into_iter().map(|m| m.0).collect::<Vec<_>>());
+            }
+            self.hub.triage.lock().unwrap().handed_over(id, part, true);
+            self.hub.save_triage();
+        }
+        if !todo.is_empty() {
+            tracing::info!(account = %id.as_str(), messages = todo.len(), "triage state: saved labels handed to the account");
+        }
+    }
+
+    /// A Local-only account never gets a `Fini/*` label, not even from a change
+    /// that already waited when it became one (D207): the label is saved here,
+    /// then taken out of the outbox. `false` when that failed: nothing may be
+    /// sent before it works.
+    fn keep_local(&mut self, id: &AccountId) -> bool {
+        let local = self.hub.triage.lock().unwrap().local_only(id);
+        let Some(l) = self.accounts.get_mut(id).filter(|_| local) else { return true };
+        let waiting = l.sync.waiting_with(fini_core::label::is_fini_name);
+        if waiting.is_empty() {
+            return true;
+        }
+        let names = l.names();
+        let ids: BTreeSet<&String> = waiting.iter().flat_map(|op| &op.message_ids).collect();
+        let ids: Vec<String> = ids.into_iter().cloned().collect();
+        let kept = ids.iter().filter_map(|m| l.store.message(id, m)).map(|m| {
+            let labels = labels_of(&m, &names).iter().filter(|l| is_decision(l)).map(Label::name).collect();
+            (MessageId::new(m.provider_message_id), labels)
+        });
+        let kept = kept.collect();
+        self.hub.triage.lock().unwrap().keep_labels(id, kept);
+        self.hub.save_triage();
+        if self.hub.triage.lock().unwrap().labels_unsaved(id) {
+            return false;
+        }
+        if let Err(why) = l.sync.drop_waiting(fini_core::label::is_fini_name) {
+            tracing::error!(account = %id.as_str(), %why, "triage: changes held back; Fini will try again");
+            return false;
+        }
+        // The same out of what is laid over the account's own labels.
+        let label = |x: &String| Label::parse(names.get(x).unwrap_or(x));
+        for op in waiting.iter().rev() {
+            let (add, remove): (BTreeSet<Label>, BTreeSet<Label>) = (op.add.iter().map(label).collect(), op.remove.iter().map(label).collect());
+            for m in &op.message_ids {
+                if let Some(p) = l.pending.iter_mut().rev().find(|p| p.message.as_str() == m && add.is_subset(&p.add) && remove.is_subset(&p.remove)) {
+                    p.add.retain(|l| !add.contains(l));
+                    p.remove.retain(|l| !remove.contains(l));
+                }
+            }
+        }
+        l.pending.retain(|p| !p.add.is_empty() || !p.remove.is_empty());
+        // Mail that has not loaded yet must still look new to the load.
+        l.refresh_seen(&ids.iter().filter(|m| l.seen.contains_key(*m)).cloned().collect::<Vec<_>>());
+        tracing::info!(account = %id.as_str(), messages = ids.len(), "triage: Local only now; labels that waited are kept on this Mac");
+        true
+    }
+
     /// `fini.reauth_account`: the sync engine's interactive sign-in, after
     /// which queued writes replay at once (REQ-PRV-10).
     pub async fn reauthenticate(&mut self, account: &AccountId, now_ms: i64) {
+        if !self.keep_local(account) {
+            return;
+        }
         let Some(l) = self.accounts.get_mut(account) else { return };
         let outcome = l.sync.reauthenticate().await;
         if let ReauthOutcome::OtherAccount(why) = &outcome {
@@ -870,8 +997,13 @@ impl Integration {
         let cached = l.store.messages(id);
         let mut fresh = vec![];
         let mut changed: Vec<(MessageId, BTreeSet<Label>, BTreeSet<Label>)> = vec![];
+        let mut pending: HashMap<&str, Vec<&Pending>> = HashMap::new();
+        for p in &l.pending {
+            pending.entry(p.message.as_str()).or_default().push(p);
+        }
         for m in &cached {
-            let now = l.overlaid(&m.provider_message_id, labels_of(m, &names));
+            let over = pending.get(m.provider_message_id.as_str()).into_iter().flatten().copied();
+            let now = overlay(labels_of(m, &names), over);
             match l.seen.get(&m.provider_message_id) {
                 None => fresh.push(m.clone()),
                 Some(before) if *before != now => {

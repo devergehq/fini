@@ -10,9 +10,9 @@ use crate::screener::{Decision, ScreenerBook};
 use crate::snooze::{SnoozePreset, Snoozes};
 use crate::view::{AccountFilter, View};
 use fini_core::undo::UNDO_CAPACITY;
-use fini_core::{AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
+use fini_core::{Account, AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
 use fini_rules::{ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Settings the engine reads (12 Settings › Inbox & Triage, Notifications).
 #[derive(Clone, Debug)]
@@ -211,6 +211,11 @@ pub struct Triage {
     pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
     /// What is out of date in each account's saved state (D187).
     pub(crate) unsaved: BTreeMap<AccountId, crate::state::Unsaved>,
+    /// Messages whose `Fini/*` labels are still to be handed to the provider,
+    /// on accounts that were Local only before (D207).
+    pub(crate) owed: BTreeMap<AccountId, BTreeSet<MessageId>>,
+    /// Accounts that stopped being Local only while Fini runs.
+    pub(crate) switched: BTreeSet<AccountId>,
 }
 
 /// The provider half of a local delta: Local-only accounts keep every
@@ -244,6 +249,8 @@ impl Triage {
             pending_overrides: vec![],
             pending_local: HashMap::new(),
             unsaved: BTreeMap::new(),
+            owed: BTreeMap::new(),
+            switched: BTreeSet::new(),
         }
     }
 
@@ -253,7 +260,20 @@ impl Triage {
     }
 
     pub fn add_account(&mut self, info: AccountInfo) {
+        let id = info.account.id.clone();
+        let before = self.inbox.account(&id).map(AccountInfo::local_only);
         self.inbox.add_account(info);
+        self.storage_changed(&id, before);
+    }
+
+    /// Settings changed an account: its identity, its Screener switch, or
+    /// where its `Fini/*` labels are kept.
+    pub fn set_account(&mut self, id: &AccountId, account: Account) {
+        let before = self.inbox.account(id).map(AccountInfo::local_only);
+        if let Some(a) = self.inbox.account_mut(id) {
+            a.account = account;
+        }
+        self.storage_changed(id, before);
     }
 
     /// Remove an account, its mail and what was decided for it from the model
@@ -263,7 +283,7 @@ impl Triage {
         self.inbox.remove_account(id)
     }
 
-    fn local_only(&self, a: &AccountId) -> bool {
+    pub fn local_only(&self, a: &AccountId) -> bool {
         self.inbox.account(a).is_some_and(AccountInfo::local_only)
     }
 

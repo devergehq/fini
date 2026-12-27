@@ -153,6 +153,11 @@ impl SyncStore for Store {
         }
     }
 
+    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<LabelOp>)>) -> Result<(), String> {
+        let bytes = |op: LabelOp| serde_json::to_vec(&op).expect("serialisable");
+        self.outbox_rewrite(a, changes.into_iter().map(|(seq, op)| (seq, op.map(bytes))).collect()).map_err(|e| e.to_string())
+    }
+
     fn send_as(&self, a: &AccountId) -> (Vec<SendAsAlias>, Option<u64>) {
         get::<(Vec<SendAsAlias>, Option<u64>)>(self, a, SEND_AS).unwrap_or_default()
     }

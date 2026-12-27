@@ -84,6 +84,8 @@ struct FakeGmail {
     s: Mutex<GmailState>,
     latency_ms: AtomicUsize,
     revoked: AtomicBool,
+    /// No network.
+    offline: AtomicBool,
     gets: AtomicUsize,
     /// Source fetches: how long each takes, how many ran at once, in what order,
     /// and how many messages the inbox already held when each one started.
@@ -143,6 +145,9 @@ impl FakeGmail {
     }
 
     fn check(&self) -> ProviderResult<()> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(ProviderError::Offline("no network".into()));
+        }
         if self.revoked.load(Ordering::SeqCst) {
             return Err(ProviderError::Auth(AuthFailure::InvalidGrant { code: "invalid_grant".into() }));
         }
@@ -4910,4 +4915,467 @@ fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
     }
     world.tick();
     assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
+}
+
+// ───────────────────────── where an account's labels are kept, changed in Settings (REQ-TRI-47, D207) ─────────────────────────
+
+/// Settings with "me" owned as `o`, its Screener on.
+fn settings_owned(o: Ownership) -> fini_app::settings::Settings {
+    let mut s = fini_app::settings::Settings::default();
+    s.add_account("me", ProviderKind::Gmail, "me@fini.example", "Me", o);
+    s.set_screener("me", true);
+    s
+}
+
+impl World {
+    /// Settings › Accounts › Ownership, on "me".
+    fn own(&mut self, o: Ownership) {
+        let s = settings_owned(o);
+        integration::runtime::apply_settings(&self.hub(), &s);
+        self.accts[0].info.account = s.core_account("me").unwrap();
+    }
+    /// The same change, with Fini gone before anything else ran.
+    fn own_and_die(&mut self, o: Ownership) {
+        self.accts[0].info.account = settings_owned(o).core_account("me").unwrap();
+        self.restart();
+    }
+    fn restart(&mut self) {
+        self.relaunch();
+        self.tick();
+        self.tick();
+    }
+    /// Until a change Gmail reports is no longer taken for an echo of Fini's own.
+    fn settle(&mut self) {
+        for _ in 0..=integration::engine::STALE_ECHO_SYNCS {
+            self.tick();
+        }
+    }
+    /// Another device changes a message's labels, by name.
+    fn elsewhere(&self, id: &str, add: &[&str], remove: &[&str]) {
+        let g = self.gmail("me");
+        let lid = |n: &&str| if n.contains('/') { self.rt.block_on(g.ensure_label(n)).unwrap() } else { n.to_string() };
+        let (add, remove): (Vec<String>, Vec<String>) = (add.iter().map(lid).collect(), remove.iter().map(lid).collect());
+        let mut s = g.s.lock().unwrap();
+        s.hid += 1;
+        let h = s.hid;
+        let m = s.messages.get_mut(id).unwrap();
+        m.labels.retain(|l| !remove.contains(l));
+        m.labels.extend(add.iter().cloned());
+        s.history.push((h, Change::LabelsAdded { provider_message_id: id.into(), mailbox_ids: add }));
+        s.history.push((h, Change::LabelsRemoved { provider_message_id: id.into(), mailbox_ids: remove }));
+    }
+    /// The `Fini/*` labels Gmail has on a message.
+    fn fini_at_gmail(&self, id: &str) -> Vec<String> {
+        self.gmail("me").label_names(id).into_iter().filter(|l| l.starts_with("Fini/")).collect()
+    }
+    /// How many `Fini/*` labels Gmail was asked to add or remove so far.
+    fn fini_asked(&self) -> usize {
+        let g = self.gmail("me");
+        let ops = g.accepted.lock().unwrap().clone();
+        ops.iter().flat_map(|op| op.add.iter().chain(&op.remove)).filter(|l| g.name_of(l).starts_with("Fini/")).count()
+    }
+    fn label_rows(&self) -> Vec<String> {
+        all_saved(self).into_keys().filter_map(|k| k.strip_prefix("triage.labels:").map(String::from)).collect()
+    }
+    fn lists(&self, id: &str) -> Vec<View> {
+        listed_in(&self.hub(), &format!("th-{id}"))
+    }
+}
+
+const NOTIFICATIONS: [View; 2] = [View::Other, View::Notifications];
+const IMPORTANT: [View; 2] = [View::Inbox, View::Important];
+const MARKETING: [View; 2] = [View::Other, View::Marketing];
+
+fn mute(world: &World, id: &str, from: View) {
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(from);
+    put_cursor_on(&mut w, &format!("th-{id}"));
+    w.run("fini.mute");
+}
+
+fn undo(world: &World) {
+    viewer(&world.hub()).run("fini.undo");
+}
+
+/// Local only to On this account: the labels saved here go to Gmail once and are
+/// dropped here, and what is decided after that, on this Mac or another device,
+/// holds at every launch.
+#[test]
+fn tri_47_labels_kept_here_go_to_the_account_once_and_newer_decisions_hold() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    arrive(&mut world, "m1", "muted@x.example");
+    decide(&world.hub(), "th-m1", &["fini.screener.allow"]);
+    mute(&world, "m1", View::Important);
+    world.tick();
+    assert_eq!(world.fini_asked(), 0, "nothing while it is Local only");
+    world.own(Ownership::Mine);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    assert_eq!(world.fini_at_gmail("m1"), ["Fini/Important", "Fini/Muted"], "a mute goes along");
+    assert_eq!(world.label_rows(), Vec::<String>::new(), "Gmail has them now");
+    let asked = world.fini_asked();
+
+    decide(&world.hub(), "th-l2", &["fini.screener.allow"]);
+    world.settle();
+    world.elsewhere("l1", &["Fini/Important"], &["Fini/Notification"]);
+    world.tick();
+    for launch in 0..3 {
+        assert_eq!(world.lists("l1"), IMPORTANT, "another device's class, launch {launch}");
+        assert_eq!(world.lists("l2"), IMPORTANT, "let in here, launch {launch}");
+        assert_eq!(world.lists("l3"), [View::Screener], "nobody let this one in, launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_asked(), asked + 3, "the one decision made here, and nothing twice");
+    integration::runtime::uninstall();
+}
+
+/// Fini is cut off half way through: the labels are in the outbox, and the saved ones
+/// are not dropped yet. The next launch does the rest, a mute included.
+#[test]
+fn tri_47_a_hand_over_cut_off_half_way_is_finished_at_the_next_launch() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    mute(&world, "l1", View::Notifications);
+    world.tick();
+    let (me, saved) = (AccountId::new("me"), all_saved(&world));
+    world.gmail("me").offline.store(true, Ordering::SeqCst);
+    world.own(Ownership::Mine);
+    world.tick();
+    let waiting = world.integ.outbox_len(&me);
+    assert!(waiting > 0 && world.label_rows().is_empty());
+    for (k, v) in saved.iter().filter(|(k, _)| k.starts_with("triage.labels:")) {
+        world.accts[0].store.save_state(&me, k, Some(v)).unwrap();
+    }
+    world.restart();
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    assert_eq!(world.integ.outbox_len(&me), waiting, "nothing is lost, and nothing queued twice");
+    world.gmail("me").offline.store(false, Ordering::SeqCst);
+    world.settle();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Muted", "Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    integration::runtime::uninstall();
+}
+
+/// The account was Local only, was not for a while, and is not again: what was
+/// decided last is on this Mac, and takes the place of Gmail's older labels.
+#[test]
+fn tri_47_labels_kept_here_replace_the_older_ones_at_the_account() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"]);
+    world.own(Ownership::Client);
+    world.tick();
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"], "they stay as they were");
+    world.own(Ownership::Mine);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    integration::runtime::uninstall();
+}
+
+/// Records left on this Mac by an earlier switch may be older than what was decided
+/// since: Gmail's labels win, and the records go. A class Gmail has nothing for is
+/// handed over.
+#[test]
+fn tri_47_records_of_an_earlier_switch_do_not_undo_what_was_decided_since() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    world.tick();
+    world.elsewhere("l1", &["Fini/Important"], &[]);
+    world.elsewhere("l3", &["Fini/Marketing"], &[]);
+    world.own_and_die(Ownership::Mine);
+    for launch in 0..2 {
+        assert_eq!(world.lists("l1"), IMPORTANT, "launch {launch}");
+        assert_eq!(world.lists("l3"), MARKETING, "not back in the Screener, launch {launch}");
+        assert_eq!(world.lists("l2"), [View::Screener], "nobody let this one in, launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    integration::runtime::uninstall();
+}
+
+/// A decision can end without a label: a mute undone, a sender let in. A record left
+/// by an earlier switch does not bring such a mark back, so no mail is hidden by it:
+/// the conversation's next message is in the inbox.
+#[test]
+fn tri_47_a_record_of_an_earlier_switch_hides_no_mail() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    decide(&world.hub(), "th-l2", &["fini.screener.allow_notifications"]);
+    mute(&world, "l1", View::Notifications);
+    world.tick();
+    // The later decisions, as they reached Gmail: they left no Fini label.
+    world.elsewhere("l1", &["INBOX"], &[]);
+    use fini_sync::SyncStore as _;
+    let old = |id: &str, b: &[u8]| world.accts[0].store.save_state(&AccountId::new("me"), &format!("triage.labels:{id}"), Some(b)).unwrap();
+    old("l2", br#"["Fini/Notification","Fini/Screener"]"#);
+    old("l3", br#"["Fini/Notification","Fini/Screener","Fini/Done","Fini/Snoozed","Fini/Screened Out"]"#);
+    world.own_and_die(Ownership::Mine);
+    for launch in 0..2 {
+        assert_eq!(world.lists("l1"), NOTIFICATIONS, "unmuted, launch {launch}");
+        assert_eq!(world.lists("l2"), NOTIFICATIONS, "let in, launch {launch}");
+        assert_eq!(world.lists("l3"), [View::Screener], "still to decide, launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification"], "its class only");
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l3"), ["Fini/Notification", "Fini/Screener"]);
+
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("l9", ("Someone", "l1@x.example"), "Re: Hello l1", "", None, d);
+    world.gmail("me").s.lock().unwrap().messages.get_mut("l9").unwrap().thread = "th-l1".into();
+    world.tick();
+    assert!(world.gmail("me").label_names("l9").contains("INBOX"), "the next message is not muted");
+    integration::runtime::uninstall();
+}
+
+/// The same when the store could not be read at the launch: the mail came first, with
+/// Gmail's labels, and keeps them.
+#[test]
+fn tri_47_a_record_read_late_does_not_replace_the_labels_at_the_account() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    world.tick();
+    world.elsewhere("l1", &["Fini/Important"], &[]);
+    world.accts[0].store.fail_state_reads(true);
+    world.own_and_die(Ownership::Mine);
+    assert_eq!(world.lists("l1"), IMPORTANT);
+    world.accts[0].store.fail_state_reads(false);
+    for launch in 0..2 {
+        world.tick();
+        world.tick();
+        assert_eq!(world.lists("l1"), IMPORTANT, "launch {launch}");
+        assert_eq!(world.label_rows(), Vec::<String>::new());
+        world.restart();
+    }
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    integration::runtime::uninstall();
+}
+
+/// A snooze whose time is still saved, and a sender still blocked, are certain: their
+/// marks go to the account, and their mail stays in its list.
+#[test]
+fn tri_47_a_record_still_true_is_handed_over_after_an_earlier_switch() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    decide(&world.hub(), "th-l2", &["fini.screener.block"]);
+    {
+        let hub = world.hub();
+        let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new("th-l1") };
+        let far = world.clock_ms() + 30 * 86_400_000;
+        hub.triage.lock().unwrap().snooze(&k, fini_triage::SnoozePreset::Custom(far), 0);
+        hub.save_triage();
+    }
+    world.tick();
+    world.own_and_die(Ownership::Mine);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Snoozed"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screened Out"]);
+    assert_eq!(world.lists("l2"), [View::ScreenedOut]);
+    integration::runtime::uninstall();
+}
+
+/// On this account to Local only: what is decided from then on is only here, and
+/// holds at the next launch over the older labels that stay at Gmail.
+#[test]
+fn tri_47_decisions_of_an_account_made_local_only_hold_over_its_older_labels() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for id in ["l1", "l2"] {
+        arrive(&mut world, id, &format!("{id}@x.example"));
+    }
+    world.own(Ownership::Client);
+    let asked = world.fini_asked();
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    for launch in 0..3 {
+        assert_eq!(world.lists("l1"), IMPORTANT, "launch {launch}");
+        assert_eq!(world.lists("l2"), [View::Screener], "launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_asked(), asked, "no Fini label is sent");
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"], "those it had stay");
+    integration::runtime::uninstall();
+}
+
+/// Changes that waited when the account became Local only: their Fini labels are kept
+/// here, what is left of them goes to Gmail in its order, and Undo still works. The
+/// same when Fini was gone before it could do that.
+#[test]
+fn tri_47_changes_that_waited_go_without_fini_labels_once_local_only() {
+    let _shared = timing_shared();
+    // Where the changes wait at the switch: in triage's queue, or in the outbox on disk.
+    for (synced, crash) in [(false, false), (true, false), (true, true)] {
+        let mut world = screened_world(|_| {});
+        for id in ["l1", "l2"] {
+            arrive(&mut world, id, &format!("{id}@x.example"));
+        }
+        decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+        world.tick();
+        let asked = world.fini_asked();
+        world.gmail("me").offline.store(true, Ordering::SeqCst);
+        mute(&world, "l1", View::Important); // Fini/Muted on, INBOX off
+        decide(&world.hub(), "th-l2", &["fini.screener.allow"]); // Fini labels only
+        let me = AccountId::new("me");
+        if synced {
+            world.tick();
+            assert_eq!(world.integ.outbox_len(&me), 3, "a mute, a yes and its class");
+        }
+        match crash {
+            false => world.own(Ownership::Client),
+            true => world.own_and_die(Ownership::Client),
+        }
+        world.tick();
+        let at = format!("synced {synced}, crash {crash}");
+        assert_eq!(world.integ.outbox_len(&me), 1, "only what is not Fini's still waits: {at}");
+        world.gmail("me").offline.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            world.tick();
+        }
+        assert_eq!(world.fini_asked(), asked, "no Fini label is sent: {at}");
+        assert!(!world.gmail("me").label_names("l1").contains("INBOX"), "the mute still archives: {at}");
+        assert_eq!(world.lists("l2"), IMPORTANT, "{at}");
+        assert_eq!(world.lists("l1"), Vec::<View>::new(), "{at}");
+        if !crash {
+            // Undo: the yes, then the mute.
+            undo(&world);
+            undo(&world);
+            world.tick();
+            assert_eq!(world.lists("l2"), [View::Screener], "{at}");
+            assert_eq!(world.lists("l1"), IMPORTANT, "{at}");
+            assert!(world.gmail("me").label_names("l1").contains("INBOX"), "{at}");
+            assert_eq!(world.fini_asked(), asked, "Undo sends none either: {at}");
+        }
+        let (l1, l2) = (world.lists("l1"), world.lists("l2"));
+        world.restart();
+        assert_eq!((world.lists("l1"), world.lists("l2")), (l1, l2), "the same after a launch: {at}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Undo of something done before the switch follows where labels are kept now.
+#[test]
+fn tri_47_undo_across_the_switch_follows_where_labels_are_kept_now() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    world.own(Ownership::Client);
+    let asked = world.fini_asked();
+    undo(&world);
+    world.tick();
+    assert_eq!(world.lists("l1"), [View::Screener]);
+    assert_eq!(world.fini_asked(), asked, "Local only now: Undo sends no Fini label");
+    world.restart();
+    assert_eq!(world.lists("l1"), [View::Screener], "it is saved here");
+
+    // The other way: done while Local only, undone after.
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.own(Ownership::Mine);
+    undo(&world);
+    world.tick();
+    assert_eq!(world.lists("l1"), [View::Screener]);
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"]);
+    world.restart();
+    assert_eq!(world.lists("l1"), [View::Screener]);
+    integration::runtime::uninstall();
+}
+
+/// While the saved labels cannot be written, nothing with a Fini label is sent for an
+/// account made Local only; it goes on by itself once they can.
+#[test]
+fn tri_47_nothing_is_sent_until_the_labels_that_waited_are_saved() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    world.gmail("me").offline.store(true, Ordering::SeqCst);
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    let asked = world.fini_asked();
+    world.accts[0].store.fail_state_reads(true);
+    world.gmail("me").offline.store(false, Ordering::SeqCst);
+    world.own_and_die(Ownership::Client);
+    world.tick();
+    assert_eq!(world.fini_asked(), asked);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("me")), 2, "still waiting");
+    world.accts[0].store.fail_state_reads(false);
+    world.tick();
+    world.tick();
+    assert_eq!(world.fini_asked(), asked);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("me")), 0);
+    world.restart();
+    assert_eq!(world.lists("l1"), IMPORTANT);
+    integration::runtime::uninstall();
+}
+
+/// 5,000 saved records go to Gmail in a few requests, behind what the user did, and
+/// the window never waits for them: triage's lock is free in between.
+#[test]
+fn tri_47_five_thousand_records_take_a_few_requests_behind_the_users_own() {
+    use fini_provider::Provider as _;
+    use fini_sync::SyncStore as _;
+    let _alone = timing_exclusive();
+    const N: usize = 5_000;
+    let mut world = local_only_world();
+    let (me, store) = (AccountId::new("me"), world.accts[0].store.clone());
+    let ids: Vec<String> = (0..N).map(|i| format!("r{i:04}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        world.gmail("me").deliver(id, ("Someone", &format!("{id}@x.example")), id, "", None, T0 as i64 - i as i64 * 1000);
+    }
+    world.gmail("me").s.lock().unwrap().history.clear();
+    let classes = ["Fini/Important", "Fini/Notification", "Fini/Marketing"];
+    for (i, m) in world.rt.block_on(world.gmail("me").get_messages(&ids)).unwrap().into_iter().enumerate() {
+        store.save_state(&me, &format!("triage.labels:{}", m.provider_message_id), Some(format!("[\"{}\"]", classes[i % 3]).as_bytes())).unwrap();
+        store.put_message(&me, m);
+    }
+    world.restart();
+    assert_eq!(world.label_rows().len(), N + 3, "loaded, and still Local only");
+    world.gmail("me").accepted.lock().unwrap().clear();
+    let gets = world.gmail("me").gets.load(Ordering::SeqCst);
+
+    world.own(Ownership::Mine);
+    decide(&world.hub(), "th-l2", &["fini.screener.allow"]);
+    // The window, which needs triage's lock for every key: how long it waits at most.
+    let (hub, stop) = (world.hub(), Arc::new(AtomicBool::new(false)));
+    let window = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let mut longest = Duration::ZERO;
+            while !stop.load(Ordering::SeqCst) {
+                let t = std::time::Instant::now();
+                drop(hub.triage.lock().unwrap());
+                longest = longest.max(t.elapsed());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            longest
+        }
+    });
+    let started = std::time::Instant::now();
+    world.tick();
+    let took = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let longest = window.join().unwrap();
+    let ops = world.gmail("me").accepted.lock().unwrap().clone();
+    eprintln!("{N} records: {} operations, the pass took {took:?}, the window waited {longest:?} at most", ops.len());
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    assert_eq!(world.fini_at_gmail("r0001"), ["Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("r4999"), ["Fini/Notification"]);
+    assert!(ops[0].message_ids == ["l2"], "the user's own change goes first: {:?}", ops[0]);
+    assert!(ops.len() <= 20, "{} operations", ops.len());
+    world.tick();
+    world.tick();
+    assert_eq!(world.gmail("me").accepted.lock().unwrap().len(), ops.len(), "once");
+    assert_eq!(world.gmail("me").gets.load(Ordering::SeqCst), gets, "and no message is fetched for it");
+    assert!(longest < Duration::from_millis(250), "the window waited {longest:?}");
+    integration::runtime::uninstall();
 }

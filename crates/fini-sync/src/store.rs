@@ -111,6 +111,9 @@ pub trait SyncStore: Send + Sync {
     fn outbox(&self, account: &AccountId) -> Vec<OutboxEntry>;
     /// Removes entries up to and including `seq`.
     fn ack(&self, account: &AccountId, seq: u64);
+    /// Gives entries another operation, in their place, or takes them out
+    /// (`None`). All of them or none, and on disk when this returns.
+    fn rewrite_outbox(&self, account: &AccountId, changes: Vec<(u64, Option<LabelOp>)>) -> Result<(), String>;
 
     fn send_as(&self, account: &AccountId) -> (Vec<SendAsAlias>, Option<u64>);
     fn set_send_as(&self, account: &AccountId, aliases: Vec<SendAsAlias>, refreshed_at_ms: u64);
@@ -233,6 +236,17 @@ impl SyncStore for MemorySyncStore {
     }
     fn ack(&self, a: &AccountId, seq: u64) {
         self.with(a, |d| d.outbox.retain(|e| e.seq > seq))
+    }
+    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<LabelOp>)>) -> Result<(), String> {
+        self.with(a, |d| {
+            for (seq, op) in changes {
+                match op {
+                    Some(op) => d.outbox.iter_mut().filter(|e| e.seq == seq).for_each(|e| e.op = op.clone()),
+                    None => d.outbox.retain(|e| e.seq != seq),
+                }
+            }
+        });
+        Ok(())
     }
     fn send_as(&self, a: &AccountId) -> (Vec<SendAsAlias>, Option<u64>) {
         self.with(a, |d| (d.send_as.clone(), d.send_as_at))

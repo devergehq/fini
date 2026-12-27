@@ -7,7 +7,7 @@
 
 use crate::engine::Triage;
 use crate::model::{MessageKey, MessageMeta, ThreadKey};
-use crate::screener::{AccountScreener, ScreenerBook};
+use crate::screener::{AccountScreener, Decision, ScreenerBook};
 use crate::snooze::Snoozes;
 use crate::view::{AccountFilter, View};
 use fini_core::{AccountId, Label, MailClass, MessageId};
@@ -120,13 +120,29 @@ impl Triage {
         }
     }
 
-    /// The `Fini/*` labels to save for a Local-only message; none means there is
-    /// nothing to keep.
+    /// The `Fini/*` labels to save for a message; none means there is nothing to
+    /// keep: the provider has them, or will get them from the outbox.
     pub fn labels_to_save(&self, account: &AccountId, message: &MessageId) -> Vec<String> {
+        let ours = self.local_only(account) || self.owed.get(account).is_some_and(|o| o.contains(message));
         match self.inbox.message(&MessageKey { account: account.clone(), message: message.clone() }) {
-            Some(m) => fini_labels(m),
+            Some(m) if ours => fini_labels(m),
+            Some(_) => vec![],
             None => self.pending_local.get(&(account.0.clone(), message.0.clone())).cloned().unwrap_or_default(),
         }
+    }
+
+    /// The labels read from an account's store: put back, except on mail that has
+    /// loaded already and whose labels the provider has now. That record is dropped.
+    pub fn restore_records(&mut self, account: &AccountId, mut saved: Vec<(MessageId, Vec<String>)>) {
+        if !self.local_only(account) && !self.switched.contains(account) {
+            let loaded = |m: &MessageId| self.inbox.message(&MessageKey { account: account.clone(), message: m.clone() }).is_some();
+            let (old, waiting): (Vec<_>, Vec<_>) = saved.into_iter().partition(|(m, _)| loaded(m));
+            if !old.is_empty() {
+                self.unsaved.entry(account.clone()).or_default().labels.extend(old.into_iter().map(|(m, _)| m));
+            }
+            saved = waiting;
+        }
+        self.restore_labels(account, saved);
     }
 
     /// Put a Local-only account's saved labels back: at launch they wait for
@@ -184,6 +200,110 @@ impl Triage {
         self.pending_overrides.retain(|o| &o.thread.account != account);
         self.pending_local.retain(|(a, _), _| a != &account.0);
         self.unsaved.remove(account);
+        self.owed.remove(account);
+        self.switched.remove(account);
+    }
+
+    /// Where an account's `Fini/*` labels are kept may have changed; `before` is
+    /// whether it was Local only (D207).
+    pub(crate) fn storage_changed(&mut self, account: &AccountId, before: Option<bool>) {
+        let now = self.local_only(account);
+        if before.is_none_or(|b| b == now) {
+            return;
+        }
+        if now {
+            // What still waits goes without them, and is saved here instead.
+            self.owed.remove(account);
+            self.switched.remove(account);
+            let kept = self.queue.strip(account, |l| fini_core::label::is_fini_name(&l.name()));
+            self.unsaved.entry(account.clone()).or_default().labels.extend(kept);
+        } else {
+            let all = self.inbox.messages().filter(|(k, _)| &k.account == account).map(|(k, _)| k.message.clone()).collect();
+            self.owed.insert(account.clone(), all);
+            self.switched.insert(account.clone());
+        }
+    }
+
+    /// The messages whose `Fini/*` labels are still to be handed to the provider.
+    pub fn owed(&self, account: &AccountId) -> Vec<MessageId> {
+        self.owed.get(account).into_iter().flatten().cloned().collect()
+    }
+
+    /// The `Fini/*` labels each of these messages has now; one that is gone has none.
+    pub fn fini_labels_now(&self, account: &AccountId, messages: &[MessageId]) -> Vec<BTreeSet<Label>> {
+        let of = |m: &MessageId| self.inbox.message(&MessageKey { account: account.clone(), message: m.clone() });
+        messages.iter().map(|m| of(m).map(|m| m.labels.iter().filter(|l| fini_core::label::is_fini_name(&l.name())).cloned().collect()).unwrap_or_default()).collect()
+    }
+
+    /// These messages owe the provider nothing any more. With `saved`, their
+    /// saved labels are dropped at the next save.
+    pub fn handed_over(&mut self, account: &AccountId, messages: &[MessageId], saved: bool) {
+        if let Some(o) = self.owed.get_mut(account) {
+            messages.iter().for_each(|m| {
+                o.remove(m);
+            });
+            if o.is_empty() {
+                self.owed.remove(account);
+            }
+        }
+        if saved {
+            self.unsaved.entry(account.clone()).or_default().labels.extend(messages.iter().cloned());
+        }
+    }
+
+    /// The provider will not get these messages' `Fini/*` labels after all: save
+    /// them here. `names` are for mail that has not loaded and has none saved.
+    pub fn keep_labels(&mut self, account: &AccountId, messages: Vec<(MessageId, Vec<String>)>) {
+        for (message, names) in messages {
+            if self.inbox.message(&MessageKey { account: account.clone(), message: message.clone() }).is_none() {
+                self.pending_local.entry((account.0.clone(), message.0.clone())).or_insert(names);
+            }
+            self.unsaved.entry(account.clone()).or_default().labels.insert(message);
+        }
+    }
+
+    /// Whether `Fini/*` labels of this account still wait to be saved.
+    pub fn labels_unsaved(&self, account: &AccountId) -> bool {
+        self.unsaved.get(account).is_some_and(|u| !u.labels.is_empty())
+    }
+
+    /// What of a message's saved labels goes on when it loads. A Local-only
+    /// account's record is all there is, and so it is right after the account
+    /// stopped being one: it replaces what the provider has.
+    ///
+    /// A record left from an earlier switch may be older than what was decided
+    /// since, so the provider wins. Where the provider has nothing, only what
+    /// cannot have been taken back since counts: a class (another one would have
+    /// left its label), and marks this Mac's own decisions still say. A mute, a
+    /// `Fini/Done` or a rule's label may have been undone without a trace, and
+    /// would hide mail: they are dropped.
+    fn take_record(&mut self, it: &mut MailItem, key: &ThreadKey, names: Vec<String>) {
+        let (acct, id) = (key.account.clone(), it.message.id.clone());
+        let fini = |l: &Label| fini_core::label::is_fini_name(&l.name());
+        let mut record: BTreeSet<Label> = names.iter().map(|n| Label::parse(n)).collect();
+        let ours = self.local_only(&acct);
+        if ours || self.switched.contains(&acct) {
+            it.message.labels.retain(|l| !fini(l));
+        } else {
+            let classed = fini_core::class::class_of(&it.message.labels).is_some();
+            let (theirs, inbox) = (it.message.labels.iter().any(fini), it.message.in_inbox());
+            record.retain(|l| match l {
+                Label::Class(_) => !classed,
+                _ if theirs => false,
+                Label::Snoozed => !inbox && self.snoozes.get(key).is_some(),
+                Label::ScreenedOut => !inbox && matches!(self.screener.decision_for(&acct, it), Some((_, Decision::Out))),
+                Label::Screener => inbox && self.screener.is_first_time(&acct, it),
+                _ => false,
+            });
+            if record.is_empty() {
+                self.unsaved.entry(acct).or_default().labels.insert(id);
+                return;
+            }
+        }
+        it.message.labels.extend(record);
+        if !ours {
+            self.owed.entry(acct).or_default().insert(id);
+        }
     }
 
     /// What is out of date in each account's saved state, and start over.
@@ -270,8 +390,8 @@ impl Triage {
     pub fn hydrate(&mut self, mut it: MailItem) {
         let acct = it.message.account_id.clone();
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
-        for name in self.pending_local.remove(&(acct.0.clone(), it.message.id.0.clone())).unwrap_or_default() {
-            it.message.labels.insert(Label::parse(&name));
+        if let Some(names) = self.pending_local.remove(&(acct.0.clone(), it.message.id.0.clone())) {
+            self.take_record(&mut it, &key, names);
         }
         let thread_override = self.thread_override(&key);
         let ctx = ClassifyContext { thread_override, screened_in: true, screener_on: false };
