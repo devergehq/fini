@@ -1,5 +1,5 @@
 //! An open event and the answers given in the Calendar view (REQ-WIN-29 to
-//! REQ-WIN-31, D204, D207), over in-memory calendars: no network, no account.
+//! REQ-WIN-31, D204, D208), over in-memory calendars: no network, no account.
 
 use super::calendar_view::*;
 use fini_app::calendar::area::Panel;

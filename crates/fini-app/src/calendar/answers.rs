@@ -1,5 +1,5 @@
 //! Answers a person gives in the Calendar view (REQ-WIN-29, REQ-WIN-30, D204,
-//! D207). Each starts at [`give`], which only a click or `Y`, `M`, `N` calls,
+//! D208). Each starts at [`give`], which only a click or `Y`, `M`, `N` calls,
 //! and goes the way of an invite card's: [`crate::reader::invite::Desk`].
 //!
 //! While Google can't be reached, an answer waits here, in the account's
