@@ -637,13 +637,15 @@ pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
         let ids: Vec<_> = t.inbox.accounts.keys().cloned().collect();
         for id in ids {
             if let (Some(core), Some(a)) = (s.core_account(id.as_str()), t.inbox.account_mut(&id)) {
-                a.account = core;
                 if let Some(label) = s.account(id.as_str()).map(|x| x.label.clone()).filter(|l| !l.is_empty()) {
                     a.short_name = label;
                 }
+                t.set_account(&id, core);
             }
         }
     }
+    // An account made Local only keeps here what had not gone to it yet (D207).
+    hub.save_triage();
     hub.update_badge();
     *hub.account_order.lock().unwrap() = s.accounts.iter().map(|a| (a.account_id(), a.color)).collect();
     // The reader's remote-content mode (REQ-SET-26, D167).

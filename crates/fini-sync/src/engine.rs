@@ -429,6 +429,9 @@ impl AccountSync {
         let shape = self.provider.mailbox_shape();
         let names = self.store.label_names(&self.account);
         for op in ops {
+            // Queued first: a quit in between leaves a change that is sent, not
+            // a cache that says it was.
+            self.store.enqueue(&self.account, op.clone());
             for id in &op.message_ids {
                 if let Some(mut m) = self.store.message(&self.account, id) {
                     for l in &op.remove {
@@ -443,9 +446,48 @@ impl AccountSync {
                     self.store.put_message(&self.account, m);
                 }
             }
-            self.store.enqueue(&self.account, op);
         }
         self.refresh_pending();
+    }
+
+    /// What waits for the provider of the labels `these` names, oldest first: each
+    /// operation with only those labels.
+    pub fn waiting_with(&self, these: impl Fn(&str) -> bool) -> Vec<LabelOp> {
+        let names = self.store.label_names(&self.account);
+        let is = |l: &String| these(names.get(l).unwrap_or(l));
+        let part = |v: &[String]| v.iter().filter(|l| is(l)).cloned().collect::<Vec<_>>();
+        let parts = self.store.outbox(&self.account).into_iter().map(|e| LabelOp { add: part(&e.op.add), remove: part(&e.op.remove), message_ids: e.op.message_ids });
+        parts.filter(|op| !op.add.is_empty() || !op.remove.is_empty()).collect()
+    }
+
+    /// Takes the labels `these` names out of what waits for the provider, and out of
+    /// the local cache again, which then says what the provider has. An operation
+    /// with nothing left goes away; the others keep their place.
+    pub fn drop_waiting(&mut self, these: impl Fn(&str) -> bool) -> Result<(), String> {
+        let names = self.store.label_names(&self.account);
+        for op in self.waiting_with(&these).iter().rev() {
+            for id in &op.message_ids {
+                let Some(mut m) = self.store.message(&self.account, id) else { continue };
+                op.add.iter().for_each(|l| take_label(&mut m, l, &names));
+                for l in &op.remove {
+                    let _ = m.mailboxes.insert(l.clone());
+                }
+                self.store.put_message(&self.account, m);
+            }
+        }
+        let keep = |l: &String| !these(names.get(l).unwrap_or(l));
+        let mut changes = vec![];
+        for e in self.store.outbox(&self.account) {
+            let mut op = e.op.clone();
+            op.add.retain(keep);
+            op.remove.retain(keep);
+            if op != e.op {
+                changes.push((e.seq, (!op.add.is_empty() || !op.remove.is_empty()).then_some(op)));
+            }
+        }
+        self.store.rewrite_outbox(&self.account, changes)?;
+        self.refresh_pending();
+        Ok(())
     }
 
     /// Plans a core triage delta into provider operations, resolving label names to ids

@@ -547,6 +547,24 @@ fn plt_16_outbox_and_sync_state_survive_relaunch() {
     assert!(s.get_state(&a, "cursor").unwrap().is_none());
 }
 
+/// Entries of the outbox can be changed in their place or taken out (REQ-TRI-47,
+/// D207): the order stays, and another account's entries are not touched.
+#[test]
+fn tri_47_outbox_entries_are_rewritten_in_their_place() {
+    let e = env();
+    let (a, b): (AccountId, AccountId) = ("a".into(), "b".into());
+    let left = |s: &Store, id: &AccountId| s.outbox(id).unwrap().into_iter().map(|(_, p)| String::from_utf8(p).unwrap()).collect::<Vec<_>>();
+    {
+        let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
+        let seqs: Vec<u64> = ["1", "2", "3"].iter().map(|p| s.outbox_push(&a, p.as_bytes(), 1).unwrap()).collect();
+        let other = s.outbox_push(&b, b"x", 1).unwrap();
+        s.outbox_rewrite(&a, vec![(seqs[0], Some(b"one".to_vec())), (seqs[1], None), (other, None)]).unwrap();
+        assert_eq!(left(&s, &a), ["one", "3"]);
+    }
+    let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
+    assert_eq!((left(&s, &a), left(&s, &b)), (vec!["one".to_string(), "3".to_string()], vec!["x".to_string()]));
+}
+
 /// fini-sendd's path: it takes writer.lock itself, then opens the store
 /// on that lock; the queue yields due sends and records results.
 #[test]
