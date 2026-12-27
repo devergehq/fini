@@ -177,10 +177,6 @@ pub const UNSHIPPED: &[&str] = &[
     "fini.agent_draft.edit",
     "fini.agent_draft.finish_edit",
     "fini.agent_draft.reject",
-    "fini.calendar.maybe",
-    "fini.calendar.no",
-    "fini.calendar.open",
-    "fini.calendar.yes",
     "fini.attachment.show_duplicates",
     "fini.attachment.show_source",
     "fini.attachment.toggle_layout",
@@ -212,7 +208,8 @@ pub const UNSHIPPED: &[&str] = &[
 
 /// Commands that operate a transient surface and are not listed in the palette.
 fn palette_internal(id: &str) -> bool {
-    id.starts_with("palette.") || id.starts_with("overlay.") || id.starts_with("autocomplete.")
+    // A key or a click answers an invite, nothing else (D204).
+    matches!(id, "fini.calendar.yes" | "fini.calendar.maybe" | "fini.calendar.no") || id.starts_with("palette.") || id.starts_with("overlay.") || id.starts_with("autocomplete.")
 }
 
 #[derive(Clone, Debug)]

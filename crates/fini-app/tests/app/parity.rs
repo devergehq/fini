@@ -280,6 +280,16 @@ fn parity_settings_calendar_dark() {
 }
 
 #[test]
+fn parity_calendar_event_detail_light() {
+    real_text("calendar-event-detail-light");
+}
+
+#[test]
+fn parity_calendar_event_detail_dark() {
+    real_text("calendar-event-detail-dark");
+}
+
+#[test]
 fn parity_calendar_agenda_light() {
     real_text("calendar-agenda-light");
 }

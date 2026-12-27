@@ -39,6 +39,8 @@ pub struct Copy {
     pub owned: bool,
     events: Arc<Vec<Event>>,
     at: usize,
+    /// Answered in Fini since the read.
+    said: Option<Response>,
 }
 
 impl Copy {
@@ -51,7 +53,7 @@ impl Copy {
     /// is someone else's.
     pub fn answer(&self) -> Option<Response> {
         let e = self.event();
-        e.answer().filter(|_| self.primary && !e.mine)
+        e.answer().filter(|_| self.primary && !e.mine).map(|a| self.said.unwrap_or(a))
     }
 }
 
@@ -205,21 +207,27 @@ pub fn span(start: i64, end: i64, zone: &TimeZone) -> String {
     }
 }
 
+/// The same with am or pm always: `10:30 – 11:30 am`.
+pub fn full_span(start: i64, end: i64, zone: &TimeZone) -> String {
+    let s = span(start, end, zone);
+    if s.ends_with('m') { s } else { format!("{s} am") }
+}
+
 /// Which copies of one calendar count: both ranges hold an event that crosses
 /// from one to the other, and the later days are read less often, so for what
 /// begins in the near days the near read decides.
-fn of_calendar<'a>(a: &'a Agenda, id: &str, zone: &TimeZone) -> Vec<(&'a Arc<Vec<Event>>, usize)> {
+fn of_calendar<'a>(a: &'a Agenda, id: &str, zone: &TimeZone) -> Vec<(&'a Arc<Vec<Event>>, usize, i64)> {
     let (near, later) = (a.read(Range::Near, id), a.read(Range::Later, id));
-    let mut out: Vec<_> = near.iter().flat_map(|r| (0..r.events.len()).map(|i| (&r.events, i))).collect();
-    let known: HashSet<&str> = out.iter().map(|(v, i)| v[*i].id.as_str()).collect();
+    let mut out: Vec<_> = near.iter().flat_map(|r| (0..r.events.len()).map(|i| (&r.events, i, r.read_ms))).collect();
+    let known: HashSet<&str> = out.iter().map(|(v, i, _)| v[*i].id.as_str()).collect();
     let begins = |e: &Event| match &e.when {
         When::At { start_ms, .. } => *start_ms,
         When::Days { from, .. } => from.parse().map_or(0, |d| midnight(d, zone)),
     };
     let more: Vec<_> = later
         .iter()
-        .flat_map(|r| (0..r.events.len()).map(|i| (&r.events, i)))
-        .filter(|(v, i)| !known.contains(v[*i].id.as_str()) && near.is_none_or(|n| begins(&v[*i]) >= n.to_ms))
+        .flat_map(|r| (0..r.events.len()).map(|i| (&r.events, i, r.read_ms)))
+        .filter(|(v, i, _)| !known.contains(v[*i].id.as_str()) && near.is_none_or(|n| begins(&v[*i]) >= n.to_ms))
         .collect();
     out.extend(more);
     out
@@ -238,7 +246,7 @@ impl Book {
         for (n, (_, agenda)) in accounts.iter().enumerate() {
             for c in agenda.calendars().iter().filter(|c| c.shown) {
                 let calendar: Arc<str> = c.id.as_str().into();
-                for (events, at) in of_calendar(agenda, &c.id, &zone) {
+                for (events, at, read_ms) in of_calendar(agenda, &c.id, &zone) {
                     let e = &events[at];
                     let (start_ms, end_ms, timed) = match &e.when {
                         When::At { start_ms, end_ms, .. } => (*start_ms, *end_ms.max(start_ms), true),
@@ -252,7 +260,7 @@ impl Book {
                     if start_ms >= end || end_ms.max(start_ms + 1) <= first {
                         continue;
                     }
-                    let copy = Copy { account: n, calendar: calendar.clone(), primary: c.primary, owned: c.owned, events: events.clone(), at };
+                    let copy = Copy { account: n, calendar: calendar.clone(), primary: c.primary, owned: c.owned, events: events.clone(), at, said: agenda.said(e, read_ms) };
                     // The same date of the same meeting on another calendar.
                     let key = (e.ical_uid.clone(), if timed { start_ms.to_string() } else { format!("{:?}", e.when) });
                     let same = met.get(&key).filter(|i| !e.ical_uid.is_empty() && !entries[**i].copies.iter().any(|c| c.account == n && c.calendar == calendar));

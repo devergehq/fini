@@ -1,6 +1,9 @@
 //! Drawing for the Calendar view (frames "Calendar — Agenda" and "Calendar —
 //! States") and its rows in the sidebar.
 
+mod detail;
+
+use crate::calendar::answers::{self, Ask};
 use crate::calendar::area::{names, CalendarArea, Page, Panel, GRID_TOP, HOUR, LIST_TOP, NARROW};
 use crate::calendar::book::{self, Copy, Entry, Line, WEEK};
 use crate::calendar::live::{self, Attempt};
@@ -82,7 +85,8 @@ pub fn pane(v: &MainView, t: &Theme, w: f32, cx: &mut Context<MainView>) -> AnyE
     let body = if p.alone() {
         body.children(p.panel.as_ref().map(|x| panel(t, x, p.now, cx)))
     } else {
-        body.child(d.list(if narrow { w } else { LIST }, m.height, cx)).when(!narrow, |b| b.child(d.grid(w - LIST, cx)))
+        let (list, side) = if narrow { (w, w) } else { (LIST, w - LIST) };
+        body.when(!narrow || !p.open, |b| b.child(d.list(list, m.height, cx))).when(p.open, |b| b.child(d.detail(side, cx))).when(!narrow && !p.open, |b| b.child(d.grid(side, cx)))
     };
     base.child(if narrow { d.narrow_header(cx) } else { d.header(m, cx) }).children(d.strip(cx)).child(body).into_any_element()
 }
@@ -257,18 +261,39 @@ impl Draw<'_> {
         format!("{name} {}", if e.band { "all day".into() } else { book::span(e.start_ms, e.end_ms, &b.zone) })
     }
 
-    fn card(&self, n: usize, e: &Entry, c: &Copy) -> Div {
+    fn card(&self, n: usize, e: &Entry, c: &Copy, cx: &mut Context<MainView>) -> Div {
         let ev = c.event();
+        let account = &self.p.book.accounts[c.account];
+        let stand = answers::stand(&account.id, ev);
         let place = if self.narrow { None } else { book::at_short(ev) };
         let meta = [Some(self.when(e)), book::organiser(ev).map(str::to_string), place.map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let buttons = [("Yes", true), ("Maybe", false), ("No", false)].map(|(l, main)| {
+        let ask_buttons = [(Response::Accepted, true), (Response::Tentative, false), (Response::Declined, false)].map(|(r, main)| {
+            let l = answers::label(r);
             let id = format!("cal-ask-{n}-{}", l.to_lowercase());
+            // Here an answer is to every date of a series (D204).
+            let ask = Ask::new(&account.id, e, c, true, r).filter(|_| !stand.busy);
             let (bg, fg) = if main { (self.accent(AccentRole::DefaultButton), self.c("accent.on")) } else { (self.c("bg.row.hover"), self.c("text.primary")) };
-            button(id.clone(), format!("{l}: {}", e.title)).px(px(10.)).py(px(4.)).rounded(px(5.)).bg(bg).child(text(l, 12., 500., fg).probe(format!("{id}-label")))
+            button(id.clone(), format!("{l}: {}", e.title)).px(px(10.)).py(px(4.)).rounded(px(5.)).bg(bg).when(stand.busy, |d| d.opacity(0.6)).child(text(l, 12., 500., fg).probe(format!("{id}-label"))).when_some(ask, |d, ask| {
+                d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                    answers::give(ask.clone(), v.model.shared.borrow().clock_ms());
+                    cx.notify();
+                }))
+            })
         });
-        let buttons = div().flex_none().flex().gap(px(6.)).children(buttons);
+        let buttons = div().flex_none().flex().gap(px(6.));
+        let buttons = match stand.waits.clone().filter(|_| !stand.busy) {
+            Some(w) => buttons.child(self.take_back(format!("cal-ask-{n}-back"), w, cx)),
+            None => buttons.children(ask_buttons),
+        };
         let title = cut(text(e.title.clone(), 13., 600., self.c("text.primary"))).probe(format!("cal-ask-{n}-title"));
-        let meta = cut(text(meta, 12., 400., self.c("text.secondary"))).probe(format!("cal-ask-{n}-meta"));
+        let (meta, tone) = match (&stand.waits, &stand.error) {
+            _ if stand.busy => ("Sending your answer…".into(), "text.secondary"),
+            (Some(w), _) => (self.waits(w), "warning.text"),
+            (_, Some(why)) => (why.clone(), "warning.text"),
+            _ => (meta, "text.secondary"),
+        };
+        // Why an answer did not go is read in full.
+        let meta = if tone == "warning.text" { tx(meta, 12., 15., 400., self.c(tone), false) } else { cut(text(meta, 12., 400., self.c(tone))) }.probe(format!("cal-ask-{n}-meta"));
         // The stripe takes 3 of the 12 points at the left.
         let card = div()
             .debug_selector(move || format!("cal-ask-{n}"))
@@ -295,9 +320,9 @@ impl Draw<'_> {
         }
         let side = if self.narrow { 1 } else { 2 };
         let seen = if self.a.more { asks.len() } else { side.min(asks.len()) };
-        let rows = asks[..seen].chunks(side).enumerate().map(|(r, row)| {
-            div().flex().gap(px(12.)).children(row.iter().enumerate().map(|(i, (e, c))| self.card(r * side + i, &b.entries[*e], &b.entries[*e].copies[*c]))).children((row.len() < side && r > 0).then(|| div().flex_1()))
-        });
+        let rows: Vec<_> = asks[..seen].chunks(side).enumerate().map(|(r, row)| {
+            div().flex().gap(px(12.)).children(row.iter().enumerate().map(|(i, (e, c))| self.card(r * side + i, &b.entries[*e], &b.entries[*e].copies[*c], cx)).collect::<Vec<_>>()).children((row.len() < side && r > 0).then(|| div().flex_1()))
+        }).collect();
         let more = asks.get(seen).map(|(e, _)| {
             let e = &b.entries[*e];
             let day = b.day_of(e.start_ms).filter(|d| *d != self.p.today).map_or("today".into(), |d| b.days[d].date.strftime("%a").to_string());
@@ -309,7 +334,8 @@ impl Draw<'_> {
                 .on_click(on(cx, |a, _| a.show_all()))
         });
         let side = if self.narrow { 18. } else { 28. };
-        let heading = text(format!("NEEDS YOUR ANSWER · {}", asks.len()), 11., 600., self.c("warning.text")).probe("cal-asks");
+        let open = asks.iter().filter(|a| !live::waits(b, **a)).count();
+        let heading = text(format!("NEEDS YOUR ANSWER · {open}"), 11., 600., self.c("warning.text")).probe("cal-asks");
         // Many invites scroll by themselves: the days stay in sight.
         let strip = div().id("cal-strip").debug_selector(|| "cal-strip".into()).flex_none().max_h(px(330.)).overflow_y_scroll().px(px(side)).pb(px(if self.narrow { 12. } else { 16. })).flex().flex_col().gap(px(8.));
         Some(strip.child(heading).children(rows).children(more).into_any_element())
@@ -379,10 +405,12 @@ impl Draw<'_> {
             Line::Event { day, item, overlaps } => {
                 let (i, e) = (&b.days[day].items[item], p.entry((day, item)));
                 let (ev, over) = (e.copy(p.shown).event(), i.end_ms <= p.now);
+                let waits = e.copies.iter().filter(|c| p.shown.has(c.account)).find_map(|c| answers::waiting(&b.accounts[c.account].id, c.event()));
                 let tag = match e.answer(p.shown) {
-                    Some(Response::NeedsAction) => Some(("Needs answer", "warning.text")),
-                    Some(Response::Tentative) => Some(("Maybe", "text.secondary")),
-                    Some(Response::Declined) => Some(("Declined", "text.secondary")),
+                    _ if waits.is_some() => Some((format!("{} waits", waits.map_or("", |w| answers::label(w.answer))), "warning.text")),
+                    Some(Response::NeedsAction) => Some(("Needs answer".into(), "warning.text")),
+                    Some(Response::Tentative) => Some(("Maybe".into(), "text.secondary")),
+                    Some(Response::Declined) => Some(("Declined".into(), "text.secondary")),
                     _ => None,
                 };
                 let join = ev.join.as_ref().filter(|_| tag.is_none() && day == p.today && !over);
@@ -431,7 +459,7 @@ impl Draw<'_> {
             .flex()
             .items_center()
             .gap(px(12.))
-            .on_click(on(cx, move |a, w| a.choose(w, at)))
+            .on_click(on(cx, move |a, w| a.open(w, at)))
     }
 
     fn chip(&self, id: String, e: &Entry, bg: Hsla) -> Div {
@@ -461,7 +489,7 @@ impl Draw<'_> {
                 let e = &b.entries[i.entry];
                 let selected = p.selected == Some((p.day, n));
                 let at = (p.day, n);
-                div().id(("cal-band", n)).cursor_pointer().child(self.chip(format!("cal-band-{n}"), e, if selected { self.t.row_selected(true) } else { self.c("bg.row.hover") })).on_click(on(cx, move |a, w| a.choose(w, at)))
+                div().id(("cal-band", n)).cursor_pointer().child(self.chip(format!("cal-band-{n}"), e, if selected { self.t.row_selected(true) } else { self.c("bg.row.hover") })).on_click(on(cx, move |a, w| a.open(w, at)))
             });
             // Three are in sight; more scroll.
             let chips = div().id("cal-bands").flex_1().min_w_0().max_h(px(77.)).overflow_y_scroll().flex().flex_col().gap(px(4.)).children(chips.collect::<Vec<_>>());
@@ -540,7 +568,7 @@ impl Draw<'_> {
         };
         d.child(cut(text(title, 12., 600., fg)).flex_none().probe(format!("cal-block-{n}-title")))
             .children(sub.map(|s| cut(text(s, 11., 400., self.c("text.secondary"))).flex_none().probe(format!("cal-block-{n}-sub"))))
-            .on_click(on(cx, move |a, w| a.choose(w, at)))
+            .on_click(on(cx, move |a, w| a.open(w, at)))
     }
 }
 

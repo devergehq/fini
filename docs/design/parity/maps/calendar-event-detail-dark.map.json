@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-event-detail-light.map.json",
+ "appearance": "dark"
+}

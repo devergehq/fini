@@ -49,3 +49,5 @@ Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = 
 - `calendar-agenda-dark.png`: Calendar — Agenda — Dark [BMz2z]
 - `calendar-states-light.png`: Calendar — States — Light [RnLv6]
 - `calendar-states-dark.png`: Calendar — States — Dark [Oq1wu]
+- `calendar-event-detail-light.png`: Calendar — Event Detail — Light [yrlad]
+- `calendar-event-detail-dark.png`: Calendar — Event Detail — Dark [v6DuBS]

@@ -28,6 +28,7 @@ const EVENTS: &str = "calendar:events|";
 /// When each range was last read. Apart, so that events that did not change
 /// are not written again.
 const TIMES: &str = "calendar:times";
+const SAID: &str = "calendar:answered";
 /// The reminders' own row, up to 0.1.32.
 const OLD: &str = "calendar:upcoming";
 
@@ -76,6 +77,7 @@ pub struct Agenda {
     /// What an earlier version stored of the owned calendars, until each of
     /// them has been read.
     old: Option<Vec<Upcoming>>,
+    said: Said,
 }
 
 /// One range of one calendar, read.
@@ -205,6 +207,12 @@ pub enum Came {
     Read(Outcome),
 }
 
+/// Answers given in Fini that a read may not show yet.
+type Said = BTreeMap<String, (Response, i64)>;
+
+/// How long Google may take to show an answer it took.
+const LAG: i64 = 10_000;
+
 fn fresh(now: i64, read_ms: i64) -> bool {
     // A clock set back must not stop the reads.
     (0..HOURLY).contains(&(now - read_ms))
@@ -223,6 +231,8 @@ impl Agenda {
         for (key, bytes) in rows {
             if key == LIST {
                 a.listed = serde_json::from_slice(&bytes).ok();
+            } else if key == SAID {
+                a.said = serde_json::from_slice(&bytes).unwrap_or_default();
             } else if key == TIMES {
                 times = serde_json::from_slice(&bytes).unwrap_or_default();
             } else if key == OLD {
@@ -241,8 +251,31 @@ impl Agenda {
         self.listed.as_ref().map_or(&[], |l| &l.calendars)
     }
 
+    /// Google took an answer to an event, or to a whole series. The row to store.
+    pub fn answered(&mut self, id: &str, to: Response, now: i64) -> Row {
+        self.said.insert(id.into(), (to, now));
+        Row::new(SAID, Some(serde_json::to_vec(&self.said).expect("plain data")))
+    }
+
+    /// The user's answer to an event of a read made at `read_ms`, when it is
+    /// later than what the read says.
+    pub fn said(&self, e: &Event, read_ms: i64) -> Option<Response> {
+        let of = |id: &str| self.said.get(id).filter(|(_, at)| read_ms <= at + LAG).map(|(r, _)| *r);
+        // A date with an answer of its own may keep it: the next read tells.
+        of(&e.id).or_else(|| of(e.series.as_deref()?).filter(|_| e.answer() == Some(Response::NeedsAction)))
+    }
+
     pub fn read(&self, range: Range, calendar: &str) -> Option<&Read> {
         self.reads.get(&(range, calendar.to_string()))
+    }
+
+    pub fn has_said(&self) -> bool {
+        !self.said.is_empty()
+    }
+
+    /// Whether one of the events has this id.
+    pub fn has(&self, id: &str) -> bool {
+        self.reads.values().any(|r| r.events.iter().any(|e| e.id == id))
     }
 
     /// When the near events of the shown calendars were read: the longest ago.
@@ -283,6 +316,12 @@ impl Agenda {
         if came {
             let times: BTreeMap<String, i64> = self.reads.iter().map(|((range, id), r)| (range.row(id), r.read_ms)).collect();
             rows.push(Row::new(TIMES, small(serde_json::to_vec(&times))));
+            let oldest = self.reads.values().map(|r| r.read_ms).min().unwrap_or(now);
+            let had = self.said.len();
+            self.said.retain(|_, (_, at)| oldest <= *at + LAG);
+            if self.said.len() != had {
+                rows.push(Row::new(SAID, small(serde_json::to_vec(&self.said))));
+            }
             // Last, so that a quit in between loses no reminder.
             let read = self.listed.is_some() && self.calendars().iter().filter(|c| c.owned).all(|c| self.read(Range::Near, &c.id).is_some());
             if self.old.take_if(|old| read || old.iter().all(|e| e.end_ms <= now)).is_some() {
@@ -299,7 +338,7 @@ impl Agenda {
     /// reminder makes it remind once.
     pub fn upcoming(&self) -> Vec<Upcoming> {
         let owned = self.calendars().iter().filter(|c| c.owned).filter_map(|c| self.read(Range::Near, &c.id));
-        let mut out: Vec<Upcoming> = owned.flat_map(|r| r.events.iter().filter_map(upcoming)).collect();
+        let mut out: Vec<Upcoming> = owned.flat_map(|r| r.events.iter().filter_map(|e| upcoming(e, self.said(e, r.read_ms)))).collect();
         // What was read says it better: the meeting may have moved.
         let old = self.old.iter().flatten().filter(|o| !out.iter().any(|e| e.id == o.id)).cloned().collect::<Vec<_>>();
         out.extend(old);
@@ -309,9 +348,9 @@ impl Agenda {
 }
 
 /// `None` for an all-day event: it never reminds.
-fn upcoming(e: &Event) -> Option<Upcoming> {
+fn upcoming(e: &Event, said: Option<Response>) -> Option<Upcoming> {
     let When::At { start_ms, end_ms, .. } = e.when else { return None };
-    let answer = e.answer();
+    let answer = said.filter(|_| e.answer().is_some()).or_else(|| e.answer());
     Some(Upcoming {
         id: e.id.clone(),
         title: e.title.clone(),

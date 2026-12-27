@@ -537,6 +537,15 @@ impl CalendarApi for OfflineCalendar {
     }
     async fn answer(&self, _: &fini_core::HumanCaller, id: &str, me: &str, r: Response) -> Result<CalendarEvent, CalendarError> {
         self.call(format!("answer {id} {me} {}", r.as_str()))?;
+        // An event of the Calendar view, or every date of its series.
+        let mut done = None;
+        for e in self.agenda.lock().unwrap().values_mut().flatten().filter(|e| e.id == id || e.series.as_deref() == Some(id)) {
+            e.guests.iter_mut().filter(|g| g.me).for_each(|g| g.answer = r);
+            done = Some(CalendarEvent { id: id.into(), ical_uid: e.ical_uid.clone(), cancelled: false, me: Some((me.into(), r)), mine: false, link: None, imported: false, original_start_ms: None });
+        }
+        if let Some(e) = done {
+            return Ok(e);
+        }
         let mut events = self.events.lock().unwrap();
         let e = events.iter_mut().find(|e| e.id == id).ok_or(CalendarError::Other("no such event".into()))?;
         e.me = Some((me.into(), r));

@@ -209,5 +209,27 @@
    1440,
    944
   ]
+ },
+ "calendar-event-detail-light": {
+  "scene": "calendar-detail",
+  "appearance": "light",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.0,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-event-detail-dark": {
+  "scene": "calendar-detail",
+  "appearance": "dark",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.0,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
  }
 }

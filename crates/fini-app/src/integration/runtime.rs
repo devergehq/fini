@@ -298,11 +298,17 @@ pub struct CalendarLoop {
     reading: std::collections::BTreeMap<fini_core::AccountId, Arc<std::sync::atomic::AtomicUsize>>,
     /// Why each account's last read ended early.
     failed: std::collections::BTreeMap<fini_core::AccountId, fini_provider::calendar::CalendarError>,
+    /// When the mail of a failed account had last come through by then.
+    mail_was: std::collections::BTreeMap<fini_core::AccountId, Option<u64>>,
     /// Failed accounts whose Retry has not ended, and when it did.
     retrying: std::collections::BTreeSet<fini_core::AccountId>,
     tried: std::collections::BTreeMap<fini_core::AccountId, i64>,
     days: Days,
+    /// The mails of opened events, as they are found.
+    mails: Mails,
 }
+
+type Mails = Arc<std::sync::Mutex<Vec<((fini_core::AccountId, String), Option<fini_core::ids::ThreadId>)>>>;
 
 /// Makes the Calendar view's days, beside the window.
 #[derive(Default)]
@@ -322,12 +328,12 @@ struct Days {
 impl CalendarLoop {
     pub fn new(hub: &Hub, platform: Arc<dyn fini_platform::PlatformServices>) -> CalendarLoop {
         hub.wants_invites.store(true, std::sync::atomic::Ordering::SeqCst);
-        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), retrying: Default::default(), tried: Default::default(), days: Default::default() }
+        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), mail_was: Default::default(), retrying: Default::default(), tried: Default::default(), days: Default::default(), mails: Default::default() }
     }
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
         use crate::calendar::agenda::{self, Agenda, Came};
-        use crate::calendar::{not_sent, Click, Post};
+        use crate::calendar::{answers, not_sent, Click, Post};
         use fini_provider::calendar::CalendarError;
         // First, so that a read ending now finds no place for a calendar that is off.
         self.put_away(hub, shared);
@@ -350,6 +356,14 @@ impl CalendarLoop {
                 // Each of its calendars was refused.
                 None if nothing => drop(self.failed.insert(account.clone(), CalendarError::Other("Google Calendar didn't give any of this account's calendars.".into()))),
                 None => drop(self.failed.remove(&account)),
+            }
+            match self.failed.contains_key(&account) {
+                true => {
+                    let ok = hub.status.lock().unwrap().get(&account).and_then(|s| s.last_ok_ms);
+                    self.mail_was.insert(account.clone(), ok);
+                    answers::unreached(&account);
+                }
+                false => answers::reached(&account),
             }
             let retried = self.retrying.remove(&account);
             if !self.failed.contains_key(&account) {
@@ -382,6 +396,31 @@ impl CalendarLoop {
         if let Some(older) = crate::calendar::live::take_ask() {
             self.center.read_again(now, older, |a| self.reading.contains_key(a));
         }
+        // The mail came through again: so will the calendar.
+        for (a, s) in hub.status.lock().unwrap().iter() {
+            let back = matches!(self.failed.get(a), Some(CalendarError::Offline(_))) && self.mail_was.get(a).is_some_and(|was| *was != s.last_ok_ms);
+            if back {
+                self.center.read_again(now, 0, |x| x != a || self.reading.contains_key(x));
+            }
+        }
+        answers::load(crate::calendar::live::accounts(&settings).into_iter().map(|a| a.id));
+        {
+            let desk = crate::reader::invite::desk();
+            let mut desk = desk.borrow_mut();
+            let answered = desk.take_answered();
+            desk.send_waiting(now);
+            let mut news = desk.take_news();
+            drop(desk);
+            for a in answered {
+                self.center.answered(&a.account, &a.event, a.to, now);
+                // It leaves the view, so where it went is said.
+                if let Some(t) = a.title.filter(|_| a.to == fini_provider::calendar::Response::Declined && !settings.calendar.show_declined) {
+                    news.push(format!("You said No to “{t}”. Settings › Calendar can show events you declined."));
+                }
+            }
+            news.into_iter().for_each(|n| crate::views::main::model::notice(shared, n));
+        }
+        crate::views::reader::invite::kick(shared, cx);
         for (account, have) in self.center.refresh(now, &settings) {
             let api = hub.calendars.lock().unwrap().get(&account).cloned();
             let store = crate::storage::installed().map(|s| s.store);
@@ -405,6 +444,7 @@ impl CalendarLoop {
                 }
             });
         }
+        self.find_mails(&zone, cx);
         self.show_days(&settings, &zone, now, cx);
         let arrived = std::mem::take(&mut *hub.invites_arrived.lock().unwrap());
         let mut badge = vec![];
@@ -436,6 +476,28 @@ impl CalendarLoop {
         }
         self.show_sheet(now, cx);
         self.settle(&settings, now, cx);
+    }
+
+    /// Look for the mails of the events that were opened.
+    fn find_mails(&mut self, zone: &jiff::tz::TimeZone, cx: &mut gpui::App) {
+        use crate::calendar::detail;
+        let found = std::mem::take(&mut *self.mails.lock().unwrap());
+        if !found.is_empty() {
+            found.into_iter().for_each(|(e, t)| detail::looked(e, t));
+            cx.refresh_windows();
+        }
+        let wanted = detail::take_wanted();
+        let Some(s) = crate::storage::installed().filter(|_| !wanted.is_empty()) else { return };
+        let (slot, zone) = (self.mails.clone(), zone.clone());
+        spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                for e in wanted {
+                    let t = detail::find(&s.store, &s.raw, &e, &zone);
+                    slot.lock().unwrap().push((e, t));
+                }
+            })
+            .await;
+        });
     }
 
     /// Keep the Calendar view's days and each account's state up to date, and

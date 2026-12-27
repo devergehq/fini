@@ -3,13 +3,14 @@
 //! `views/calendar`; the days come ready-made from [`super::live`].
 
 use super::book::{self, Accounts, Block, Book, Entry, Line, Shown, DAYS, WEEK};
+use super::answers::{self, Ask};
 use super::live::{self, Attempt, State};
 use crate::areas::Area;
 use crate::reader::invite;
 use crate::state::mailbox::{Row, View};
 use crate::views::main::model::{Pane, WindowModel};
 use fini_core::ids::AccountId;
-use fini_provider::calendar::CalendarError;
+use fini_provider::calendar::{CalendarError, Response};
 use gpui::{point, px, ScrollHandle};
 use jiff::civil::Date;
 use std::cell::{Cell, RefCell};
@@ -55,6 +56,9 @@ pub struct CalendarArea {
     /// The day looked at; `None` is today, whichever day that is.
     day: Option<Date>,
     pick: Option<Pick>,
+    /// The chosen event's detail is in the grid's place.
+    open: bool,
+    pub detail: ScrollHandle,
     hidden: BTreeSet<AccountId>,
     /// All 30 days in the list, not just the next 7.
     month: bool,
@@ -79,6 +83,8 @@ pub struct Page {
     pub drawn: Rc<Drawn>,
     /// (day, item)
     pub selected: Option<(usize, usize)>,
+    /// `selected` is open.
+    pub open: bool,
     pub panel: Option<Panel>,
     pub month: bool,
 }
@@ -127,7 +133,7 @@ fn panel(states: &[live::Status]) -> Option<Panel> {
     let off: Vec<_> = states.iter().filter(|s| matches!(s.failed(), Some(CalendarError::Offline(_)))).collect();
     if !off.is_empty() {
         let attempt = Attempt { trying: off.iter().any(|s| s.attempt.trying), tried: off.iter().filter_map(|s| s.attempt.tried).max(), next: None };
-        return Some(Panel::Offline { as_of: off.iter().filter_map(|s| read(s)).min(), waiting: 0, attempt });
+        return Some(Panel::Offline { as_of: off.iter().filter_map(|s| read(s)).min(), waiting: answers::count(|a| states.iter().any(|s| s.account.id == *a)), attempt });
     }
     if let Some((s, e)) = states.iter().find_map(|s| Some((s, s.failed()?))) {
         return Some(Panel::Failed { name: s.account.name.clone(), why: invite::trouble(e), as_of: read(s), attempt: s.attempt });
@@ -177,8 +183,11 @@ impl CalendarArea {
             *self.drawn.borrow_mut() = Some((Arc::downgrade(&b), of, d.clone()));
             d
         });
-        let mut page = Page { now, shown, today, day, drawn, selected: None, panel: None, month: self.month, book: b };
-        page.selected = self.picked(&page).or_else(|| by_itself(&page));
+        let mut page = Page { now, shown, today, day, drawn, selected: None, open: false, panel: None, month: self.month, book: b };
+        let picked = self.picked(&page);
+        // One that was cancelled or hidden meanwhile closes.
+        page.open = self.open && picked.is_some();
+        page.selected = picked.or_else(|| by_itself(&page));
         let states: Vec<_> = live::status().into_iter().filter(|s| self.is_shown(w, &s.account.id)).collect();
         page.panel = panel(&states).or_else(|| {
             let none = !page.drawn.list.lines.iter().any(|l| l.item().is_some());
@@ -213,6 +222,38 @@ impl CalendarArea {
         self.pick = Some(Pick { day, uid: uid(e.copy(p.shown).event()).into(), start_ms: e.start_ms });
         self.look_at(&p, at.0);
         self.bring_into_sight(w, at.0 != p.day);
+    }
+
+    /// Open an event: a click on it, or Return.
+    pub fn open(&mut self, w: &WindowModel, at: (usize, usize)) {
+        self.choose(w, at);
+        self.open = self.pick.is_some();
+        self.detail.set_offset(point(px(0.), px(0.)));
+        if let Some(p) = self.page(w).filter(|p| p.open) {
+            let e = p.entry(at);
+            super::detail::look(e.copies.iter().map(|c| (p.book.accounts[c.account].id.clone(), uid(c.event()).to_string())));
+        }
+    }
+
+    /// Back to the day's grid, or the list in a narrow window.
+    pub fn close(&mut self) -> bool {
+        std::mem::take(&mut self.open)
+    }
+
+    /// `Y`, `M` or `N`: answers the selected invite when it has no answer yet,
+    /// for its date only. Changing an answer takes a click (D204).
+    fn key(&mut self, w: &WindowModel, to: Response) {
+        let Some(p) = self.page(w) else { return };
+        let Some(e) = p.selected.map(|at| p.entry(at)) else { return };
+        let free = |c: &&book::Copy| {
+            let s = answers::stand(&p.book.accounts[c.account].id, c.event());
+            c.answer() == Some(Response::NeedsAction) && !s.busy && s.waits.is_none()
+        };
+        let copy = e.copies.iter().filter(|c| p.shown.has(c.account)).find(free);
+        let ask = copy.filter(|_| e.end_ms > p.now).and_then(|c| Ask::new(&p.book.accounts[c.account].id, e, c, false, to));
+        if let Some(a) = ask {
+            answers::give(a, p.now);
+        }
     }
 
     /// An event of the sidebar's row was clicked: position in the book's entries.
@@ -376,6 +417,15 @@ impl Area for CalendarArea {
         match cmd {
             "fini.next" => self.step(w, 1),
             "fini.previous" => self.step(w, -1),
+            "fini.calendar.open" => {
+                if let Some(at) = self.page(w).and_then(|p| p.selected) {
+                    self.open(w, at);
+                }
+            }
+            "fini.back" => return self.close(),
+            "fini.calendar.yes" => self.key(w, Response::Accepted),
+            "fini.calendar.maybe" => self.key(w, Response::Tentative),
+            "fini.calendar.no" => self.key(w, Response::Declined),
             "fini.calendar.today" => {
                 // Also when the day was today: back to where it opens.
                 self.placed.set(None);

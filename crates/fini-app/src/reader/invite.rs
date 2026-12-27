@@ -4,9 +4,11 @@
 //! draws a [`Face`] and hands clicks to [`Desk`].
 //!
 //! Every write starts at [`Desk::click`], which only a click on a card or on
-//! the consent sheet calls, and needs the app's one `HumanCaller` to run
-//! (REQ-ATT-23). No command, menu, key or MCP tool reaches it.
+//! the consent sheet calls, or at [`Desk::answer`], which only a click or a key
+//! in the Calendar view calls (D204), and needs the app's one `HumanCaller` to
+//! run (REQ-ATT-23). No menu, palette entry or MCP tool reaches it.
 
+use crate::calendar::answers::{self, Ask, Kept};
 use fini_core::ids::AccountId;
 use fini_core::HumanCaller;
 use fini_mime::invite::{Answer, Invite, Join, Method, Person, When};
@@ -78,6 +80,8 @@ pub struct Remembered {
     start: String,
     /// The calendar it was added to, when not the mail account's own.
     calendar: Option<String>,
+    /// Google told the organiser: not of an event Fini added (D182).
+    told: bool,
     /// "Email my answer": the send's key, the answer it carries and whether it went.
     email: Option<(String, String, bool)>,
 }
@@ -88,6 +92,10 @@ fn word(a: Answer) -> &'static str {
         Answer::Maybe => "maybe",
         Answer::No => "no",
     }
+}
+
+fn said(r: Response) -> Option<Answer> {
+    [Answer::Yes, Answer::Maybe, Answer::No].into_iter().find(|a| response(*a) == r)
 }
 
 fn answer_of(w: &str) -> Option<Answer> {
@@ -111,6 +119,16 @@ impl Remembered {
             Some(e) if sent => e.2 = true,
             e => *e = None,
         }
+    }
+
+    /// As if this answer had been given in Fini then (captures).
+    pub fn set(&mut self, a: Answer, at_ms: i64, told: bool) {
+        (self.answer, self.at_ms, self.told) = (Some(word(a).into()), at_ms, told);
+    }
+
+    /// When this answer was given in Fini, and whether the organiser was told.
+    pub fn given(&self, r: Response) -> Option<(i64, bool)> {
+        (self.at_ms > 0 && self.answer().is_some_and(|a| response(a) == r)).then_some((self.at_ms, self.told))
     }
 
     pub fn answer(&self) -> Option<Answer> {
@@ -150,6 +168,8 @@ pub struct Entry {
     /// What went wrong with the last click.
     pub error: Option<String>,
     pub remembered: Remembered,
+    /// The answer on its way was given in the Calendar view: offline it waits.
+    pub ask: Option<Ask>,
     pub fold: Fold,
 }
 
@@ -210,6 +230,8 @@ pub enum Job {
     Answer { key: Key, calendar: AccountId, event: Option<CalendarEvent>, answer: Answer, start: String },
     Add { key: Key, calendar: AccountId, event: NewEvent },
     Consent { calendar: AccountId, ticket: u64 },
+    /// An answer that waited. `left_ms`: until its event begins.
+    Waited { ask: Ask, left_ms: u64 },
 }
 
 #[derive(Debug)]
@@ -219,6 +241,7 @@ pub enum Done {
     Answered { key: Key, answer: Answer, start: String, result: Result<CalendarEvent, Lookup> },
     Added { key: Key, calendar: AccountId, result: Result<CalendarEvent, CalendarError> },
     Consent { calendar: AccountId, ticket: u64, result: Consent },
+    Waited { ask: Ask, result: Result<CalendarEvent, Kept> },
 }
 
 async fn find(api: &dyn CalendarApi, key: &Key) -> Lookup {
@@ -288,6 +311,23 @@ pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) ->
                 (None, _) => Err(gone()),
             };
             Done::Added { key, calendar, result }
+        }
+        Job::Waited { ask, left_ms } => {
+            let began = std::time::Instant::now();
+            let result = match (calendars.get(&ask.account), human) {
+                (Some(api), Some(h)) => match answers::check(api.as_ref(), &ask).await {
+                    Ok(true) => Ok(CalendarEvent { me: ask.event().me.map(|(me, _)| (me, ask.answer)), ..ask.event() }),
+                    Ok(false) if began.elapsed().as_millis() as u64 >= left_ms => Err(Kept::Started),
+                    Ok(false) => {
+                        let (id, me) = (&ask.target, ask.event().me.map(|x| x.0).unwrap_or_default());
+                        api.answer(h, id, &me, ask.answer).await.map_err(Kept::Failed)
+                    }
+                    Err(k) => Err(k),
+                },
+                (_, None) => Err(Kept::Failed(not_ready())),
+                (None, _) => Err(Kept::Failed(gone())),
+            };
+            Done::Waited { ask, result }
         }
         Job::Consent { calendar, ticket } => {
             let result = match calendars.get(&calendar) {
@@ -421,7 +461,7 @@ fn span(start: &Zoned, end: Option<&Zoned>, today: Date) -> String {
 }
 
 /// The zone's city, as macOS names it: `Australia/Melbourne` → `Melbourne`.
-fn city(zone: &TimeZone) -> Option<String> {
+pub(crate) fn city(zone: &TimeZone) -> Option<String> {
     let n = zone.iana_name()?;
     n.contains('/').then(|| n.rsplit('/').next().unwrap_or(n).replace('_', " "))
 }
@@ -787,6 +827,15 @@ fn new_event(i: &Invite, me: &str) -> NewEvent {
     }
 }
 
+/// An answer Google took.
+pub struct Answered {
+    pub account: AccountId,
+    pub event: String,
+    pub to: Response,
+    /// The event's title, when it was answered in the Calendar view.
+    pub title: Option<String>,
+}
+
 /// The invites this window's thread knows: shared by every window.
 #[derive(Default)]
 pub struct Desk {
@@ -797,6 +846,10 @@ pub struct Desk {
     /// Accounts the permission was given to or taken from since the last
     /// [`Desk::take_grants`], for Settings to keep.
     grants: Vec<(AccountId, bool)>,
+    /// Answers Google took, by account and event, for the Calendar's days.
+    answered: Vec<Answered>,
+    /// What became of answers that waited, for the window to say.
+    news: Vec<String>,
     /// Accounts whose permission Google took away, until it is given again. Not
     /// those the user removed it from: their reminders stop at once.
     pub lost: BTreeSet<AccountId>,
@@ -828,6 +881,77 @@ impl Desk {
         self.entries.entry(key.clone()).or_insert_with(|| Entry { remembered: recall(key), ..Entry::default() })
     }
 
+    /// An answer to this meeting, one of its dates or its series, is on its way.
+    /// The next one waits for it, or Google could take them in the wrong order.
+    fn sending(&self, key: &Key) -> bool {
+        self.entries.iter().any(|(k, e)| e.busy && k.account == key.account && k.uid == key.uid)
+    }
+
+    /// The entry, when this invite was looked at or answered since the launch.
+    pub fn known(&self, key: &Key) -> Option<&Entry> {
+        self.entries.get(key)
+    }
+
+    /// A person answered in the Calendar view, by a click or a key (D204). The
+    /// events are there, so the permission is too. `offline`: Google can't be
+    /// reached, so the answer waits.
+    pub fn answer(&mut self, ask: Ask, offline: bool, now_ms: i64) {
+        let key = ask.key();
+        if self.sending(&key) {
+            return;
+        }
+        self.entry(&key).error = None;
+        answers::superseded(&key);
+        if offline {
+            return self.keep(ask, now_ms);
+        }
+        let Some(answer) = said(ask.answer) else { return };
+        let e = self.entry(&key);
+        e.busy = true;
+        e.ask = Some(ask.clone());
+        self.jobs.push(Job::Answer { key, calendar: ask.account.clone(), event: Some(ask.event()), answer, start: String::new() });
+    }
+
+    fn keep(&mut self, ask: Ask, now_ms: i64) {
+        let key = ask.key();
+        if let Err(k) = answers::hold(ask.clone(), now_ms) {
+            self.entry(&key).error = Some(ask.why(&k));
+        }
+        // Google may be back already.
+        crate::calendar::live::read_again(0);
+    }
+
+    /// Send the answers that waited, one of an account at a time.
+    pub fn send_waiting(&mut self, now_ms: i64) {
+        for ask in answers::due() {
+            let out = self.entries.iter().any(|(k, e)| k.account == ask.account && e.busy);
+            if !out && ask.start_ms > now_ms {
+                self.entry(&ask.key()).busy = true;
+                self.jobs.push(Job::Waited { left_ms: (ask.start_ms - now_ms) as u64, ask });
+            }
+        }
+        for ask in answers::begun(now_ms) {
+            if !self.entry(&ask.key()).busy {
+                self.give_up(&ask, &Kept::Started);
+            }
+        }
+    }
+
+    fn give_up(&mut self, ask: &Ask, k: &Kept) {
+        answers::ended(ask);
+        let why = ask.why(k);
+        self.entry(&ask.key()).error = Some(why.clone());
+        self.news.push(why);
+    }
+
+    pub fn take_answered(&mut self) -> Vec<Answered> {
+        std::mem::take(&mut self.answered)
+    }
+
+    pub fn take_news(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.news)
+    }
+
     /// The account whose calendar this invite is answered in.
     fn calendar(&mut self, key: &Key) -> AccountId {
         self.entry(key).remembered.calendar_of(&key.account)
@@ -846,6 +970,9 @@ impl Desk {
     /// A person clicked on an invite's card. `accounts` is [`Facts::accounts`].
     pub fn click(&mut self, key: &Key, invite: &Rc<Invite>, accounts: &[Who], act: Act) -> Next {
         let calendar = self.calendar(key);
+        if self.sending(&Key { account: calendar.clone(), ..key.clone() }) {
+            return Next::Redraw;
+        }
         let e = self.entry(key);
         if e.busy {
             return Next::Redraw;
@@ -864,8 +991,7 @@ impl Desk {
             }
             Act::Email => {
                 if let Lookup::Found(CalendarEvent { me: Some((_, r)), mine: false, .. }) = &e.lookup {
-                    let a = [Answer::Yes, Answer::Maybe, Answer::No].into_iter().find(|a| response(*a) == *r);
-                    if let Some(a) = a {
+                    if let Some(a) = said(*r) {
                         return Next::Mail(a);
                     }
                 }
@@ -886,8 +1012,12 @@ impl Desk {
             return;
         }
         let me = who.map(|w| w.address.clone()).unwrap_or_default();
+        if let Want::Answer(_) = want {
+            answers::superseded(&Key { account: calendar.clone(), ..key.clone() });
+        }
         let e = self.entry(key);
         e.busy = true;
+        e.ask = None;
         e.fold = Fold::None;
         let job = match want {
             Want::Answer(answer) => {
@@ -943,16 +1073,22 @@ impl Desk {
                 if let Err(l) = &result {
                     self.noticed(&key, l);
                 }
+                let calendar = self.calendar(&key);
                 let e = self.entry(&key);
                 e.busy = false;
+                let ask = e.ask.take();
                 match result {
                     Ok(ev) => {
+                        self.answered.push(Answered { account: calendar, event: ev.id.clone(), to: response(answer), title: ask.as_ref().map(|a| a.title.clone()) });
+                        let e = self.entry(&key);
+                        e.remembered.told = !ev.imported;
                         e.lookup = Lookup::Found(ev);
                         e.remembered.answer = Some(word(answer).into());
                         e.remembered.at_ms = now_ms;
                         e.remembered.start = start;
                         remember(&key, &e.remembered);
                     }
+                    Err(Lookup::Failed(CalendarError::Offline(_))) if ask.is_some() => ask.into_iter().for_each(|a| self.keep(a, now_ms)),
                     Err(l) => {
                         let said = answer.label();
                         e.error = Some(match &l {
@@ -965,6 +1101,29 @@ impl Desk {
                         if !matches!(l, Lookup::Failed(_)) {
                             e.lookup = l;
                         }
+                    }
+                }
+            }
+            Done::Waited { ask, result } => {
+                let key = ask.key();
+                self.entry(&key).busy = false;
+                match result {
+                    Ok(ev) => {
+                        answers::ended(&ask);
+                        self.answered.push(Answered { account: ask.account.clone(), event: ask.target.clone(), to: ask.answer, title: Some(ask.title.clone()) });
+                        let e = self.entry(&key);
+                        e.remembered.answer = said(ask.answer).map(|a| word(a).into());
+                        (e.remembered.at_ms, e.remembered.start, e.remembered.told) = (now_ms, String::new(), !ev.imported);
+                        e.lookup = Lookup::Found(ev);
+                        remember(&key, &e.remembered);
+                    }
+                    // It goes on waiting for the next good read.
+                    Err(Kept::Failed(CalendarError::Offline(_) | CalendarError::Busy { .. })) => answers::unreached(&ask.account),
+                    Err(k) => {
+                        if k == Kept::Failed(CalendarError::NotGranted) {
+                            self.grants.push((ask.account.clone(), false));
+                        }
+                        self.give_up(&ask, &k);
                     }
                 }
             }
@@ -1110,6 +1269,8 @@ pub fn connected(account: &AccountId) {
 pub fn forget(account: &AccountId, others: &[AccountId]) {
     GONE.with_borrow_mut(|g| g.insert(account.clone()));
     crate::calendar::agenda::stop_storing(account);
+    answers::forget(account);
+    crate::calendar::detail::forget(account);
     let desk = desk();
     let mut d = desk.borrow_mut();
     let here = |k: &Key, calendar: &AccountId| k.account == *account || calendar == account;
@@ -1117,6 +1278,7 @@ pub fn forget(account: &AccountId, others: &[AccountId]) {
     d.jobs.retain(|j| match j {
         Job::Lookup { key, calendar } | Job::Answer { key, calendar, .. } | Job::Add { key, calendar, .. } => !here(key, calendar),
         Job::Consent { calendar, .. } => calendar != account,
+        Job::Waited { ask, .. } => ask.account != *account,
     });
     d.grants.retain(|(a, _)| a != account);
     d.entries.retain(|k, e| !here(k, &e.remembered.calendar_of(&k.account)));

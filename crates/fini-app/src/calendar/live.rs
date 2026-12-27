@@ -3,7 +3,7 @@
 //! date; every window reads it.
 
 use super::book::{Account, Accounts, Book};
-use super::calendar_on;
+use super::{answers, calendar_on};
 use crate::settings::Settings;
 use fini_core::ids::AccountId;
 use fini_provider::calendar::CalendarError;
@@ -62,7 +62,7 @@ struct Live {
     /// The person clicked Retry since the loop's last pass.
     retry: bool,
     /// The sidebar asks on every frame: worked out once a minute.
-    summary: Option<(usize, i64, Summary)>,
+    summary: Option<((usize, i64, u64), Summary)>,
 }
 
 /// The sidebar's rows (REQ-WIN-27).
@@ -124,17 +124,23 @@ pub fn take_ask() -> Option<i64> {
     LIVE.with_borrow_mut(|l| l.ask.take())
 }
 
+/// Whether an invite of [`Book::asks`] has an answer that waits to be sent.
+pub fn waits(b: &Book, (entry, copy): (usize, usize)) -> bool {
+    let c = &b.entries[entry].copies[copy];
+    answers::waiting(&b.accounts[c.account].id, c.event()).is_some()
+}
+
 pub fn summary(now: i64) -> Summary {
     let minute = now.div_euclid(60_000);
     LIVE.with_borrow_mut(|l| {
-        let which = Arc::as_ptr(&l.book) as usize;
+        let which = (Arc::as_ptr(&l.book) as usize, minute, answers::version());
         match &l.summary {
-            Some((b, m, s)) if (*b, *m) == (which, minute) => s.clone(),
+            Some((of, s)) if *of == which => s.clone(),
             _ => {
                 let b = &l.book;
                 let next = b.next(now, Accounts::ALL).and_then(|e| b.entries.iter().position(|x| std::ptr::eq(x, e)));
-                let s = Summary { asks: b.asks(now, Accounts::ALL).len(), next };
-                l.summary = Some((which, minute, s.clone()));
+                let s = Summary { asks: b.asks(now, Accounts::ALL).into_iter().filter(|a| !waits(b, *a)).count(), next };
+                l.summary = Some((which, s.clone()));
                 s
             }
         }

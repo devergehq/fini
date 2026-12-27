@@ -237,6 +237,16 @@ fn pixels_settings_calendar_dark() {
 }
 
 #[test]
+fn pixels_calendar_event_detail_light() {
+    gate("calendar-event-detail-light");
+}
+
+#[test]
+fn pixels_calendar_event_detail_dark() {
+    gate("calendar-event-detail-dark");
+}
+
+#[test]
 fn pixels_calendar_agenda_light() {
     gate("calendar-agenda-light");
 }

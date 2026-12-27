@@ -928,6 +928,9 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         show_calendar(&model.shared, calendar_agendas());
         model.view = crate::state::mailbox::View::Calendar;
     }
+    if scene == "calendar-detail" {
+        open_event(&mut model);
+    }
     if scene == "search" {
         search_results(&mut model);
     }
@@ -1110,7 +1113,7 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
     };
     let calendar = |id: &str, primary: bool| CalendarInfo { id: id.into(), name: id.into(), primary, owned: primary, shown: true };
     let agenda = |own: &[Row], team: &[Row]| {
-        let part = |id: &str, rows: &[Row]| Part::new(Range::Near, id, Read { read_ms: CALENDAR_NOW - 7 * 60_000, to_ms: i64::MAX, events: std::sync::Arc::new(rows.iter().map(|r| event(*r)).collect()) }, None);
+        let part = |id: &str, rows: &[Row]| Part::new(Range::Near, id, Read { read_ms: CALENDAR_NOW - 7 * 60_000, to_ms: i64::MAX, events: std::sync::Arc::new(rows.iter().map(|r| event(*r)).map(|mut e| { if e.title.starts_with("Design review") { design_review(&mut e) } e }).collect()) }, None);
         let mut a = Agenda::default();
         a.take(Outcome { calendars: Some(vec![calendar("primary", true), calendar("team", false)]), reads: vec![part("primary", own), part("team", team)], failed: None }, CALENDAR_NOW);
         a
@@ -1141,6 +1144,37 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
             ),
         ),
     ]
+}
+
+/// The frame "Calendar — Event Detail": the next event, open.
+fn open_event(m: &mut crate::views::main::model::WindowModel) {
+    use crate::calendar::{answers, detail};
+    use fini_mime::invite::Answer;
+    m.run("fini.calendar.open");
+    let account = fini_core::AccountId::new("deverge");
+    let uid = "Design review: onboarding@example.test";
+    let key = crate::reader::invite::Key { account: account.clone(), uid: uid.into(), instance: String::new() };
+    answers::forget(&account);
+    crate::reader::invite::desk().borrow_mut().entry(&key).remembered.set(Answer::Yes, CALENDAR_NOW - 24 * 60 * 60_000, true);
+    detail::take_wanted();
+    detail::looked((account, uid.into()), Some(fini_core::ids::ThreadId::new("invite")));
+}
+
+/// The frames' event with all that the detail shows.
+fn design_review(e: &mut fini_provider::calendar::Event) {
+    use fini_provider::calendar::{Guest, Person, Response::*, When};
+    let person = |name: &str, address: &str| Person { name: name.into(), address: address.into() };
+    let kenji = person("Kenji Abe", "kenji@studio-abe.example");
+    let guest = |person: Person, answer, me: bool| Guest { organizer: person.name == "Kenji Abe", person, answer, optional: false, me };
+    let other = |name: &str, answer| guest(person(name, &format!("{}@example.test", name.to_lowercase().replace(' ', "."))), answer, false);
+    e.guests = vec![guest(kenji.clone(), Accepted, false), guest(person("Patrick", "patrick@example.test"), Accepted, true), other("Sam Ortiz", Declined), other("Lena Okoye", Tentative), other("Priya Natarajan", Accepted), other("Theo Marsh", NeedsAction)];
+    e.organizer = kenji;
+    e.location = "Level 3, 12 Example Lane, Fitzroy".into();
+    e.join = Some(("Google Meet".into(), "https://meet.google.com/abc-defg-hij".into()));
+    e.description = "Walk through the new onboarding flow end to end: sign-up, first sync, the empty inbox. Bring questions on the consent screens. Notes doc is linked in the invite.".into();
+    if let When::At { zone, .. } = &mut e.when {
+        *zone = Some("Asia/Tokyo".into());
+    }
 }
 
 /// Put `agendas` on screen as the calendar loop does, at the frames' time.

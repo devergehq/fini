@@ -22,6 +22,8 @@ const frames = {
   "calendar-agenda-dark": "BMz2z",
   "calendar-states-light": "RnLv6",
   "calendar-states-dark": "Oq1wu",
+  "calendar-event-detail-light": "yrlad",
+  "calendar-event-detail-dark": "v6DuBS",
 };
 for (const [slug, id] of Object.entries(frames)) {
   const rows = [];

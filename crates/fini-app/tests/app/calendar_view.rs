@@ -20,24 +20,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The account's own calendar, in the in-memory one.
-const PRIMARY: &str = "primary";
-const MIN: i64 = 60_000;
-const HOUR: i64 = 60 * MIN;
+pub(super) const PRIMARY: &str = "primary";
+pub(super) const MIN: i64 = 60_000;
+pub(super) const HOUR: i64 = 60 * MIN;
 
-struct Win {
-    vcx: &'static mut VisualTestContext,
-    shared: SharedRef,
-    view: gpui::Entity<MainView>,
-    ui: Option<UiLoop>,
+pub(super) struct Win {
+    pub(super) vcx: &'static mut VisualTestContext,
+    pub(super) shared: SharedRef,
+    pub(super) view: gpui::Entity<MainView>,
+    pub(super) ui: Option<UiLoop>,
 }
 
 /// The frames' window: three accounts at 10:05 on 22 December.
-fn open(cx: &mut TestAppContext) -> Win {
+pub(super) fn open(cx: &mut TestAppContext) -> Win {
     fini_app::compose::install_human(HumanCaller::for_tests());
     window(cx, dc::shared("calendar", false), "calendar")
 }
 
-fn window(cx: &mut TestAppContext, shared: SharedRef, scene: &'static str) -> Win {
+pub(super) fn window(cx: &mut TestAppContext, shared: SharedRef, scene: &'static str) -> Win {
     let (s2, s3) = (shared.clone(), shared.clone());
     cx.update(|cx| fini_app::app::init(cx, s2));
     let w = cx.add_window(move |window, cx| MainView::new(dc::scene_model(s3, scene), None, window, cx));
@@ -49,33 +49,33 @@ fn window(cx: &mut TestAppContext, shared: SharedRef, scene: &'static str) -> Wi
 }
 
 impl Win {
-    fn at(&mut self, sel: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    pub(super) fn at(&mut self, sel: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.vcx.debug_bounds(Box::leak(sel.to_string().into_boxed_str()))
     }
-    fn has(&mut self, sel: &str) -> bool {
+    pub(super) fn has(&mut self, sel: &str) -> bool {
         self.at(sel).is_some()
     }
-    fn click(&mut self, sel: &str) {
+    pub(super) fn click(&mut self, sel: &str) {
         let b = self.at(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
         self.vcx.simulate_click(b.center(), Modifiers::none());
         self.settle();
     }
     /// A click, and nothing after it.
-    fn press(&mut self, sel: &str) {
+    pub(super) fn press(&mut self, sel: &str) {
         let b = self.at(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
         self.vcx.simulate_click(b.center(), Modifiers::none());
         self.vcx.run_until_parked();
     }
-    fn keys(&mut self, k: &str) {
+    pub(super) fn keys(&mut self, k: &str) {
         self.vcx.simulate_keystrokes(k);
         self.settle();
     }
-    fn draw(&mut self) {
+    pub(super) fn draw(&mut self) {
         self.view.update(self.vcx, |_, cx| cx.notify());
         self.vcx.run_until_parked();
     }
     /// Passes of the loop, if there is one, and what they draw.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         self.vcx.run_until_parked();
         if self.ui.is_some() {
             for _ in 0..10 {
@@ -86,52 +86,52 @@ impl Win {
             }
         }
     }
-    fn pass(&mut self) -> bool {
+    pub(super) fn pass(&mut self) -> bool {
         let ui = self.ui.as_mut().unwrap();
         let drew = TestAppContext::update(self.vcx, |cx| ui.pass(cx, 660));
         self.vcx.run_until_parked();
         drew
     }
-    fn shown(&self) -> View {
+    pub(super) fn shown(&self) -> View {
         self.view.read_with(self.vcx, |v, _| v.model.view.clone())
     }
-    fn page(&self) -> Page {
+    pub(super) fn page(&self) -> Page {
         self.view.read_with(self.vcx, |v, _| area(v).page(&v.model)).expect("the days are made")
     }
-    fn panel(&self) -> Option<Panel> {
+    pub(super) fn panel(&self) -> Option<Panel> {
         self.view.read_with(self.vcx, |v, _| match area(v).page(&v.model) {
             Some(p) => p.panel,
             None => area(v).first(&v.model),
         })
     }
     /// The chosen or marked event, and the day of the grid.
-    fn on(&self) -> (String, usize) {
+    pub(super) fn on(&self) -> (String, usize) {
         let p = self.page();
         (p.selected.map(|s| p.entry(s).title.to_string()).unwrap_or_default(), p.day)
     }
-    fn listed(&self) -> Vec<String> {
+    pub(super) fn listed(&self) -> Vec<String> {
         let p = self.page();
         p.drawn.list.lines.iter().filter_map(|l| l.item()).map(|i| p.entry(i).title.to_string()).collect()
     }
-    fn gridded(&self) -> Vec<String> {
+    pub(super) fn gridded(&self) -> Vec<String> {
         let p = self.page();
         p.drawn.blocks.iter().map(|b| p.entry((p.day, b.item)).title.to_string()).collect()
     }
     /// The state's bar: its line, and the smaller one.
-    fn bar(&self) -> (String, String) {
+    pub(super) fn bar(&self) -> (String, String) {
         let w = words(&self.panel().expect("a state"), self.shared.borrow().clock_ms());
         (w.short, w.detail.unwrap_or_default())
     }
-    fn footer(&self) -> (String, bool) {
+    pub(super) fn footer(&self) -> (String, bool) {
         self.view.read_with(self.vcx, |v, _| (v.model.footer_status(), v.model.footer_healthy()))
     }
-    fn clock(&mut self, ms: i64) {
+    pub(super) fn clock(&mut self, ms: i64) {
         self.shared.borrow_mut().now_ms = ms;
         self.draw();
     }
 }
 
-fn area(v: &MainView) -> &CalendarArea {
+pub(super) fn area(v: &MainView) -> &CalendarArea {
     fini_app::areas::area_ref::<CalendarArea>(&v.model).expect("the calendar's area")
 }
 
@@ -299,16 +299,25 @@ fn win_29_arrow_keys_choose_events_and_keep_the_grid(cx: &mut TestAppContext) {
         w.vcx.simulate_keystrokes("down");
     }
     assert_eq!(w.on(), ("Team dinner".into(), 2));
-    // Clicks: in the list, in the grid, in the all-day band.
-    w.click("cal-line-1");
-    assert_eq!(w.on(), ("Sam Ortiz — annual leave".into(), 0));
-    w.click("cal-block-3");
-    assert_eq!(w.on().0, "Northwind weekly sync");
-    w.click("cal-band-0");
-    assert_eq!(w.on().0, "Sam Ortiz — annual leave");
+    assert!(!w.has("cal-detail"), "the arrow keys choose, they open nothing");
+    // A click opens: in the list, in the grid, in the all-day band. Escape goes back.
+    for (sel, title) in [("cal-line-1", "Sam Ortiz — annual leave"), ("cal-block-3", "Northwind weekly sync"), ("cal-band-0", "Sam Ortiz — annual leave")] {
+        w.click(sel);
+        assert_eq!(w.on(), (title.into(), 0), "{sel}");
+        assert!(w.has("cal-detail") && !w.has("cal-grid"), "{sel}");
+        w.keys("escape");
+        assert!(!w.has("cal-detail") && w.has("cal-grid"), "{sel}");
+        assert_eq!(w.on(), (title.into(), 0), "{sel}");
+    }
+    // Return opens the chosen event, and the open detail follows the arrow keys.
+    w.keys("enter");
+    assert!(w.has("cal-detail"));
+    w.keys("down");
+    assert!(w.has("cal-detail") && w.on().0 == "Standup", "{:?}", w.on());
+    w.keys("up escape");
     // Its join mark opens the meeting and chooses nothing.
     w.click("cal-line-4-join");
-    assert_eq!(w.vcx.opened_url().as_deref(), Some("https://meet.example.test/room"));
+    assert_eq!(w.vcx.opened_url().as_deref(), Some("https://meet.google.com/abc-defg-hij"));
     assert_eq!(w.on().0, "Sam Ortiz — annual leave");
 }
 
@@ -350,6 +359,7 @@ fn win_31_below_900_points_the_agenda_has_the_pane(cx: &mut TestAppContext) {
     wide(&mut w, 900.);
     assert!(w.has("cal-grid") && w.has("cal-ask-1") && w.has("cal-next"));
     w.click("cal-line-14");
+    w.keys("escape");
     let scrolled = w.on();
     wide(&mut w, 899.);
     assert!(!w.has("cal-grid") && !w.has("cal-band") && w.has("cal-view-menu"));
@@ -417,7 +427,7 @@ fn win_28_no_conversation_is_focused(cx: &mut TestAppContext) {
 }
 
 /// Client's calendar in the app's own loop; the other accounts' are off.
-fn looped(cx: &mut TestAppContext, granted: bool, events: Vec<Event>) -> (Win, Arc<OfflineCalendar>) {
+pub(super) fn looped(cx: &mut TestAppContext, granted: bool, events: Vec<Event>) -> (Win, Arc<OfflineCalendar>) {
     fini_app::compose::install_human(HumanCaller::for_tests());
     let shared = dc::shared("calendar", false);
     let cal = Arc::new(OfflineCalendar::new(granted, vec![]));
@@ -443,7 +453,7 @@ fn looped(cx: &mut TestAppContext, granted: bool, events: Vec<Event>) -> (Win, A
     (w, cal)
 }
 
-fn event(id: &str, from: i64) -> Event {
+pub(super) fn event(id: &str, from: i64) -> Event {
     Event {
         id: id.into(),
         ical_uid: format!("{id}@example.test"),
@@ -461,7 +471,7 @@ fn event(id: &str, from: i64) -> Event {
     }
 }
 
-fn calendar(w: &mut Win) {
+pub(super) fn calendar(w: &mut Win) {
     w.view.update(w.vcx, |v, cx| {
         v.model.go(View::Calendar);
         cx.notify();
@@ -469,7 +479,7 @@ fn calendar(w: &mut Win) {
     w.settle();
 }
 
-const LATER: i64 = dc::CALENDAR_NOW + 2 * HOUR;
+pub(super) const LATER: i64 = dc::CALENDAR_NOW + 2 * HOUR;
 
 /// REQ-WIN-30: offline what was read stays, with its time, and Retry reads.
 #[gpui::test]

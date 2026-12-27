@@ -6,8 +6,10 @@
 //! goes to the invite card's own `Desk`, which needs the human caller.
 
 pub mod agenda;
+pub mod answers;
 pub mod area;
 pub mod book;
+pub mod detail;
 pub mod live;
 
 use crate::reader::invite;
@@ -265,6 +267,7 @@ impl Center {
             reminded.extend(self.reminded.remove(&a).unwrap_or_default());
             out.banners.extend(reminded.keys().filter_map(|k| reminder_of(&a, k)));
             self.agendas.remove(&a);
+            answers::forget(&a);
             self.changes += 1;
             self.events.remove(&a);
             self.asked.remove(&a);
@@ -360,6 +363,24 @@ impl Center {
         self.changes += 1;
     }
 
+    /// Google took an answer: the days and the reminders know it at once, and
+    /// a series' dates are read again.
+    pub fn answered(&mut self, account: &AccountId, id: &str, to: fini_provider::calendar::Response, now: i64) {
+        let Some(agenda) = self.agendas.get_mut(account) else { return };
+        let row = agenda.answered(id, to, now);
+        let one = agenda.has(id);
+        self.events.insert(account.clone(), agenda.upcoming());
+        self.changes += 1;
+        if !one {
+            if let Some(t) = self.asked.get_mut(account) {
+                *t = None;
+            }
+        }
+        if let Some(s) = crate::storage::installed().filter(|_| !invite::is_gone(account)) {
+            agenda::store(&s.store, account, vec![row]);
+        }
+    }
+
     /// A read finished. What failed of it leaves the events as they were.
     pub fn read_ended(&mut self, account: &AccountId, read: Outcome, now: i64) {
         // Turned off while the read was out.
@@ -368,9 +389,9 @@ impl Center {
         }
         let whole = read.failed.is_none() && !read.reads.is_empty();
         let agenda = self.agendas.entry(account.clone()).or_default();
-        let before = agenda.calendars().to_vec();
+        let (before, said) = (agenda.calendars().to_vec(), agenda.has_said());
         let rows = agenda.take(read, now);
-        self.changes += u64::from(rows.iter().any(agenda::Row::holds_events) || agenda.calendars() != before);
+        self.changes += u64::from(rows.iter().any(agenda::Row::holds_events) || agenda.calendars() != before || said);
         let events = agenda.upcoming();
         if let Some(s) = crate::storage::installed().filter(|_| !rows.is_empty() && !invite::is_gone(account)) {
             agenda::store(&s.store, account, rows);
