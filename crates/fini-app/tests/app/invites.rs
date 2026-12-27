@@ -184,6 +184,28 @@ fn prv_31_the_consent_sheet_answers_to_enter_escape_and_tab(cx: &mut TestAppCont
     assert!(!r.drawn("consent-declined"));
 }
 
+/// With Find open the sheet lies over its bar too, and has the keys first.
+#[gpui::test]
+fn prv_31_the_consent_sheet_comes_before_find(cx: &mut TestAppContext) {
+    let mut r = open(cx, 0, OfflineCalendar::new(false, vec![event("quarterly", "patrick@client.example", Response::NeedsAction)]));
+    r.view.update_in(r.vcx, |v, w, cx| v.run("fini.find", Some("quarterly"), w, cx));
+    r.settle();
+    let find = |r: &mut Rig| fini_app::reader::states().last().unwrap().borrow().find_status().map(|s| (s.at, s.total)).inspect(|_| assert!(r.drawn("find-bar")));
+    let before = find(&mut r);
+    assert!(before.is_some());
+    r.click("invite-0-button-0");
+    assert!(r.drawn("calendar-consent"));
+    for k in ["x", "enter", "cmd-g"] {
+        r.key(k);
+        assert!(r.drawn("calendar-consent"), "{k}");
+    }
+    r.key("escape");
+    assert!(!r.drawn("calendar-consent") && r.calls().is_empty(), "Escape is the sheet's");
+    assert_eq!(find(&mut r), before, "Find stays open with its text");
+    r.key("escape");
+    assert!(!r.drawn("find-bar"), "and the next Escape is Find's");
+}
+
 #[test]
 fn prv_31_cancel_while_waiting_drops_the_answer_even_if_google_says_yes() {
     let (mut d, i, account) = (invite::Desk::default(), INVITES[0].invite(), AccountId::new("client"));

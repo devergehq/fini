@@ -56,6 +56,10 @@ pub struct ReaderShared {
     pub width: u32,
     pub deadline: Duration,
     pub boundary: ProviderBoundary,
+    /// The people the user knows, as last worked out (`reader::sender`).
+    pub known: Option<Rc<super::sender::Known>>,
+    /// How often the people were worked out, for the tests.
+    pub people_worked_out: usize,
     /// The on-quit cleanup has been registered with the app.
     pub quit_hook: bool,
     /// The support directory, while the launch's first conversation is not
@@ -98,6 +102,8 @@ impl ReaderShared {
             width: 640,
             deadline: RENDER_DEADLINE,
             boundary: ProviderBoundary::for_kind(ProviderKind::Gmail),
+            known: None,
+            people_worked_out: 0,
             quit_hook: false,
             opening: None,
             windows: Vec::new(),
@@ -149,8 +155,13 @@ pub struct Card {
     pub sender: String,
     pub snippet: String,
     pub date_ms: i64,
-    /// `Reply-To` names another domain than `From` (REQ-RDR-24).
-    pub reply_to_mismatch: bool,
+    /// What its source says of the sender; none until it is here, or for
+    /// mail the user sent.
+    pub facts: Option<fini_core::security::phishing::SenderFacts>,
+    /// The line about the sender, and whether it waits in the Screener, as
+    /// `reader::sender::refresh` last judged them.
+    pub notice: Option<fini_core::security::phishing::SenderNotice>,
+    pub in_screener: bool,
     /// Its source is not here: the card shows the snippet.
     pub missing: bool,
     pub body: Option<OpenedBody>,
@@ -166,9 +177,9 @@ pub struct Card {
     pub scroll_x: gpui::ScrollHandle,
     /// What the mouse is over in the HTML body: it picks the cursor (REQ-RDR-36).
     pub hover: fini_render::render::Hover,
-    /// The attachment chips as drawn (label, size, invite), worked out once
-    /// from the raw source rather than on every frame.
-    pub chips: Option<Vec<(String, u64, bool)>>,
+    /// The attachment chips as drawn (label, size, invite, risk of the file
+    /// itself), worked out once from the raw source rather than on every frame.
+    pub chips: Option<Vec<(String, u64, bool, crate::attachments::risk::Assessment)>>,
     /// The invite it carries (REQ-ATT-22), read once from the raw source.
     pub invite: Option<Option<Rc<fini_mime::invite::Invite>>>,
 }
@@ -261,6 +272,9 @@ pub struct ReaderState {
     /// Whether the reply's header rows were showing at that scroll: they
     /// grow the card, so showing or hiding them scrolls again (D163).
     pub scrolled_rows: bool,
+    /// The people known, and the revision of the mail, when the cards'
+    /// senders were last judged.
+    pub judged_by: Option<(Rc<super::sender::Known>, u64)>,
     /// The card to bring to the top of the column when it is next drawn.
     pub bring: Option<usize>,
     pub thread: Option<ThreadId>,
@@ -299,6 +313,8 @@ pub struct ReaderState {
     /// The reader pane's drawn width in logical px, measured each frame; 0
     /// until the first layout. HTML bodies are laid out to fill its column.
     pub reader_w: f32,
+    /// Find in this conversation, while it is open (REQ-SRC-13).
+    pub find: Option<super::find::Find>,
 }
 
 /// What stays on screen when the reader scrolls a page: about two lines.
@@ -486,6 +502,7 @@ impl ReaderState {
         // The same thread shown afresh (a source arrived, a setting changed)
         // is not the user opening it again.
         let opened = self.shown != thread;
+        let finding = self.find_keep(thread.as_ref());
         *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
         self.thread = thread.clone();
         let Some(thread) = thread else { return vec![] };
@@ -511,7 +528,7 @@ impl ReaderState {
                         synthesise(m)
                     });
                 let parsed = ParsedMessage::parse(&raw);
-                let mismatch = fini_mime::metadata::reply_to_mismatch(&parsed.headers);
+                let facts = if gap { None } else { super::sender::facts(m, &parsed.headers, &s.boundary) };
                 self.cards.push(Card {
                     id: m.id.clone(),
                     account: m.account_id.clone(),
@@ -520,7 +537,9 @@ impl ReaderState {
                     sender: m.from.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| m.from.email.clone()),
                     snippet: m.snippet.clone(),
                     date_ms: m.date_ms,
-                    reply_to_mismatch: mismatch,
+                    facts,
+                    notice: None,
+                    in_screener: false,
                     missing: gap,
                     body: None,
                     toggle: s.dark_default,
@@ -550,7 +569,12 @@ impl ReaderState {
             .filter(|(c, u)| **u && c.state == CardState::Expanded)
             .map(|(c, _)| c.id.to_string())
             .collect();
-        tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect()
+        let read = tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect();
+        // What Find opens again is not the user opening it: marked read above.
+        if let Some(f) = finding {
+            self.find_resume(f);
+        }
+        read
     }
 
     /// The app's appearance changed: re-open the expanded bodies in it.
@@ -719,11 +743,16 @@ impl ReaderState {
                 Effect::Redraw
             }
             LinkAction::ExpandQuotes => {
-                self.with_body(i, |b, p, s| b.expand_quotes(p, s));
+                self.expand_quotes(i);
                 Effect::Redraw
             }
             LinkAction::Ignore => Effect::None,
         }
+    }
+
+    /// Open card `i`'s quoted history (REQ-RDR-02).
+    pub(super) fn expand_quotes(&mut self, i: usize) {
+        self.with_body(i, |b, p, s| b.expand_quotes(p, s));
     }
 
     /// The user confirmed (true) or cancelled the lookalike link.

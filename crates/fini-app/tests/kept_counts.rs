@@ -88,10 +88,6 @@ mod from_nothing {
         rows(mb, view, filter).iter().filter(|r| !r.critical_band && mb.is_unread(&r.thread)).count()
     }
 
-    pub fn inbox_total(mb: &Mailbox) -> usize {
-        mb.threads.iter().filter(|t| mb.in_inbox(&t.id)).count()
-    }
-
     /// What the window lists: `rows`, cut by the Unread filter.
     pub fn list(m: &WindowModel) -> Vec<Row> {
         let s = m.shared.borrow();
@@ -280,10 +276,13 @@ impl<'a> App<'a> {
                 for (a, n) in &c.accounts {
                     has(if *n == 0 { format!("Name {a}") } else { format!("Name {a}, {n} unread") });
                 }
+                has(match c.accounts.values().sum::<usize>() {
+                    0 => "All accounts".into(),
+                    n => format!("All accounts, {n} unread"),
+                });
                 assert_eq!(m.sidebar_critical(), c.critical, "{at}: critical");
-                // Not in the tree: the footer and the "All accounts" number.
+                // Not in the tree: the footer.
                 assert_eq!(v.footer_counts(), format!("{} important · {} other", from_nothing::count(mb, &View::Important, &m.filter), from_nothing::count(mb, &View::Other, &m.filter)), "{at}");
-                assert_eq!(mb.inbox_total(), from_nothing::inbox_total(mb), "{at}: all accounts");
             });
         }
         // Every view there is, also the ones no window is on.
@@ -400,7 +399,6 @@ fn two_windows_draw_what_the_mail_gives_after_every_change(cx: &mut TestAppConte
                             draft: "elsewhere".into(),
                             message: "elsewhere-m".into(),
                             thread: Some(thread.thread.to_string()),
-                            raw: vec![],
                         });
                     }
                 }
@@ -476,7 +474,7 @@ fn a_write_to_the_mail_is_noticed_by_itself() {
     }
     let mut mb = Mailbox::default();
     mirror(&hub, &mut mb);
-    let all = |mb: &Mailbox| (mb.count(&View::AllMail, &[]), mb.inbox_total(), mb.count(&View::PossiblyCritical, &[]), mb.count(&View::Allowed, &[]));
+    let all = |mb: &Mailbox| (mb.count(&View::AllMail, &[]), mb.unread_in(&View::AllMail, &[]), mb.count(&View::PossiblyCritical, &[]), mb.count(&View::Allowed, &[]));
     assert_eq!(all(&mb), (3, 3, 0, 0));
     mb.messages.get_mut(&MessageId::new("m0")).unwrap().labels.clear();
     assert_eq!(all(&mb), (3, 2, 0, 0), "a message");
@@ -601,7 +599,6 @@ fn a_command_takes_only_the_threads_it_changes(cx: &mut TestAppContext) {
                 draft: "d".into(),
                 message: "dm".into(),
                 thread: Some("t5".into()),
-                raw: vec![],
             };
             fini_app::compose::engine(&app.shared).borrow_mut().known_drafts.push(draft);
             app.settle();

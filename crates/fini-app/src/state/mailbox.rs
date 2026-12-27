@@ -301,7 +301,6 @@ struct Kept {
     /// The Unread filter's rows, with the thread that stays though it is read.
     unread_rows: HashMap<Shows, (Option<ThreadId>, KeptRows)>,
     counts: HashMap<Shows, (usize, usize)>,
-    inbox: Option<usize>,
     unread_counts: Option<(Vec<View>, Vec<AccountId>, Rc<UnreadCounts>)>,
 }
 
@@ -431,6 +430,8 @@ pub struct Mailbox {
     pub screener_waiting: BTreeMap<AccountId, usize>,
     /// The [`fini_triage::Triage::senders_rev`] those two were read at.
     pub senders_rev: Option<([u64; 3], u64)>,
+    /// The [`fini_triage::Inbox::sent_rev`] the mail here was read at.
+    pub sent_rev: Option<u64>,
     /// The hub's generation this mailbox holds, so that a change already
     /// mirrored is not mirrored again.
     pub generation: Option<u64>,
@@ -511,6 +512,7 @@ impl Mailbox {
             allowed,
             screener_waiting,
             senders_rev,
+            sent_rev,
             generation,
             shown,
             marks,
@@ -545,7 +547,7 @@ impl Mailbox {
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
         let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
-        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?}\n{generation:?}");
+        let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?} {sent_rev:?}\n{generation:?}");
         format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
     }
 
@@ -1067,7 +1069,6 @@ impl Mailbox {
     fn put_right(&self, kept: &mut Kept, c: &Changed) -> bool {
         // Quick to work out from the lists again, or not worth it.
         kept.counts.clear();
-        kept.inbox = None;
         kept.unread_counts = None;
         let same_allowed = c.from[3] == c.to[3];
         let stays = |(view, _): &Shows, r: &mut KeptRows| {
@@ -1203,17 +1204,6 @@ impl Mailbox {
                 }
             }
             self.kept().counts.insert(key, n);
-            n
-        })
-    }
-
-    /// Threads with a message in the inbox, on every account.
-    pub fn inbox_total(&self) -> usize {
-        let kept = self.kept().inbox;
-        kept.unwrap_or_else(|| {
-            self.count_work();
-            let n = self.sorted().iter().filter(|(_, f)| f.has(INBOX)).count();
-            self.kept().inbox = Some(n);
             n
         })
     }

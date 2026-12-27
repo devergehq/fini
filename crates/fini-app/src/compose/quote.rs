@@ -21,6 +21,15 @@ pub struct Quote {
     /// Sender, for the remote-content policy (REQ-CMP-45).
     pub sender: String,
     pub expanded: bool,
+    /// The quote of a draft opened again (REQ-CMP-47): written back as it was.
+    pub kept: Option<Kept>,
+}
+
+/// A draft's quoted mail, as its HTML and its text part had it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Kept {
+    pub html: String,
+    pub plain: String,
 }
 
 pub fn escape(s: &str) -> String {
@@ -69,7 +78,7 @@ pub fn reply(o: &Original, selection: Option<&str>) -> Quote {
         (None, None) => (escape(&o.plain()), o.plain(), true),
     };
     let cids = cid_refs(&inner_html).iter().filter_map(|c| o.inline.iter().find(|p| p.content_id.eq_ignore_ascii_case(c)).cloned()).collect();
-    Quote { inner_html, attribution, text, forward: false, from_plain, cids, sender: o.from.email.clone(), expanded: false }
+    Quote { inner_html, attribution, text, forward: false, from_plain, cids, sender: o.from.email.clone(), expanded: false, kept: None }
 }
 
 /// A forward's quoted original with its header block (REQ-CMP-08).
@@ -87,6 +96,9 @@ impl Quote {
 
     /// The quote as it goes into the HTML part.
     pub fn html(&self, fwd_headers: &[(String, String)]) -> String {
+        if let Some(k) = &self.kept {
+            return k.html.clone();
+        }
         let body = if self.from_plain {
             format!("<blockquote class=\"gmail_quote\" style=\"white-space:pre-wrap\">{}</blockquote>", self.inner_html)
         } else if self.forward {
@@ -107,6 +119,9 @@ impl Quote {
 
     /// The quote as it goes into the `text/plain` part.
     pub fn plain(&self, fwd_headers: &[(String, String)]) -> String {
+        if let Some(k) = &self.kept {
+            return k.plain.clone();
+        }
         if self.forward {
             let hdr: String = fwd_headers.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
             format!("{}\n{hdr}\n{}", self.attribution, self.text.trim_end())

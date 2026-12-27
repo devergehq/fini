@@ -330,7 +330,11 @@ pub fn connect(account: &AccountId, settings: &Settings, hub: &Hub, compose: &En
     if let Some(c) = l.calendar {
         hub.calendars.lock().unwrap().insert(account.clone(), c);
     }
-    compose.borrow_mut().register(account.clone(), Backend { drafts: l.provider, send: l.send });
+    {
+        let mut e = compose.borrow_mut();
+        e.register(account.clone(), Backend { drafts: l.provider, send: l.send });
+        e.sync_drafts(account);
+    }
     hub.bump();
     Ok(())
 }

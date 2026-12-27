@@ -169,6 +169,9 @@ impl Provider for OfflineGmail {
     async fn delete_draft(&self, _id: &str) -> ProviderResult<()> {
         Ok(())
     }
+    async fn draft_now(&self, _id: &str) -> ProviderResult<Option<Draft>> {
+        Err(ProviderError::Protocol("offline: drafts are not kept".into()))
+    }
     async fn get_draft(&self, _id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
         Err(ProviderError::Protocol("offline: drafts are not kept".into()))
     }

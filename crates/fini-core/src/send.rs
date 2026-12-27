@@ -41,6 +41,9 @@ pub enum SendError {
     Rejected(String),
     /// The account needs re-authentication.
     AuthExpired,
+    /// The message has a provider draft and the provider says that draft is
+    /// no more. Nothing was sent; a person decides (REQ-CMP-54).
+    DraftGone,
 }
 
 impl std::fmt::Display for SendError {
@@ -49,6 +52,7 @@ impl std::fmt::Display for SendError {
             SendError::Transient(m) => write!(f, "send failed, will retry: {m}"),
             SendError::Rejected(m) => write!(f, "send rejected: {m}"),
             SendError::AuthExpired => f.write_str("send failed: sign in again"),
+            SendError::DraftGone => f.write_str("not sent: its draft is no longer there"),
         }
     }
 }

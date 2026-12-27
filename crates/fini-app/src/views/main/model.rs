@@ -116,6 +116,8 @@ pub enum Pane {
     Reader,
     Banner,
     Search,
+    /// The field of the reader's Find bar (REQ-SRC-13).
+    Find,
     Compose,
 }
 
@@ -181,6 +183,8 @@ pub enum Dialog {
     EmptySpam { account: AccountId, label: String, count: u32 },
     MarkAllDone { critical: Vec<ThreadId>, others: Vec<ThreadId>, include_critical: bool },
     Revoke { account: AccountId, address: String, typed: String },
+    /// Reply to a sender the provider could not confirm (REQ-SEC-15).
+    ReplyAnyway { question: String, message: MessageId, all: bool, arg: Option<String> },
 }
 
 impl Dialog {
@@ -192,6 +196,7 @@ impl Dialog {
                 let n = others.len() + if *include_critical { critical.len() } else { 0 };
                 format!("Mark {n} threads done?")
             }
+            Dialog::ReplyAnyway { question, .. } => question.clone(),
             Dialog::Revoke { address, .. } => format!("Revoke access and remove {address}? Type the address to confirm."),
         }
     }
@@ -305,6 +310,8 @@ pub struct WindowModel {
     pub stacked_open: bool,
     pub chord: ChordState,
     pub search: TextBuffer,
+    /// What is typed in the reader's Find bar.
+    pub find: TextBuffer,
     /// The list shows results for a query still being typed (D177): no row
     /// is selected, so none is opened or marked read.
     pub search_preview: bool,
@@ -319,6 +326,8 @@ pub struct WindowModel {
     pub zoom: Zoom,
     pub full_screen: bool,
     pub dialog: Option<Dialog>,
+    /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
+    pub reply_anyway: Option<MessageId>,
     /// The focus ring of the question on screen ([`crate::views::question`]).
     pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
@@ -385,6 +394,7 @@ impl WindowModel {
             stacked_open: false,
             chord: ChordState::default(),
             search: TextBuffer::default(),
+            find: TextBuffer::default(),
             search_preview: false,
             nothing_open: false,
             compose: None,
@@ -395,6 +405,7 @@ impl WindowModel {
             zoom: Zoom::default(),
             full_screen: false,
             dialog: None,
+            reply_anyway: None,
             ring: Default::default(),
             toast: None,
             following: None,
@@ -546,6 +557,15 @@ impl WindowModel {
             }
         }
         self.anchor = rows.get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
+        // A field that is not drawn takes no keys: another conversation has no
+        // Find open, and a narrow window may show its list instead.
+        if self.focus == Pane::Find {
+            if self.mode() == Mode::Stacked && !self.stacked_open {
+                self.focus = Pane::List;
+            } else if !crate::reader::finding(self) {
+                self.focus = Pane::Reader;
+            }
+        }
     }
 
     pub fn none_selected(&self) -> bool {
@@ -602,6 +622,7 @@ impl WindowModel {
         }
         match self.focus {
             Pane::Search => "SearchText".into(),
+            Pane::Find => "FindText".into(),
             Pane::Banner => "Banner".into(),
             Pane::Compose => self.compose.as_ref().map(|c| c.draft.context()).unwrap_or("Compose").into(),
             Pane::Reader => "Reader".into(),
@@ -1006,6 +1027,7 @@ impl WindowModel {
         }
         match self.focus {
             Pane::Search => Some(&self.search),
+            Pane::Find => Some(&self.find),
             Pane::Compose => self.compose.as_ref().and_then(|c| match c.draft.focus {
                 ComposeFocus::Recipients => Some(&c.draft.recipients),
                 ComposeFocus::From => None,
@@ -1023,6 +1045,7 @@ impl WindowModel {
         }
         match self.focus {
             Pane::Search => Some(&mut self.search),
+            Pane::Find => Some(&mut self.find),
             Pane::Compose => self.compose.as_mut().and_then(|c| match c.draft.focus {
                 ComposeFocus::Recipients => Some(&mut c.draft.recipients),
                 ComposeFocus::From => None,
@@ -1067,22 +1090,25 @@ impl WindowModel {
         self.sidebar_figures().0
     }
 
-    /// The labels of [`Self::sidebar_count_labels`] and the number of
-    /// [`Self::sidebar_critical`] from one count of the mail. A frame takes
-    /// both from here: counting goes through every thread.
-    pub fn sidebar_figures(&self) -> (Vec<Option<String>>, usize) {
+    /// The labels of [`Self::sidebar_count_labels`], the number of
+    /// [`Self::sidebar_critical`] and the label of "All accounts" (the sum of
+    /// the accounts' counts) from one count of the mail. A frame takes them
+    /// from here: counting goes through every thread.
+    pub fn sidebar_figures(&self) -> (Vec<Option<String>>, usize, Option<String>) {
         let live = self.live_counts();
         let counts = self.counts_by_row(live.as_ref());
+        let label = |n: usize| (n > 0).then(|| n.to_string());
         let labels = self
             .sidebar()
             .iter()
             .enumerate()
             .map(|(i, (_, v))| match v {
                 Some(View::Search(q)) => self.saved_counts.get(q).filter(|c| c.as_str() != "0").cloned(),
-                _ => counts.get(i).copied().flatten().filter(|n| *n > 0).map(|n| n.to_string()),
+                _ => counts.get(i).copied().flatten().and_then(label),
             })
             .collect();
-        (labels, live.map_or(0, |c| c.critical))
+        let all = live.as_ref().and_then(|c| label(c.accounts.values().sum()));
+        (labels, live.map_or(0, |c| c.critical), all)
     }
 
     /// Byte ranges of row `i`'s subject and snippet to highlight.
@@ -1257,6 +1283,7 @@ impl WindowModel {
         let recipient = matches!(crate::compose::focused_field(self), Some("to" | "cc" | "bcc"));
         match self.focus {
             Pane::Search => apply(&mut self.search),
+            Pane::Find => apply(&mut self.find),
             Pane::Compose => {
                 if let Some(c) = &mut self.compose {
                     match text {
@@ -1791,6 +1818,13 @@ impl WindowModel {
                     self.search.redo()
                 }
             }
+            Pane::Find => {
+                if undo {
+                    self.find.undo()
+                } else {
+                    self.find.redo()
+                }
+            }
             Pane::Compose => self.compose.as_mut().is_some_and(|c| if undo { c.draft.text_undo() } else { c.draft.text_redo() }),
             _ => false,
         }
@@ -2015,7 +2049,9 @@ impl WindowModel {
 
     fn cycle_pane(&mut self, d: isize) {
         let p = self.visible_panes();
-        let i = p.iter().position(|x| *x == self.focus).unwrap_or(0) as isize;
+        // The Find bar is in the reader.
+        let at = if self.focus == Pane::Find { Pane::Reader } else { self.focus };
+        let i = p.iter().position(|x| *x == at).unwrap_or(0) as isize;
         let n = p.len() as isize;
         self.focus = p[((i + d).rem_euclid(n)) as usize];
     }
@@ -2320,6 +2356,11 @@ impl WindowModel {
                 }
             }
             Dialog::Revoke { account, address, .. } => self.requests.push(Request::RemoveAccount { account, address }),
+            Dialog::ReplyAnyway { message, all, arg, .. } => {
+                self.reply_anyway = Some(message);
+                self.run_arg(if all { "fini.reply_all" } else { "fini.reply" }, arg.as_deref());
+                self.reply_anyway = None;
+            }
         }
         true
     }

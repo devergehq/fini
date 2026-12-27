@@ -45,7 +45,7 @@ pub struct MainView {
     /// asks for is already happening, so the view does not remove it again.
     pub platform_closing: bool,
     /// What the menus were last built from in the reader.
-    menu_facts: Option<(fini_core::ids::ThreadId, usize, usize, bool)>,
+    menu_facts: Option<(fini_core::ids::ThreadId, usize, usize, bool, bool)>,
     /// What is closing this viewer, for the log.
     pub close_reason: Option<&'static str>,
     /// Minimised to the Dock, as last logged.
@@ -91,11 +91,14 @@ impl MainView {
         if model.kind == crate::state::layout::WindowKind::Compose {
             let me = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let _ = me.update(cx, |v, cx| {
+                // A draft with a question open stays until it is answered.
+                me.update(cx, |v, cx| {
                     v.platform_closing = true;
                     v.run("window.close", None, window, cx);
-                });
-                true
+                    v.platform_closing = !crate::compose::asks(&v.model);
+                    v.platform_closing
+                })
+                .unwrap_or(true)
             });
         }
         // A viewer's close button: keep it for a Dock click to reopen as
@@ -786,7 +789,7 @@ impl MainView {
             .py(px(20.))
             .overflow_hidden()
             .when(self.model.focus == Pane::Sidebar, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)));
-        let (counts, critical) = self.model.sidebar_figures();
+        let (counts, critical, all_accounts) = self.model.sidebar_figures();
         let entries = self.model.sidebar();
         let ui = t.font("font.ui").family;
         let mono = t.font("font.mono");
@@ -826,13 +829,12 @@ impl MainView {
             if account && !accounts_started && !rail {
                 accounts_started = true;
                 // ACCOUNTS: "All accounts" clears the account filter.
-                let total = self.model.shared.borrow().mailbox.inbox_total();
                 col = col.child(div().h(px(24.))).child(heading("Accounts")).child(
                     div()
                         .id("sidebar-all-accounts")
                         .debug_selector(|| "sidebar-all-accounts".into())
                         .role(Role::Link)
-                        .aria_label("All accounts")
+                        .aria_label(all_accounts.as_ref().map_or("All accounts".into(), |n| format!("All accounts, {n} unread")))
                         .flex()
                         .items_center()
                         .gap(px(10.))
@@ -844,7 +846,7 @@ impl MainView {
                         .child(div().flex_1().child(text("All accounts".into(), h(t, "text.secondary"), 13.0, 400.0).probe("sidebar-label-all-accounts")))
                         .child(match self.cmd_hints.then(|| self.model.shared.borrow().keymap.shortcut_label("fini.account.all")).flatten() {
                             Some(k) => div().debug_selector(|| "sidebar-hint-all-accounts".into()).child(text(k, h(t, "text.tertiary"), 12.0, 400.0).font_family(mono.family.clone())),
-                            None => text(total.to_string(), h(t, "text.tertiary"), 12.0, 400.0),
+                            None => text(all_accounts.clone().unwrap_or_default(), h(t, "text.tertiary"), 12.0, 400.0),
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.model.filter.clear();
@@ -2412,6 +2414,11 @@ impl MainView {
         if let Dialog::Revoke { typed, .. } = d {
             sheet = sheet.child(div().id("dialog-input").role(Role::TextInput).aria_label("Account address").child(label(t, typed.clone(), "text.primary", "font.ui")));
         }
+        let confirm = match d {
+            Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. } => "Remove",
+            Dialog::ReplyAnyway { .. } => "Reply Anyway",
+            Dialog::MarkAllDone { .. } => "OK",
+        };
         let destructive = matches!(d, Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. });
         sheet = sheet.child(
             div()
@@ -2439,12 +2446,12 @@ impl MainView {
                         .id("dialog-confirm")
                         .debug_selector(|| "dialog-confirm".into())
                         .role(Role::Button)
-                        .aria_label(if destructive { "Remove" } else { "OK" })
+                        .aria_label(confirm)
                         .when(!enabled, |d| d.aria_description("disabled"))
                         .px(px(SPACING[2]))
                         .rounded(px(RADIUS_INPUT))
                         .bg(if destructive { h(t, "danger.fill") } else { t.accent_hsla(AccentRole::DefaultButton) })
-                        .child(label(t, if destructive { "Remove" } else { "OK" }, if destructive { "danger.on" } else { "accent.on" }, "font.ui"))
+                        .child(label(t, confirm, if destructive { "danger.on" } else { "accent.on" }, "font.ui"))
                         .on_click(cx.listener(|this, _, window, cx| question::press(this, "dialog-confirm", window, cx))),
                 )),
         );

@@ -131,7 +131,7 @@ The result, the scores and the screenshots go in `docs/spikes/html-rendering.md`
 
 Every remote resource a message references is blocked by default: the full list in REQ-SEC-08 (`img`, CSS `url()`, `@import`, `@font-face`, `link rel=prefetch|preload|dns-prefetch`, `iframe`, `video`, `audio`, `object`), not only images and stylesheets. A banner above the body says how many remote resources were blocked and offers: load once, always load from this sender, always load from this domain. The banner also says, in one line, what loading costs (SEC D3): "Loading remote content tells the sender's servers your IP address and when you read this." A per-account setting can allow remote content from contacts Patrick has written to. A global setting, Settings › Privacy & Security › *Remote content in messages*, chooses **Ask** (the default: block, and show the banner), **Always** (load every remote image from every sender, with no banner) or **Never** (block, and offer no way to load; allow-list entries and "load once" are ignored) (D167).
 
-**Trackers are blocked in every mode**, Always included: the tracker rule below runs before the setting is consulted. Under Always a message whose only blocked resources are trackers shows a quiet "N trackers blocked" line and no choices.
+**Trackers are blocked in every mode**, Always included: the tracker rule below runs before the setting is consulted. Under Always a message whose only blocked resources are trackers shows a quiet "N trackers blocked" line and no choices. Find in the open conversation (REQ-SRC-13) loads nothing to search, but showing a match in a folded message opens it, so under Always its remote content loads as on any opening.
 
 When remote content is allowed, it is fetched by Fini's Rust HTTP client (not by the renderer), with no cookies, no `Referer`, and a generic user agent, then handed to the renderer as local bytes.
 
@@ -326,7 +326,7 @@ This file depends on statements in files being revised elsewhere. They must say 
   Acceptance: For a message with 5 Received headers, the panel shows 5 rows in origin-first order with delays that sum to the total transit time, and a 90-second hop is highlighted.
 - **REQ-RDR-23** The metadata panel shows `Message-ID`, `In-Reply-To`, `References`, `Return-Path`, `Reply-To`, `List-Id`, `List-Unsubscribe`, the provider labels, size and internal date, each with a copy button. As the design frame draws it, the grid shows the fields the message carries; a missing one is left out of the grid and reads "none" in the panel's data (D134).
   Acceptance: Each field's copy button puts exactly the header value on the clipboard; a missing header shows "none" in the panel's data and is not drawn in the grid.
-- **REQ-RDR-24** A `Reply-To` whose domain differs from the `From` domain is highlighted in the card header and the metadata panel.
+- **REQ-RDR-24** A `Reply-To` whose domain differs from the `From` domain is highlighted in the metadata panel. The card header shows it when it is another organisation, by the rules of REQ-SEC-16 (D192).
   Acceptance: A message from `billing@vendor.com` with `Reply-To: pay@other.net` shows the highlight in both places.
 - **REQ-RDR-25** `⌥⌘U` opens the raw source of the focused message in a read-only, searchable, monospaced view, fetched on demand, with a decoded/exact toggle and "Save as .eml".
   Acceptance: The view's exact mode is byte-identical to the base64url-decoded `raw` field of Gmail's `format=raw` response for the message, and the saved `.eml` has the same SHA-256 as those decoded bytes.

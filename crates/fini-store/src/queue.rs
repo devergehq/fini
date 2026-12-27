@@ -30,6 +30,8 @@ pub enum ScheduledStatus {
     Failed(String),
     /// Left for the app to ask about (more than 15 minutes late).
     Overdue,
+    /// Left for the app to ask about: its draft is no longer in Gmail.
+    DraftGone,
     /// Transient failure: stays pending for the next run.
     Retry(String),
 }
@@ -165,6 +167,7 @@ impl Store {
                 ScheduledStatus::Sent(m) => ("sent", Some(m.clone()), "scheduled_sent"),
                 ScheduledStatus::Failed(e) => ("failed", Some(e.clone()), "scheduled_failed"),
                 ScheduledStatus::Overdue => ("overdue", None, "scheduled_overdue"),
+                ScheduledStatus::DraftGone => ("overdue", Some("its draft is no longer in Gmail".into()), "scheduled_draft_gone"),
                 ScheduledStatus::Retry(e) => ("pending", Some(e.clone()), "scheduled_retry"),
             };
             let n = tx.execute("UPDATE scheduled_sends SET status=?2, detail=?3, updated_ms=?4 WHERE id=?1", params![id, s, detail, now_ms])?;

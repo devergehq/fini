@@ -665,6 +665,9 @@ fn shots_toast() {
                                 snapshot: Default::default(),
                                 attempts: 0,
                                 next_try_ms: i64::MAX,
+                                draft_gone: false,
+                                send_anyway: false,
+                                seen: Default::default(),
                             };
                             fini_app::compose::engine(&v.model.shared).borrow_mut().sends.push(held);
                             v.model.toast = Some(Toast::sending(8, "k"));
@@ -683,6 +686,134 @@ fn shots_toast() {
             let out = root().join("target/design-diff/shots");
             std::fs::create_dir_all(&out).unwrap();
             img.save(out.join(format!("toast-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
+/// The question about a message whose draft is gone (REQ-CMP-54), light and
+/// dark, wide and narrow, offscreen for the PR (fixture data only).
+#[test]
+fn shots_draft_gone() {
+    use fini_app::compose::store::{SendState, StoredSend};
+    for dark in [false, true] {
+        for (name, w) in [("wide", 1440.), ("narrow", 820.)] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("inbox", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            let mut model = fini_app::design_capture::scene_model(shared.clone(), "inbox");
+            model.view = fini_app::state::mailbox::View::Outbox;
+            fini_app::compose::engine(&shared).borrow_mut().sends.push(StoredSend {
+                key: "k".into(),
+                account: "work".into(),
+                draft: None,
+                thread: None,
+                rfc822: vec![],
+                release_at_ms: 0,
+                state: SendState::Overdue,
+                done_thread: None,
+                snapshot: fini_app::compose::store::Snapshot { to: "Kate <kate@client.example>".into(), subject: "Plan for the quarterly review".into(), ..Default::default() },
+                attempts: 0,
+                next_try_ms: i64::MAX,
+                draft_gone: true,
+                send_anyway: false,
+                seen: Default::default(),
+            });
+            let handle: gpui::AnyWindowHandle = cx.open_window(size(px(w), px(700.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle).expect("headless render");
+            cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("draft-gone-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
+/// The question about a draft's formatting (REQ-CMP-55), light and dark, wide
+/// and narrow, offscreen for the PR (fixture data only).
+#[test]
+fn shots_draft_formatting() {
+    for dark in [false, true] {
+        for (name, w) in [("wide", 821.), ("narrow", 520.)] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("compose", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            let model = fini_app::design_capture::compose_window(&shared);
+            {
+                let eng = fini_app::compose::engine(&shared);
+                let mut e = eng.borrow_mut();
+                let id = *e.hosts.values().next().unwrap();
+                let c = e.get_mut(id).unwrap();
+                c.formatted = Some(Box::new(fini_app::compose::composer::Formatted { opened: c.clone(), raw: vec![], unsaved: false }));
+                c.touch(0);
+            }
+            let handle: gpui::AnyWindowHandle = cx.open_window(size(px(w), px(721.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle).expect("headless render");
+            cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("draft-formatting-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
+/// A draft that changed on another device (REQ-CMP-10): the banner, the new
+/// version and the text of a draft that is gone, offscreen for the PR.
+#[test]
+fn shots_draft_elsewhere() {
+    for dark in [false, true] {
+        for (name, w) in [("banner", 821.), ("banner-narrow", 520.), ("replaced", 821.), ("recreated", 821.)] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("compose", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            let model = fini_app::design_capture::compose_window(&shared);
+            {
+                let eng = fini_app::compose::engine(&shared);
+                let mut e = eng.borrow_mut();
+                let id = *e.hosts.values().next().unwrap();
+                let c = e.get_mut(id).unwrap();
+                use fini_app::compose::{composer::Conflict, elsewhere};
+                match name {
+                    "replaced" => c.warnings.push(elsewhere::REPLACED.into()),
+                    "recreated" => c.warnings.push(elsewhere::RECREATED.into()),
+                    _ => {
+                        let other_body = "Can we move the review to Thursday instead?".into();
+                        c.conflict = Some(Conflict { account: c.account.clone(), draft: "r-1".into(), message: "m-1".into(), thread: None, other_body, raw: vec![] });
+                    }
+                }
+            }
+            let handle: gpui::AnyWindowHandle = cx.open_window(size(px(w), px(721.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle).expect("headless render");
+            cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("draft-elsewhere-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
         }
     }
 }
@@ -1049,4 +1180,58 @@ fn shots_long_file_names() {
         cx.run_until_parked();
         fini_app::integration::runtime::uninstall();
     }
+}
+
+/// The numbers at the end of the sidebar's rows, top to bottom, cut from the
+/// picture: each is the block of lines with ink in the numbers' column.
+fn sidebar_numbers(img: &RgbaImage) -> Vec<RgbaImage> {
+    let (x, width) = (2 * 182, 2 * 24);
+    let ground = img.get_pixel(x, 2 * 60)[0];
+    // Text, not the light ground of the selected row.
+    let inked = |y: u32| (x..x + width).any(|x| img.get_pixel(x, y)[0].abs_diff(ground) > 40);
+    let (mut out, mut from) = (vec![], None);
+    for y in 2 * 100..img.height() - 2 * 60 {
+        match (inked(y), from) {
+            (true, None) => from = Some(y),
+            (false, Some(top)) => {
+                out.push(imageops::crop_imm(img, x, top, width, y - top).to_image());
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// REQ-TRI-28: with one account, "All accounts" and the account draw the
+/// same number.
+#[test]
+fn pixels_all_accounts_and_the_only_account_draw_the_same_number() {
+    let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = crate::shell::one_account_some_read();
+    let s2 = shared.clone();
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    let kind = fini_app::state::layout::WindowKind::Viewer;
+    let handle: gpui::AnyWindowHandle = cx
+        .open_window(size(px(1300.), px(800.)), move |window, cx| {
+            cx.new(|cx| MainView::new(fini_app::views::main::model::WindowModel::new(shared, kind), None, window, cx))
+        })
+        .unwrap()
+        .into();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle).expect("headless render");
+    cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    fini_app::integration::runtime::uninstall();
+    let numbers = sidebar_numbers(&img);
+    let out = root().join("target/design-diff");
+    std::fs::create_dir_all(&out).unwrap();
+    img.save(out.join("all-accounts.png")).unwrap();
+    // Other, its Notifications, All accounts and the account; no other row
+    // has unread mail.
+    assert_eq!(numbers.len(), 4, "numbers drawn in the sidebar");
+    assert!(numbers[2] == numbers[3], "All accounts draws another number than the only account");
 }

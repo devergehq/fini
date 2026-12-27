@@ -3,10 +3,10 @@
 //! Shift-Tab move the ring, and no key reaches what lies behind.
 //!
 //! Each dialog is one [`Question`] here: its buttons in the order drawn, the
-//! one Enter presses at first, and what Escape presses. A button that deletes,
-//! or that opens something risky, is never that first one. A mouse click and a
-//! key end in the same place, [`press`]. Alerts that macOS draws
-//! (`window.prompt`) have their keys from the system.
+//! one Enter presses at first, and what Escape presses. No such first button
+//! sends, deletes or opens something risky (D197). A mouse click and a key end
+//! in the same place, [`press`]. Alerts that macOS draws (`window.prompt`)
+//! have their keys from the system.
 
 use crate::areas::area_ref;
 use crate::keymap::keystroke::Stroke;
@@ -107,7 +107,7 @@ pub fn over(w: &WindowModel) -> Option<Question> {
     let eng = crate::compose::engine(&w.shared);
     let e = eng.borrow();
     if e.quit == Some(crate::compose::engine::QuitState::Asking) {
-        return Some(Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-send-now"), "quit-cancel"));
+        return Some(Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-cancel"), "quit-cancel"));
     }
     if let Some(d) = &w.dialog {
         let (name, default) = match d {
@@ -115,6 +115,7 @@ pub fn over(w: &WindowModel) -> Option<Question> {
             Dialog::EmptyTrash { .. } => ("empty-trash", Some("dialog-cancel")),
             Dialog::EmptySpam { .. } => ("empty-spam", Some("dialog-cancel")),
             Dialog::Revoke { .. } => ("revoke", None),
+            Dialog::ReplyAnyway { .. } => ("reply-anyway", Some("dialog-confirm")),
         };
         let mut q = Question::new(name, &["dialog-cancel", "dialog-confirm"], default, "dialog-cancel");
         q.typing = matches!(d, Dialog::Revoke { .. });
@@ -131,7 +132,16 @@ pub fn over(w: &WindowModel) -> Option<Question> {
     if let Some(s) = e.overdue_asked() {
         // After a launch or a wake; it sends or drops a message, so nothing is
         // chosen for the user. Escape leaves it in the Outbox.
-        let q = Question::new(format!("overdue-sheet {}", s.key), &["overdue-discard", "overdue-edit", "overdue-send"], None, "overdue-later");
+        // The same for one whose draft is no longer in Gmail (REQ-CMP-54).
+        let (sheet, buttons) = match s.draft_gone {
+            true => ("draft-gone-sheet", ["draft-gone-discard", "draft-gone-edit", "draft-gone-send"]),
+            false => ("overdue-sheet", ["overdue-discard", "overdue-edit", "overdue-send"]),
+        };
+        let mut q = Question::new(format!("{sheet} {}", s.key), &buttons, None, "overdue-later");
+        if e.account_removed(s) {
+            // Nothing can send it.
+            q.buttons.pop();
+        }
         return Some(Question { by_itself: true, ..q });
     }
     if let Some(q) = crate::views::reader::invite::asked(w) {
@@ -190,9 +200,9 @@ pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<M
         "quit-cancel" => "fini.quit.cancel",
         "quit-later" => "fini.quit.later",
         "quit-send-now" => "fini.quit.send_now",
-        "overdue-discard" => "fini.outbox.discard",
-        "overdue-edit" => "fini.outbox.edit",
-        "overdue-send" => "fini.outbox.send_now",
+        "overdue-discard" | "draft-gone-discard" => "fini.outbox.discard",
+        "overdue-edit" | "draft-gone-edit" => "fini.outbox.edit",
+        "overdue-send" | "draft-gone-send" => "fini.outbox.send_now",
         "attachment-confirm-cancel" => "fini.attachment.cancel",
         "attachment-confirm-open" => "fini.attachment.confirm",
         "help-close" => "overlay.close",
@@ -215,6 +225,6 @@ pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<M
         id if id.starts_with("consent-") => return crate::views::reader::invite::answer(v, id, cx),
         _ => return crate::views::reader::answer(v, id, window, cx),
     };
-    let arg = overdue.filter(|_| id.starts_with("overdue-"));
+    let arg = overdue.filter(|_| id.starts_with("overdue-") || id.starts_with("draft-gone-"));
     v.run(command, arg.as_deref(), window, cx);
 }

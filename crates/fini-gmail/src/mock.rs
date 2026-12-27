@@ -208,6 +208,11 @@ impl MockState {
         true
     }
 
+    /// Forget the answers set with `script` and `hang_up`.
+    pub fn clear_scripts(&mut self) {
+        self.scripted.clear();
+    }
+
     pub fn insert_message(&mut self, m: MockMessage) {
         let id = m.id.clone();
         self.messages.insert(id.clone(), m);
@@ -699,7 +704,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         return match (method.as_str(), rest) {
             ("GET", "") => {
-                let items: Vec<_> = s.events.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str())).collect();
+                let items: Vec<_> = s.events.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str())).map(calendar_view).collect();
                 ok(&serde_json::json!({ "items": items }))
             }
             ("POST", "/import") => {
@@ -722,7 +727,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 } else {
                     e["attendees"] = sent["attendees"].clone();
                 }
-                ok(e)
+                ok(&calendar_view(e))
             }
             _ => json(404, fixtures::ERROR_404),
         };
@@ -945,6 +950,18 @@ pub fn raw_of(mock: &MockGmail, id: &str) -> Option<Vec<u8>> {
 /// Status code helper for tests.
 pub fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).expect("status")
+}
+
+/// An event as Google sends it: with `attendeesOmitted` on it (a long guest
+/// list, or one the organiser hides) only the asker's own row is there.
+fn calendar_view(e: &serde_json::Value) -> serde_json::Value {
+    let mut e = e.clone();
+    if e["attendeesOmitted"] == true {
+        if let Some(rows) = e["attendees"].as_array_mut() {
+            rows.retain(|r| r["self"] == true);
+        }
+    }
+    e
 }
 
 #[cfg(test)]

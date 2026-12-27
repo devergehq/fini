@@ -534,39 +534,62 @@ impl TextIndex {
         lo.max(prev).min(at)..hi
     }
 
+    /// The visible text, which ranges are places in.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Where `r` is drawn: a rectangle per line (more where it is broken up),
     /// in reading order.
     pub fn rects(&self, doc: &BaseDocument, r: Range<usize>) -> Vec<Rect> {
         let mut out: Vec<Rect> = Vec::new();
         for line in &self.lines {
-            if line.range.end <= r.start || line.range.start >= r.end {
-                continue;
-            }
-            let root = self.roots[line.root];
-            let whole = r.start <= line.range.start && r.end >= line.range.end;
-            if whole && !self.text[line.range.clone()].is_empty() && self.solid(line) {
-                out.push(line.rect.intersect(root.clip));
-                continue;
-            }
-            let Some(tl) = doc.get_node(root.node).and_then(|n| n.element_data()).and_then(|e| e.inline_layout_data.as_ref()) else { continue };
-            let scale = tl.layout.scale();
-            for s in self.segs_of(line.root) {
-                let (lo, hi) = (r.start.max(line.range.start).max(s.at), r.end.min(line.range.end).min(s.at + s.local.len()));
-                if lo >= hi {
-                    continue;
-                }
-                let (a, b) = (s.local.start + lo - s.at, s.local.start + hi - s.at);
-                let sel = Selection::new(Cursor::from_byte_index(&tl.layout, a, Affinity::Downstream), Cursor::from_byte_index(&tl.layout, b, Affinity::Upstream));
-                sel.geometry_with(&tl.layout, |g, _| {
-                    let g = Rect { x0: root.x + g.x0 as f32 / scale, y0: line.rect.y0, x1: root.x + g.x1 as f32 / scale, y1: line.rect.y1 };
-                    let g = g.intersect(root.clip);
-                    if !g.is_empty() {
-                        out.push(g);
-                    }
-                });
+            self.on_line(doc, line, &r, |g| out.push(g));
+        }
+        out
+    }
+
+    /// Where those of `ranges` are drawn that have a line between `y0` and
+    /// `y1`, each with its number. `ranges` are in order and do not overlap.
+    pub fn places(&self, doc: &BaseDocument, ranges: &[Range<usize>], y0: f32, y1: f32) -> Vec<(usize, Rect)> {
+        let mut out = Vec::new();
+        for line in self.lines.iter().filter(|l| l.rect.y1 > y0 && l.rect.y0 < y1) {
+            let first = ranges.partition_point(|r| r.end <= line.range.start);
+            for (i, r) in ranges.iter().enumerate().skip(first).take_while(|(_, r)| r.start < line.range.end) {
+                self.on_line(doc, line, r, |g| out.push((i, g)));
             }
         }
         out
+    }
+
+    /// Where the part of `r` on `line` is drawn.
+    fn on_line(&self, doc: &BaseDocument, line: &Line, r: &Range<usize>, mut out: impl FnMut(Rect)) {
+        if line.range.end <= r.start || line.range.start >= r.end {
+            return;
+        }
+        let root = self.roots[line.root];
+        let whole = r.start <= line.range.start && r.end >= line.range.end;
+        if whole && !self.text[line.range.clone()].is_empty() && self.solid(line) {
+            out(line.rect.intersect(root.clip));
+            return;
+        }
+        let Some(tl) = doc.get_node(root.node).and_then(|n| n.element_data()).and_then(|e| e.inline_layout_data.as_ref()) else { return };
+        let scale = tl.layout.scale();
+        for s in self.segs_of(line.root) {
+            let (lo, hi) = (r.start.max(line.range.start).max(s.at), r.end.min(line.range.end).min(s.at + s.local.len()));
+            if lo >= hi {
+                continue;
+            }
+            let (a, b) = (s.local.start + lo - s.at, s.local.start + hi - s.at);
+            let sel = Selection::new(Cursor::from_byte_index(&tl.layout, a, Affinity::Downstream), Cursor::from_byte_index(&tl.layout, b, Affinity::Upstream));
+            sel.geometry_with(&tl.layout, |g, _| {
+                let g = Rect { x0: root.x + g.x0 as f32 / scale, y0: line.rect.y0, x1: root.x + g.x1 as f32 / scale, y1: line.rect.y1 };
+                let g = g.intersect(root.clip);
+                if !g.is_empty() {
+                    out(g);
+                }
+            });
+        }
     }
 
     /// Whether a line is one unbroken run of its root's text.

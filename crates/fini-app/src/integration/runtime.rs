@@ -92,6 +92,8 @@ pub struct UiLoop {
     zone: jiff::tz::TimeZone,
     /// The UTC offset the triage engine has, for quiet hours.
     tz: Option<i32>,
+    /// The sync after which each account's drafts were last asked for.
+    drafts: std::collections::HashMap<fini_provider::AccountId, u64>,
 }
 
 pub const UI_TICK: Duration = Duration::from_millis(250);
@@ -104,7 +106,7 @@ impl UiLoop {
         };
         let zone = crate::reader::invite::desk().borrow().zone();
         set_undo_delay(&shared, &applied);
-        UiLoop { hub, shared, seen: 0, applied, day, zone, tz: None }
+        UiLoop { hub, shared, seen: 0, applied, day, zone, tz: None, drafts: Default::default() }
     }
 
     /// One pass, with the Mac's UTC offset as it is now. Returns whether it
@@ -142,6 +144,7 @@ impl UiLoop {
             self.hub.triage.lock().unwrap().settings.tz_offset_min = day.1;
             self.tz = Some(day.1);
         }
+        self.sync_drafts();
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
         let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day || zone != self.zone;
@@ -151,6 +154,22 @@ impl UiLoop {
             cx.refresh_windows();
         }
         redraw
+    }
+
+    /// Each account that has synced since the last pass: compose looks for
+    /// drafts that changed on another device (REQ-CMP-10).
+    fn sync_drafts(&mut self) {
+        let eng = crate::compose::engine(&self.shared);
+        // Compose is running: the next pass asks.
+        let Ok(mut e) = eng.try_borrow_mut() else { return };
+        for (a, s) in self.hub.status.lock().unwrap().iter() {
+            if let Some(t) = s.last_ok_ms.filter(|t| self.drafts.get(a) != Some(t)) {
+                self.drafts.insert(a.clone(), t);
+                e.sync_drafts(a);
+            }
+        }
+        drop(e);
+        crate::views::compose::kick(&eng);
     }
 }
 
