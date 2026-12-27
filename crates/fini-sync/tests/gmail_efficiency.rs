@@ -8,6 +8,7 @@ use fini_gmail::mock::MockGmail;
 use fini_gmail::oauth::BrowserOpener;
 use fini_gmail::GoogleOAuthClient;
 use fini_provider::AccountId;
+use fini_sync::engine::FETCH_PER_CYCLE;
 use fini_sync::store::SyncStore;
 use fini_sync::*;
 use std::sync::Arc;
@@ -97,7 +98,7 @@ fn now_ms() -> i64 {
 }
 
 /// The first sync of a 5,000-message mailbox (200 in the inbox, one an hour back from
-/// now) shows inbox rows after its first cycle: at most N = 106 Gmail calls. N is
+/// now) shows its first 50 inbox rows after at most N = 106 Gmail calls. N is
 /// labels.list + profile (cursor) + profile (total) + one messages.list page of 50 inbox
 /// messages + 50 metadata gets + 50 source gets (the DKIM check, REQ-SEC-14) + sendAs:
 /// 1 + 2 + 1 + 50 + 50 + 1 = 105, plus one for slack. Before, the first cycle listed and
@@ -109,8 +110,11 @@ async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_106_calls() {
     let mut h = harness(mock).await;
     h.mock.clear_requests();
     h.tick().await;
+    assert_eq!(h.cached_inbox(), FETCH_PER_CYCLE as usize, "the first cycle already shows rows");
+    while h.cached_inbox() < 50 {
+        h.tick().await;
+    }
     let calls = h.api_calls();
-    assert!(h.cached_inbox() >= 50, "inbox rows after the first cycle: {}", h.cached_inbox());
     assert!(calls <= 106, "{calls} Gmail calls before the first inbox rows");
     // Newest first: the newest message is among the first loaded.
     assert!(h.store.message(&h.account(), &ids[0]).is_some());
