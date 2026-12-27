@@ -50,7 +50,18 @@ fn render_with(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f3
             cx.update(|cx| fini_app::views::settings::init_in(cx, dir.clone(), dir.join("keymap.json")));
             // At the frame's size, as the structural test lays it out: the
             // app's window is 900 pt wide too (P6, D159).
-            cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| fini_app::views::settings::SettingsView::new(window, cx))).unwrap().into()
+            cx.open_window(size(px(w), px(h)), |window, cx| {
+                cx.new(|cx| {
+                    let mut v = fini_app::views::settings::SettingsView::new(window, cx);
+                    if scene == "settings-calendar" {
+                        // The frame draws the lead-time menu open.
+                        v.open_popup = Some("calendar.reminders.lead_minutes".into());
+                    }
+                    v
+                })
+            })
+            .unwrap()
+            .into()
         }
         "invites" => cx.open_window(size(px(w), px(h)), move |_, cx| cx.new(|_| fini_app::design_capture::InviteBoard::new(dark))).unwrap().into(),
         "compose" => {
@@ -207,6 +218,18 @@ fn pixels_calendar_consent_light() {
 #[test]
 fn pixels_calendar_consent_dark() {
     gate("calendar-consent-dark");
+}
+
+
+#[test]
+fn pixels_settings_calendar_light() {
+    gate("settings-calendar-light");
+}
+
+
+#[test]
+fn pixels_settings_calendar_dark() {
+    gate("settings-calendar-dark");
 }
 
 /// Every thresholds entry has a test above, so a frame added to the gate is checked.

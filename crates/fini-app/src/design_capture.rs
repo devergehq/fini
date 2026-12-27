@@ -73,6 +73,12 @@ pub fn settings(scene: &str, dark: bool) -> crate::settings::Settings {
         x if x.starts_with("add-") => settings_pane(&mut s, "accounts"),
         _ => {}
     }
+    if scene == "settings-calendar" {
+        // As drawn: two accounts connected, the third not asked yet.
+        for a in &mut s.accounts {
+            a.calendar_access = a.id != "client";
+        }
+    }
     s
 }
 

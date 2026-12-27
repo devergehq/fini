@@ -115,8 +115,8 @@ fn printable(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() || *c == '\t').collect()
 }
 
-/// A stranger's title or name on one line, for a subject, a card and a banner.
-fn one_line(s: &str) -> String {
+/// A stranger's title or name on one line, for a subject, a card, a banner and a reminder.
+pub fn one_line(s: &str) -> String {
     s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 

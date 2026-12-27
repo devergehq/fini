@@ -107,7 +107,7 @@ fn open_marking(cx: &mut TestAppContext, threads: &[Vec<Option<Vec<u8>>>], mark_
     let f = CountingFetcher(fetches.clone());
     reader::configure(|s| {
         s.source = Box::new(src);
-        s.fetcher = Box::new(f);
+        s.fetcher = std::sync::Arc::new(f);
         s.scale = 1.0;
         s.deadline = Duration::from_secs(30);
         s.mark_read = mark_read;
@@ -147,6 +147,12 @@ fn open(cx: &mut TestAppContext, raws: &[Vec<u8>]) -> Opened<'static> {
 const MOST_STEPS: usize = 5_000;
 
 impl Opened<'_> {
+    /// What was downloaded, once nothing more is to come.
+    fn fetched(&self) -> usize {
+        reader::states().iter().for_each(|s| s.borrow().downloads_done());
+        self.fetches.load(Ordering::SeqCst)
+    }
+
     fn redraw(&mut self) {
         for _ in 0..3 {
             self.vcx.update(|w, _| w.refresh());
@@ -388,7 +394,7 @@ fn src_13_nothing_remote_is_loaded_and_nothing_painted_again(cx: &mut TestAppCon
     assert_eq!(o.state.borrow().paints, paints, "tints are drawn over the picture");
     assert_eq!(o.keys("cmd-g").at, Some(1));
     assert_eq!(o.open_cards(), [true, true]);
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(o.fetched(), 0);
 }
 
 /// Where pictures always load, looking still loads none.
@@ -397,12 +403,12 @@ fn src_13_looking_loads_nothing_where_pictures_always_load(cx: &mut TestAppConte
     let mut o = open(cx, &[picture("the escrow clause"), html("<p>escrow</p>")]);
     reader::set_remote_mode(RemoteMode::Always);
     o.redraw();
-    let before = o.fetches.load(Ordering::SeqCst);
+    let before = o.fetched();
     assert_eq!(o.find("escrow").total, 2);
-    assert_eq!(o.fetches.load(Ordering::SeqCst), before);
+    assert_eq!(o.fetched(), before);
     // Going to the match opens the message, as a click on it would.
     o.keys("cmd-g");
-    assert_eq!(o.fetches.load(Ordering::SeqCst), before + 1);
+    assert_eq!(o.fetched(), before + 1);
     reader::set_remote_mode(RemoteMode::Ask);
 }
 

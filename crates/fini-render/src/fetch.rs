@@ -1,6 +1,8 @@
 //! Fini's own HTTP client for allowed remote resources (REQ-RDR-12): no cookies,
 //! no `Referer`, a generic user agent. The renderer never fetches; it receives bytes.
 
+use crate::pictures::Pictures;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The generic user agent sent with every remote-content request.
@@ -9,6 +11,19 @@ pub const GENERIC_USER_AGENT: &str = "Mozilla/5.0";
 /// Fetches one URL. A trait so tests can count calls.
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// What there is of `url` now. A fetcher that downloads beside the caller
+    /// says [`Answer::Later`]; the others wait for it.
+    fn ask(&self, url: &str) -> Answer {
+        self.get(url).map_or(Answer::No, Answer::Here)
+    }
+}
+
+pub enum Answer {
+    Here(Vec<u8>),
+    /// It lands in the document once it is here.
+    Later(Arc<Pictures>),
+    No,
 }
 
 /// ureq without its cookie store; it sends no `Referer`.

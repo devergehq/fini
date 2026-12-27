@@ -9,6 +9,7 @@ pub mod fetch;
 pub mod find;
 pub mod nesting;
 pub mod net;
+pub mod pictures;
 pub mod remote;
 pub mod render;
 pub mod select;
