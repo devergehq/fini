@@ -151,6 +151,7 @@ impl GoogleCalendar {
             }
             let resp = req.send().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
             let status = resp.status();
+            let retry_after_ms = crate::provider::retry_after_ms(&resp);
             let text = resp.text().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
             if status.is_success() {
                 return serde_json::from_str(&text).map_err(|e| CalendarError::Other(e.to_string()));
@@ -159,12 +160,12 @@ impl GoogleCalendar {
                 self.creds.invalidate().await;
                 continue;
             }
-            return Err(self.refusal(status, &text));
+            return Err(self.refusal(status, &text, retry_after_ms));
         }
         unreachable!("the second pass returns")
     }
 
-    fn refusal(&self, status: StatusCode, body: &str) -> CalendarError {
+    fn refusal(&self, status: StatusCode, body: &str, retry_after_ms: Option<u64>) -> CalendarError {
         let v: Value = serde_json::from_str(body).unwrap_or_default();
         let said = |code: &str| {
             let has = |list: &Value| list.as_array().is_some_and(|a| a.iter().any(|e| e["reason"] == code));
@@ -172,6 +173,12 @@ impl GoogleCalendar {
         };
         if status == StatusCode::FORBIDDEN && (said("accessNotConfigured") || said("SERVICE_DISABLED")) {
             return CalendarError::ApiDisabled;
+        }
+        // Before the permission: a limit must never read as a lost one. (An
+        // API that is off has the domain `usageLimits` too.)
+        let limit = said("RATE_LIMIT_EXCEEDED") || v["error"]["errors"].as_array().is_some_and(|a| a.iter().any(|e| e["domain"] == "usageLimits"));
+        if status == StatusCode::TOO_MANY_REQUESTS || (status == StatusCode::FORBIDDEN && limit) || (status.is_server_error() && retry_after_ms.is_some()) {
+            return CalendarError::Busy { retry_after_ms };
         }
         if status == StatusCode::FORBIDDEN && (said("insufficientPermissions") || said("ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
             self.creds.set_calendar_granted(false);

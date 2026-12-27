@@ -239,3 +239,34 @@ async fn upcoming_reads_owned_calendars_and_timed_events_only() {
     assert_eq!(asked, ["/calendar/v3/users/me/calendarList", "/calendar/v3/calendars/primary/events"], "a colleague's calendar is not read");
     assert!(mock.requests()[1].query.contains("singleEvents=true"));
 }
+
+/// Too many calls is not a lost permission, whichever way Google says it, and
+/// its own time to wait comes with it.
+#[tokio::test]
+async fn a_limit_is_a_wait_and_not_a_lost_permission() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let reason = |domain: &str, r: &str| json!({"error": {"message": "no", "errors": [{"domain": domain, "reason": r}]}}).to_string();
+    let detail = json!({"error": {"message": "no", "details": [{"reason": "RATE_LIMIT_EXCEEDED"}]}}).to_string();
+    for (status, body, secs) in [
+        (429, "{}".to_string(), Some(90)),
+        (429, reason("global", "insufficientPermissions"), None),
+        (403, reason("usageLimits", "rateLimitExceeded"), None),
+        (403, reason("usageLimits", "userRateLimitExceeded"), Some(7)),
+        (403, reason("usageLimits", "quotaExceeded"), None),
+        (403, detail, None),
+        (503, "{}".into(), Some(30)),
+    ] {
+        mock.script(None, "/calendar/", status, &body, secs, 1);
+        let busy = CalendarError::Busy { retry_after_ms: secs.map(|s| s * 1000) };
+        assert_eq!(a.calendar.upcoming(0, 1).await, Err(busy), "{status} {body}");
+        assert!(a.calendar.granted(), "{status} {body}");
+    }
+    mock.script(None, "/calendar/", 503, "{}", None, 1);
+    assert!(matches!(a.calendar.upcoming(0, 1).await, Err(CalendarError::Other(_))));
+    mock.script(None, "/calendar/", 403, &reason("usageLimits", "accessNotConfigured"), None, 1);
+    assert_eq!(a.calendar.upcoming(0, 1).await, Err(CalendarError::ApiDisabled));
+    mock.script(None, "/calendar/", 403, &reason("global", "insufficientPermissions"), None, 1);
+    assert_eq!(a.calendar.upcoming(0, 1).await, Err(CalendarError::NotGranted));
+    assert!(!a.calendar.granted(), "gone is still seen");
+}

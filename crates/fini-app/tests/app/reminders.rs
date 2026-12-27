@@ -726,7 +726,7 @@ fn set_28_a_permission_google_dropped_shows_and_kept_reminders_still_come(cx: &m
     access(false);
     i.shared.borrow_mut().now_ms = clock("10:30");
     i.pass();
-    assert_eq!(r.posted()[0].subtitle.as_deref(), Some("In 15 min · Client"), "no start reminder after Remove");
+    assert!(r.posted().is_empty(), "no start reminder after Remove, and the earlier one is gone: {:?}", r.posted());
 }
 
 /// Withdrawn while Fini was not running: the first read after the launch finds
@@ -821,4 +821,184 @@ fn set_28_an_idle_card_follows_an_answer_given_on_a_banner(cx: &mut TestAppConte
     assert!(!i.pass(), "and then idle again");
     assert!(r.cal.calls.lock().unwrap().iter().any(|c| c.ends_with("accepted")));
     assert!(i.vcx.debug_bounds("invite-0-button-2").is_none(), "Change answer alone");
+}
+
+// ---- a calendar that is off, and Google asking to wait ---------------------
+
+fn store() -> Arc<fini_store::Store> {
+    fini_app::storage::installed().unwrap().store.clone()
+}
+
+/// The keys kept for an account under `prefix`.
+fn kept(id: &str, prefix: &str) -> Vec<String> {
+    store().state_with_prefix(&AccountId::new(id), prefix).unwrap().into_iter().map(|(k, _)| k).collect()
+}
+
+fn dock(r: &Rig) -> u32 {
+    r.platform.state.lock().unwrap().badge.as_deref().map_or(0, |b| b.parse().unwrap())
+}
+
+/// Turned off, or its permission removed: what was read of the calendar, the
+/// marks, the banners and the count on the Dock go. The answers given and the
+/// invites seen stay, and so does the banner of ordinary mail.
+#[gpui::test]
+fn set_28_a_calendar_that_goes_off_leaves_nothing_behind(cx: &mut TestAppContext) {
+    use fini_platform::badge::{BadgeController, MailClass};
+    let off = |s: &mut Settings| s.calendar.accounts.extend([("client".into(), false)]);
+    let remove = |s: &mut Settings| s.account_mut("client").unwrap().calendar_access = false;
+    for (how, go) in [("off", &off as &dyn Fn(&mut Settings)), ("removed", &remove)] {
+        let mut r = Rig::new(cx, true);
+        let hub = fini_app::integration::hub().unwrap();
+        *hub.badge.lock().unwrap() = Some(BadgeController::for_platform(&[MailClass::Critical], r.platform.clone()));
+        hub.triage.lock().unwrap().settings.badge = fini_triage::BadgeSource::CriticalOnly;
+        hub.update_badge();
+        let before = dock(&r);
+        r.shared.borrow_mut().settings = settings();
+        r.shared.borrow_mut().settings.calendar.notify.changed_invite = "badge".into();
+        store().put_state(&AccountId::new("client"), "invite:quarterly|", b"{}").unwrap();
+        let mail = UserNotification { id: "client\u{1f}t-mail".into(), title: "Mail".into(), subtitle: None, body: String::new(), sound: None, actions: vec![] };
+        fini_platform::PlatformServices::post_notification(r.platform.as_ref(), &mail).unwrap();
+        r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+        r.tick(cx, clock("10:10"));
+        // An invite with its banner, then an update of it that counts on the Dock.
+        for _ in 0..2 {
+            hub.invites_arrived.lock().unwrap().push(arrived(0));
+            r.tick(cx, clock("10:15"));
+        }
+        assert_eq!(r.posted().len(), 3, "{how}: the mail, the reminder and the invite");
+        assert_eq!(kept("client", "calendar:"), ["calendar:badged", "calendar:reminded", "calendar:upcoming"]);
+        assert_eq!(dock(&r), before + 1);
+        let invites = kept("client", "invite");
+        assert_eq!(invites.len(), 2, "{invites:?}");
+
+        go(&mut r.shared.borrow_mut().settings);
+        r.tick(cx, clock("10:16"));
+        assert_eq!(r.posted(), [mail], "{how}");
+        assert!(kept("client", "calendar:").is_empty(), "{how}: {:?}", kept("client", "calendar:"));
+        assert_eq!(dock(&r), before, "{how}");
+        assert_eq!(kept("client", "invite"), invites, "{how}: the answers and the invites seen");
+        r.tick(cx, clock("10:30"));
+        assert_eq!(r.posted().len(), 1, "{how}: nothing reminds");
+    }
+}
+
+/// Turned off by an earlier version, which left the rows: they go at the
+/// launch. An account that never had a calendar keeps its counted invites.
+#[gpui::test]
+fn set_28_rows_of_a_calendar_that_was_off_already_go_at_the_launch(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    r.shared.borrow_mut().settings.calendar.accounts.insert("client".into(), false);
+    let never = r.shared.borrow().settings.accounts.iter().find(|a| a.id != "client").unwrap().id.clone();
+    let m = meeting("m", "10:30");
+    let reminded = format!("{{\"lead|m|{}\":{}}}", m.start_ms, m.start_ms);
+    for id in ["client", &never] {
+        let a = AccountId::new(id);
+        store().put_state(&a, "calendar:upcoming", b"[]").unwrap();
+        store().put_state(&a, "calendar:reminded", reminded.as_bytes()).unwrap();
+        store().put_state(&a, "calendar:badged", b"[\"t-1\"]").unwrap();
+    }
+    let left = UserNotification { id: format!("fini-reminder\u{1f}client\u{1f}m\u{1f}{}", m.start_ms), title: "Left over".into(), subtitle: None, body: String::new(), sound: None, actions: vec![] };
+    fini_platform::PlatformServices::post_notification(r.platform.as_ref(), &left).unwrap();
+    r.tick(cx, clock("10:20"));
+    assert!(kept("client", "calendar:").is_empty(), "{:?}", kept("client", "calendar:"));
+    assert_eq!(kept(&never, "calendar:"), ["calendar:badged"]);
+    assert!(r.posted().is_empty(), "the reminder of the last run too");
+}
+
+/// A read that ends after the calendar went off is not stored.
+#[gpui::test]
+fn set_28_a_read_that_ends_after_the_calendar_went_off_is_not_stored(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
+    let hub = fini_app::integration::hub().unwrap();
+    // One pass sends the read; its result waits for the next pass.
+    cx.update(|cx| r.calendar.tick(&hub, &r.shared, clock("10:10"), cx));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reads(&r), 1);
+    r.shared.borrow_mut().settings.calendar.accounts.insert("client".into(), false);
+    r.tick(cx, clock("10:15"));
+    assert!(kept("client", "calendar:").is_empty(), "{:?}", kept("client", "calendar:"));
+    assert!(r.posted().is_empty());
+}
+
+/// The minutes after 08:00 at which `id` is read, when Google answers each
+/// read of Client's with `says`.
+fn read_at(c: &mut Center, s: &Settings, id: &str, until: i64, says: impl Fn(usize) -> Option<Option<u64>>) -> Vec<i64> {
+    let (mut out, mut n) = (vec![], 0);
+    for m in 0..=until {
+        let now = clock("08:00") + m * 60_000;
+        for (a, ..) in c.refresh(now, s) {
+            if a.as_str() == id {
+                out.push(m);
+            }
+            if a.as_str() == "client" {
+                match says(n) {
+                    Some(retry) => c.refused(&a, now, retry),
+                    None => c.loaded(&a, vec![]),
+                }
+                n += 1;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn set_28_reads_google_refuses_wait_longer_each_time() {
+    let mut s = settings();
+    let min = |m: u64| Some(Some(m * 60_000));
+    let read = |s: &Settings, until, says: &dyn Fn(usize) -> Option<Option<u64>>| read_at(&mut Center::default(), s, "client", until, says);
+    assert_eq!(read(&s, 160, &|_| Some(None)), [0, 5, 15, 35, 95, 155]);
+    assert_eq!(read(&s, 40, &|_| min(15)), [0, 15, 30], "Google's own time when it is longer");
+    assert_eq!(read(&s, 20, &|_| Some(Some(1))), [0, 5, 15], "and never sooner than Fini's");
+    assert_eq!(read(&s, 60, &|n| (n != 2).then_some(None)), [0, 5, 15, 20, 25, 35, 55], "a read that worked starts it over");
+    // Off and on again does not cut the wait short.
+    let mut c = Center::default();
+    let client = AccountId::new("client");
+    assert_eq!(c.refresh(clock("08:00"), &s).len(), 1);
+    c.refused(&client, clock("08:00"), Some(3_600_000));
+    let mut off = s.clone();
+    off.calendar.accounts.insert("client".into(), false);
+    c.put_away(&off, &Default::default());
+    assert!(c.refresh(clock("08:10"), &s).is_empty());
+    assert_eq!(c.refresh(clock("09:00"), &s).len(), 1);
+    // The other account is read as ever.
+    let other = s.accounts.iter().find(|a| a.id != "client").unwrap().id.clone();
+    s.account_mut(&other).unwrap().calendar_access = true;
+    assert_eq!(read_at(&mut Center::default(), &s, &other, 20, |_| Some(None)), [0, 5, 10, 15, 20]);
+}
+
+/// While Google asks to wait, the calendar stays connected, what was read
+/// reminds, and an answer the user clicks goes out. A permission that is gone
+/// is seen by the read after the wait.
+#[gpui::test]
+fn set_28_reminders_and_answers_do_not_wait_with_the_reads(cx: &mut TestAppContext) {
+    let (r, mut i) = waiting_for_a_meeting(cx);
+    let first = reads(&r);
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Busy { retry_after_ms: Some(20 * 60_000) });
+    let mut to = |i: &mut Idle, at: &str| {
+        i.shared.borrow_mut().now_ms = clock(at);
+        i.pass();
+    };
+    to(&mut i, "10:06");
+    assert_eq!(reads(&r), first + 1, "asked and refused");
+    *r.cal.failing.lock().unwrap() = None;
+    to(&mut i, "10:15");
+    assert_eq!(r.posted().len(), 1, "the reminder came");
+    fini_app::integration::hub().unwrap().invites_arrived.lock().unwrap().push(arrived(0));
+    to(&mut i, "10:16");
+    let banner = r.posted().pop().unwrap().id;
+    assert!(r.platform.click_action(&banner, Some("yes")));
+    to(&mut i, "10:17");
+    assert!(r.cal.calls.lock().unwrap().iter().any(|c| c.ends_with("accepted")), "{:?}", r.cal.calls.lock().unwrap());
+    assert_eq!(reads(&r), first + 1, "and nothing was read meanwhile");
+    assert!(connected(&r) && notices(&r).is_empty());
+    r.cal.forget();
+    to(&mut i, "10:25");
+    assert!(connected(&r), "still waiting");
+    to(&mut i, "10:26");
+    assert!(!connected(&r));
+    assert_eq!(notices(&r), [WITHDRAWN]);
 }
