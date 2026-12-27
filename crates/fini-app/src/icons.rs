@@ -15,7 +15,9 @@ const ICONS: &[(&str, &[u8])] = &[
     ("building-2", include_bytes!("../assets/icons/building-2.svg")),
     ("calendar", include_bytes!("../assets/icons/calendar.svg")),
     ("check", include_bytes!("../assets/icons/check.svg")),
+    ("chevron-down", include_bytes!("../assets/icons/chevron-down.svg")),
     ("chevron-right", include_bytes!("../assets/icons/chevron-right.svg")),
+    ("chevron-up", include_bytes!("../assets/icons/chevron-up.svg")),
     ("chevrons-up-down", include_bytes!("../assets/icons/chevrons-up-down.svg")),
     ("circle-check", include_bytes!("../assets/icons/circle-check.svg")),
     ("clock-4", include_bytes!("../assets/icons/clock-4.svg")),
@@ -54,6 +56,7 @@ const ICONS: &[(&str, &[u8])] = &[
     ("triangle-alert", include_bytes!("../assets/icons/triangle-alert.svg")),
     ("user-check", include_bytes!("../assets/icons/user-check.svg")),
     ("wifi-off", include_bytes!("../assets/icons/wifi-off.svg")),
+    ("x", include_bytes!("../assets/icons/x.svg")),
     ("zap", include_bytes!("../assets/icons/zap.svg")),
 ];
 

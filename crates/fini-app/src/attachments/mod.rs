@@ -511,6 +511,11 @@ impl Area for AttachmentsArea {
                     return true;
                 }
                 "fini.attachment.open" | "fini.attachment.open_with" | "fini.attachment.next" | "fini.attachment.previous" | "fini.attachment.focus_strip" => return true,
+                // A match behind the sheet could not be seen; the reader opens its bar.
+                "fini.find" => {
+                    self.close_sheet();
+                    return false;
+                }
                 "fini.page_down" | "fini.page_up" if w.focus == Pane::Reader => {
                     s.borrow().page(cmd == "fini.page_down");
                     return true;

@@ -187,6 +187,17 @@ pub trait RenderedBody: Send {
     fn copy(&mut self, _range: Range<usize>) -> String {
         String::new()
     }
+    /// The text a reader can see, as it is laid out: what the ranges of
+    /// [`Selected`] and [`RenderedBody::places`] are places in.
+    fn visible_text(&mut self) -> String {
+        String::new()
+    }
+    /// Where those of `ranges` are drawn that have a line between `y0` and
+    /// `y1` logical px, each with its number. `ranges` are in order and do not
+    /// overlap. No layout or paint.
+    fn places(&mut self, _ranges: Arc<[Range<usize>]>, _y0: f32, _y1: f32) -> Vec<(usize, crate::select::Rect)> {
+        vec![]
+    }
 }
 
 /// A rendering engine.
@@ -211,6 +222,8 @@ enum Cmd {
     Resize(u32, mpsc::Sender<(f32, u32)>),
     Select(Pick, mpsc::Sender<Option<Selected>>),
     Copy(Range<usize>, mpsc::Sender<String>),
+    Visible(mpsc::Sender<String>),
+    Places(Arc<[Range<usize>]>, f32, f32, mpsc::Sender<Vec<(usize, crate::select::Rect)>>),
 }
 
 /// What to select.
@@ -425,6 +438,18 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 }));
                 let _ = reply.send(r.unwrap_or_default());
             }
+            Cmd::Visible(reply) => {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).text().to_string()
+                }));
+                let _ = reply.send(r.unwrap_or_default());
+            }
+            Cmd::Places(ranges, y0, y1, reply) => {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).places(&doc, &ranges, y0, y1)
+                }));
+                let _ = reply.send(r.unwrap_or_default());
+            }
             Cmd::Paint(yoff, ph, reply) => {
                 let pw = (width as f32 * scale).ceil() as u32;
                 // Scrolled to the first row while it paints, and back: hit
@@ -583,6 +608,22 @@ impl RenderedBody for RenderSession {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Copy(range, tx)).is_err() {
             return String::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    fn visible_text(&mut self) -> String {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::Visible(tx)).is_err() {
+            return String::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    fn places(&mut self, ranges: Arc<[Range<usize>]>, y0: f32, y1: f32) -> Vec<(usize, crate::select::Rect)> {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::Places(ranges, y0, y1, tx)).is_err() {
+            return vec![];
         }
         rx.recv().unwrap_or_default()
     }

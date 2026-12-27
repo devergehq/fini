@@ -24,6 +24,7 @@ mod pixels;
 mod privacy;
 mod quit;
 mod reopen;
+mod find;
 mod reader;
 mod search_live;
 mod search_ui;

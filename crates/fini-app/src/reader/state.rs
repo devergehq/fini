@@ -311,6 +311,8 @@ pub struct ReaderState {
     /// The reader pane's drawn width in logical px, measured each frame; 0
     /// until the first layout. HTML bodies are laid out to fill its column.
     pub reader_w: f32,
+    /// Find in this conversation, while it is open (REQ-SRC-13).
+    pub find: Option<super::find::Find>,
 }
 
 /// What stays on screen when the reader scrolls a page: about two lines.
@@ -498,6 +500,7 @@ impl ReaderState {
         // The same thread shown afresh (a source arrived, a setting changed)
         // is not the user opening it again.
         let opened = self.shown != thread;
+        let finding = self.find_keep(thread.as_ref());
         *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
         self.thread = thread.clone();
         let Some(thread) = thread else { return vec![] };
@@ -563,7 +566,12 @@ impl ReaderState {
             .filter(|(c, u)| **u && c.state == CardState::Expanded)
             .map(|(c, _)| c.id.to_string())
             .collect();
-        tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect()
+        let read = tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect();
+        // What Find opens again is not the user opening it: marked read above.
+        if let Some(f) = finding {
+            self.find_resume(f);
+        }
+        read
     }
 
     /// The app's appearance changed: re-open the expanded bodies in it.
@@ -732,11 +740,16 @@ impl ReaderState {
                 Effect::Redraw
             }
             LinkAction::ExpandQuotes => {
-                self.with_body(i, |b, p, s| b.expand_quotes(p, s));
+                self.expand_quotes(i);
                 Effect::Redraw
             }
             LinkAction::Ignore => Effect::None,
         }
+    }
+
+    /// Open card `i`'s quoted history (REQ-RDR-02).
+    pub(super) fn expand_quotes(&mut self, i: usize) {
+        self.with_body(i, |b, p, s| b.expand_quotes(p, s));
     }
 
     /// The user confirmed (true) or cancelled the lookalike link.

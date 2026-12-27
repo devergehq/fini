@@ -4,7 +4,6 @@
 
 use async_trait::async_trait;
 use fini_app::search::engine::{Engine, LocalData, NoLocal};
-use fini_app::search::find::{Find, FindMessage};
 use fini_app::search::local::{self, Doc};
 use fini_app::search::merge::Merge;
 use fini_app::search::operators::{self, Vocabulary};
@@ -480,28 +479,6 @@ fn src_12_matched_terms_highlight_in_snippet_and_body() {
     // Negated and operator values other than subject: are not highlighted.
     let n = query::parse("invoice -draft from:bob subject:overdue").unwrap().unwrap();
     assert_eq!(local::highlight_terms(&n), vec!["invoice", "overdue"]);
-}
-
-// ---- REQ-SRC-13 ---------------------------------------------------------
-
-#[test]
-fn src_13_find_in_thread_expands_collapsed_message_and_quote() {
-    let mut w = window(Builder::default().account("a", "A", "pat@a.example").build());
-    let thread = vec![
-        FindMessage { body: "Sounds good.".into(), quote: "> On Monday: the escrow clause stays".into(), collapsed: true, quote_expanded: false },
-        FindMessage { body: "Latest reply, nothing here.".into(), quote: String::new(), collapsed: false, quote_expanded: false },
-    ];
-    search::area(&mut w, |s, _| s.thread_text = thread.clone());
-    w.run_arg("fini.find", Some("Escrow"));
-    let (find, text) = search::area(&mut w, |s, _| (s.find.clone(), s.thread_text.clone())).unwrap();
-    assert_eq!(find.matches.len(), 1);
-    assert!(find.matches[0].in_quote && find.matches[0].message == 0);
-    assert!(!text[0].collapsed, "the collapsed message expands");
-    assert!(text[0].quote_expanded, "and its quote");
-    let mut f = Find::default();
-    let mut t = thread;
-    f.run("nothing", &mut t);
-    assert!(t[0].collapsed, "a match elsewhere leaves it collapsed");
 }
 
 // ---- REQ-SRC-20 / REQ-SRC-21 ----------------------------------------------

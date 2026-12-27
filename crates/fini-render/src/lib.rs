@@ -6,6 +6,7 @@ pub mod css;
 pub mod resources;
 pub mod sanitize;
 pub mod fetch;
+pub mod find;
 pub mod nesting;
 pub mod net;
 pub mod remote;
