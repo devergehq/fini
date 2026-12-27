@@ -456,3 +456,37 @@ fn tri_47_saved_state_survives_reopening_the_store() {
     assert_eq!(s.saved_states(&a, "p:"), Ok(vec![("p:1".into(), b"1".to_vec()), ("p:2".into(), b"2".to_vec())]));
     assert_eq!(s.saved_state(&a, "k"), Ok(None));
 }
+
+/// Labels can be taken out of what waits for the provider (REQ-TRI-47, D207), over the
+/// store on disk: an operation of nothing else goes away, the others keep their order,
+/// the cache says again what Gmail has, and a relaunch sends the rest.
+#[tokio::test]
+async fn tri_47_labels_taken_out_of_the_outbox_are_never_sent() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let a = AccountId::new("pat");
+    let op = |id: &str, add: &[&str], remove: &[&str]| LabelOp { message_ids: vec![id.into()], add: add.iter().map(|s| s.to_string()).collect(), remove: remove.iter().map(|s| s.to_string()).collect() };
+    let id;
+    {
+        let (store, mut sync) = launch(&e, &mock, &clock, None);
+        sync.tick().await;
+        id = sync.inbox()[0].provider_message_id.clone();
+        mock.go_offline();
+        sync.apply_local(vec![op(&id, &["Fini/Muted"], &["INBOX"]), op(&id, &["Fini/Important"], &[]), op(&id, &["INBOX"], &["Fini/Muted"]), op(&id, &["STARRED"], &[])]);
+        assert_eq!(sync.waiting_with(fini_core::label::is_fini_name).len(), 3);
+        sync.drop_waiting(fini_core::label::is_fini_name).unwrap();
+        let left: Vec<LabelOp> = SyncStore::outbox(&*store, &a).into_iter().map(|e| e.op).collect();
+        assert_eq!(left, [op(&id, &[], &["INBOX"]), op(&id, &["INBOX"], &[]), op(&id, &["STARRED"], &[])]);
+        assert_eq!(sync.status().pending, 3);
+        let cached = SyncStore::message(&*store, &a, &id).unwrap().mailboxes;
+        assert!(cached.contains("INBOX") && cached.contains("STARRED") && !cached.contains("Fini/Important") && !cached.contains("Fini/Muted"), "{cached:?}");
+    }
+    let (_store, mut sync) = launch(&e, &mock, &clock, None);
+    mock.go_online().await;
+    run(&mut sync, &clock, 61).await;
+    assert_eq!(sync.status().pending, 0);
+    let at_gmail = mock.labels_of(&id);
+    assert!(at_gmail.contains("INBOX") && at_gmail.contains("STARRED"), "{at_gmail:?}");
+    assert!(!mock.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/labels")), "no Fini label is made at Gmail");
+}

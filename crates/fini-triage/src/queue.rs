@@ -252,6 +252,29 @@ impl OpQueue {
         r
     }
 
+    /// Take the labels `gone` names out of what waits for `account`, and answer
+    /// which messages that touched. A batch with nothing left goes away; the
+    /// others keep their place, and how to revert them locally.
+    pub fn strip(&mut self, account: &AccountId, gone: impl Fn(&Label) -> bool) -> BTreeSet<MessageId> {
+        let mut touched = BTreeSet::new();
+        let (mut kept, mut empty) = (VecDeque::new(), vec![]);
+        for mut b in std::mem::take(&mut self.batches) {
+            if &b.account == account && b.add.iter().chain(&b.remove).any(&gone) {
+                touched.extend(b.ids.iter().cloned());
+                b.add.retain(|l| !gone(l));
+                b.remove.retain(|l| !gone(l));
+                if b.add.is_empty() && b.remove.is_empty() {
+                    empty.push(b);
+                    continue;
+                }
+            }
+            kept.push_back(b);
+        }
+        self.batches = kept;
+        empty.iter().for_each(|b| self.batch_done(b));
+        touched
+    }
+
     /// The time the next batch may be sent, if any is waiting.
     pub fn next_due_ms(&self) -> Option<i64> {
         self.batches.front().map(|b| b.not_before_ms)
