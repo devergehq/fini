@@ -11,6 +11,7 @@ mod attachments;
 mod compose;
 mod compose_ui;
 mod dialog_keys;
+mod drawing;
 mod failed_downloads;
 mod keymap;
 mod launch;
