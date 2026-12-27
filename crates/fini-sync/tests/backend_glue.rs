@@ -348,7 +348,7 @@ async fn sec_28_remove_google_account_revokes_grant_then_wipes() {
     assert!(!sync.inbox().is_empty());
     drop(sync);
     assert!(mock.has_grant(MOCK_CLIENT_ID));
-    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a).await.unwrap();
+    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a, false).await.unwrap();
     assert_eq!(report.revoke, Some(RevokeOutcome::Revoked));
     assert!(report.to_text().contains("Access revoked at the provider"));
     assert!(mock.requests().iter().any(|r| r.path == "/revoke" && r.method == "POST"));
@@ -377,12 +377,12 @@ async fn sec_28_revoke_failure_is_reported_and_wipe_still_runs() {
     let a = AccountId::new("pat");
     let store = Store::open(e.paths.clone(), &*e.secrets).unwrap();
     mock.go_offline();
-    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a).await.unwrap();
+    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a, false).await.unwrap();
     assert!(matches!(report.revoke, Some(RevokeOutcome::Failed(_))), "{:?}", report.revoke);
     assert!(report.to_text().contains("Revoke failed"));
     assert!(e.secrets.get(&google_refresh_token_key(&a)).unwrap().is_none(), "tokens deleted anyway");
     // No token stored at all: nothing to revoke.
-    let again = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a).await.unwrap();
+    let again = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a, false).await.unwrap();
     assert_eq!(again.revoke, None);
 }
 

@@ -220,6 +220,11 @@ pub struct Hub {
     /// What to do once sync lets go of an account that was removed, for one
     /// it did not let go of in time.
     late: Mutex<BTreeMap<AccountId, Box<dyn FnOnce() + Send>>>,
+    /// Accounts of which nothing is left in the store, the Keychain and the
+    /// cache, for [`crate::accounts::leaving::settle`].
+    pub wiped: Mutex<BTreeSet<AccountId>>,
+    /// The accounts in Settings with their addresses, for the sync side.
+    addresses: Mutex<BTreeMap<AccountId, String>>,
     /// Bumped to have the window mirror and redraw. A change to what
     /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
@@ -290,6 +295,8 @@ impl Hub {
             mirrored: Default::default(),
             removed: Mutex::default(),
             late: Mutex::default(),
+            wiped: Mutex::default(),
+            addresses: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
             calendars: Mutex::default(),
@@ -337,6 +344,7 @@ impl Hub {
     /// Hand a connected account to the sync side (the next `tick` adds it).
     pub fn connect(&self, a: NewAccount) {
         self.raw.open(&a.info.account.id);
+        self.addresses.lock().unwrap().insert(a.info.account.id.clone(), a.info.account.email.clone());
         self.adds.lock().unwrap().push(a);
     }
 
@@ -362,13 +370,30 @@ impl Hub {
         true
     }
 
-    /// Run `f` when sync lets go of the account. Not at all if it just has:
-    /// then it writes nothing any more.
+    /// Run `f` when sync lets go of the account; now, if it just has.
     pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
         let mut late = self.late.lock().unwrap();
         if !self.removed.lock().unwrap().contains(id) {
             late.insert(id.clone(), Box::new(f));
+            return;
         }
+        drop(late);
+        f();
+    }
+
+    /// The accounts in Settings are these now.
+    pub fn set_addresses(&self, s: &crate::settings::Settings) {
+        *self.addresses.lock().unwrap() = s.accounts.iter().map(|a| (a.account_id(), a.address.clone())).collect();
+    }
+
+    /// The accounts in Settings, without `id`.
+    pub fn others(&self, id: &AccountId) -> Vec<AccountId> {
+        self.addresses.lock().unwrap().keys().filter(|a| *a != id).cloned().collect()
+    }
+
+    /// Whether an account in Settings other than `id` has this address.
+    pub fn has_address(&self, address: &str, id: &AccountId) -> bool {
+        self.addresses.lock().unwrap().iter().any(|(a, at)| a != id && at.eq_ignore_ascii_case(address))
     }
 
     /// Sync let go of the account.

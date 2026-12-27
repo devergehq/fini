@@ -2203,7 +2203,12 @@ impl WindowModel {
             if let Some(hub) = crate::integration::hub() {
                 hub.triage.lock().unwrap().banners.clear();
             }
-            self.shared.borrow_mut().mailbox.notices.clear();
+            let mut s = self.shared.borrow_mut();
+            // Only the last one was on screen.
+            if let Some(line) = s.mailbox.notices.last().cloned() {
+                crate::accounts::leaving::read(&mut s.settings, &line);
+            }
+            s.mailbox.notices.clear();
         }
     }
 

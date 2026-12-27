@@ -355,7 +355,7 @@ fn remove_account(id: &str) {
     };
     let hub = fini_app::integration::engine::Integration::new(fini_triage::Triage::with_defaults()).hub;
     let compose = std::rc::Rc::new(std::cell::RefCell::new(fini_app::compose::engine::ComposeEngine::with_store(Box::new(fini_app::compose::store::MemoryStore::default()))));
-    drop(accounts::remove(&AccountId::new(id), &connector, &mut Default::default(), &hub, &compose));
+    drop(accounts::remove(&AccountId::new(id), "", &connector, &hub, &compose));
 }
 
 /// Going back to a message shown a moment ago shows it whole at once.

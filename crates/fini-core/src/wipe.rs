@@ -14,6 +14,9 @@ pub enum RevokeOutcome {
     /// No revoke endpoint (Microsoft): tokens deleted, and the user is sent
     /// to this page to remove the grant.
     TokensDeletedRemoveGrantAt(String),
+    /// Not asked for: it would end the access of the same address, which is in
+    /// Fini again. Tokens deleted.
+    Kept,
     /// Revoke failed (offline, provider error); tokens are still deleted.
     Failed(String),
 }
@@ -57,6 +60,7 @@ impl WipeReport {
             Some(RevokeOutcome::TokensDeletedRemoveGrantAt(url)) => {
                 format!("Tokens deleted; remove Fini's access at {url}\n")
             }
+            Some(RevokeOutcome::Kept) => "Access not revoked: the same address is in Fini again; tokens deleted\n".to_string(),
             Some(RevokeOutcome::Failed(why)) => format!("Revoke failed ({why}); tokens deleted\n"),
             None => "No provider grant to revoke\n".to_string(),
         };

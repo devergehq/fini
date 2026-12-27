@@ -5,7 +5,7 @@
 //! sidebar, the account switcher, `⌘1`…`⌘9` and the default From read, so
 //! Settings and those surfaces can never disagree.
 
-use super::model::{AccountSettings, Alias, SignatureRow};
+use super::model::{AccountSettings, Alias, Leaving, SignatureRow};
 use super::Settings;
 use fini_core::account::Ownership;
 use fini_provider::accounts::{AccountRegistry, PaletteColour};
@@ -181,10 +181,13 @@ impl Settings {
     }
 
     /// Remove Account: the row goes; the rest keep their order and colours.
+    /// `removing` has it until all that Fini kept for it is gone.
     pub fn remove_account(&mut self, id: &str) -> Option<AccountSettings> {
         let i = self.accounts.iter().position(|a| a.id == id)?;
         self.calendar.accounts.remove(id);
-        Some(self.accounts.remove(i))
+        let a = self.accounts.remove(i);
+        self.removing.push(Leaving { id: a.id.clone(), address: a.address.clone(), unconfirmed: false });
+        Some(a)
     }
 
     /// The drag in the accounts table: move `id` to 1-based `position`.
