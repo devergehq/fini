@@ -617,7 +617,8 @@ impl ReaderState {
         read
     }
 
-    /// The app's appearance changed: re-open the expanded bodies in it.
+    /// The app's appearance changed: draw the open bodies in it. What was
+    /// chosen for each stays: pictures loaded once, opened quotes, plain text.
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark == Some(dark) {
             return;
@@ -627,11 +628,10 @@ impl ReaderState {
         if first {
             return;
         }
-        for c in self.cards.iter_mut().filter(|c| c.body.is_some()) {
-            c.body = None;
-            c.open(dark);
+        let now = settings(&shared().borrow(), dark);
+        for i in 0..self.cards.len() {
+            self.with_body(i, |b, p, s| b.set_settings(now.clone(), p, s));
         }
-        (0..self.cards.len()).for_each(|i| self.refind(i));
     }
 
     /// Messages the "After 2 s" setting marks read now.

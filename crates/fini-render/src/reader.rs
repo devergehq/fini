@@ -177,6 +177,13 @@ impl OpenedBody {
         self.refresh(policy, svc);
     }
 
+    /// Draw the body under other settings (another appearance), keeping what
+    /// was chosen for this message.
+    pub fn set_settings(&mut self, settings: ReaderSettings, policy: &RemotePolicy, svc: &Services) {
+        self.settings = settings;
+        self.refresh(policy, svc);
+    }
+
     /// The quote control (REQ-RDR-02).
     pub fn expand_quotes(&mut self, policy: &RemotePolicy, svc: &Services) {
         self.quotes_expanded = true;
