@@ -2180,6 +2180,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "stylo",
+ "tempfile",
  "ureq",
  "url",
  "xattr",

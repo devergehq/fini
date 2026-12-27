@@ -3695,3 +3695,145 @@ fn cmp_55_another_account_waits_for_the_answer() {
 
 #[path = "elsewhere.rs"]
 mod elsewhere;
+
+// ---------------------------------------------------- a removed account (SEC-29)
+
+fn draft(env: &Env, account: &str, body: &str) -> compose::composer::ComposerId {
+    let mut e = env.eng.borrow_mut();
+    let id = e.new_message(&account.into());
+    let c = e.get_mut(id).unwrap();
+    c.to = "kate@client.example".into();
+    c.body = body.into();
+    e.edited(id);
+    id
+}
+
+#[test]
+fn sec_29_what_goes_with_an_account_is_said_in_words() {
+    use fini_app::compose::removal::Unsent;
+    let line = |messages, drafts| Unsent { messages, drafts }.line();
+    assert_eq!(line(0, 0), None);
+    assert_eq!(line(1, 0).unwrap(), "1 unsent message will be deleted too.");
+    assert_eq!(line(0, 1).unwrap(), "1 draft with text that is not in Gmail will be deleted too.");
+    assert_eq!(line(2, 3).unwrap(), "2 unsent messages and 3 drafts with text that is not in Gmail will be deleted too.");
+}
+
+/// Its waiting messages and unsaved drafts leave the engine and both files.
+/// The other account's stay, and so does what Gmail has.
+#[test]
+fn sec_29_a_removed_account_takes_its_unsent_text() {
+    use fini_app::compose::removal::Unsent;
+    use fini_app::compose::store::JsonFileStore;
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let (outbox, drafts) = (dir.path().join("outbox.json"), dir.path().join("drafts.json"));
+    let me = AccountId::new("me");
+    {
+        let mut e = env.eng.borrow_mut();
+        e.set_store(Box::new(JsonFileStore { path: outbox.clone() }));
+        e.recovered = true;
+        e.keep_drafts_in(drafts.clone());
+    }
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    send_titled(&env, &mut w, "Waiting", "words-queued");
+    env.advance(10_001);
+    tick(&env);
+    send_titled(&env, &mut w, "Held", "words-held");
+    // One draft Gmail has, one it does not, and the other account's.
+    let saved = draft(&env, "me", "words-saved");
+    env.eng.borrow_mut().save_now(saved);
+    env.pump();
+    draft(&env, "me", "words-draft");
+    draft(&env, "dev", "words-dev");
+    let gone = draft(&env, "me", "words-discarded");
+    let undo = env.eng.borrow_mut().discard(gone).unwrap();
+    // As a quit writes them, so both files have it all.
+    env.eng.borrow_mut().keep_unsaved().unwrap();
+    let kept = ComposeFiles(&outbox, &drafts);
+    assert!(kept.have("words-draft") && kept.have("Waiting") && kept.have("Held"));
+    assert_eq!(kept.modes(), [0o600, 0o600], "for this user only");
+
+    assert_eq!(env.eng.borrow().unsent_of(&me), Unsent { messages: 2, drafts: 1 });
+    let r = env.eng.borrow_mut().remove_account(&me);
+    assert!(r.written);
+    assert_eq!(r.unsent, Unsent { messages: 2, drafts: 1 });
+    for words in ["words-draft", "Waiting", "Held", "words-queued", "words-held"] {
+        assert!(!kept.have(words), "{words} is still in a file");
+    }
+    let e = env.eng.borrow();
+    assert!(e.sends.is_empty());
+    assert_eq!(e.composers.values().map(|c| c.body.as_str()).collect::<Vec<_>>(), ["words-dev"]);
+    drop(e);
+    assert!(env.eng.borrow_mut().restore_discard(&undo).is_none(), "nor by Undo");
+    env.advance(120_000);
+    tick(&env);
+    assert!(env.sent(&env.me).is_empty(), "nothing was sent");
+    let there: Vec<String> = env.drafts(&env.me).into_iter().map(|(_, raw)| String::from_utf8(raw).unwrap()).collect();
+    assert!(there.len() == 1 && there[0].contains("words-saved"), "the draft in Gmail stays there");
+}
+
+struct ComposeFiles<'a>(&'a std::path::Path, &'a std::path::Path);
+
+impl ComposeFiles<'_> {
+    fn have(&self, words: &str) -> bool {
+        [self.0, self.1].iter().any(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(words)))
+    }
+    fn modes(&self) -> [u32; 2] {
+        use std::os::unix::fs::PermissionsExt;
+        [self.0, self.1].map(|p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777)
+    }
+}
+
+/// A message on its way when its account goes is not stopped. If it does not
+/// arrive it is deleted, never tried again, and the person is told.
+#[test]
+fn sec_29_a_message_on_its_way_ends_with_its_account() {
+    for arrives in [true, false] {
+        let env = env();
+        let mut w = env.window();
+        send_titled(&env, &mut w, "On its way", "x");
+        if !arrives {
+            *env.me.send.fail_status.lock().unwrap() = Some(400);
+        }
+        env.advance(10_001);
+        compose::tick_engine(&env.shared, &env.eng);
+        let on_its_way = compose::engine::job_futures(&env.eng);
+        let r = env.eng.borrow_mut().remove_account(&AccountId::new("me"));
+        assert_eq!(r.unsent.messages, 0, "it is not said to be deleted");
+        for f in on_its_way {
+            if let Some(done) = env.rt.block_on(f) {
+                env.eng.borrow_mut().apply(done);
+            }
+        }
+        tick(&env);
+        assert_eq!(env.sent(&env.me).len(), arrives as usize);
+        let e = env.eng.borrow();
+        assert!(e.sends.is_empty() && env.store.0.borrow().is_empty(), "arrives: {arrives}");
+        let told = e.notices.iter().any(|n| n.contains("was not sent before its account was removed"));
+        assert_eq!(told, !arrives, "{:?}", e.notices);
+        assert!(!e.busy());
+    }
+}
+
+/// What Gmail answers after the account is gone brings nothing back.
+#[test]
+fn sec_29_late_answers_bring_nothing_back() {
+    let env = env();
+    let id = draft(&env, "me", "Being saved");
+    env.eng.borrow_mut().save_now(id);
+    sync_all(&env.eng);
+    let under_way = compose::engine::job_futures(&env.eng);
+    env.eng.borrow_mut().remove_account(&AccountId::new("me"));
+    for f in under_way {
+        if let Some(done) = env.rt.block_on(f) {
+            env.eng.borrow_mut().apply(done);
+        }
+    }
+    tick(&env);
+    let e = env.eng.borrow();
+    assert!(e.composers.is_empty());
+    assert!(e.known_drafts.iter().all(|k| k.account.as_str() != "me"), "{:?}", e.known_drafts);
+    assert!(!e.busy(), "nothing is left to do for it");
+    assert_eq!(env.drafts(&env.me).len(), 1, "the draft that got there stays");
+}
