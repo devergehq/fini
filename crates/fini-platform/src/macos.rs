@@ -19,7 +19,7 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSSpellChecker, NSStatusBar, NSStatusItem, NSWorkspace};
 use objc2_foundation::{
-    NSActivityOptions, NSAppleEventManager, NSBundle, NSError, NSFileManager, NSObjectProtocol, NSProcessInfo,
+    NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSError, NSFileManager, NSObjectProtocol, NSProcessInfo,
     NSString, NSURL,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -360,6 +360,15 @@ impl PlatformServices for MacPlatform {
             }
         });
         UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, Some(&done));
+        Ok(())
+    }
+
+    fn withdraw_notification(&self, id: &str) -> Result<()> {
+        if !in_app_bundle() {
+            return Err(PlatformError::NotInAppBundle);
+        }
+        let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+        UNUserNotificationCenter::currentNotificationCenter().removeDeliveredNotificationsWithIdentifiers(&ids);
         Ok(())
     }
 

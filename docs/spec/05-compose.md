@@ -233,7 +233,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### Reply, reply-all, forward
 
-- **REQ-CMP-05** Replies set `In-Reply-To` and `References` according to RFC 5322 §3.6.4 and the provider thread id, so the sent message joins the original thread in both the sender's and the recipient's clients.
+- **REQ-CMP-05** Replies set `In-Reply-To` and `References` according to RFC 5322 §3.6.4 and the provider thread id, so the sent message joins the original thread in both the sender's and the recipient's clients. If the original conversation was deleted for good meanwhile, the text stays, and the draft and the sent message stand on their own.
   Acceptance: A reply sent from Fini appears in the same thread in Gmail web, and its raw source shows `In-Reply-To` equal to the original `Message-ID`.
 - **REQ-CMP-06** Reply-all sends to `Reply-To` (or else `From`) plus the original `To` and `Cc`, with duplicates removed, and leaves out every address that belongs to any connected account or alias.
   Acceptance: Reply-all to a message sent to two of Patrick's aliases and one colleague addresses only the original sender and the colleague.

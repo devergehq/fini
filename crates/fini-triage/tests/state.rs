@@ -192,6 +192,8 @@ fn mail_rev_changes_with_every_write_to_the_mail() {
     step("its labels", true, &mut |t| t.inbox.apply_delta(&id, &LabelDelta { message: k.message.clone(), add: [Label::Starred].into(), remove: Default::default() }));
     step("the last sync", false, &mut |t| t.inbox.account_mut(&id).unwrap().last_sync_ms = Some(1));
     step("reading", false, &mut |t| assert!(t.inbox.message(&k).is_some() && t.inbox.thread(&th).is_some()));
+    step("a message deleted", true, &mut |t| assert!(t.inbox.remove_message(&k).is_some()));
+    step("one that is not there deleted", false, &mut |t| assert!(t.inbox.remove_message(&k).is_none()));
     step("an account removed", true, &mut |t| assert!(t.inbox.remove_account(&id).is_some()));
 }
 
@@ -263,4 +265,25 @@ fn every_write_to_the_mail_names_its_thread() {
     assert_eq!(t.inbox.changed_since(rev), None);
     // Another model, as after a restore.
     assert_eq!(Triage::with_defaults().inbox.changed_since(rev), None);
+}
+
+/// A deleted message leaves every conversation that names it, also the one it
+/// was in before the provider moved it, and so does what was known about it.
+#[test]
+fn a_deleted_message_leaves_every_conversation_that_names_it() {
+    use fini_triage::{MessageKey, ThreadKey};
+    let mut t = Triage::with_defaults();
+    let account = fini_core::AccountId::new("a");
+    let put = |t: &mut Triage, id: &str, thread: &str| {
+        t.ingest(fini_rules::MailItem::new(fini_core::Message::fixture(id, thread, "a")), 0);
+    };
+    put(&mut t, "m1", "old");
+    put(&mut t, "m2", "old");
+    put(&mut t, "m1", "new");
+    let (k, new, old) = (MessageKey { account: account.clone(), message: "m1".into() }, ThreadKey { account: account.clone(), thread: "new".into() }, ThreadKey { account, thread: "old".into() });
+    assert_eq!(t.inbox.remove_message(&k), Some(new.clone()));
+    assert!(t.inbox.message(&k).is_none() && t.inbox.meta(&k).is_none());
+    assert!(t.inbox.thread(&new).is_none(), "its last message");
+    assert_eq!(t.inbox.thread(&old).unwrap().messages, vec!["m2".into()]);
+    assert_eq!(t.inbox.remove_message(&k), None, "a second time changes nothing");
 }

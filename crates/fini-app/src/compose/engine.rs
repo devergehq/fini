@@ -1449,6 +1449,13 @@ pub fn human() -> Option<&'static HumanCaller> {
     HUMAN.get()
 }
 
+async fn save_draft(b: &Backend, draft: Option<&str>, content: &DraftContent) -> Result<fini_provider::model::Draft, ProviderError> {
+    match draft {
+        Some(d) => b.drafts.update_draft(d, content).await,
+        None => b.drafts.create_draft(content).await,
+    }
+}
+
 /// Whether an earlier try reached the provider: its reply can be lost after
 /// the message was accepted (REQ-CMP-31). When that cannot be found out, the
 /// send waits for its next try.
@@ -1490,9 +1497,13 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
         Job::SaveDraft { composer, account, draft, content, rev } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
-                Some(b) => match &draft {
-                    Some(d) => b.drafts.update_draft(d, &content).await,
-                    None => b.drafts.create_draft(&content).await,
+                Some(b) => match save_draft(b, draft.as_deref(), &content).await {
+                    // The conversation it answers may have been deleted for
+                    // good since: then it is a draft on its own.
+                    Err(ProviderError::NotFound | ProviderError::Http { status: 400, .. }) if content.thread_id.is_some() => {
+                        save_draft(b, draft.as_deref(), &DraftContent { thread_id: None, ..content }).await
+                    }
+                    r => r,
                 },
             };
             Done::DraftSaved { composer, account, rev, result }

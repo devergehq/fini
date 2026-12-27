@@ -122,6 +122,10 @@ pub struct MockState {
     counter: u64,
     /// "Now" for `newer_than:` searches; the system clock when unset.
     pub now_ms: Option<i64>,
+    /// Messages that `messages.list` leaves out, though each answers by its id.
+    pub unlisted: BTreeSet<String>,
+    /// `messages.list` of this label answers 500.
+    pub label_list_fails: Option<String>,
     /// The list of drafts is behind: it has none, though each draft answers.
     pub drafts_list_lags: bool,
 }
@@ -159,6 +163,15 @@ impl MockState {
         let id = h.id.clone();
         self.history.push(h);
         id
+    }
+
+    /// Gone for good, and told in the history as Gmail does.
+    fn delete_message(&mut self, id: &str) {
+        if self.messages.contains_key(id) {
+            let r = self.msg_ref(id);
+            self.messages.remove(id);
+            self.push_history(History { messages: vec![r.clone()], messages_deleted: vec![HistoryMessage { message: r }], ..Default::default() });
+        }
     }
 
     fn msg_ref(&self, id: &str) -> Message {
@@ -399,6 +412,11 @@ impl MockGmail {
     pub fn hang_up(&self, method: Option<&str>, path_contains: &str, times: usize) {
         self.script(method, path_contains, 200, "", None, times);
         self.with(|s| s.scripted.back_mut().expect("just scripted").hang_up = true);
+    }
+
+    /// Delete a message for good, as from Trash on another device.
+    pub fn external_delete(&self, id: &str) {
+        self.with(|s| s.delete_message(id));
     }
 
     /// Gmail web adds a label to a message.
@@ -707,12 +725,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
         ("GET", ["messages"]) => {
             let label = q.get("labelIds").cloned();
+            if label.is_some() && label == s.label_list_fails {
+                return json(500, "{}");
+            }
             let max: usize = q.get("maxResults").and_then(|v| v.parse().ok()).unwrap_or(100);
             let start: usize = q.get("pageToken").and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut all: Vec<&MockMessage> = s
                 .messages
                 .values()
-                .filter(|m| !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| q.get("includeSpamTrash").is_some_and(|v| v == "true") || !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| !s.unlisted.contains(&m.id))
                 .filter(|m| label.as_ref().is_none_or(|l| m.labels.contains(l)))
                 .filter(|m| q.get("q").is_none_or(|query| matches_query(m, query, s.now_ms)))
                 .collect();
@@ -811,6 +833,9 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
         ("POST", ["drafts"]) | ("PUT", ["drafts", _]) => {
             let d: Draft = serde_json::from_value(jbody()).expect("draft body");
+            if !d.message.thread_id.is_empty() && !s.messages.values().any(|m| m.thread_id == d.message.thread_id) {
+                return json(404, fixtures::ERROR_404);
+            }
             let raw = decode(d.message.raw.as_deref().unwrap_or(""));
             let draft_id = if let ["drafts", id] = parts.as_slice() {
                 if !s.drafts.contains_key(*id) {
@@ -821,7 +846,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 s.next("r-")
             };
             if let Some(old) = s.drafts.get(&draft_id).cloned() {
-                s.messages.remove(&old);
+                s.delete_message(&old);
             }
             let mid = s.next("19f0");
             let thread = if d.message.thread_id.is_empty() { mid.clone() } else { d.message.thread_id.clone() };
@@ -848,7 +873,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         },
         ("DELETE", ["drafts", id]) => match s.drafts.remove(*id) {
             Some(mid) => {
-                s.messages.remove(&mid);
+                s.delete_message(&mid);
                 json(204, "")
             }
             None => json(404, fixtures::ERROR_404),

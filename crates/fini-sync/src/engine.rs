@@ -15,7 +15,7 @@ use fini_gmail::pace::{with_priority, Priority};
 use fini_provider::model::{Change, LabelOp, MailboxShape, Memberships, MessageMeta, SendAsAlias};
 use fini_provider::{AccountId, Provider, ProviderError};
 use fini_mime::localauth::TxtSource;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use futures::StreamExt as _;
 use std::sync::Arc;
 
@@ -60,6 +60,18 @@ pub const FETCH_PER_CYCLE: u32 = 50;
 /// Source fetches in flight at once (the pacer keeps the rate inside the budget).
 pub const SOURCE_CONCURRENCY: usize = 8;
 
+/// Messages asked for by id at each tick between two syncs (REQ-PRV-13): few, so that
+/// a message the user opens waits for one round trip at most.
+pub const LOOK_UPS_PER_TICK: usize = 3;
+/// Saved state: the ids each page of a resync listed, by page.
+const LISTED: &str = "resync/listed/";
+/// Saved state: the ids to ask for, because the resync did not list them.
+const UNLISTED: &str = "resync/unlisted";
+
+fn save_failed(why: String) -> ProviderError {
+    ProviderError::Protocol(format!("could not save the resync: {why}"))
+}
+
 /// Gmail system label ids (they are also their names).
 const SYSTEM_LABELS: &[&str] =
     &["INBOX", "SENT", "DRAFT", "TRASH", "SPAM", "STARRED", "IMPORTANT", "UNREAD", "CHAT"];
@@ -98,6 +110,13 @@ pub struct AccountSync {
     new_mail: Vec<String>,
     /// Messages whose metadata this engine fetched since the last `take_arrivals`.
     arrived: Vec<String>,
+    /// Messages the provider said are deleted since the last `take_removed`.
+    removed: Vec<String>,
+    /// Messages held here that a resync did not list: each is asked for by its id, and
+    /// only the provider's "not found" removes it.
+    unlisted: VecDeque<String>,
+    /// Asking waits for the next sync that works: an answer failed.
+    look_up_paused: bool,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
     /// Local DKIM/DMARC re-verification at sync (REQ-SEC-14); `None` turns it off.
@@ -134,12 +153,16 @@ impl AccountSync {
             raw: None,
             new_mail: Vec::new(),
             arrived: Vec::new(),
+            removed: Vec::new(),
+            unlisted: VecDeque::new(),
+            look_up_paused: true,
             next_poll_ms: 0,
             local_auth: None,
             rejected: Vec::new(),
             poll_ms: UNFOCUSED_POLL_MS,
         };
         s.refresh_pending();
+        s.unlisted = s.store.saved_state(&s.account, UNLISTED).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if let Some(p) = s.store.full_sync(&s.account) {
             s.status.state = full_sync_state(&p);
             s.status.first_sync = first_sync_progress(&p);
@@ -164,6 +187,12 @@ impl AccountSync {
     /// a backfill, a resync or new mail), as opposed to mail already held at launch.
     pub fn take_arrivals(&mut self) -> Vec<String> {
         std::mem::take(&mut self.arrived)
+    }
+
+    /// Messages the provider said are deleted for good since the last call.
+    /// One that is only missing from the store is not among them.
+    pub fn take_removed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.removed)
     }
 
     /// Re-verify DKIM signatures and DMARC alignment of every newly synced message with
@@ -300,6 +329,7 @@ impl AccountSync {
     pub async fn tick(&mut self) -> bool {
         let now = self.clock.now_ms();
         if now < self.next_due_ms || !self.status.state.allows_network() {
+            with_priority(Priority::Backfill, self.look_up_unlisted()).await;
             return false;
         }
         let started = now;
@@ -308,6 +338,10 @@ impl AccountSync {
         match result {
             Ok(()) => {
                 self.backoff.reset();
+                self.look_up_paused = false;
+                if !self.unlisted.is_empty() {
+                    self.save_unlisted();
+                }
                 self.status.catching_up = false;
                 // A full sync still going carries on at the next tick.
                 self.next_due_ms = if self.store.full_sync(&self.account).is_some() { now } else { now + self.poll_interval_ms() };
@@ -681,6 +715,10 @@ impl AccountSync {
                     self.fetch_sources(&metas).await;
                 }
             }
+            if !initial {
+                let ids: Vec<&str> = page.items.iter().map(|r| r.provider_message_id.as_str()).collect();
+                self.save(&format!("{LISTED}{}", progress.pages_done), &ids)?;
+            }
             progress.pages_done += 1;
             progress.messages_fetched += missing.len() as u32;
             progress.next_page_token = page.next_page_token.clone();
@@ -711,6 +749,7 @@ impl AccountSync {
                         return Ok(fetched);
                     }
                     (false, _) => {
+                        self.find_unlisted().await?;
                         self.store.set_cursor(&self.account, Some(progress.cursor_at_start.clone()));
                         self.store.set_full_sync(&self.account, None);
                         return Ok(fetched);
@@ -726,7 +765,98 @@ impl AccountSync {
         }
     }
 
+    fn save<T: serde::Serialize>(&self, key: &str, v: &T) -> Result<(), ProviderError> {
+        let bytes = serde_json::to_vec(v).map_err(|e| save_failed(e.to_string()))?;
+        self.store.save_state(&self.account, key, Some(&bytes)).map_err(save_failed)
+    }
+
+    /// The messages held here that a resync did not list (REQ-PRV-13). It lists all mail
+    /// but Trash and Spam, so those two are listed too, ids only: a message that stands
+    /// there and is known to is not asked for. A list that fails leaves its messages in.
+    async fn find_unlisted(&mut self) -> Result<(), ProviderError> {
+        let pages = self.store.saved_states(&self.account, LISTED).map_err(save_failed)?;
+        let mut listed: HashSet<String> = HashSet::new();
+        for (_, ids) in &pages {
+            listed.extend(serde_json::from_slice::<Vec<String>>(ids).map_err(|e| save_failed(e.to_string()))?);
+        }
+        let mut held = self.store.messages(&self.account);
+        held.retain(|m| !listed.contains(&m.provider_message_id));
+        for label in ["TRASH", "SPAM"] {
+            let mut next = None;
+            loop {
+                match self.provider.list_labelled(label, next.as_deref()).await {
+                    Ok(page) => {
+                        let there: HashSet<String> = page.items.into_iter().map(|r| r.provider_message_id).collect();
+                        held.retain(|m| !(m.mailboxes.contains(label) && there.contains(&m.provider_message_id)));
+                        next = page.next_page_token;
+                    }
+                    Err(e) => {
+                        tracing::warn!(account = %self.account.as_str(), label, error = ?e, "sync: resync could not list");
+                        next = None;
+                    }
+                }
+                if next.is_none() {
+                    break;
+                }
+            }
+        }
+        // Newest first: what the user sees is right soonest.
+        held.sort_by_key(|m| std::cmp::Reverse(m.internal_date_ms));
+        self.unlisted = held.into_iter().map(|m| m.provider_message_id).collect();
+        tracing::info!(account = %self.account.as_str(), listed = listed.len(), unlisted = self.unlisted.len(), "sync: resync listed all mail");
+        self.save(UNLISTED, &self.unlisted)?;
+        self.forget_listed()
+    }
+
+    fn forget_listed(&self) -> Result<(), ProviderError> {
+        let pages = self.store.saved_states(&self.account, LISTED).map_err(save_failed)?;
+        self.store.save_states(&self.account, pages.into_iter().map(|(k, _)| (k, None)).collect()).map_err(save_failed)
+    }
+
+    /// Asks for the next few unlisted messages. One that is there has its labels brought
+    /// up to date; one the provider does not find leaves, as when the history says so.
+    async fn look_up_unlisted(&mut self) {
+        if self.unlisted.is_empty() || self.look_up_paused || self.status.state != SyncState::Ok {
+            return;
+        }
+        // One the history deleted meanwhile is not asked for.
+        let held = |id: &String| self.store.message(&self.account, id).is_some();
+        let ids: Vec<String> = std::iter::from_fn(|| self.unlisted.pop_front()).filter(held).take(LOOK_UPS_PER_TICK).collect();
+        let answers = futures::future::join_all(ids.iter().map(|id| self.provider.look_up(id))).await;
+        for (id, answer) in ids.into_iter().zip(answers) {
+            match answer {
+                Ok(Some(meta)) => self.store.put_message(&self.account, meta),
+                Ok(None) => {
+                    self.store.remove_message(&self.account, &id);
+                    self.removed.push(id);
+                }
+                Err(e) => {
+                    tracing::warn!(account = %self.account.as_str(), error = ?e, "sync: could not ask for a message");
+                    self.unlisted.push_back(id);
+                    self.look_up_paused = true;
+                }
+            }
+        }
+        if self.unlisted.is_empty() {
+            self.save_unlisted();
+        }
+    }
+
+    /// Once per sync is enough: an id asked for twice does no harm.
+    fn save_unlisted(&self) {
+        let r = match self.unlisted.is_empty() {
+            true => self.store.save_state(&self.account, UNLISTED, None).map_err(save_failed),
+            false => self.save(UNLISTED, &self.unlisted),
+        };
+        if let Err(e) = r {
+            tracing::warn!(account = %self.account.as_str(), error = ?e, "sync: unlisted mail not saved");
+        }
+    }
+
     async fn begin_full_sync(&mut self, reason: FullSyncReason) -> Result<FullSyncProgress, ProviderError> {
+        if reason == FullSyncReason::CursorExpired {
+            self.forget_listed()?;
+        }
         self.refresh_labels().await?;
         let cursor_at_start = self.provider.current_cursor().await?;
         let total = self.provider.message_total().await.unwrap_or(None);
@@ -759,7 +889,8 @@ impl AccountSync {
                     }
                 }
                 Change::MessageDeleted { provider_message_id } => {
-                    self.store.remove_message(&self.account, &provider_message_id)
+                    self.store.remove_message(&self.account, &provider_message_id);
+                    self.removed.push(provider_message_id);
                 }
                 Change::LabelsAdded { provider_message_id, mailbox_ids } => {
                     label_ids.extend(mailbox_ids.iter().cloned());
