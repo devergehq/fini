@@ -3,10 +3,10 @@
 //! Shift-Tab move the ring, and no key reaches what lies behind.
 //!
 //! Each dialog is one [`Question`] here: its buttons in the order drawn, the
-//! one Enter presses at first, and what Escape presses. A button that deletes,
-//! or that opens something risky, is never that first one. A mouse click and a
-//! key end in the same place, [`press`]. Alerts that macOS draws
-//! (`window.prompt`) have their keys from the system.
+//! one Enter presses at first, and what Escape presses. No such first button
+//! sends, deletes or opens something risky (D197). A mouse click and a key end
+//! in the same place, [`press`]. Alerts that macOS draws (`window.prompt`)
+//! have their keys from the system.
 
 use crate::areas::area_ref;
 use crate::keymap::keystroke::Stroke;
@@ -107,7 +107,7 @@ pub fn over(w: &WindowModel) -> Option<Question> {
     let eng = crate::compose::engine(&w.shared);
     let e = eng.borrow();
     if e.quit == Some(crate::compose::engine::QuitState::Asking) {
-        return Some(Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-send-now"), "quit-cancel"));
+        return Some(Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-cancel"), "quit-cancel"));
     }
     if let Some(d) = &w.dialog {
         let (name, default) = match d {

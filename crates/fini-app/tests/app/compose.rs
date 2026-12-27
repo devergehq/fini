@@ -2011,7 +2011,7 @@ fn cmp_38_hold_persisted_before_toast_and_quit_choices() {
     w.run("app.quit");
     assert!(w.requests.is_empty(), "quit confirmation instead of quitting");
     assert_eq!(env.eng.borrow().quit, Some(compose::engine::QuitState::Asking));
-    w.run("fini.quit.send_now"); // the default button
+    w.run("fini.quit.send_now");
     env.pump();
     w.run("fini.compose.tick");
     assert!(w.requests.contains(&Request::Quit));
