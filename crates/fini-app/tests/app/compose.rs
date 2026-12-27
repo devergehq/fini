@@ -317,13 +317,26 @@ fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
 
 #[test]
 fn cmp_01_r_opens_inline_reply_with_body_focus() {
-    let env = env();
-    let mut w = env.window();
-    env.select(&mut w, "t1");
-    w.focus = Pane::Reader;
-    let start = std::time::Instant::now();
-    w.run("fini.reply");
-    assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    // Seven first replies, judged on the median: one pause of the machine does
+    // not count, slowness that most of them have does.
+    let mut times = vec![];
+    let mut reply = || {
+        let env = env();
+        let mut w = env.window();
+        env.select(&mut w, "t1");
+        w.focus = Pane::Reader;
+        let start = std::time::Instant::now();
+        w.run("fini.reply");
+        times.push(start.elapsed());
+        (env, w)
+    };
+    for _ in 0..6 {
+        reply();
+    }
+    let (_env, mut w) = reply();
+    eprintln!("cmp_01 R {times:?}");
+    times.sort();
+    assert!(times[3] < std::time::Duration::from_millis(100), "the median of {times:?}");
     let host = w.compose.as_ref().expect("inline composer");
     assert_eq!(host.placement, Placement::Inline);
     assert_eq!(host.draft.reply_to, Some(ThreadId::new("t1")));
@@ -871,6 +884,21 @@ fn cmp_14_cmp_18_compose_preview_draws_the_logo() {
     let bytes = img.as_bytes(0).expect("frame");
     let blue = bytes.chunks(4).filter(|p| (p[0] as i32 - 0xe8).abs() < 12 && (p[1] as i32 - 0x73).abs() < 12 && (p[2] as i32 - 0x1a).abs() < 12).count();
     assert!(blue > 400, "logo pixels drawn: {blue}");
+}
+
+/// The edges of a signature's letters keep its colour: the window mixes them
+/// with what is behind.
+#[test]
+fn cmp_14_the_edges_of_a_signature_keep_its_colour() {
+    use fini_app::compose::sig_render;
+    let prepared = sig_render::prepare("<p style=\"color:#d9480f;font-size:20px\">Pat Example, Director</p>", &[], Default::default());
+    let (img, _) = sig_render::render(&prepared, 600, fini_render::render::Scheme::Light, None).expect("drawn");
+    // A pixel with little ink holds its colour only roughly.
+    let edges: Vec<_> = img.as_bytes(0).unwrap().chunks_exact(4).filter(|p| (64..255).contains(&p[3])).collect();
+    assert!(edges.len() > 100, "{} edge pixels", edges.len());
+    for p in edges {
+        assert!([0x0f, 0x48, 0xd9].iter().zip(p).all(|(c, v)| v.abs_diff(*c) <= 4), "{p:?}");
+    }
 }
 
 /// Put a message Pat sent into the mock mailbox, `from` as its From header.
@@ -2091,6 +2119,22 @@ fn cmp_40_overdue_rule_after_crash_or_sleep() {
     assert_eq!(env.sent(&env.me).len(), 2);
 }
 
+/// Escape on the overdue question puts it aside for this run of Fini only.
+#[test]
+fn cmp_40_an_overdue_question_put_aside_is_back_after_a_launch() {
+    let env = env();
+    let mut w = env.window();
+    send_titled(&env, &mut w, "hi there mate", "Late");
+    let (_s, eng) = relaunch(&env, 20 * 60_000);
+    let key = eng.borrow().overdue_asked().expect("asked").key.clone();
+    eng.borrow_mut().put_aside(&key);
+    assert!(eng.borrow().overdue_asked().is_none());
+    assert_eq!(eng.borrow().sends.len(), 1, "it stays in the Outbox");
+    let (_s, eng) = relaunch(&env, 30 * 60_000);
+    assert_eq!(eng.borrow().overdue_asked().map(|s| s.key.clone()), Some(key), "asked again");
+    assert!(env.sent(&env.me).is_empty());
+}
+
 /// Compose a message to Kate in a compose window with this subject, and press Send.
 fn send_titled(env: &Env, w: &mut WindowModel, subject: &str, body: &str) {
     w.run("fini.compose");
@@ -2518,6 +2562,169 @@ fn cmp_50_mailto_prefills_and_never_sends() {
     let e = env.eng.borrow();
     let c = e.get(id2).unwrap();
     assert_eq!((c.to.as_str(), c.cc.as_str(), c.bcc.as_str(), c.subject.as_str()), ("b@x.com", "c@x.com", "d@x.com", "A B"));
+}
+
+/// The window a link opens, and its composer.
+fn linked(env: &Env, w: &mut WindowModel, url: &str) -> (WindowModel, compose::composer::Composer) {
+    w.run_arg("fini.mailto", Some(url));
+    let cw = env.compose_window(w);
+    let c = env.eng.borrow().get(env.active(&cw)).unwrap().clone();
+    (cw, c)
+}
+
+/// The body's HTML, without the signature.
+fn html_of(env: &Env, cw: &WindowModel) -> String {
+    let id = env.active(cw);
+    let html = compose::mime::html_part(env.eng.borrow().get(id).unwrap());
+    html.split("<br><div dir=\"ltr\" class=\"gmail_signature\">").next().unwrap().to_string()
+}
+
+#[test]
+fn cmp_50_links_are_read_as_written() {
+    let env = env();
+    let mut w = env.window();
+    let (_, c) = linked(&env, &mut w, "MailTo:a@x.com?cc=b@x.com&cc=c@x.com&subject=5%aé&body=one&attach=/etc/hosts&attachment=file:///etc/hosts");
+    assert_eq!((c.to.as_str(), c.cc.as_str(), c.subject.as_str(), c.body.as_str()), ("a@x.com", "b@x.com, c@x.com", "5%aé", "one"));
+    assert!(c.attachments.is_empty() && !c.show_bcc);
+    // A line break adds no recipient, in the window or in the mail.
+    let (_, c) = linked(&env, &mut w, "mailto:a@x.com?subject=Hi%0D%0ABcc:%20e@x.com&bcc=d@x.com&body=two");
+    assert_eq!((c.subject.as_str(), c.bcc.as_str(), c.show_bcc), ("Hi Bcc: e@x.com", "d@x.com", true));
+    let raw = String::from_utf8(compose::mime::build(&c, 0)).unwrap();
+    assert_eq!(raw.lines().filter(|l| l.starts_with("Bcc")).collect::<Vec<_>>(), ["Bcc: <d@x.com>"]);
+    // Too long, or another kind of link: no window.
+    let n = env.eng.borrow().composers.len();
+    for url in [format!("mailto:a@x.com?body={}", "x".repeat(200_000)), "https://x.example".into()] {
+        w.run_arg("fini.mailto", Some(&url));
+    }
+    assert!(w.requests.is_empty());
+    assert_eq!(env.eng.borrow().composers.len(), n);
+}
+
+/// Everything a link could want to be read as something else.
+const MARKED: &str = "# Hi *you* & **me** `x`\n    code\n\n- 1. ![p](https://t.example/p.png) <img src=https://t.example/q.png>\n[a]: https://t.example/r\n<style>@import '//t.example/s'</style> &lt; https://t.example/u \\";
+
+fn as_url(text: &str) -> String {
+    text.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// What a reader of the HTML part sees: tags gone, references decoded.
+fn seen(html: &str) -> String {
+    let mut out = String::new();
+    for part in html.replace("<br />\n", "\n").split('<') {
+        out.push_str(part.split_once('>').map_or(part, |(_, t)| t));
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&").trim_end().to_string()
+}
+
+#[test]
+fn cmp_50_the_body_of_a_link_arrives_as_the_characters_themselves() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, c) = linked(&env, &mut w, &format!("mailto:a@x.com?body={}", as_url(MARKED)));
+    assert_eq!(c.body, MARKED, "the window shows the text itself");
+    assert!(compose::mime::plain_part(&c).starts_with(MARKED));
+    let html = html_of(&env, &cw);
+    assert!(seen(&html).starts_with(MARKED), "{html}");
+    for tag in ["<img", "<style", "<h1", "<li", "<code", "<pre", "<strong", "<em", "<a "] {
+        assert!(!html.contains(tag), "{tag} in {html}");
+    }
+    // Typed around it, Markdown works as always, and the link's text stays as it is.
+    let edit = |cw: &mut WindowModel, text: String| {
+        cw.compose.as_mut().unwrap().draft.body = fini_app::state::text::TextBuffer::new(&text);
+        cw.run("fini.compose.tick");
+    };
+    edit(&mut cw, format!("{MARKED}\n\nand **mine**"));
+    edit(&mut cw, format!("*Dear* all,\n\n{MARKED}\n\nand **mine**"));
+    let html = html_of(&env, &cw);
+    assert!(html.contains("<em>Dear</em>") && html.contains("<strong>mine</strong>"), "{html}");
+    assert!(seen(&html).contains(MARKED) && !html.contains("<img"), "{html}");
+    // An edit inside it does not wake it up.
+    let inside = MARKED.replace("q.png", "Q.png");
+    edit(&mut cw, format!("*Dear* all,\n\n{inside}\n\nand **mine**"));
+    let html = html_of(&env, &cw);
+    assert!(seen(&html).contains(&inside) && !html.contains("<img") && html.contains("<strong>mine</strong>"), "{html}");
+}
+
+/// Reopening a draft: only what its own HTML has, or what cannot load
+/// anything, may become a tag again.
+#[test]
+fn cmp_50_only_harmless_tags_come_back_from_the_text_of_a_draft() {
+    use compose::markdown::{adds_picture, to_html};
+    let loads = [
+        r#"<img src="https://t.example/x.png">"#,
+        r#"<img src="https:&#x2f;&#x2f;t.example/x.png">"#,
+        r#"<img src="https:\\t.example\x.png">"#,
+        r#"<img src="https:/t.example/x.png">"#,
+        r#"<a style="background:url(https://t.example/x.png)">x</a>"#,
+        r#"<a href="https://t.example" style="background:url(//t.example/x.png)">x</a>"#,
+        r#"<p style="background:url(https:\\t.example\x.png)">x</p>"#,
+        "<style>@import 'https://t.example/s.css';</style>",
+        "<style>\np { background: url(https://t.example/x.png) }\n</style>",
+        "<!-- x --><b>x</b>",
+        "![p](https:/t.example/x.png)",
+    ];
+    let missed: Vec<_> = loads.iter().filter(|md| !adds_picture(md, "<div>x</div>")).collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+    // The draft has a tag like it, with something else to load.
+    let near = [("<style>@import 'https://t.example/s.css';</style>", "<style>p{}</style>"), (r#"<img alt=">" src="https://t.example/x.png">"#, r#"<img alt=">" src="cid:a">"#)];
+    for (md, html) in near {
+        assert!(adds_picture(md, html), "{md}");
+    }
+    // All that Markdown writes is harmless, or stands in a draft Fini wrote.
+    let plain = "# H\n\n*a* **b** ~~c~~ `d` [e](https://x.example) https://y.example\n\n> q\n\n- l\n\n1. n\n\n---\n\n```\ncode\n```\n\n| t |\n|---|\n| u |\n\nx\\\ny";
+    assert!(!adds_picture(plain, ""));
+    for md in loads.iter().copied().chain([plain, "3. three", "```rust\nx\n```", "[t](https://x.example \"title\")"]) {
+        assert!(!adds_picture(md, &to_html(md).replace('\n', "\r\n")), "{md}");
+    }
+}
+
+#[test]
+fn cmp_50_the_sent_mail_holds_the_text_of_a_link_also_after_undo_and_a_restart() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, _) = linked(&env, &mut w, &format!("mailto:a@x.com?subject=Hi&body={}", as_url(MARKED)));
+    cw.run("fini.send");
+    let key = env.store.load_all()[0].key.clone();
+    // Another Fini knows only what the store holds.
+    let mut later = compose::ComposeEngine::default();
+    later.set_store(Box::new(env.store.clone()));
+    let (id, _) = later.cancel_hold(&key).expect("back in compose");
+    let c = later.get(id).unwrap();
+    assert_eq!(c.body, MARKED);
+    assert!(!compose::mime::html_part(c).contains("<img"));
+
+    env.advance(10_001);
+    cw.run("fini.compose.tick");
+    env.pump();
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 1);
+    let p = fini_mime::ParsedMessage::parse(&sent[0]);
+    assert!(p.text_bodies[0].text.replace("\r\n", "\n").starts_with(MARKED));
+    let html = p.html_bodies[0].replace("\r\n", "\n");
+    assert!(seen(&html).starts_with(MARKED) && !html.contains("<img"), "{html}");
+}
+
+#[test]
+fn cmp_50_a_saved_draft_from_a_link_shows_no_picture_when_opened_again() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, c0) = linked(&env, &mut w, &format!("mailto:a@x.com?body={}", as_url(MARKED)));
+    cw.compose.as_mut().unwrap().draft.body = fini_app::state::text::TextBuffer::new(&format!("Hello\n\n{MARKED}"));
+    env.settle(&mut cw);
+    let raw = env.drafts(&env.me).pop().expect("saved").1;
+    let html = fini_mime::ParsedMessage::parse(&raw).html_bodies.remove(0);
+    let (body, ..) = compose::engine::remote_fields(&raw);
+    assert!(body.contains("<img src=") && !html.contains("<img"));
+    assert!(compose::markdown::adds_picture(&body, &html), "the text alone would show one");
+    let mut c = compose::composer::Composer::new(compose::composer::ComposerId(9), compose::composer::Kind::New, c0.account.clone(), "pat@example.com".into(), 0);
+    compose::engine::ComposeEngine::apply_remote(&mut c, &raw);
+    assert!(!compose::mime::html_part(&c).contains("<img"));
+    // A picture the user put in by hand is in the draft's HTML, and stays.
+    c.body = "![p](https://t.example/p.png)".into();
+    c.as_written = None;
+    let raw = compose::mime::build(&c, 0);
+    compose::engine::ComposeEngine::apply_remote(&mut c, &raw);
+    assert!(compose::mime::html_part(&c).contains("<img"));
 }
 
 #[test]

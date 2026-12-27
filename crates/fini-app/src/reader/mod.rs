@@ -36,7 +36,8 @@ pub const RAW_SOURCE: &str = "fini.view.raw_source";
 pub const LOAD_IMAGES: &str = "fini.view.load_images";
 pub const ORIGINAL_COLOURS: &str = "fini.view.original_colours";
 
-/// Parent of every session's "Open in browser" directory; wiped at launch.
+/// Parent of every session's "Open in browser" directory, each named after
+/// its process.
 pub fn export_root() -> PathBuf {
     std::env::temp_dir().join("fini-open-in-browser")
 }
@@ -47,6 +48,19 @@ pub fn export_root() -> PathBuf {
 pub fn export_root_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// At launch, delete what sessions that are over left behind (REQ-RDR-32). A
+/// Fini that still runs, this one too, may have a page open in the browser.
+/// A process id used again keeps a left folder until a later launch.
+pub(crate) fn delete_left_exports(root: &std::path::Path) {
+    let _guard = export_root_lock();
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if !fini_platform::process::running(pid) {
+            let _ = fini_render::export::wipe_session_dir(&e.path());
+        }
+    }
 }
 
 /// Change the app-wide reader collaborators (body source, policy, engine …).
@@ -65,6 +79,9 @@ pub struct ReaderArea {
     /// The metadata panel's measured height down to its Thread row (D153);
     /// 0 until the first layout.
     pub(crate) metadata_fit: Rc<std::cell::Cell<f32>>,
+    /// The last frame drew this reader's questions (a link's real address,
+    /// Open in browser), so they may have the keys.
+    pub asking: std::cell::Cell<bool>,
 }
 
 impl Default for ReaderArea {
@@ -72,7 +89,7 @@ impl Default for ReaderArea {
         let state = Rc::new(RefCell::new(ReaderState::default()));
         state.borrow_mut().metadata = shared().borrow().metadata_on_open;
         shared().borrow_mut().windows.push(Rc::downgrade(&state));
-        ReaderArea { state, metadata_fit: Rc::default() }
+        ReaderArea { state, metadata_fit: Rc::default(), asking: Default::default() }
     }
 }
 

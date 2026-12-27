@@ -49,7 +49,7 @@ pub fn plain_part(c: &Composer) -> String {
 
 /// The `text/html` part, also what the preview shows (REQ-CMP-18).
 pub fn html_part(c: &Composer) -> String {
-    let mut out = format!("<div dir=\"ltr\">{}</div>", markdown::to_html(&c.body));
+    let mut out = format!("<div dir=\"ltr\">{}</div>", markdown::to_html(&c.markdown()));
     if let Some(sig) = c.live_signature() {
         out.push_str(&format!("<br><div dir=\"ltr\" class=\"gmail_signature\">{}</div>", sig_images::to_cid(&signature::sanitize(sig))));
     }

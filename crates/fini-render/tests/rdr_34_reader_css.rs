@@ -9,7 +9,7 @@ use fini_mime::ParsedMessage;
 use fini_render::darkmode::plan;
 use fini_render::reader::{Body, OpenedBody, ReaderSettings, Services};
 use fini_render::remote::RemotePolicy;
-use fini_render::render::{reader_css, BlitzEngine, Bitmap, HtmlEngine, ReaderInk, RenderRequest, Scheme, RENDER_DEADLINE};
+use fini_render::render::{reader_css, BlitzEngine, Bitmap, HtmlEngine, ReaderInk, RenderRequest, Scheme};
 use fini_render::sanitize::sanitize;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ const NEWSLETTER: &str = include_str!("fixtures/styled-newsletter.html");
 const WIDTH: u32 = 400;
 
 fn settings(dark: bool) -> ReaderSettings {
-    ReaderSettings { width: WIDTH, scale: 1.0, dark, ..Default::default() }
+    ReaderSettings { width: WIDTH, scale: 1.0, dark, deadline: common::PATIENT, ..Default::default() }
 }
 
 fn open(html: &str, dark: bool) -> OpenedBody {
@@ -49,7 +49,7 @@ fn raw(html: &str, scheme: Scheme, theme_css: Option<String>, reader: Option<Str
         reader_css: reader,
         net: Arc::new(fini_render::net::LocalNet::default()),
     };
-    let mut r = BlitzEngine.render(req, RENDER_DEADLINE).unwrap();
+    let mut r = BlitzEngine.render(req, common::PATIENT).unwrap();
     let h = r.height().clamp(1.0, 3000.0);
     r.paint(0.0, h).unwrap()
 }

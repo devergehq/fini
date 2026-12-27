@@ -545,3 +545,121 @@ fn cmp_31_an_idle_app_sends_a_waiting_message_when_its_account_returns(cx: &mut 
     tick(&mut r);
     assert_eq!(server.sent.lock().unwrap().len(), 1);
 }
+
+/// The conversation is deleted for good while a reply to it is being written:
+/// the text stays, and is saved as a draft of its own.
+#[gpui::test]
+fn a_reply_outlives_the_conversation_it_answers(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let ids: Vec<String> = r.shared.borrow().mailbox.thread_messages(&t).iter().map(|m| m.id.to_string()).collect();
+    ids.iter().for_each(|id| r.mock.external_delete(id));
+    r.clock.advance(60_000);
+    r.tick();
+    assert!(r.shared.borrow().mailbox.thread(&t).is_none(), "the conversation is gone");
+    let text = r.view.update(r.vcx, |v, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone()));
+    assert_eq!(text.as_deref(), Some("Half-written reply"));
+    for status in [404, 400] {
+        // Google does not document which of the two it answers.
+        if status == 400 {
+            r.mock.script(None, "/drafts", 400, "{}", None, 1);
+        }
+        r.view.update(r.vcx, |v, _| v.model.edit(Some(", more")));
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        pump(&r);
+    }
+    let saved = r.mock.with(|s| s.messages.values().filter(|m| String::from_utf8_lossy(&m.raw).contains("Half-written reply, more")).count());
+    assert_eq!(saved, 1, "one draft, however often it is saved");
+    assert!(r.mock.with(|s| s.messages.values().any(|m| String::from_utf8_lossy(&m.raw).contains("Half-written reply, more, more"))));
+    let eng = fini_app::compose::engine(&r.shared);
+    assert!(eng.borrow().notices.is_empty(), "{:?}", eng.borrow().notices);
+}
+
+/// Each save of a draft replaces its message in Gmail: the one before leaves
+/// the open conversation with the next sync.
+#[gpui::test]
+fn older_versions_of_a_draft_do_not_pile_up_in_its_conversation(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let answered = r.shared.borrow().mailbox.thread_messages(&t).len();
+    for _ in 0..4 {
+        r.view.update(r.vcx, |v, _| v.model.edit(Some(" more")));
+        r.run("fini.compose.tick", None);
+        r.run("fini.compose.save", None);
+        pump(&r);
+        r.clock.advance(60_000);
+        r.tick();
+        assert_eq!(r.shared.borrow().mailbox.thread_messages(&t).len(), answered + 1);
+    }
+}
+
+// ---------------- mail deleted while Fini was away too long (REQ-PRV-13)
+
+impl Rig<'_> {
+    /// Gmail's history no longer reaches back to the last sync: Fini lists all
+    /// mail, and then has `secs` seconds until the next sync.
+    fn away_too_long(&mut self, secs: usize) {
+        self.mock.expire_history();
+        self.clock.advance(60_000);
+        for _ in 0..=secs {
+            self.tick();
+            self.clock.advance(1_000);
+        }
+    }
+    fn mail_of(&self, t: &ThreadId) -> Vec<String> {
+        self.shared.borrow().mailbox.thread_messages(t).iter().map(|m| m.id.to_string()).collect()
+    }
+    fn questions(&self) -> usize {
+        self.store.saved_states(&self.account, "resync/").unwrap().len()
+    }
+}
+
+/// The row leaves, and the reply being written to it stays open.
+#[gpui::test]
+fn prv_13_mail_deleted_while_fini_was_away_leaves_and_an_open_reply_stays(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    r.mail_of(&t).iter().for_each(|id| r.mock.external_delete(id));
+    let others = r.shared.borrow().mailbox.threads.len() - 1;
+    r.away_too_long(5);
+    assert!(r.shared.borrow().mailbox.thread(&t).is_none());
+    assert_eq!(r.shared.borrow().mailbox.threads.len(), others, "nothing else left");
+    let text = r.view.update(r.vcx, |v, _| v.model.compose.as_ref().map(|c| c.draft.body.text.clone()));
+    assert_eq!(text.as_deref(), Some("Half-written reply"));
+    assert_eq!(r.questions(), 0);
+}
+
+/// Moved to Trash on the phone meanwhile: it leaves the inbox.
+#[gpui::test]
+fn prv_13_mail_moved_to_trash_while_fini_was_away_leaves_the_inbox(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let t = r.shared.borrow().mailbox.threads.iter().find(|t| r.shared.borrow().mailbox.in_inbox(&t.id)).unwrap().id.clone();
+    r.mail_of(&t).iter().for_each(|id| r.mock.external_modify(id, &["TRASH"], &["INBOX"]));
+    r.away_too_long(5);
+    let s = r.shared.borrow();
+    assert!(s.mailbox.thread(&t).is_some(), "still held");
+    assert!(!s.mailbox.in_inbox(&t));
+}
+
+/// Removed while Gmail is still being asked about its mail: nothing is asked
+/// any more, and nothing of it is left for the same account added again.
+#[gpui::test]
+fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let ids: Vec<String> = r.store.messages(&r.account).into_iter().map(|m| m.provider_message_id).collect();
+    r.mock.with(|s| s.unlisted.extend(ids.iter().cloned()));
+    r.away_too_long(0);
+    assert!(ids.len() > fini_sync::engine::LOOK_UPS_PER_TICK && r.questions() == 1, "still asking");
+    r.remove(ADDRESS);
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    r.tick();
+    r.mock.clear_requests();
+    for _ in 0..5 {
+        r.clock.advance(1_000);
+        r.tick();
+    }
+    assert!(r.mock.requests().is_empty(), "{:?}", r.mock.requests());
+    assert_eq!(r.questions(), 0);
+    assert!(r.store.messages(&r.account).is_empty());
+}

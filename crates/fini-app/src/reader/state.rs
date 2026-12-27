@@ -62,6 +62,9 @@ pub struct ReaderShared {
     pub people_worked_out: usize,
     /// The on-quit cleanup has been registered with the app.
     pub quit_hook: bool,
+    /// The support directory, while the launch's first conversation is not
+    /// drawn yet (`state::session::at_launch`).
+    pub opening: Option<PathBuf>,
     /// Each window's reader state (see [`crate::reader::states`]).
     pub windows: Vec<std::rc::Weak<RefCell<ReaderState>>>,
     /// Threads fetched from a provider for search results that are not in
@@ -78,19 +81,7 @@ impl ReaderShared {
     fn new() -> Self {
         let root = super::export_root();
         let export_dir = root.join(std::process::id().to_string());
-        // At launch, delete whatever a previous session left behind (REQ-RDR-32), but never
-        // this process's own exports: a second reader context in the same process (another
-        // thread) must not delete files a browser may still be showing.
-        {
-            let _guard = super::export_root_lock();
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for e in entries.flatten() {
-                    if e.path() != export_dir {
-                        let _ = fini_render::export::wipe_session_dir(&e.path());
-                    }
-                }
-            }
-        }
+        super::delete_left_exports(&root);
         Self {
             source: Box::new(MemorySource::default()),
             policy: RemotePolicy::default(),
@@ -114,6 +105,7 @@ impl ReaderShared {
             known: None,
             people_worked_out: 0,
             quit_hook: false,
+            opening: None,
             windows: Vec::new(),
         }
     }

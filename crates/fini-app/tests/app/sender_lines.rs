@@ -4,7 +4,7 @@
 
 use fini_app::app;
 use fini_app::integration::{mirror::mirror, runtime, Hub};
-use fini_app::keymap::{Keymap, Platform, Preset, Stroke};
+use fini_app::keymap::{Keymap, Platform, Preset};
 use fini_app::reader::{self, MemorySource};
 use fini_app::state::layout::WindowKind;
 use fini_app::state::mailbox::Mailbox;
@@ -16,11 +16,12 @@ use fini_core::label::Label;
 use fini_core::mail::{Address, Message};
 use fini_core::MailClass;
 use fini_mime::localauth::LocalAuthResult;
+use fini_render::links::LinkAction;
 use fini_rules::{MailItem, SenderKey};
 use fini_triage::{AccountInfo, Triage};
-use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{px, size, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const NOW: i64 = 1_765_400_000_000;
 const PASS: &str = "spf=pass smtp.mailfrom=x; dkim=pass header.d=@D; dmarc=pass (p=REJECT) header.from=@D";
@@ -147,11 +148,14 @@ impl Open<'_> {
         });
         self.vcx.run_until_parked();
     }
-    fn key(&mut self, k: &str) {
-        self.view.update(self.vcx, |v, cx| {
-            v.model.key(Stroke::parse(k).unwrap(), Instant::now());
-            cx.notify();
-        });
+    fn key(&mut self, k: &'static str) {
+        self.vcx.simulate_keystrokes(k);
+        self.vcx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse(k).unwrap() });
+        self.vcx.run_until_parked();
+    }
+    fn click(&mut self, sel: &'static str) {
+        let b = self.vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} is not drawn"));
+        self.vcx.simulate_click(b.center(), Modifiers::none());
         self.vcx.run_until_parked();
     }
     fn mirror(&mut self) {
@@ -217,6 +221,54 @@ fn sec_15_the_questions_button_replies_and_forward_never_asks(cx: &mut TestAppCo
     o.vcx.simulate_click(b.center(), Modifiers::none());
     o.vcx.run_until_parked();
     assert!(o.replying());
+    o.close();
+}
+
+/// The reader asks about a link, and Reply's question comes over it.
+fn two_questions(cx: &mut TestAppContext) -> Open<'_> {
+    let mut o = open(cx, &mail("New", "new@strict.example", FAIL, ""), "", false, |_| {});
+    let st = reader::states().last().unwrap().clone();
+    st.borrow_mut().confirm = Some(LinkAction::Confirm { real_host: "evil.example".into(), shown: "bank.example".into(), url: "https://evil.example/".into() });
+    o.vcx.update(|w, _| w.refresh());
+    o.vcx.run_until_parked();
+    assert!(o.drawn("link-confirm") && o.drawn("ring-link-confirm-cancel"));
+    o.run("fini.reply");
+    assert!(o.asks() && o.drawn("dialog") && o.drawn("ring-dialog-confirm"), "Reply's question has the ring");
+    assert!(!o.drawn("ring-link-confirm-cancel"), "one ring at a time");
+    o
+}
+
+fn link_asked() -> bool {
+    reader::states().last().unwrap().borrow().confirm.is_some()
+}
+
+#[gpui::test]
+fn sec_15_two_questions_answer_to_keys_one_after_the_other(cx: &mut TestAppContext) {
+    let mut o = two_questions(cx);
+    o.key("tab");
+    assert!(o.drawn("ring-dialog-cancel"));
+    o.key("enter");
+    assert!(!o.asks() && !o.replying(), "Cancel leaves it");
+    assert!(link_asked() && o.drawn("ring-link-confirm-cancel"), "the link's question waited");
+    o.run("fini.reply");
+    o.key("escape");
+    assert!(!o.asks() && link_asked(), "Escape answers the one on top");
+    o.key("escape");
+    assert!(!link_asked() && !o.replying());
+    o.close();
+}
+
+#[gpui::test]
+fn sec_15_two_questions_answer_to_clicks_one_after_the_other(cx: &mut TestAppContext) {
+    let mut o = two_questions(cx);
+    assert!(!o.drawn("link-confirm-open") && !o.drawn("link-confirm-cancel"), "the one behind can't be clicked");
+    o.click("dialog-cancel");
+    assert!(!o.asks() && link_asked() && !o.replying());
+    o.click("link-confirm-cancel");
+    assert!(!link_asked());
+    o.run("fini.reply");
+    o.click("dialog-confirm");
+    assert!(!o.asks() && o.replying());
     o.close();
 }
 

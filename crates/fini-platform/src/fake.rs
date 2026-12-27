@@ -2,7 +2,7 @@
 //! the OS would (badge label, service registrations, notification status) and logs every call.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use fini_core::secret::MemorySecretStore;
@@ -20,6 +20,8 @@ pub struct FakeState {
     pub notification: NotificationStatus,
     pub authorization_requests: u32,
     pub launched_as_login_item: bool,
+    /// What opens `mailto:` links.
+    pub mail_handler: Option<crate::MailHandler>,
     /// Notifications posted, oldest first.
     pub posted: Vec<UserNotification>,
     /// Word → suggestions; any word listed here is treated as misspelt.
@@ -43,6 +45,7 @@ impl Default for FakePlatform {
                 notification: NotificationStatus::NotDetermined,
                 authorization_requests: 0,
                 launched_as_login_item: false,
+                mail_handler: None,
                 posted: Vec::new(),
                 spelling: vec![("teh".into(), vec!["the".into(), "tech".into()])],
             }),
@@ -114,9 +117,8 @@ impl PlatformServices for FakePlatform {
         s.send_agent = ServiceStatus::NotRegistered;
         Ok(s.send_agent)
     }
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>> {
-        drop(self.log("default_mail_handler"));
-        Ok(None)
+    fn default_mail_handler(&self) -> Result<Option<crate::MailHandler>> {
+        Ok(self.log("default_mail_handler").mail_handler.clone())
     }
     fn make_default_mail_handler(&self) -> Result<()> {
         drop(self.log("make_default_mail_handler"));
@@ -146,6 +148,10 @@ impl PlatformServices for FakePlatform {
         let mut s = self.log("post_notification");
         s.posted.retain(|p| p.id != n.id);
         s.posted.push(n.clone());
+        Ok(())
+    }
+    fn withdraw_notification(&self, id: &str) -> Result<()> {
+        self.log("withdraw_notification").posted.retain(|p| p.id != id);
         Ok(())
     }
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()> {

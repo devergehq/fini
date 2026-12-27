@@ -38,7 +38,8 @@ pub struct Shared {
     pub system_accent: SystemAccent,
     pub reduce_motion: bool,
     pub high_contrast: bool,
-    pub default_mailto: bool,
+    /// What opens `mailto:` links. `None`: nothing, or not known.
+    pub default_mail: Option<fini_platform::MailHandler>,
     /// Milliseconds since the epoch, for frecency, and for list times
     /// when `live_clock` is off (tests and design captures).
     pub now_ms: i64,
@@ -54,6 +55,11 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Fini opens `mailto:` links.
+    pub fn is_default_mail(&self) -> bool {
+        self.default_mail.as_ref().is_some_and(|m| m.is_fini)
+    }
+
     pub fn new(mailbox: Mailbox, keymap: Keymap) -> Shared {
         Shared {
             mailbox,
@@ -65,7 +71,7 @@ impl Shared {
             system_accent: SystemAccent::Blue,
             reduce_motion: false,
             high_contrast: false,
-            default_mailto: false,
+            default_mail: None,
             now_ms: 1_800_000_000_000,
             live_clock: false,
             windows_open: 1,
@@ -161,6 +167,8 @@ pub enum Request {
     SyncActivity,
     /// "Check for Updates…" (REQ-PLT-14).
     CheckForUpdates,
+    /// "Make Fini the Default Mail App" (REQ-PLT-10).
+    MakeDefaultMail,
     /// About Fini: name and version, as a native alert.
     About,
     /// Put text on the clipboard.
@@ -303,6 +311,8 @@ pub struct WindowModel {
     /// The list shows results for a query still being typed (D177): no row
     /// is selected, so none is opened or marked read.
     pub search_preview: bool,
+    /// No row is selected until the user picks one (`app::open_windows`).
+    pub nothing_open: bool,
     pub compose: Option<ComposeHost>,
     pub back: Vec<View>,
     pub forward: Vec<View>,
@@ -314,6 +324,8 @@ pub struct WindowModel {
     pub dialog: Option<Dialog>,
     /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
     pub reply_anyway: Option<MessageId>,
+    /// The focus ring of the question on screen ([`crate::views::question`]).
+    pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
     /// The send whose toast this window shows, or will again once a newer
     /// toast ends, by its Outbox key.
@@ -379,6 +391,7 @@ impl WindowModel {
             chord: ChordState::default(),
             search: TextBuffer::default(),
             search_preview: false,
+            nothing_open: false,
             compose: None,
             back: vec![],
             forward: vec![],
@@ -388,6 +401,7 @@ impl WindowModel {
             full_screen: false,
             dialog: None,
             reply_anyway: None,
+            ring: Default::default(),
             toast: None,
             following: None,
             requests: vec![],
@@ -432,6 +446,7 @@ impl WindowModel {
             draft_body: draft.map(|d| d.body.text.clone()),
             draft_cursor: draft.map(|d| d.body.cursor).unwrap_or(0),
             draft_account: draft.map(|d| d.account.to_string()),
+            kept: draft.and_then(|d| crate::compose::kept_key(&self.shared, d)),
             filter: self.filter.iter().map(|a| a.to_string()).collect(),
         }
     }
@@ -458,7 +473,7 @@ impl WindowModel {
         // saved: at launch the accounts may not be mirrored in yet.
         m.filter = w.filter.iter().map(|a| AccountId::new(a.as_str())).collect();
         if let Some(sel) = &w.selection {
-            if let Some(i) = m.rows().iter().position(|r| r.thread.as_str() == sel) {
+            if let Some(i) = m.list().iter().position(|r| r.thread.as_str() == sel) {
                 m.put_cursor(i);
             }
         }
@@ -497,24 +512,28 @@ impl WindowModel {
 
     /// Where the cursor's row is now: the anchored thread's position while
     /// the cursor has not been moved since, else the cursor itself.
+    /// Never past the last row, as after Done.
     fn cursor_in(&self, rows: &[Row]) -> usize {
-        match &self.anchor {
+        let at = match &self.anchor {
             Some((at, id)) if *at == self.cursor && rows.get(*at).map(|r| &r.thread) != Some(id) => {
                 rows.iter().position(|r| &r.thread == id).unwrap_or(self.cursor)
             }
             _ => self.cursor,
-        }
+        };
+        at.min(rows.len().saturating_sub(1))
     }
 
     /// Put the cursor on row `i` of the list as it is now, and anchor it to
     /// that row's thread. Use this, not `cursor = i`, when placing it.
     pub fn put_cursor(&mut self, i: usize) {
+        self.nothing_open = false;
         self.cursor = i;
         self.anchor = self.list().get(i).map(|r| (i, r.thread.clone()));
     }
 
     /// Put the cursor at `i`, anchored to `thread` wherever it is now.
     pub fn place_cursor(&mut self, i: usize, thread: Option<ThreadId>) {
+        self.nothing_open = false;
         self.cursor = i;
         self.anchor = thread.map(|t| (i, t));
     }
@@ -535,13 +554,17 @@ impl WindowModel {
         self.anchor = rows.get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
     }
 
+    pub fn none_selected(&self) -> bool {
+        self.search_preview || self.nothing_open
+    }
+
     /// The thread the reader shows and R / A / F answer: the cursor's row
     /// in [`list`](Self::list), by thread id (D162).
     pub fn focused_thread(&self) -> Option<ThreadId> {
         if let Some(t) = &self.thread {
             return Some(t.clone());
         }
-        if self.search_preview {
+        if self.none_selected() {
             return None;
         }
         let rows = self.list();
@@ -916,7 +939,7 @@ impl WindowModel {
             saved_searches: mb.saved_searches.len(),
             screener_on: true,
             possibly_critical: !mb.possibly_critical.is_empty(),
-            default_mailto: s.default_mailto,
+            default_mailto: s.is_default_mail(),
             at_top: self.scroll_top == 0,
             list_has_more: rows.len() > self.scroll_top + LIST_PAGE,
             history_back: !self.back.is_empty(),
@@ -1084,16 +1107,6 @@ impl WindowModel {
 
     /// Feed one keystroke. Returns whether Fini consumed it.
     pub fn key(&mut self, stroke: Stroke, now: Instant) -> bool {
-        // A question R asked is answered from the keyboard too, and no other
-        // plain key reaches the mail behind it (REQ-SEC-15).
-        if matches!(self.dialog, Some(Dialog::ReplyAnyway { .. })) && !stroke.cmd && !stroke.ctrl {
-            match stroke.key.as_str() {
-                "enter" => drop(self.dialog_confirm()),
-                "escape" => self.dialog_cancel(),
-                _ => {}
-            }
-            return true;
-        }
         self.settle_cursor();
         self.chord.expire(now);
         let ctx = self.context();
@@ -1134,6 +1147,19 @@ impl WindowModel {
             KeyOutcome::Pending | KeyOutcome::Swallowed => true,
             KeyOutcome::Unhandled => self.unhandled(&stroke),
         }
+    }
+
+    /// A key while a question is up. The keys that act on the app itself (Quit,
+    /// Hide, Minimise) are not the question's.
+    pub fn question_passes(&self, stroke: &Stroke) -> bool {
+        const PASS: [&str; 5] = ["app.quit", "app.hide", "app.hide_others", "window.minimize", "window.minimize_all"];
+        let s = self.shared.borrow();
+        matches!(s.keymap.resolve("Global", std::slice::from_ref(stroke)), crate::keymap::Resolution::Command { command, .. } if PASS.contains(&command.as_str()))
+    }
+
+    /// Typing in the question's text field.
+    pub fn question_types(&mut self, stroke: &Stroke) {
+        self.unhandled(stroke);
     }
 
     /// Typing and editing keys in text contexts; arrow navigation that 09
@@ -1334,7 +1360,7 @@ impl WindowModel {
             "fini.previous" => self.move_cursor(-1),
             "fini.first" => self.set_cursor(0),
             "fini.last" => {
-                let n = self.rows().len();
+                let n = self.list().len();
                 self.set_cursor(n.saturating_sub(1))
             }
             "fini.select" => {
@@ -1714,6 +1740,7 @@ impl WindowModel {
             }
             "fini.settings" => self.requests.push(Request::Settings),
             "fini.check_updates" => self.requests.push(Request::CheckForUpdates),
+            "fini.make_default_mail_app" => self.requests.push(Request::MakeDefaultMail),
             "fini.about" => self.requests.push(Request::About),
             "window.full_screen" => {
                 self.full_screen = !self.full_screen;
@@ -1890,13 +1917,14 @@ impl WindowModel {
     }
 
     fn clamp_cursor(&mut self) {
-        let n = self.rows().len();
+        let n = self.list().len();
         if self.cursor >= n {
             self.cursor = n.saturating_sub(1);
         }
     }
 
     fn set_cursor(&mut self, i: usize) {
+        self.nothing_open = false;
         self.cursor = i;
         self.clamp_cursor();
         self.anchor = self.list().get(self.cursor).map(|r| (self.cursor, r.thread.clone()));
@@ -1911,7 +1939,7 @@ impl WindowModel {
         if self.focus == Pane::Sidebar {
             return;
         }
-        let n = self.rows().len() as isize;
+        let n = self.list().len() as isize;
         if n == 0 {
             return;
         }
@@ -1945,6 +1973,7 @@ impl WindowModel {
     }
 
     pub fn go(&mut self, v: View) {
+        self.nothing_open = false;
         if v != self.view {
             // Each list opens on All (D169).
             self.unread_only = false;
@@ -2014,7 +2043,7 @@ impl WindowModel {
     /// Clicking a row selects only it (unless ⌘-clicking) and focuses it.
     pub fn click_row(&mut self, i: usize, toggle: bool) {
         if toggle {
-            if let Some(r) = self.rows().get(i) {
+            if let Some(r) = self.list().get(i) {
                 if !self.selection.remove(&r.thread) {
                     self.selection.insert(r.thread.clone());
                 }
@@ -2117,7 +2146,7 @@ impl WindowModel {
 
     /// Right-click: select the clicked row first if it was not selected (REQ-MNU-10).
     pub fn context_click_row(&mut self, i: usize) -> Vec<Option<crate::menus::ContextItem>> {
-        let Some(r) = self.rows().get(i).cloned() else { return vec![] };
+        let Some(r) = self.list().get(i).cloned() else { return vec![] };
         if !self.selection.contains(&r.thread) {
             self.selection.clear();
         }
@@ -2552,6 +2581,9 @@ fn unavailable_reason(id: &str, st: &MenuState) -> Option<String> {
     let needs_sel = Category::of(id) == Category::Triage || Category::of(id) == Category::Classify;
     if needs_sel && st.selection == 0 {
         return Some("Needs a selected thread".into());
+    }
+    if id == "fini.make_default_mail_app" && st.default_mailto {
+        return Some("Fini is the default mail app".into());
     }
     None
 }

@@ -98,6 +98,15 @@ struct FakeGmail {
 }
 
 impl FakeGmail {
+    /// Deleted for good in Gmail, from Trash or on another device.
+    fn erase(&self, id: &str) {
+        let mut s = self.s.lock().unwrap();
+        s.messages.remove(id).expect("a message");
+        s.hid += 1;
+        let h = s.hid;
+        s.history.push((h, Change::MessageDeleted { provider_message_id: id.into() }));
+    }
+
     fn name_of(&self, id: &str) -> String {
         self.s.lock().unwrap().labels.get(id).cloned().unwrap_or_else(|| id.to_string())
     }
@@ -230,6 +239,9 @@ impl Provider for FakeGmail {
                 return Err(ProviderError::Http { status: 403, message: "insufficientPermissions".into() });
             }
         }
+        if ops.iter().flat_map(|op| &op.message_ids).any(|id| !s.messages.contains_key(id)) {
+            return Err(ProviderError::NotFound);
+        }
         for op in ops {
             for id in &op.message_ids {
                 s.hid += 1;
@@ -270,6 +282,9 @@ impl Provider for FakeGmail {
     }
     async fn delete_draft(&self, _id: &str) -> ProviderResult<()> {
         Ok(())
+    }
+    async fn get_draft(&self, _id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
+        Err(ProviderError::Protocol("drafts not mocked".into()))
     }
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>> {
         self.check()?;
@@ -2834,6 +2849,7 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
     }) });
     kind("a message's own fields", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.message_mut(&k).unwrap().subject = "Changed".into()) });
     kind("a possibly-critical mark", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.markers_mut(&k).unwrap().clear()) });
+    kind("a deleted message", { let k = extra.clone(); Box::new(move |h| { h.triage.lock().unwrap().inbox.remove_message(&k); }) });
     kind("a thread's class", { let k = thread.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.thread_mut(&k).unwrap().class_override = Some(MailClass::Marketing)) });
     kind("an allowed sender", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().screener.account_mut(&a).screened_in.insert(SenderKey::Address("new@a.example".into())); }) });
     kind("sender memory", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().pipeline.memory.remember(&a, SenderKey::Address("new@a.example".into()), MailClass::Marketing); }) });
@@ -4313,4 +4329,279 @@ fn set_04_an_edited_settings_file_takes_effect_without_a_relaunch(cx: &mut TestA
     s.wait(15_000);
     assert_eq!(s.held(), 1, "held for 30 s");
     s.end();
+}
+
+// ───────────────────── mail deleted for good in Gmail ─────────────────────
+
+/// Its row, the counts, the Dock badge, search and its notification go with
+/// the message, and nothing else does.
+#[test]
+fn mail_deleted_for_good_leaves_with_the_next_sync() {
+    use fini_app::search::engine::LocalData as _;
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    for id in ["a", "b", "c"] {
+        world.deliver("dev", id, MailClass::Important);
+    }
+    world.tick();
+    world.tick(); // their classes are in Gmail
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Important);
+    let before = badge_inputs(&hub.triage.lock().unwrap()).1.important;
+    assert_eq!((row_ids(&w).len(), before, world.notes.0.lock().unwrap().len()), (3, 3, 3));
+    world.gmail("dev").erase("b");
+    world.tick();
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert_eq!(row_ids(&w).len(), 2);
+    assert!(!row_ids(&w).iter().any(|t| t.contains('b')), "{:?}", row_ids(&w));
+    assert_eq!(badge_inputs(&hub.triage.lock().unwrap()).1.important, 2);
+    assert!(world.notes.0.lock().unwrap().iter().all(|n| n.subject != "Important b"), "its notification is withdrawn");
+    assert_eq!(world.notes.0.lock().unwrap().len(), 2);
+    let found = fini_app::integration::search::TriageLocal { hub: hub.clone() }.synced_since(0);
+    assert!(!found.iter().any(|(h, _)| format!("{h:?}").contains("Important b")));
+    assert!(found.iter().any(|(h, _)| format!("{h:?}").contains("Important c")));
+}
+
+/// Three messages in one conversation, the newest last.
+fn conversation(world: &mut World) {
+    for (i, id) in ["t1", "t2", "t3"].into_iter().enumerate() {
+        world.deliver_text("dev", id, &format!("Plans {i}"), &format!("Text {i}"));
+        world.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().thread = "talk".into();
+    }
+    world.deliver("dev", "z", MailClass::Important);
+    world.tick();
+    world.tick();
+}
+
+/// With messages left the row stays, and shows what is left; the cursor and
+/// the open conversation do not move.
+#[test]
+fn one_message_of_several_deleted_for_good_leaves_the_rest() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    conversation(&mut world);
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Important);
+    put_cursor_on(&mut w, "talk");
+    let row = |w: &WindowModel| w.shared.borrow().mailbox.thread(&fini_core::ids::ThreadId::new("talk")).map(|t| (t.subject.clone(), t.messages.len()));
+    assert_eq!(row(&w), Some(("Plans 2".into(), 3)));
+    for (gone, left) in [("t3", ("Plans 1".to_string(), 2)), ("t1", ("Plans 1".to_string(), 1))] {
+        world.gmail("dev").erase(gone);
+        world.tick();
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        assert_eq!(row(&w), Some(left));
+        assert_eq!(w.focused_thread().unwrap().as_str(), "talk", "no jump");
+        assert!(w.shared.borrow().mailbox.messages.get(&MessageId::new(gone)).is_none());
+    }
+    // Unread mail is left: a click on its notification still leads there.
+    assert!(world.notes.0.lock().unwrap().iter().any(|n| n.thread.thread.as_str() == "talk"));
+    w.run("fini.thread.toggle_read");
+    world.gmail("dev").erase("t2");
+    world.tick();
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert_eq!(row(&w), None);
+    assert!(world.notes.0.lock().unwrap().iter().all(|n| n.thread.thread.as_str() != "talk"));
+}
+
+/// The open conversation is deleted elsewhere: the next one opens as after
+/// Done, also at the end of the list.
+#[test]
+fn an_open_conversation_deleted_for_good_opens_the_next_as_done_does() {
+    let _shared = timing_shared();
+    let open_then = |at: usize, done: bool| {
+        let mut world = World::connected();
+        for id in ["a", "b", "c", "d"] {
+            world.deliver("dev", id, MailClass::Important);
+        }
+        world.tick();
+        world.tick();
+        let hub = world.hub();
+        let mut w = viewer(&hub);
+        w.go(View::Important);
+        let rows = row_ids(&w);
+        put_cursor_on(&mut w, &rows[at]);
+        if done {
+            w.run("fini.done");
+        } else {
+            let s = world.gmail("dev").s.lock().unwrap();
+            let id = s.messages.iter().find(|(_, m)| m.thread == rows[at]).unwrap().0.clone();
+            drop(s);
+            world.gmail("dev").erase(&id);
+        }
+        world.tick();
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        assert_eq!(row_ids(&w).len(), 3);
+        w.focused_thread().map(|t| rows.iter().position(|r| *r == t.as_str()).unwrap())
+    };
+    for at in 0..4 {
+        assert_eq!(open_then(at, false), open_then(at, true), "row {at} of 4");
+    }
+}
+
+/// Undo of a Done, and a change still on its way, to mail that is gone:
+/// nothing comes back, nothing is said, and nothing is tried for ever.
+#[test]
+fn a_change_to_mail_deleted_for_good_is_let_go() {
+    let _shared = timing_shared();
+    for undo in [true, false] {
+        let mut world = World::connected();
+        world.deliver("dev", "a", MailClass::Important);
+        world.deliver("dev", "b", MailClass::Important);
+        world.tick();
+        world.tick();
+        let hub = world.hub();
+        let mut w = viewer(&hub);
+        w.go(View::Important);
+        let b = world.gmail("dev").s.lock().unwrap().messages["b"].thread.clone();
+        put_cursor_on(&mut w, &b);
+        w.run("fini.done");
+        if undo {
+            world.tick();
+        }
+        world.gmail("dev").erase("b");
+        world.tick();
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        if undo {
+            w.run("fini.undo");
+        }
+        for _ in 0..3 {
+            world.tick();
+        }
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        assert_eq!(row_ids(&w).len(), 1, "undo {undo}");
+        assert!(w.shared.borrow().mailbox.thread(&fini_core::ids::ThreadId::new(b)).is_none(), "undo {undo}");
+        assert!(hub.triage.lock().unwrap().banners.is_empty(), "undo {undo}: {:?}", hub.triage.lock().unwrap().banners);
+        assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0, "undo {undo}");
+    }
+}
+
+/// Only what Gmail names goes: a store that has lost its mail, or that is
+/// being filled again, empties no window.
+#[test]
+fn a_store_without_its_mail_removes_nothing_from_the_window() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Important);
+    let id = AccountId::new("dev");
+    for m in world.accts[0].store.messages(&id) {
+        world.accts[0].store.remove_message(&id, &m.provider_message_id);
+    }
+    world.tick();
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert_eq!(row_ids(&w).len(), 1);
+}
+
+/// The last mail of a sender who waits in the Screener.
+#[test]
+fn a_waiting_sender_leaves_the_screener_with_their_last_mail() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "s1", "new@people.example");
+    let hub = world.hub();
+    let waiting = || hub.triage.lock().unwrap().inbox.sidebar_counts(&fini_triage::AccountFilter::All).screener_senders;
+    let n = waiting();
+    assert!(n > 0);
+    world.gmail("me").erase("s1");
+    world.tick();
+    assert_eq!(waiting(), n - 1);
+}
+
+/// Gone before Fini has told Gmail its class: that is not a refused change.
+#[test]
+fn new_mail_deleted_for_good_at_once_leaves_no_trace() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.tick();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    assert!(!world.gmail("dev").label_names("a").iter().any(|l| l.starts_with("fini/")), "its class is on its way");
+    world.gmail("dev").erase("a");
+    world.tick();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.banners.is_empty(), "{:?}", t.banners);
+    assert!(!t.inbox.messages().any(|(k, _)| k.message.as_str() == "a"));
+    drop(t);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+}
+
+/// A snoozed conversation deleted meanwhile does not come back when it is due.
+#[test]
+fn a_snooze_ends_quietly_when_its_mail_is_deleted_for_good() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    let hub = world.hub();
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: "th-a".into() };
+    let until_ms = world.clock_ms() + 600_000;
+    hub.triage.lock().unwrap().act(fini_core::triage::TriageAction::Snooze { until_ms }, std::slice::from_ref(&k), until_ms - 600_000);
+    world.tick();
+    world.gmail("dev").erase("a");
+    world.tick();
+    world.clock.advance(600_000);
+    world.tick();
+    world.tick();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.inbox.thread(&k).is_none());
+    assert!(t.banners.is_empty(), "{:?}", t.banners);
+    drop(t);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+}
+
+/// Gmail's support can restore deleted mail, under the id it had.
+#[test]
+fn mail_that_was_deleted_and_restored_is_listed_again() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    world.gmail("dev").erase("a");
+    world.tick();
+    let hub = world.hub();
+    let held = || hub.triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == "a");
+    assert!(!held());
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    assert!(held());
+}
+
+/// A full Trash is emptied: macOS is asked once per conversation, and not
+/// while the window waits for the mail.
+#[test]
+fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
+    use fini_app::integration::engine::Notifier;
+    use fini_triage::{NotificationRequest, ThreadKey};
+    #[derive(Clone, Default)]
+    struct Watching(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<(String, bool)>>>);
+    impl Notifier for Watching {
+        fn post(&mut self, _: &NotificationRequest) {}
+        fn withdraw(&mut self, k: &ThreadKey) {
+            let free = self.0.lock().unwrap().as_ref().unwrap().triage.try_lock().is_ok();
+            self.1.lock().unwrap().push((k.thread.to_string(), free));
+        }
+    }
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    let seen = Watching::default();
+    let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(seen.clone()));
+    let a = &world.accts[0];
+    integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+    world.integ = integ;
+    *seen.0.lock().unwrap() = Some(world.hub());
+    conversation(&mut world);
+    for id in ["t1", "t2", "t3", "z"] {
+        world.gmail("dev").erase(id);
+    }
+    world.tick();
+    assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
 }
