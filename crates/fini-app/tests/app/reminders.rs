@@ -1034,7 +1034,10 @@ fn set_28_reminders_and_answers_do_not_wait_with_the_reads(cx: &mut TestAppConte
 // ---- the calendars read (D204) ---------------------------------------------
 
 use fini_app::calendar::agenda::{read as read_agenda, wait_stored, Agenda, Outcome, Part, Range, Read};
+use fini_app::calendar::book::{date, Account, Book};
 use fini_provider::calendar::{CalendarInfo, Event, When};
+use jiff::tz::TimeZone;
+use jiff::ToSpan;
 
 fn info(id: &str, owned: bool) -> CalendarInfo {
     CalendarInfo { id: id.into(), name: id.into(), primary: id == "primary", owned, shown: true }
@@ -1089,6 +1092,76 @@ fn win_28_the_near_days_are_read_often_and_the_rest_hourly() {
     assert_eq!(pass(clock("09:04")).1.len(), 4, "an hour after the first");
     assert_eq!(pass(clock("23:58")).1.len(), 4);
     assert_eq!(pass(clock("23:58") + 6 * 60_000).1, ["near team", "later primary", "later team"], "a new day");
+}
+
+/// An hour of every day and a date of every day, from 15 December to 15 March.
+fn every_day(zone: &TimeZone) -> Vec<Event> {
+    let first: jiff::civil::Date = "2026-12-15".parse().unwrap();
+    (0..90i64)
+        .flat_map(|n| {
+            let d = first.checked_add(n.days()).unwrap();
+            let start_ms = d.at(9, 0, 0, 0).to_zoned(zone.clone()).unwrap().timestamp().as_millisecond();
+            let timed = When::At { start_ms, end_ms: start_ms + 3_600_000, zone: None };
+            [("hour", timed), ("date", When::Days { from: d.to_string(), to: d.tomorrow().unwrap().to_string() })].map(|(k, when)| Event { when, title: format!("{k} {d}"), ..event(&format!("{k}-{d}"), "10:00") })
+        })
+        .collect()
+}
+
+/// The days of the book that lack one of [`every_day`]'s two events.
+fn lacking(a: &Agenda, now: i64, zone: &TimeZone) -> Vec<String> {
+    let account = Account { id: AccountId::new("client"), name: "Client".into(), color: 1 };
+    let b = Book::new(vec![(account, a.clone())], zone.clone(), date(now, zone), false);
+    assert_eq!(b.days.len(), 31);
+    let has = |d: &fini_app::calendar::book::Day, k: &str| d.items.iter().any(|i| b.entries[i.entry].title == format!("{k} {}", d.date));
+    b.days.iter().filter(|d| !has(d, "hour") || !has(d, "date")).map(|d| d.date.to_string()).collect()
+}
+
+/// Read as the loop does, over the turn of the year: today and each of the
+/// next 30 days have their events, also right after midnight, while the later
+/// days are still those of the evening before.
+#[test]
+fn win_28_no_day_is_left_out_over_the_new_year() {
+    for name in ["Australia/Melbourne", "UTC", "America/Los_Angeles"] {
+        let zone = TimeZone::get(name).unwrap();
+        let cal = OfflineCalendar::new(true, vec![]);
+        cal.agenda.lock().unwrap().insert("primary".into(), every_day(&zone));
+        let mut kept = Agenda::default();
+        for day in 0..20i64 {
+            let midnight = "2026-12-20".parse::<jiff::civil::Date>().unwrap().checked_add(day.days()).unwrap();
+            let midnight = midnight.to_zoned(zone.clone()).unwrap().timestamp().as_millisecond();
+            for min in [1, 6, 10 * 60 + 5, 10 * 60 + 10, 23 * 60 + 58] {
+                let now = midnight + min * 60_000;
+                for have in [Agenda::default(), kept.clone()] {
+                    let out = futures::executor::block_on(read_agenda(&cal, &have, now, &zone, &Default::default()));
+                    assert!(out.failed.is_none());
+                    kept = have;
+                    kept.take(out, now);
+                    assert_eq!(lacking(&kept, now, &zone), [""; 0], "{name}, day {day}, minute {min}");
+                }
+            }
+        }
+    }
+}
+
+/// Google refuses the near days of a calendar in the first read after
+/// midnight: its later days must not move on without them, or the day between
+/// the two is in neither.
+#[test]
+fn win_28_a_refused_read_after_midnight_leaves_no_gap() {
+    let (zone, evening) = (dc::melbourne(), at("2026-12-28T23:58:00+11:00"));
+    let cal = OfflineCalendar::new(true, vec![]);
+    cal.agenda.lock().unwrap().insert("primary".into(), every_day(&zone));
+    let mut a = Agenda::default();
+    a.take(whole(&cal, None, evening), evening);
+    cal.broken.lock().unwrap().push("near primary".into());
+    let now = evening + 5 * 60_000;
+    a.take(whole(&cal, Some(a.clone()), now), now);
+    // The new last day is not read yet; nothing else is missing.
+    assert_eq!(lacking(&a, now, &zone), ["2027-01-28"]);
+    cal.broken.lock().unwrap().clear();
+    let now = now + 5 * 60_000;
+    a.take(whole(&cal, Some(a.clone()), now), now);
+    assert_eq!(lacking(&a, now, &zone), [""; 0]);
 }
 
 /// Each range ends at a local midnight, also over a change of the clocks.

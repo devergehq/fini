@@ -264,11 +264,6 @@ fn win_28_the_days_go_from_today_to_the_thirtieth(cx: &mut TestAppContext) {
     assert_eq!(w.on().1, 2);
     w.clock(was);
     w.keys("t");
-    let scope = |w: &Win| w.view.read_with(w.vcx, |v, _| area(v).is_month());
-    w.keys("right right right right right right right");
-    assert!(!scope(&w));
-    w.keys("right");
-    assert!(scope(&w) && w.on().1 == 8, "past the seventh day the list goes on");
     for _ in 0..40 {
         w.vcx.simulate_keystrokes("right");
     }
@@ -277,6 +272,38 @@ fn win_28_the_days_go_from_today_to_the_thirtieth(cx: &mut TestAppContext) {
     assert_eq!(w.on().1, 30);
     w.click("cal-today");
     assert_eq!(w.on().1, 0);
+}
+
+/// The list has all 31 days when the view opens, and going from day to day
+/// scrolls it and adds nothing.
+#[gpui::test]
+fn win_28_the_list_holds_30_days_from_the_first_look(cx: &mut TestAppContext) {
+    let day = |n: i64| event(&format!("Day {n}"), dc::CALENDAR_NOW + HOUR + n * 24 * HOUR);
+    // Today is 22 December. The days from the 1st to the 4th have nothing.
+    let some: Vec<i64> = (0..=30).filter(|n| !(10..=13).contains(n)).collect();
+    let (mut w, _cal) = looped(cx, true, (0..=32).filter(|n| !(10..=13).contains(n)).map(day).collect());
+    w.settle();
+    calendar(&mut w);
+    let all: Vec<String> = some.iter().map(|n| format!("Day {n}")).collect();
+    assert_eq!(w.listed(), all);
+    let lines = |w: &Win| w.page().drawn.list.lines.clone();
+    let was = lines(&w);
+    let list = w.at("cal-list").unwrap();
+    for n in 1..=30i64 {
+        w.keys("right");
+        assert_eq!((w.on().1, lines(&w) == was), (n as usize, true), "day {n}");
+        // The day is at the top, or the next one that has events, until the
+        // list's end is in sight.
+        let next = some.iter().find(|x| **x >= n).unwrap();
+        let p = w.page();
+        let line = p.drawn.list.lines.iter().position(|l| matches!(l, fini_app::calendar::book::Line::Day(d) if *d as i64 == *next)).unwrap();
+        let left = p.drawn.list.height - p.drawn.list.tops[line];
+        let at = w.at(&format!("cal-line-{line}-title")).unwrap_or_else(|| panic!("day {n} is not in sight"));
+        assert!(at.top() >= list.top() && at.bottom() <= list.bottom(), "day {n}");
+        if left > f32::from(list.size.height) {
+            assert!(at.top() - list.top() < px(33.), "day {n}: {at:?} in {list:?}");
+        }
+    }
 }
 
 #[gpui::test]
@@ -537,12 +564,10 @@ fn win_30_with_nothing_read_the_panel_is_alone(cx: &mut TestAppContext) {
     assert_eq!(w.footer().0, "Offline · calendars not read yet · reminders 15 min before");
     *cal.failing.lock().unwrap() = None;
     w.click("cal-retry");
-    assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: false }));
+    assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()] }));
     assert_eq!(subtitle(&w.page()), "Today · No events");
-    // 30 days instead of 7.
-    w.click("cal-thirty");
-    assert_eq!(w.panel(), Some(Panel::Empty { names: vec!["Client".into()], month: true }));
-    assert!(!w.has("cal-thirty"));
+    let now = w.shared.borrow().clock_ms();
+    assert_eq!(words(&w.panel().unwrap(), now).title, "Nothing in the next 30 days");
 }
 
 /// Connect: Fini's sheet, Google's question, then the events. Client is the

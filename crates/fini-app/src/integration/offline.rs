@@ -521,7 +521,8 @@ impl CalendarApi for OfflineCalendar {
             self.background.lock().unwrap().push(format!("{} {calendar}", if near { "near" } else { "later" }));
             self.answers()?;
         }
-        if self.broken.lock().unwrap().iter().any(|b| b == calendar) {
+        let range = format!("{} {calendar}", if near { "near" } else { "later" });
+        if self.broken.lock().unwrap().iter().any(|b| b == calendar || *b == range) {
             return Err(CalendarError::Other("Google Calendar answered 404".into()));
         }
         let mut all = self.agenda.lock().unwrap().get(calendar).cloned().unwrap_or_default();
