@@ -546,3 +546,46 @@ async fn prv_20_a_label_taken_off_leaves_no_name_behind() {
         assert!(!row(&h).contains(&lid) && !row(&h).contains("Fini/Important"), "in Gmail: {in_gmail}, {:?}", row(&h));
     }
 }
+
+/// Keeps sources, and notes each one that came before its message's row.
+struct RowFirst {
+    raw: MemoryRawCache,
+    store: Arc<MemorySyncStore>,
+    early: std::sync::Mutex<Vec<String>>,
+}
+
+impl RawCache for RowFirst {
+    fn get(&self, account: &AccountId, id: &str) -> Option<Vec<u8>> {
+        self.raw.get(account, id)
+    }
+    fn put(&self, account: &AccountId, id: &str, raw: &[u8]) {
+        if self.store.message(account, id).is_none() {
+            self.early.lock().unwrap().push(id.into());
+        }
+        self.raw.put(account, id, raw)
+    }
+    fn remove(&self, account: &AccountId, id: &str) -> std::io::Result<bool> {
+        self.raw.remove(account, id)
+    }
+}
+
+/// A source is kept only once its message's row is stored, for recent, older and new
+/// mail: a source without a row would belong to no account's mail.
+#[tokio::test]
+async fn prv_40_a_row_is_stored_before_its_source() {
+    let mock = MockGmail::start_empty().await;
+    let (recent, older) = old_and_new(&mock, 12);
+    let mut h = harness(mock).await;
+    let cache = Arc::new(RowFirst { raw: MemoryRawCache::new(), store: h.store.clone(), early: Default::default() });
+    h.sync = h.sync.with_raw_cache(cache.clone());
+    h.rows().await;
+    let new = h.mock.add_mailbox(1, 1, now_ms()).remove(0);
+    h.sync.poll_now();
+    h.until("every source", |h| {
+        h.work_in();
+        h.marks().is_empty() && cache.contains(&h.account(), &new)
+    })
+    .await;
+    assert!(recent[..12].iter().chain(&older[..12]).all(|id| cache.contains(&h.account(), id)));
+    assert_eq!(*cache.early.lock().unwrap(), Vec::<String>::new());
+}
