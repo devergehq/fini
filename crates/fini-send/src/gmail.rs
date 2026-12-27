@@ -57,6 +57,7 @@ impl GmailSendProvider {
 
     async fn send_inner(&self, mut msg: OutgoingMessage) -> Result<SendReceipt, SendError> {
         let token = self.tokens.access_token(&msg.account).await?;
+        let from_draft = msg.draft.is_some();
         let (status, text) = loop {
             let (path, body) = Self::request_body(&msg);
             let resp = self
@@ -86,6 +87,7 @@ impl GmailSendProvider {
                 Ok(SendReceipt { message: id.into(), thread: thread.into() })
             }
             401 => Err(SendError::AuthExpired),
+            404 if from_draft => Err(SendError::DraftGone),
             408 | 429 | 500..=599 => Err(SendError::Transient(format!("Gmail {status}"))),
             _ => Err(SendError::Rejected(format!("Gmail {status}: {}", gmail_error_message(&text)))),
         }

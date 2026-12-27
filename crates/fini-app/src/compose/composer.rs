@@ -74,11 +74,17 @@ pub enum Field {
 }
 
 /// Both versions of a draft changed (REQ-CMP-10).
+/// The other device's version of a draft that changed here too, whole.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Conflict {
+    pub account: AccountId,
+    pub draft: String,
+    pub message: String,
+    pub thread: Option<String>,
+    /// Its text, for the banner.
     pub other_body: String,
-    pub other_subject: String,
-    pub other_to: String,
+    #[serde(with = "super::kept::b64")]
+    pub raw: Vec<u8>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -125,6 +131,17 @@ pub struct Composer {
     pub references: Vec<String>,
     pub message_id: String,
     pub draft_id: Option<String>,
+    /// A save found the draft gone from the provider: Send asks first, also
+    /// once a new draft holds the text (REQ-CMP-54).
+    #[serde(default)]
+    pub draft_gone: bool,
+    /// The Gmail message this text is based on: a save writes over no other.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Fingerprints of texts a save may have delivered with no answer: such
+    /// a draft in Gmail is Fini's own.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
     /// Content revision, and the revision the provider draft holds.
     pub rev: u64,
     pub saved_rev: u64,
@@ -141,9 +158,29 @@ pub struct Composer {
     /// an edit answers it.
     pub refused: Option<(u64, String)>,
     pub conflict: Option<Conflict>,
+    /// The draft came with formatting Markdown cannot keep, and the person
+    /// has not said yet that it may go: nothing is saved (REQ-CMP-55).
+    pub formatted: Option<Box<Formatted>>,
+}
+
+/// A draft as it was opened, for Cancel and for undoing a discard.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Formatted {
+    pub opened: Composer,
+    #[serde(with = "super::kept::b64")]
+    pub raw: Vec<u8>,
+    /// Put back after a discard, and not in Gmail yet: `raw` is still to be
+    /// saved, whatever the answer about an edit will be.
+    #[serde(default)]
+    pub unsaved: bool,
 }
 
 impl Composer {
+    /// The draft as it was opened, if Gmail does not have it.
+    pub fn unsaved_raw(&self) -> Option<&Vec<u8>> {
+        self.formatted.as_ref().filter(|f| f.unsaved).map(|f| &f.raw)
+    }
+
     /// A Message-ID for mail from `from`, unique for `n` at `now_ms`.
     pub fn new_message_id(from: &str, now_ms: i64, n: &str) -> String {
         let domain = from.split('@').nth(1).unwrap_or("fini.local");
@@ -186,6 +223,9 @@ impl Composer {
             references: vec![],
             message_id,
             draft_id: None,
+            draft_gone: false,
+            base: None,
+            unanswered: vec![],
             rev: 0,
             saved_rev: 0,
             saving: false,
@@ -195,6 +235,7 @@ impl Composer {
             confirm_pending: None,
             refused: None,
             conflict: None,
+            formatted: None,
         }
     }
 
@@ -277,12 +318,21 @@ impl Composer {
     }
 
     pub fn dirty(&self) -> bool {
-        self.rev != self.saved_rev
+        self.rev != self.saved_rev || self.unsaved_raw().is_some()
+    }
+
+    /// An edit waits for the answer about the draft's formatting.
+    pub fn asks(&self) -> bool {
+        self.formatted.is_some() && self.rev != self.saved_rev
     }
 
     /// The compose window's draft status: "Saving…" while a save is out,
-    /// else "Draft saved 9:52" once the provider holds one (D144).
+    /// else "Draft saved 9:52" once the provider holds one (D144). Nothing
+    /// while an edit waits for an answer: it is saved nowhere (REQ-CMP-55).
     pub fn save_status(&self, tz_min: i32) -> Option<String> {
+        if self.asks() {
+            return None;
+        }
         if self.saving {
             return Some("Saving…".into());
         }

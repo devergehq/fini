@@ -381,7 +381,26 @@ async fn drafts_create_update_list_delete() {
     assert!(p.list_drafts().await.unwrap().is_empty());
 }
 
-/// REQ-CMP-56: one call brings the draft and its whole message.
+/// REQ-CMP-54: only Gmail's own "no such draft" is a no.
+#[tokio::test]
+async fn draft_now_is_none_only_when_gmail_says_so() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let d = p.create_draft(&DraftContent { rfc822: b"To: a@example.org\r\nSubject: d\r\n\r\none".to_vec(), thread_id: None }).await.unwrap();
+    let id = d.provider_draft_id.as_str();
+    assert_eq!(p.draft_now(id).await, Ok(Some(d.clone())), "which message it is");
+    let asked = mock.requests().into_iter().rfind(|r| r.path.contains("/drafts/")).unwrap();
+    assert!(asked.query.contains("format=minimal"), "asks for no content: {}", asked.query);
+    p.delete_draft(id).await.unwrap();
+    assert_eq!(p.draft_now(id).await, Ok(None));
+    for status in [401, 403, 429, 500, 503] {
+        mock.with(|s| s.clear_scripts());
+        mock.script(Some("GET"), "/drafts/", status, "{}", Some(0), 100);
+        assert!(p.draft_now(id).await.is_err(), "{status} is not a no");
+    }
+}
+
+/// REQ-CMP-47: one call brings the draft and its whole message.
 #[tokio::test]
 async fn get_draft_is_the_draft_as_gmail_has_it_now() {
     let mock = MockGmail::start().await;

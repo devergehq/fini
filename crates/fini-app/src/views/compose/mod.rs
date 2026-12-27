@@ -315,6 +315,37 @@ pub fn start_ticker(cx: &mut gpui::App, shared: &crate::views::main::model::Shar
     eng.borrow().wake();
 }
 
+/// Bring the window of an open composer to the front (REQ-CMP-47). One that
+/// no window shows any more gets a compose window.
+fn bring_forward(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRef, eng: &EngineRef) {
+    let wanted = std::mem::take(&mut eng.borrow_mut().focus_requests);
+    for id in wanted {
+        let windows: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<MainView>()).collect();
+        let ours: Vec<_> = windows.into_iter().filter(|h| h.read(cx).is_ok_and(|v| Rc::ptr_eq(&v.model.shared, shared))).collect();
+        let shows = |v: &MainView| v.model.compose.as_ref().is_some_and(|c| eng.borrow().hosts.get(&c.draft.id) == Some(&id));
+        if let Some(h) = ours.iter().find(|h| h.read(cx).is_ok_and(shows)) {
+            let _ = h.update(cx, |v, window, cx| {
+                v.model.focus = crate::views::main::model::Pane::Compose;
+                window.activate_window();
+                cx.notify();
+            });
+            continue;
+        }
+        let Some(d) = eng.borrow().get(id).map(crate::compose::host_draft) else { continue };
+        if let Some(h) = ours.first() {
+            {
+                let mut e = eng.borrow_mut();
+                e.closed.remove(&id);
+                e.hosts.insert(d.id, id);
+            }
+            let _ = h.update(cx, |v, window, cx| {
+                v.model.requests.push(crate::views::main::model::Request::OpenCompose(Box::new(d)));
+                v.after_change(window, cx);
+            });
+        }
+    }
+}
+
 /// One tick of the app (D168): every main window runs `fini.compose.tick`
 /// (the first one does the engine's work, each keeps its own toast); with no
 /// window open the engine ticks alone. Returns whether the engine still waits.
@@ -346,6 +377,7 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
         });
         ran |= r.unwrap_or(false);
     }
+    bring_forward(cx, shared, &eng);
     if !ran {
         crate::compose::tick_engine(shared, &eng);
         let ready = {
@@ -826,6 +858,26 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                 .child(label(t, why.clone(), "warning.text", "font.ui")),
         );
     }
+    if c.asks() {
+        const ASK: &str = "This draft has formatting that Fini cannot keep.";
+        col = col.child(
+            div()
+                .id("compose-formatting")
+                .debug_selector(|| "compose-formatting".into())
+                .role(Role::Alert)
+                .aria_label(ASK)
+                .flex()
+                .items_center()
+                .gap(px(SPACING[2]))
+                .mt(px(8.))
+                .p(px(SPACING[2]))
+                .rounded(px(RADIUS_INPUT))
+                .bg(h(t, "bg.warning.tint"))
+                .child(div().flex_1().min_w(px(0.)).child(label(t, ASK.to_string(), "warning.text", "font.ui")))
+                .child(button(t, "formatting-edit", "Edit anyway", "fini.compose.formatting.edit", None, cx))
+                .child(button(t, "formatting-cancel", "Cancel", "fini.compose.formatting.cancel", None, cx)),
+        );
+    }
     if let Some(conf) = &c.conflict {
         col = col.child(
             div()
@@ -834,13 +886,14 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                 .role(Role::Alert)
                 .aria_label("This draft was changed on another device")
                 .flex()
+                .items_center()
                 .gap(px(SPACING[2]))
                 .mt(px(8.))
                 .p(px(SPACING[2]))
                 .bg(h(t, "bg.warning.tint"))
-                .child(label(t, format!("Changed on another device: “{}”", conf.other_body.lines().next().unwrap_or("")), "text.primary", "font.ui"))
-                .child(button(t, "conflict-keep", "Keep this", "fini.compose.keep_this", None, cx))
-                .child(button(t, "conflict-other", "Use other", "fini.compose.use_other", None, cx)),
+                .child(div().flex_1().min_w(px(0.)).child(label(t, format!("Changed on another device: “{}”", conf.other_body.lines().next().unwrap_or("")), "text.primary", "font.ui").line_clamp(2)))
+                .child(div().flex_none().child(button(t, "conflict-keep", "Keep this", "fini.compose.keep_this", None, cx)))
+                .child(div().flex_none().child(button(t, "conflict-other", "Use other", "fini.compose.use_other", None, cx))),
         );
     }
     // Body, or the preview of the message as it will be sent (REQ-CMP-18):
@@ -1199,7 +1252,8 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
                     .child(txt(t, status, 12.0, 400.0, h(t, if attention { "critical.text" } else { "text.tertiary" })).probe(format!("outbox-status-{i}"))),
             );
         if s.state != SendState::Sending {
-            for (name, text, cmd) in [("discard", "Discard", "fini.outbox.discard"), ("edit", "Edit", "fini.outbox.edit"), ("send", "Send now", "fini.outbox.send_now")] {
+            let send = if s.asks_about_draft() { "Send anyway" } else { "Send now" };
+            for (name, text, cmd) in [("discard", "Discard", "fini.outbox.discard"), ("edit", "Edit", "fini.outbox.edit"), ("send", send, "fini.outbox.send_now")] {
                 // Nothing can send it: its account is gone.
                 if name == "send" && e.account_removed(s) {
                     continue;
@@ -1265,6 +1319,45 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
             );
         return Some(sheet.into_any_element());
     }
+    // Nothing can send it once its account is gone, as in the Outbox.
+    let sendable = e.overdue_asked().is_some_and(|s| !e.account_removed(s));
+    if question::draws(w, "draft-gone-sheet") {
+        // Its draft is no longer in Gmail (REQ-CMP-54).
+        let s = e.overdue_asked()?;
+        let subject = if s.snapshot.subject.trim().is_empty() { "(no subject)" } else { s.snapshot.subject.trim() };
+        let why = "Its draft is no longer in Gmail. It may have been sent from another device.";
+        let sheet = div()
+            .id("draft-gone-sheet")
+            .debug_selector(|| "draft-gone-sheet".into())
+            .role(Role::AlertDialog)
+            .aria_label(SharedString::from(format!("“{subject}” was not sent. {why}")))
+            .flex()
+            .flex_col()
+            .gap(px(SPACING[3]))
+            .p(px(SPACING[4]))
+            .max_w_full()
+            .rounded(px(RADIUS_POPOVER))
+            .bg(h(t, "bg.raised"))
+            .child(label(t, format!("“{subject}” was not sent."), "text.primary", "font.ui").truncate())
+            .child(
+                div()
+                    .self_start()
+                    .max_w_full()
+                    .px(px(SPACING[1]))
+                    .rounded(px(RADIUS_CHIP))
+                    .bg(h(t, "bg.warning.tint"))
+                    .child(label(t, why, "warning.text", "font.ui").truncate()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(SPACING[2]))
+                    .child(choice(t, w, "draft-gone-discard", "Discard", cx))
+                    .child(choice(t, w, "draft-gone-edit", "Edit", cx))
+                    .when(sendable, |d| d.child(choice(t, w, "draft-gone-send", "Send anyway", cx))),
+            );
+        return Some(sheet.into_any_element());
+    }
     if question::draws(w, "overdue-sheet") {
         let subject = e.overdue_asked()?.snapshot.subject.clone();
         let sheet = div()
@@ -1285,7 +1378,7 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
                     .gap(px(SPACING[2]))
                     .child(choice(t, w, "overdue-discard", "Discard", cx))
                     .child(choice(t, w, "overdue-edit", "Edit", cx))
-                    .child(choice(t, w, "overdue-send", "Send now", cx)),
+                    .when(sendable, |d| d.child(choice(t, w, "overdue-send", "Send now", cx))),
             );
         return Some(sheet.into_any_element());
     }

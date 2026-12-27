@@ -91,11 +91,14 @@ impl MainView {
         if model.kind == crate::state::layout::WindowKind::Compose {
             let me = cx.entity().downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let _ = me.update(cx, |v, cx| {
+                // A draft with a question open stays until it is answered.
+                me.update(cx, |v, cx| {
                     v.platform_closing = true;
                     v.run("window.close", None, window, cx);
-                });
-                true
+                    v.platform_closing = !crate::compose::asks(&v.model);
+                    v.platform_closing
+                })
+                .unwrap_or(true)
             });
         }
         // A viewer's close button: keep it for a Dock click to reopen as
