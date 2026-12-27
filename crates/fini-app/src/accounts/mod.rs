@@ -382,6 +382,7 @@ pub fn remove_within(
     hub.disconnect(account.clone());
     hub.calendars.lock().unwrap().remove(account);
     crate::reader::invite::forget(account, &hub.others(account));
+    crate::reader::pictures::forget(Some(account));
     hub.bump();
     let (c, account, address, hub) = (c.clone(), account.clone(), address.to_string(), hub.clone());
     async move {

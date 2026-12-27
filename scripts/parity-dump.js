@@ -16,6 +16,8 @@ const frames = {
   "reader-invite-cards-dark": "ql1Zk",
   "calendar-consent-light": "ZD0Mx",
   "calendar-consent-dark": "Bwu8P",
+  "settings-calendar-light": "MF8le",
+  "settings-calendar-dark": "U5FGPY",
 };
 for (const [slug, id] of Object.entries(frames)) {
   const rows = [];

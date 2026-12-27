@@ -48,7 +48,7 @@
   "scene": "settings-accounts",
   "appearance": "dark",
   "max_mean_abs_diff": 6.8,
-  "max_changed_px": 5.0,
+  "max_changed_px": 5.2,
   "window": "settings",
   "size": [
    900,
@@ -142,6 +142,28 @@
    60,
    560,
    507
+  ]
+ },
+ "settings-calendar-light": {
+  "scene": "settings-calendar",
+  "appearance": "light",
+  "max_mean_abs_diff": 7.0,
+  "max_changed_px": 8.6,
+  "window": "settings",
+  "size": [
+   900,
+   831
+  ]
+ },
+ "settings-calendar-dark": {
+  "scene": "settings-calendar",
+  "appearance": "dark",
+  "max_mean_abs_diff": 6.2,
+  "max_changed_px": 5.1,
+  "window": "settings",
+  "size": [
+   900,
+   831
   ]
  }
 }

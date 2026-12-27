@@ -53,11 +53,11 @@ fn two_accounts() -> Settings {
 // ---------------------------------------------------------------- SET-01
 
 #[test]
-fn set_01_ten_panes_in_order() {
+fn set_01_eleven_panes_in_order() {
     let titles: Vec<&str> = Pane::ALL.iter().map(|p| p.title()).collect();
     assert_eq!(
         titles,
-        ["General", "Accounts", "Inbox & Triage", "Agents & MCP", "Keyboard", "Appearance", "Signatures & Compose", "Notifications", "Privacy & Security", "Advanced"]
+        ["General", "Accounts", "Inbox & Triage", "Agents & MCP", "Keyboard", "Appearance", "Signatures & Compose", "Calendar", "Notifications", "Privacy & Security", "Advanced"]
     );
     for p in Pane::ALL {
         assert!(schema::controls(p).count() > 0, "{p:?} has controls");
@@ -803,12 +803,19 @@ const READ_BY: &[(&str, &str, &str)] = &[
     ("notify.possibly_critical_screener", "integration/runtime.rs", "s.triage_settings()"),
     ("notify.preview", "integration/runtime.rs", "s.triage_settings()"),
     ("notify.quiet_hours.enabled", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.sound", "integration/runtime.rs", "s.triage_settings()"),
+    ("calendar.notify.new_invite", "calendar.rs", "s.calendar.notify.new_invite"),
+    ("calendar.notify.changed_invite", "calendar.rs", "s.calendar.notify.changed_invite"),
+    ("calendar.reminders.enabled", "calendar.rs", "s.calendar.reminders.enabled"),
+    ("calendar.reminders.lead_minutes", "calendar.rs", "r.lead_minutes"),
+    ("calendar.reminders.at_start", "calendar.rs", "r.at_start"),
+    ("calendar.reminders.scope", "calendar.rs", "r.scope"),
+    ("calendar.reminders.sound", "calendar.rs", "s.calendar.reminders.sound"),
     ("privacy.remote_content", "reader/mod.rs", "s.remote_mode()"),
 ];
 
 /// Not greyed, and nothing reads them: each says why.
 const NOT_READ: &[(&str, &str)] = &[
-    ("notify.sound", "the calendar pull request plays the chosen sound"),
     ("privacy.block_trackers", "fixed: trackers are blocked in every mode (D167), and its switch does not move"),
 ];
 
@@ -817,6 +824,7 @@ const LIVE_ROWS: &[&str] = &[
     "Default mail app", "Description", "Short label", "Colour", "Ownership", "Send-as addresses", "Name", "Screen first-time senders", "OAuth client", "Status",
     "Re-authenticate…", "Full Resync…", "Revoke Access and Remove…", "Screener", "Possibly-critical keywords", "Shortcuts", "Conflicts", "Restore Preset Shortcuts",
     "Signatures", "Allow notifications", "Per-account", "Remote content exceptions", "Encrypt local mail cache", "Usage analytics", "Data folder", "Settings file",
+    "Time zone", "Accounts", "Calendar permission",
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {

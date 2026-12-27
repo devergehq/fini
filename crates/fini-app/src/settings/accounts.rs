@@ -184,6 +184,7 @@ impl Settings {
     /// `removing` has it until all that Fini kept for it is gone.
     pub fn remove_account(&mut self, id: &str) -> Option<AccountSettings> {
         let i = self.accounts.iter().position(|a| a.id == id)?;
+        self.calendar.accounts.remove(id);
         let a = self.accounts.remove(i);
         self.removing.push(Leaving { id: a.id.clone(), address: a.address.clone(), unconfirmed: false });
         Some(a)

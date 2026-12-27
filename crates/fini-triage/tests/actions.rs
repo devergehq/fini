@@ -159,6 +159,29 @@ fn tri_23_muted_thread_stays_out_unless_a_reply_is_critical() {
     assert!(t.list().band.unwrap().rows.iter().any(|r| r.key == key(DEVERGE, "th")));
 }
 
+/// What keeps an invite's own banner and badge back (REQ-SET-28, D185).
+#[test]
+fn set_28_blocked_and_muted_mail_is_quiet_unless_the_inbox_takes_it() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    let mut quiet = |t: &mut Triage, id: &str, mut it: fini_rules::MailItem| {
+        it.message.id = id.into();
+        deliver(t, &mut g, it, NOW).quiet
+    };
+    assert!(!quiet(&mut t, "m1", important(DEVERGE, "th", NOW)));
+    t.act(TriageAction::Mute, &[key(DEVERGE, "th")], NOW);
+    assert!(quiet(&mut t, "m2", important(DEVERGE, "th", NOW)), "muted");
+    assert!(!quiet(&mut t, "m3", critical(DEVERGE, "th", NOW)), "the inbox takes critical mail");
+    let other = |th: &str| msg(DEVERGE, th, "x", "sam@elsewhere.example", "Lunch", NOW);
+    assert!(!quiet(&mut t, "b1", other("b1")));
+    t.screen_out(&DEVERGE.into(), &fini_rules::SenderKey::Address("sam@elsewhere.example".into()), NOW);
+    assert!(quiet(&mut t, "b2", other("b2")), "blocked");
+    // Kept out by another of the user's Macs, or by a Gmail filter, before this one saw it.
+    let mut elsewhere = other("b3");
+    elsewhere.message.labels.remove(&Label::Inbox);
+    assert!(quiet(&mut t, "b3", elsewhere), "blocked, and never in the inbox");
+}
+
 #[test]
 fn tri_25_undo_reverses_actions_across_accounts_in_fini_and_gmail() {
     let mut t = triage();
@@ -264,10 +287,10 @@ fn tri_42_notification_defaults_per_class() {
     let mut t = triage();
     let mut g = Gmail::default();
     let n = deliver(&mut t, &mut g, critical(DEVERGE, "c", NOW), NOW).notification.expect("critical posts");
-    assert_eq!((n.account.as_str(), n.sender.as_str(), n.subject.as_str(), n.sound), ("Deverge", "no-reply@accounts.google.com", "Security alert: new sign-in", true));
+    assert_eq!((n.account.as_str(), n.sender.as_str(), n.subject.as_str(), n.sound.as_deref()), ("Deverge", "no-reply@accounts.google.com", "Security alert: new sign-in", Some("Glass")));
     assert_eq!(n.thread, key(DEVERGE, "c"), "clicking opens this thread");
     let n = deliver(&mut t, &mut g, important(DEVERGE, "i", NOW), NOW).notification.expect("important posts");
-    assert!(!n.sound, "banner without sound");
+    assert_eq!(n.sound, None, "banner without sound");
     assert!(deliver(&mut t, &mut g, notification(DEVERGE, "n", NOW), NOW).notification.is_none());
     assert!(deliver(&mut t, &mut g, marketing(DEVERGE, "m", NOW), NOW).notification.is_none());
     // Configurable per class and per account.

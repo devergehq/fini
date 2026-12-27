@@ -151,6 +151,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         crate::reader::sender::refresh(&mut s, &w.shared);
         marked.extend(s.tick(now));
         s.set_dark(dark);
+        s.take_pictures(now);
         // The launch's first conversation, whole: its sources are there, and
         // the pictures are painted with this frame.
         let whole = !s.cards.is_empty() && !s.cards.iter().any(|c| c.missing && c.state == CardState::Expanded);
@@ -190,6 +191,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         s.find_settle();
         find::read_on(&area.state, &mut s, cx);
     }
+    look_for_pictures(&area.state, cx);
 
     // Layout from the inbox design frame ("Reading Pane", D134): the
     // message scrolls in a 28/40-padded column; the metadata panel (H) docks
@@ -334,6 +336,34 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         .children(find::bar(area, w, &t, cx))
         .child(below)
         .into_any_element()
+}
+
+/// While messages on screen wait for remote pictures, draw again whenever a
+/// group of them is there.
+fn look_for_pictures(state: &Rc<std::cell::RefCell<crate::reader::state::ReaderState>>, cx: &mut Context<MainView>) {
+    {
+        let mut s = state.borrow_mut();
+        if s.looking || !s.waits_for_pictures() {
+            return;
+        }
+        s.looking = true;
+    }
+    let state = Rc::downgrade(state);
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(crate::reader::pictures::LOOK).await;
+            let Some(state) = state.upgrade() else { return };
+            let waits = state.borrow().waits_for_pictures();
+            if waits && state.borrow().pictures_due(Instant::now()) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+            if !waits {
+                state.borrow_mut().looking = false;
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Laid over a card the reader was sent to: once the card's place is known, the
