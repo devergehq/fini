@@ -289,7 +289,7 @@ pub struct CalendarLoop {
     center: crate::calendar::Center,
     platform: Arc<dyn fini_platform::PlatformServices>,
     /// Reads that finished.
-    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, crate::calendar::agenda::Outcome)>>>,
+    loaded: Arc<std::sync::Mutex<Vec<(fini_core::AccountId, crate::calendar::agenda::Came)>>>,
     answering: Vec<Waiting>,
     show: Option<ShowSheet>,
     /// The accounts whose badged invites were read back since the launch.
@@ -303,13 +303,21 @@ impl CalendarLoop {
     }
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
+        use crate::calendar::agenda::{self, Agenda, Came};
         use crate::calendar::{not_sent, Click, Post};
         use fini_provider::calendar::CalendarError;
         // First, so that a read ending now finds no place for a calendar that is off.
         self.put_away(hub, shared);
         let zone = crate::reader::invite::desk().borrow().zone();
         let loaded = std::mem::take(&mut *self.loaded.lock().unwrap());
-        for (account, read) in loaded {
+        for (account, came) in loaded {
+            let read = match came {
+                Came::Stored(a) => {
+                    self.center.stored(&account, a);
+                    continue;
+                }
+                Came::Read(r) => r,
+            };
             let failed = read.failed.clone();
             self.center.read_ended(&account, read, now);
             match failed {
@@ -331,12 +339,23 @@ impl CalendarLoop {
                 crate::views::main::model::notice(shared, crate::calendar::withdrawn(&settings, &a));
             }
         }
-        for (account, ask) in self.center.refresh(now, &settings) {
-            let Some(api) = hub.calendars.lock().unwrap().get(&account).cloned() else { continue };
+        for (account, have) in self.center.refresh(now, &settings) {
+            let api = hub.calendars.lock().unwrap().get(&account).cloned();
+            let store = crate::storage::installed().map(|s| s.store);
             let (slot, zone) = (self.loaded.clone(), zone.clone());
             spawn(async move {
-                let read = crate::calendar::agenda::read(api.as_ref(), ask, now, &zone).await;
-                slot.lock().unwrap().push((account, read));
+                let have = match have {
+                    Some(a) => a,
+                    None => {
+                        let a = store.map(|s| Agenda::stored(&s, &account)).unwrap_or_default();
+                        slot.lock().unwrap().push((account.clone(), Came::Stored(a.clone())));
+                        a
+                    }
+                };
+                if let Some(api) = api {
+                    let read = agenda::read(api.as_ref(), &have, now, &zone).await;
+                    slot.lock().unwrap().push((account, Came::Read(read)));
+                }
             });
         }
         let arrived = std::mem::take(&mut *hub.invites_arrived.lock().unwrap());

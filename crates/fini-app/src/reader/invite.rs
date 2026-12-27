@@ -1092,6 +1092,7 @@ pub fn connected(account: &AccountId) {
 /// account's own rows go with the wipe.)
 pub fn forget(account: &AccountId, others: &[AccountId]) {
     GONE.with_borrow_mut(|g| g.insert(account.clone()));
+    crate::calendar::agenda::stop_storing(account);
     let desk = desk();
     let mut d = desk.borrow_mut();
     let here = |k: &Key, calendar: &AccountId| k.account == *account || calendar == account;

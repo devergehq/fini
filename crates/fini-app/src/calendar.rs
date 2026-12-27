@@ -8,7 +8,7 @@
 pub mod agenda;
 
 use crate::reader::invite;
-use agenda::{Agenda, Ask, Outcome};
+use agenda::{Agenda, Outcome};
 use crate::settings::Settings;
 use fini_core::ids::{AccountId, ThreadId};
 use fini_mime::invite::{Answer, Invite};
@@ -160,8 +160,8 @@ fn write<T: serde::Serialize>(a: &AccountId, key: &str, v: &T) {
 /// Delete all that is stored of a calendar, except the invites on the Dock
 /// when `badged` says so. What stays is tried again at the next launch.
 fn delete(store: &fini_store::Store, a: &AccountId, badged: bool) {
-    let there = store.state_with_prefix(a, "calendar:").map(|v| v.into_iter().filter(|(k, _)| badged || k != BADGED).map(|(k, _)| (k, None)).collect::<Vec<_>>());
-    let done = there.and_then(|v| if v.is_empty() { Ok(()) } else { store.put_states(a, v) });
+    agenda::stop_storing(a);
+    let done = store.delete_states(a, "calendar:", Some(BADGED).filter(|_| !badged));
     if let Err(e) = done {
         tracing::warn!(account = %a.as_str(), error = %e, "calendar: off, but its stored events were not deleted");
     }
@@ -291,8 +291,10 @@ impl Center {
         tracing::warn!(account = %account.as_str(), wait_ms = h.wait, "calendar: Google asks to wait");
     }
 
-    /// The accounts whose events should be read now, marked as asked.
-    pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, Ask)> {
+    /// The accounts whose events should be read now, marked as asked, with
+    /// what is known of each. `None`: look in the store first, away from the
+    /// window's thread, and hand it to [`Self::stored`].
+    pub fn refresh(&mut self, now: i64, s: &Settings) -> Vec<(AccountId, Option<Agenda>)> {
         let on: BTreeSet<AccountId> = s.accounts.iter().filter(|a| calendar_on(s, &a.id)).map(|a| a.account_id()).collect();
         let kept = |a: &AccountId| {
             let lost = self.lost.contains(a) && s.account(a.as_str()).is_some() && s.calendar.accounts.get(a.as_str()) != Some(&false);
@@ -305,10 +307,6 @@ impl Center {
         let mut out = vec![];
         for a in on {
             if !self.asked.contains_key(&a) {
-                // The last read, so a launch without a connection still reminds.
-                let stored = Agenda::stored(&a);
-                self.events.insert(a.clone(), stored.upcoming());
-                self.agendas.insert(a.clone(), stored);
                 self.reminded.insert(a.clone(), read(&a, REMINDED));
                 self.asked.insert(a.clone(), None);
             }
@@ -318,10 +316,20 @@ impl Center {
                 continue;
             }
             self.asked.insert(a.clone(), Some(now));
-            let ask = self.agendas.get(&a).map(|g| g.ask(now)).unwrap_or_default();
-            out.push((a, ask));
+            let have = self.agendas.get(&a).cloned();
+            out.push((a, have));
         }
         out
+    }
+
+    /// What the store holds, so that a launch without a connection reminds.
+    pub fn stored(&mut self, account: &AccountId, stored: Agenda) {
+        // Turned off since, or read already.
+        if !self.asked.contains_key(account) || self.agendas.contains_key(account) {
+            return;
+        }
+        self.events.insert(account.clone(), stored.upcoming());
+        self.agendas.insert(account.clone(), stored);
     }
 
     /// A read finished. What failed of it leaves the events as they were.
@@ -335,9 +343,7 @@ impl Center {
         let rows = agenda.take(read, now);
         let events = agenda.upcoming();
         if let Some(s) = crate::storage::installed().filter(|_| !rows.is_empty() && !invite::is_gone(account)) {
-            if let Err(e) = s.store.put_states(account, rows) {
-                tracing::warn!(error = %e, "calendar: events not stored");
-            }
+            agenda::store(&s.store, account, rows);
         }
         if whole {
             self.loaded(account, events);
@@ -474,7 +480,10 @@ impl Center {
             }
             [k, account, event, start] if *k == REMINDER => {
                 let account = AccountId::new(*account);
-                let known = self.events.get(&account).cloned().unwrap_or_else(|| Agenda::stored(&account).upcoming());
+                // The click that started Fini comes before the stored events:
+                // it waits for them here, so that Join joins.
+                let stored = || crate::storage::installed().map(|s| Agenda::stored(&s.store, &account).upcoming()).unwrap_or_default();
+                let known = self.events.get(&account).cloned().unwrap_or_else(stored);
                 let Some(e) = known.into_iter().find(|e| e.id == *event && e.start_ms.to_string() == *start) else { return Click::OpenFini };
                 match (action, &e.join) {
                     (Some("join"), Some((_, url))) => Click::Join(url.clone()),

@@ -225,6 +225,8 @@ impl GoogleCalendar {
             self.creds.set_calendar_granted(false);
             return CalendarError::NotGranted;
         }
+        // The status alone: the message may hold a calendar's id, an address.
+        tracing::warn!(status = status.as_u16(), "calendar: refused");
         CalendarError::Other(format!("Google Calendar answered {}: {}", status.as_u16(), v["error"]["message"].as_str().unwrap_or("no reason given")))
     }
 }

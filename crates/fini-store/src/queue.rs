@@ -11,6 +11,8 @@ use crate::{Store, StoreError};
 use fini_core::ids::{AccountId, DraftId, ThreadId};
 use fini_core::send::OutgoingMessage;
 use rusqlite::{params, OptionalExtension};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// A scheduled send as stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +61,31 @@ impl Store {
                 };
             }
             tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Put (`Some`) or delete (`None`) a key, unless `on` says no by the time
+    /// the writer comes to it. Turn `on` off, then delete, and nothing queued
+    /// before comes back.
+    pub fn put_state_while(&self, account: &AccountId, key: &str, value: Option<Vec<u8>>, on: &Arc<AtomicBool>) -> Result<(), StoreError> {
+        let (a, k, on) = (account.clone(), key.to_owned(), on.clone());
+        self.writer().call(move |c| {
+            if on.load(Ordering::SeqCst) {
+                match value {
+                    Some(v) => c.execute("INSERT INTO account_state VALUES (?1,?2,?3) ON CONFLICT(account_id,key) DO UPDATE SET value=?3", params![a.as_str(), k, v])?,
+                    None => c.execute("DELETE FROM account_state WHERE account_id=?1 AND key=?2", params![a.as_str(), k])?,
+                };
+            }
+            Ok(())
+        })
+    }
+
+    /// Delete every key under `prefix` but `keep`.
+    pub fn delete_states(&self, account: &AccountId, prefix: &str, keep: Option<&str>) -> Result<(), StoreError> {
+        let (a, p, keep) = (account.clone(), prefix.to_owned(), keep.map(str::to_owned));
+        self.writer().call(move |c| {
+            c.execute("DELETE FROM account_state WHERE account_id=?1 AND substr(key,1,length(?2))=?2 AND key IS NOT ?3", params![a.as_str(), p, keep])?;
             Ok(())
         })
     }
