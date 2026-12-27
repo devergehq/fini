@@ -383,6 +383,7 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
         Ok(())
     });
     let Some(wipe) = wipe else { return saved };
+    crate::reader::pictures::forget(Some(account));
     crate::integration::runtime::then(cx, wipe, move |r, cx| {
         done(r.and_then(|rep| saved.map(|_| rep)), cx);
         cx.refresh_windows();

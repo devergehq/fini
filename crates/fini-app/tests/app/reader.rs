@@ -81,6 +81,14 @@ struct Opened<'a> {
     fetches: Arc<AtomicUsize>,
 }
 
+impl Opened<'_> {
+    /// What was downloaded, once nothing more is to come.
+    fn fetched(&self) -> usize {
+        reader::states().iter().for_each(|s| s.borrow().downloads_done());
+        self.fetches.load(Ordering::SeqCst)
+    }
+}
+
 fn open_with<'a>(cx: &'a mut TestAppContext, mb: Mailbox, src: MemorySource, name: &str, dark: bool) -> Opened<'a> {
     open_scaled(cx, mb, src, name, dark, 1.0, 1300.)
 }
@@ -91,7 +99,7 @@ fn open_scaled<'a>(cx: &'a mut TestAppContext, mb: Mailbox, src: MemorySource, n
     let f = CountingFetcher(fetches.clone());
     reader::configure(|s| {
         s.source = Box::new(src);
-        s.fetcher = Box::new(f);
+        s.fetcher = std::sync::Arc::new(f);
         s.scale = scale;
         s.deadline = Duration::from_secs(30);
         s.export_dir = dir(name);
@@ -367,7 +375,7 @@ fn rdr_10_rdr_11_banner_drawn_and_choices_load_in_place(cx: &mut TestAppContext)
     ];
     let mut o = open(cx, &raws, "rdr11");
     assert!(o.vcx.debug_bounds("remote-banner-0").is_some(), "banner drawn");
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 0, "nothing fetched on open");
+    assert_eq!(o.fetched(), 0, "nothing fetched on open");
     let tree = a11y_nodes(&mut o);
     let mut n = Vec::new();
     find_labelled(&tree, &format!("2 remote resources blocked. {}", fini_render::remote::IP_NOTE), &mut n);
@@ -381,7 +389,7 @@ fn rdr_10_rdr_11_banner_drawn_and_choices_load_in_place(cx: &mut TestAppContext)
     let c = o.vcx.debug_bounds("remote-choice-0-1").unwrap();
     o.vcx.simulate_click(c.center(), Modifiers::none());
     redraw(&mut o);
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(o.fetched(), 2);
     assert!(o.vcx.debug_bounds("remote-banner-0").is_none());
     assert_eq!(state().borrow().thread, thread0, "same message, not reopened");
     assert!(state().borrow().paints > paints, "re-rendered in place");
@@ -390,7 +398,7 @@ fn rdr_10_rdr_11_banner_drawn_and_choices_load_in_place(cx: &mut TestAppContext)
     redraw(&mut o);
     assert_ne!(state().borrow().thread, thread0);
     assert!(o.vcx.debug_bounds("remote-banner-0").is_none());
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 4);
+    assert_eq!(o.fetched(), 4);
 }
 
 #[gpui::test]
@@ -403,18 +411,18 @@ fn rdr_11_load_once_does_not_persist(cx: &mut TestAppContext) {
     let c = o.vcx.debug_bounds("remote-choice-0-0").unwrap();
     o.vcx.simulate_click(c.center(), Modifiers::none());
     redraw(&mut o);
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(o.fetched(), 2);
     assert!(o.vcx.debug_bounds("remote-banner-0").is_none());
     o.vcx.simulate_keystrokes("j");
     redraw(&mut o);
     assert!(o.vcx.debug_bounds("remote-banner-0").is_some(), "load once is this message only");
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(o.fetched(), 2);
     // ⇧⌘I (Reader context) loads the focused message's content.
     focus_reader(&mut o);
     o.vcx.simulate_keystrokes("cmd-shift-i");
     redraw(&mut o);
     assert!(o.vcx.debug_bounds("remote-banner-0").is_none());
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 4);
+    assert_eq!(o.fetched(), 4);
 }
 
 #[gpui::test]
@@ -578,7 +586,7 @@ fn rdr_32_open_in_browser_warns_exports_and_quit_deletes(cx: &mut TestAppContext
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(html.contains("default-src 'none'") && !html.contains("https://img.vendor-cdn.com"), "CSP and remote refs blocked");
     assert_eq!(o.vcx.opened_url(), Some(format!("file://{}", path.display())));
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(o.fetched(), 0);
     // The cleanup is app-level: it survives the window closing, and runs on quit.
     o.vcx.update(|w, _| w.remove_window());
     o.vcx.run_until_parked();
@@ -992,8 +1000,9 @@ fn rdr_link_still_hit_after_load_images_relayout(cx: &mut TestAppContext) {
     let c = o.vcx.debug_bounds("remote-choice-0-0").expect("banner offers load once");
     o.vcx.simulate_click(c.center(), Modifiers::none());
     redraw(&mut o);
+    assert_eq!(o.fetched(), 1, "the image was fetched");
     redraw(&mut o);
-    assert_eq!(o.fetches.load(Ordering::SeqCst), 1, "the image was fetched");
+    redraw(&mut o);
     let after = o.vcx.debug_bounds("reader-body-0").unwrap();
     let grown = f32::from(after.size.height) - f32::from(before.size.height);
     assert!(grown >= 290., "the layout grew by the image: {grown} pt");
@@ -1997,7 +2006,7 @@ fn reader_load_remote_content_is_offered_only_while_it_is_held_back(cx: &mut Tes
     let mut o = open(cx, &[picture], "load-remote-menu");
     read(&mut o);
     choose(&mut o, "fini.view.load_images");
-    assert!(o.fetches.load(Ordering::SeqCst) > 0, "loaded");
+    assert!(o.fetched() > 0, "loaded");
     assert!(!enabled(&mut o, "fini.view.load_images"), "nothing left to load");
 }
 

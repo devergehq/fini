@@ -10,6 +10,7 @@
 
 pub mod fetch;
 pub mod find;
+pub mod pictures;
 pub mod select;
 pub mod sender;
 pub mod source;
@@ -415,6 +416,7 @@ pub fn set_remote_mode(mode: fini_render::remote::RemoteMode) -> bool {
         }
         s.policy.mode = mode;
     }
+    pictures::forget(None);
     for st in states() {
         st.borrow_mut().thread = None;
     }
@@ -448,6 +450,7 @@ pub fn apply_remote_settings(s: &crate::settings::Settings) -> bool {
     };
     let mode = set_remote_mode(s.remote_mode());
     if rows.is_some() && !mode {
+        pictures::forget(None);
         for st in states() {
             st.borrow_mut().thread = None;
         }
