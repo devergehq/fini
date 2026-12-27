@@ -7,6 +7,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const NONCE_LEN: usize = 12;
 
@@ -18,6 +19,23 @@ pub struct RawSourceCache {
 
 fn name_for(message_id: &str) -> String {
     message_id.bytes().map(|b| format!("{b:02x}")).collect::<String>() + ".raw"
+}
+
+/// The message id a file name was made from, if [`name_for`] made it.
+fn id_of(name: &str) -> Option<String> {
+    let hex = name.strip_suffix(".raw")?;
+    let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok().filter(|id| !id.is_empty() && name_for(id) == name)
+}
+
+/// A file this cache wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFile {
+    pub path: PathBuf,
+    pub message_id: String,
+    /// A write that never finished: no source, whatever message it is of.
+    pub unfinished: bool,
+    pub modified: SystemTime,
 }
 
 impl RawSourceCache {
@@ -38,6 +56,42 @@ impl RawSourceCache {
         let tmp = self.dir.join(format!(".{}.tmp", name_for(message_id)));
         fs::write(&tmp, out)?;
         fs::rename(tmp, self.dir.join(name_for(message_id)))
+    }
+
+    /// Delete a message's source. Whether there was one.
+    pub fn remove(&self, message_id: &str) -> io::Result<bool> {
+        match fs::remove_file(self.dir.join(name_for(message_id))) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The files this cache wrote. Anything else in its folder is not listed.
+    pub fn files(&self) -> io::Result<Vec<RawFile>> {
+        let dir = match fs::read_dir(&self.dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut out = vec![];
+        for f in dir {
+            let f = f?;
+            let name = f.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let whole = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp"));
+            let Some(message_id) = id_of(whole.unwrap_or(name)) else { continue };
+            // Not followed: a link is not one of ours.
+            let meta = match f.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.is_file() {
+                out.push(RawFile { path: f.path(), message_id, unfinished: whole.is_some(), modified: meta.modified()? });
+            }
+        }
+        Ok(out)
     }
 
     pub fn get(&self, message_id: &str) -> io::Result<Option<Vec<u8>>> {

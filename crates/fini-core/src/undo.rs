@@ -125,6 +125,11 @@ impl<X> UndoStack<X> {
         let i = self.entries.iter().position(|(e, _, _)| matches!(e, UndoEntry::SendHold { draft: d, .. } if d == draft))?;
         self.entries.remove(i).map(|(e, _, _)| e)
     }
+
+    /// The account is removed: its held sends and discarded drafts are gone.
+    pub fn remove_texts_of(&mut self, account: &AccountId) {
+        self.entries.retain(|(e, _, _)| !matches!(e, UndoEntry::SendHold { account: a, .. } | UndoEntry::DiscardedDraft { account: a, .. } if a == account));
+    }
 }
 
 #[cfg(test)]

@@ -204,14 +204,14 @@ pub struct ComposeEngine {
     /// Text selected in the reader when R/A/F is pressed (REQ-CMP-21).
     pub reader_selection: Option<String>,
     pub sends: Vec<StoredSend>,
-    store: Box<dyn SendStore>,
+    pub(super) store: Box<dyn SendStore>,
     /// Composers of sends in their hold, to reopen on Undo.
     pub(super) held: HashMap<String, Composer>,
     /// Keys of the latest sends the provider confirmed, oldest first: only
     /// these may be called sent. At most [`CONFIRMED_KEPT`].
     confirmed: VecDeque<String>,
     /// Discarded drafts, kept while their undo entry lives (05 D4).
-    discarded: HashMap<String, Composer>,
+    pub(super) discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
     /// Counts what Fini hears of drafts, and when it last heard of each.
     pub(super) lists: u64,
@@ -223,7 +223,7 @@ pub struct ComposeEngine {
     /// Drafts being fetched to open, and those here for their window, by
     /// number and since when.
     opening: Vec<(u64, i64)>,
-    opened: Vec<(u64, i64, Result<Fetched, String>)>,
+    pub(super) opened: Vec<(u64, i64, Result<Fetched, String>)>,
     /// Draft messages that are no more (replaced, sent or deleted here): the
     /// synced copy loses its Draft marker before the provider says so.
     gone_drafts: std::collections::HashSet<String>,
@@ -248,11 +248,16 @@ pub struct ComposeEngine {
     unreachable: HashSet<AccountId>,
     /// Accounts of sends here that are no longer in Settings.
     removed: HashSet<AccountId>,
+    /// Accounts removed in this run ([`Self::remove_account`]), the sends of
+    /// theirs that were on their way, and the composers that went with them.
+    pub(super) left: HashSet<AccountId>,
+    pub(super) doomed: HashSet<String>,
+    pub(super) ended: HashSet<ComposerId>,
     pub picker: Option<Picker>,
     pub quit: Option<QuitState>,
     /// Overdue sends whose question was put aside with Escape. They wait in
     /// the Outbox; the next launch asks again.
-    aside: HashSet<String>,
+    pub(super) aside: HashSet<String>,
     pub jobs: Vec<Job>,
     /// A compose window to bring forward instead of opening a second copy.
     pub focus_requests: Vec<ComposerId>,
@@ -348,6 +353,9 @@ impl ComposeEngine {
             online: true,
             unreachable: HashSet::new(),
             removed: HashSet::new(),
+            left: HashSet::new(),
+            doomed: HashSet::new(),
+            ended: HashSet::new(),
             picker: None,
             quit: None,
             aside: HashSet::new(),
@@ -457,7 +465,7 @@ impl ComposeEngine {
         self.identities.account(account).map(|a| a.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "an account".into())
     }
 
-    /// Remove Account: compose stops reaching the account's provider.
+    /// Compose stops reaching the account's provider.
     pub fn unregister(&mut self, account: &AccountId) {
         self.backends.remove(account);
     }
@@ -466,6 +474,7 @@ impl ComposeEngine {
         self.backends.insert(account.clone(), backend);
         // Its waiting sends can go again.
         self.removed.remove(&account);
+        self.left.remove(&account);
         self.wake();
         self.jobs.push(Job::ListSendAs { account });
     }
@@ -988,7 +997,7 @@ impl ComposeEngine {
         Ok(None)
     }
 
-    fn persist(&mut self) {
+    pub(super) fn persist(&mut self) {
         if let Err(e) = self.store.save(&self.sends) {
             self.notices.push(format!("Could not save the Outbox: {e}"));
         }
@@ -1356,8 +1365,21 @@ impl ComposeEngine {
         std::mem::take(&mut self.jobs)
     }
 
+    /// Send Now and Quit waits only for sends on their way.
+    pub(super) fn quit_if_sent(&mut self) {
+        if matches!(self.quit, Some(QuitState::Sending { .. })) && !self.sends.iter().any(|s| s.state == SendState::Sending) {
+            self.quit = Some(QuitState::Ready);
+        }
+    }
+
+    pub(super) fn not_opened(&mut self, token: u64, why: &str) {
+        self.opening.retain(|(t, _)| *t != token);
+        self.opened.push((token, self.now(), Err(why.into())));
+    }
+
     /// Apply a finished provider call.
     pub fn apply(&mut self, done: Done) {
+        let Some(done) = self.after_removal(done) else { return };
         match done {
             Done::DraftSaved { composer, account, rev, result } => {
                 let now = self.now();
@@ -1504,11 +1526,7 @@ impl ComposeEngine {
                     }
                 }
                 self.persist();
-                if let Some(QuitState::Sending { .. }) = self.quit {
-                    if !self.sends.iter().any(|s| s.state == SendState::Sending) {
-                        self.quit = Some(QuitState::Ready);
-                    }
-                }
+                self.quit_if_sent();
             }
             Done::SendAs { account, result } => match result {
                 Ok(aliases) => {

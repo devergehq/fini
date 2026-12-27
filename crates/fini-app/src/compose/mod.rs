@@ -23,6 +23,7 @@ pub mod original;
 pub mod quit;
 pub mod quote;
 pub mod quote_remote;
+pub mod removal;
 pub mod reopen;
 pub mod signature;
 pub mod sig_fetch;
@@ -469,6 +470,11 @@ impl ComposeArea {
             return;
         };
         let mut e = eng.borrow_mut();
+        if e.hosts.get(&host.draft.id).copied().or(self.active.get()).is_some_and(|id| e.has_ended(id)) {
+            drop(e);
+            self.close_host(w);
+            return;
+        }
         let have = self.active.get().filter(|id| e.composers.contains_key(id));
         let id = match have {
             Some(id) => id,

@@ -163,15 +163,20 @@ fn write(path: &Path, f: &File) -> io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    write_private(&tmp, &serde_json::to_vec(f).map_err(io::Error::other)?)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Written as a new file that only this user can read.
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let _ = std::fs::remove_file(path);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut out = o.open(&tmp)?;
-    out.write_all(&serde_json::to_vec(f).map_err(io::Error::other)?)?;
-    out.sync_all()?;
-    std::fs::rename(tmp, path)
+    let mut out = o.open(path)?;
+    out.write_all(bytes)?;
+    out.sync_all()
 }
 
 fn read(path: &Path) -> io::Result<File> {
@@ -301,14 +306,16 @@ impl ComposeEngine {
         })
     }
 
-    /// The file follows its own drafts while Fini runs.
-    pub(super) fn keep_kept(&mut self) {
+    /// The file follows its own drafts while Fini runs. Whether it does.
+    pub(super) fn keep_kept(&mut self) -> bool {
         let unsaved = self.unsaved();
         let ids = self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect();
-        if let Err(e) = self.keep(ids) {
+        let r = self.keep(ids);
+        if let Err(e) = &r {
             // The old entry stays: at the next start Gmail is looked at first.
             tracing::warn!(kind = ?e.kind(), "kept drafts: the file could not be written");
         }
+        r.is_ok()
     }
 
     fn keep(&mut self, ids: Vec<ComposerId>) -> io::Result<()> {

@@ -827,8 +827,7 @@ impl AccountSync {
             match answer {
                 Ok(Some(meta)) => self.store.put_message(&self.account, meta),
                 Ok(None) => {
-                    self.store.remove_message(&self.account, &id);
-                    self.removed.push(id);
+                    self.forget_message(id);
                 }
                 Err(e) => {
                     tracing::warn!(account = %self.account.as_str(), error = ?e, "sync: could not ask for a message");
@@ -840,6 +839,16 @@ impl AccountSync {
         if self.unlisted.is_empty() {
             self.save_unlisted();
         }
+    }
+
+    /// The provider deleted a message: it leaves the store, and its source
+    /// this Mac.
+    fn forget_message(&mut self, id: String) {
+        self.store.remove_message(&self.account, &id);
+        if let Some(Err(e)) = self.raw.as_ref().map(|r| r.remove(&self.account, &id)) {
+            tracing::warn!(account = %self.account.as_str(), kind = ?e.kind(), "sync: the source of a deleted message is still on this Mac");
+        }
+        self.removed.push(id);
     }
 
     /// Once per sync is enough: an id asked for twice does no harm.
@@ -889,8 +898,7 @@ impl AccountSync {
                     }
                 }
                 Change::MessageDeleted { provider_message_id } => {
-                    self.store.remove_message(&self.account, &provider_message_id);
-                    self.removed.push(provider_message_id);
+                    self.forget_message(provider_message_id);
                 }
                 Change::LabelsAdded { provider_message_id, mailbox_ids } => {
                     label_ids.extend(mailbox_ids.iter().cloned());
