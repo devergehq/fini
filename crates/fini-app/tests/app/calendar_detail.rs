@@ -185,6 +185,9 @@ fn win_30_an_answer_waits_offline_and_goes_once(cx: &mut TestAppContext) {
     w.click("cal-answer-0-back");
     assert_eq!(waiting(&w), 1);
     assert!(sent(&cal).is_empty(), "nothing was asked of Google");
+    let calls = cal.calls.lock().unwrap().len();
+    w.settle();
+    assert_eq!(cal.calls.lock().unwrap().len(), calls, "nor is it asked again and again");
     // The mail comes through while the calendar does not: still nothing.
     mail_came(&mut w);
     assert_eq!((sent(&cal).len(), waiting(&w)), (0, 1));
@@ -217,9 +220,10 @@ fn win_30_an_answer_that_finds_no_network_is_kept(cx: &mut TestAppContext) {
 #[gpui::test]
 fn win_30_an_answer_that_waited_too_long_is_not_sent(cx: &mut TestAppContext) {
     type Change = fn(&mut Vec<Event>);
-    let cases: [(&str, i64, Change, &str); 5] = [
+    let cases: [(&str, i64, Change, &str); 6] = [
         ("begun, still offline", LATER + 1, |_| (), "“A” started before Fini could send your Yes, so it wasn't sent."),
         ("moved", 0, |e| e[0].when = When::At { start_ms: LATER + HOUR, end_ms: LATER + 2 * HOUR, zone: None }, "“A” was moved or cancelled, so your Yes wasn't sent. If it still needs an answer, give it again."),
+        ("moved by half an hour", 0, |e| e[0].when = When::At { start_ms: LATER + 30 * MIN, end_ms: LATER + 90 * MIN, zone: None }, "“A” was moved or cancelled, so your Yes wasn't sent. If it still needs an answer, give it again."),
         ("moved far", 0, |e| e[0].when = When::At { start_ms: LATER + DAY, end_ms: LATER + DAY + HOUR, zone: None }, "“A” was moved or cancelled, so your Yes wasn't sent. If it still needs an answer, give it again."),
         ("cancelled", 0, |e| drop(e.remove(0)), "“A” was moved or cancelled, so your Yes wasn't sent. If it still needs an answer, give it again."),
         ("answered elsewhere", 0, |e| e[0].guests[1].answer = Response::Declined, "You answered “A” somewhere else since: No. Your Yes wasn't sent."),
