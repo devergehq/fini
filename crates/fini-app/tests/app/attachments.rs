@@ -1104,3 +1104,91 @@ fn att_40_sync_summaries_reach_the_list_through_the_mirror() {
     assert!(!mb.attachments.contains_key(&MessageId::new("m-invite")), "an invite is not counted");
     assert!(mb.invites.contains(&MessageId::new("m-invite")));
 }
+
+// ---- records from the source (REQ-ATT-01, REQ-PRV-40) --------------------
+
+/// A made-up message: a logo the body draws, a PDF and a file whose name needs decoding.
+fn source() -> Vec<u8> {
+    let b = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    format!(
+        "From: =?utf-8?Q?B=C3=A9a?= <bea@vendor.example>\r\nSubject: =?utf-8?Q?R=C3=A9sum=C3=A9?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/html\r\n\r\n<p><img src=\"cid:logo1\"> <a href=\"https://www.dropbox.com/s/abc/plan.pdf\">plan</a></p>\r\n--m\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo1>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--m\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"Q3 report.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--m\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename*=utf-8\'\'d%C3%A9tail.csv\r\n\r\na,b\r\n--m--\r\n",
+        b(b"\x89PNG\r\n\x1a\nlogo"),
+        b(&pdf("q3"))
+    )
+    .into_bytes()
+}
+
+fn stored_message(e: &Env, id: &str) {
+    let mut m = fini_core::Message::fixture(id, "t1", "a");
+    m.date_ms = NOW - DAY;
+    e.store.upsert_synced_message(&m).unwrap();
+}
+
+/// Every attachment is recorded from the source, with what the record says of it: nothing is asked of Gmail and no second copy is kept.
+#[test]
+fn att_01_records_come_from_the_source() {
+    let e = env();
+    let cache = e.cache(cache::DEFAULT_CAP);
+    let (a, id) = (AccountId::new("a"), MessageId::new("m1"));
+    stored_message(&e, "m1");
+    cache::from_source(&cache, &a, "m1", &source()).unwrap();
+    let mut got = e.store.attachments_for_message(&a, &id).unwrap();
+    got.sort_by(|x, y| x.id.cmp(&y.id));
+    let short: Vec<_> = got.iter().map(|r| (r.filename.as_str(), r.declared_type.as_str(), r.disposition)).collect();
+    assert_eq!(short.len(), 4, "{short:?}");
+    assert_eq!(got[0].disposition, Disposition::CloudLink);
+    assert_eq!(short[1], ("logo.png", "image/png", Disposition::Inline));
+    assert_eq!(got[1].content_id.as_deref(), Some("logo1"));
+    assert_eq!(short[2], ("Q3 report.pdf", "application/pdf", Disposition::Attachment));
+    assert_eq!((got[2].size, got[2].date_ms), (pdf("q3").len() as u64, NOW - DAY));
+    assert_eq!((got[2].sender.as_str(), got[2].subject.as_str()), ("B\u{e9}a <bea@vendor.example>", "R\u{e9}sum\u{e9}"));
+    assert_eq!(short[3].0, "d\u{e9}tail.csv");
+    assert!(files_under(&e.paths.blobs()).is_empty(), "no second copy");
+    // Again, as after a quit in between: the same records.
+    cache::from_source(&cache, &a, "m1", &source()).unwrap();
+    assert_eq!(e.store.attachments_for_message(&a, &id).unwrap().len(), 4);
+}
+
+/// Records Fini made from Gmail's list before the update stay as they are, with the
+/// files cached for them.
+#[test]
+fn att_01_records_from_gmails_list_stay() {
+    let e = env();
+    let cache = e.cache(cache::DEFAULT_CAP);
+    let (a, id) = (AccountId::new("a"), MessageId::new("m1"));
+    stored_message(&e, "m1");
+    let mut old = record("a:m1:1", "m1", "Q3 report.pdf", 10);
+    cache.put(&mut old, &pdf("q3"), NOW).unwrap();
+    cache::from_source(&cache, &a, "m1", &source()).unwrap();
+    let mut got = e.store.attachments_for_message(&a, &id).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].part_id, old.part_id);
+    assert_eq!(cache.get(&mut got[0], NOW).unwrap().unwrap().to_vec(), pdf("q3"));
+}
+
+/// A file shown from its stored record, with only the source stored, opens from that and
+/// asks for no download.
+#[test]
+fn att_01_a_file_opens_from_the_stored_source() {
+    let mut r = reader(&[]);
+    stored_message(&r.env, "t1-m1");
+    let desktop = Arc::new(RecordingDesktop::default());
+    let storage = fini_app::storage::Storage::new(r.env.store.clone(), desktop, r.env.root.join("Downloads"));
+    storage.raw.put("t1-m1", &source()).unwrap();
+    storage.install(None);
+    // A launch empties the decrypt folder, so the hand-off's own folder comes after it.
+    let handoff = r.env.handoff(r.desktop.clone());
+    att::area(&mut r.w, |a, _| a.services.as_mut().unwrap().handoff = handoff);
+    cache::from_source(&r.env.cache(cache::DEFAULT_CAP), &AccountId::new("a"), "t1-m1", &source()).unwrap();
+    let records = r.env.store.attachments_for_message(&AccountId::new("a"), &MessageId::new("t1-m1")).unwrap();
+    att::area(&mut r.w, |a, _| a.show(records, "<img src=\"cid:logo1\">".into()));
+    r.w.requests.clear();
+    key(&mut r.w, "tab");
+    assert_eq!(att::area(&mut r.w, |a, _| a.strip.focused_record().map(|r| r.filename.clone())).unwrap().as_deref(), Some("Q3 report.pdf"));
+    key(&mut r.w, "enter");
+    fini_app::storage::uninstall();
+    let calls = r.desktop.calls();
+    let [Call::Open(path)] = calls.as_slice() else { panic!("{calls:?}") };
+    assert_eq!(std::fs::read(path).unwrap(), pdf("q3"));
+    assert!(r.w.requests.is_empty(), "nothing asked for");
+}

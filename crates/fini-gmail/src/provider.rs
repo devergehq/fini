@@ -16,7 +16,7 @@ use base64::Engine;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use reqwest::{Method, StatusCode};
 use fini_provider::model::{self as m, MailboxShape};
-use fini_provider::{AuthFailure, Provider, ProviderError, ProviderResult};
+use fini_provider::{AuthFailure, Provider, ProviderError, ProviderResult, WholeMessage};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use crate::pace::Pacer;
@@ -471,6 +471,48 @@ pub fn message_meta(msg: &Message) -> ProviderResult<m::MessageMeta> {
     })
 }
 
+/// The same from a `format=raw` message, whose headers are in its source. Gmail decodes
+/// the words of the headers it gives as metadata (RFC 2047); here Fini does.
+fn whole_message(mut msg: Message) -> ProviderResult<(m::MessageMeta, Vec<u8>)> {
+    let raw = decode_b64url(msg.raw.take().as_deref().ok_or_else(|| ProviderError::Protocol("no raw".into()))?)?;
+    let headers = fini_mime::headers::parse_header_section(&raw[..fini_mime::headers::body_offset(&raw)]);
+    let headers = headers.into_iter().map(|h| Header { name: h.name, value: h.value.trim().to_string() }).collect();
+    msg.payload = Some(MessagePart { headers, ..Default::default() });
+    let mut meta = message_meta(&msg)?;
+    let words = fini_mime::headers::decode_words;
+    meta.subject = meta.subject.map(|s| words(&s));
+    for a in meta.from.iter_mut().chain(&mut meta.to).chain(&mut meta.cc) {
+        a.name = a.name.take().map(|n| words(&n));
+    }
+    Ok((meta, raw))
+}
+
+/// Asks for each message, a few at a time, and keeps what came when one failed. Those
+/// already on their way are waited for; no more are sent.
+async fn keep_answered<T, F>(ids: &[String], ask: impl Fn(String) -> F) -> (Vec<(String, Option<T>)>, Option<ProviderError>)
+where
+    F: std::future::Future<Output = ProviderResult<Option<T>>>,
+{
+    let failed = std::sync::Mutex::new(None);
+    let asked = stream::iter(ids.iter().cloned()).map(|id| {
+        let (failed, ask) = (&failed, &ask);
+        async move {
+            if failed.lock().unwrap().is_some() {
+                return None;
+            }
+            match ask(id.clone()).await {
+                Ok(got) => Some((id, got)),
+                Err(e) => {
+                    failed.lock().unwrap().get_or_insert(e);
+                    None
+                }
+            }
+        }
+    });
+    let kept = asked.buffered(METADATA_CONCURRENCY).filter_map(|m| async move { m }).collect().await;
+    (kept, failed.into_inner().unwrap())
+}
+
 fn decode_b64url(s: &str) -> ProviderResult<Vec<u8>> {
     let t = s.trim_end_matches('=');
     URL_SAFE_NO_PAD
@@ -603,25 +645,25 @@ impl Provider for GmailProvider {
     }
 
     async fn get_messages_kept(&self, ids: &[String]) -> (Vec<(String, Option<m::MessageMeta>)>, Option<ProviderError>) {
-        let failed = std::sync::Mutex::new(None);
-        let asked = stream::iter(ids.iter().cloned()).map(|id| {
-            let failed = &failed;
-            async move {
-                // Those already on their way are waited for; no more are sent.
-                if failed.lock().unwrap().is_some() {
-                    return None;
-                }
-                match self.look_up(&id).await {
-                    Ok(meta) => Some((id, meta)),
-                    Err(e) => {
-                        failed.lock().unwrap().get_or_insert(e);
-                        None
-                    }
+        keep_answered(ids, |id| async move { self.look_up(&id).await }).await
+    }
+
+    async fn get_whole_kept(&self, ids: &[String]) -> (Vec<(String, Option<WholeMessage>)>, Option<ProviderError>) {
+        keep_answered(ids, |id| async move {
+            let got = self.get_json::<Message>(&format!("messages/{id}"), &[("format", "raw".into())]).await;
+            match got.and_then(whole_message) {
+                Ok((meta, raw)) => Ok(Some((meta, Some(raw)))),
+                Err(ProviderError::NotFound) => Ok(None),
+                Err(e @ (ProviderError::RateLimited { .. } | ProviderError::Offline(_) | ProviderError::Auth(_))) => Err(e),
+                // One source that will not come must not hold up the mail behind it: its
+                // row comes without it.
+                Err(e) => {
+                    tracing::warn!(error = ?e, "gmail: a message's source did not come; asking for its headers");
+                    Ok(self.look_up(&id).await?.map(|meta| (meta, None)))
                 }
             }
-        });
-        let kept = asked.buffered(METADATA_CONCURRENCY).filter_map(|m| async move { m }).collect().await;
-        (kept, failed.into_inner().unwrap())
+        })
+        .await
     }
 
     async fn look_up(&self, id: &str) -> ProviderResult<Option<m::MessageMeta>> {

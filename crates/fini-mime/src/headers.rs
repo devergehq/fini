@@ -121,6 +121,17 @@ pub fn address_domain(value: &str) -> Option<String> {
     }
 }
 
+/// A header value with its RFC 2047 words decoded.
+pub fn decode_words(s: &str) -> String {
+    if !s.contains("=?") {
+        return s.to_string();
+    }
+    // mail-parser decodes them in a message of one header.
+    let raw = format!("Subject: {s}\r\n\r\n");
+    let msg = mail_parser::MessageParser::new().parse(raw.as_bytes());
+    msg.and_then(|m| m.subject().map(str::to_string)).unwrap_or_else(|| s.to_string())
+}
+
 /// The display name of an address header's first address, when that address
 /// is `email`: unquoted, RFC 2047 words decoded. `None` when it has none.
 pub fn display_name_of(value: &str, email: &str) -> Option<String> {

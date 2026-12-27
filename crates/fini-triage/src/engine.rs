@@ -363,6 +363,45 @@ impl Triage {
         IngestOutcome { key, class: c.class, delta, screened, notification }
     }
 
+    /// The source of a message has come that was classified as `was` without it
+    /// (REQ-PRV-42): work its class out again. A class the user chose, or one that has
+    /// changed since, stays, and so does that of mail out of the inbox. Only the class
+    /// and what is read from the source with it change: nothing is notified, screened or
+    /// undone, and what the rules do besides classifying was done when the mail came.
+    /// Whether the class changed.
+    pub fn classify_late(&mut self, mut it: MailItem, was: MailClass) -> bool {
+        let acct = it.message.account_id.clone();
+        let mk = MessageKey { account: acct.clone(), message: it.message.id.clone() };
+        let Some(held) = self.inbox.message(&mk).cloned() else { return false };
+        let key = ThreadKey { account: acct.clone(), thread: held.thread_id.clone() };
+        if !held.in_inbox() || fini_core::class::class_of(&held.labels) != Some(was) || self.thread_override(&key).is_some() {
+            return false;
+        }
+        it.message = held;
+        let ctx = ClassifyContext { thread_override: None, screened_in: self.screener.is_screened_in(&acct, &it), screener_on: false };
+        let c = self.pipeline.classify(&it, &ctx);
+        let first_time = self.screener.is_first_time(&acct, &it) && !self.pipeline.any_rule_matches(&it);
+        // Markers the user's yes to this sender cleared do not come back (REQ-TRI-40).
+        let possibly_critical = match self.screener.decision_for(&acct, &it) {
+            Some((_, Decision::In { .. })) => self.inbox.meta(&mk).map(|m| m.possibly_critical.clone()),
+            _ => self.keywords.scan(&it, &c),
+        };
+        let others: Vec<Label> = MailClass::ALL.into_iter().filter(|x| *x != c.class).map(Label::Class).collect();
+        let delta = LabelDelta::effective(&it.message, &[Label::Class(c.class)], &others);
+        delta.apply(&mut it.message.labels);
+        let changed = c.class != was;
+        if changed {
+            let pd = provider_delta(&delta, self.local_only(&acct));
+            let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key)].into_iter().collect();
+            self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
+            self.queue.enqueue("Classify", vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
+        }
+        let new_sender = c.class == MailClass::Critical && first_time;
+        let meta = MessageMeta { sender_key: SenderKey::for_item(&it), classification: c, possibly_critical: possibly_critical.unwrap_or_default(), new_sender };
+        self.inbox.insert_classified(it.message, meta);
+        changed
+    }
+
     // ── Actions ─────────────────────────────────────────────────────────
 
     fn toast_for(&mut self, text: String, now_ms: i64) -> Toast {

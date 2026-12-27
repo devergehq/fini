@@ -71,6 +71,25 @@ pub const SOURCE_CONCURRENCY: usize = 8;
 /// Messages asked for by id at each tick between two syncs (REQ-PRV-13): few, so that
 /// a message the user opens waits for one round trip at most.
 pub const LOOK_UPS_PER_TICK: usize = 3;
+/// Saved state: a mark for each inbox message whose source is still to come, by id.
+const LATE: &str = "late/";
+/// How often such a source is asked for, a poll interval apart, when the answer is an
+/// error that is the message's own. Then the mark goes, and only opening it asks again.
+const LATE_TRIES: u32 = 5;
+
+/// The mark. It is saved before the message's row and goes when the source, and all that
+/// is worked out from it, is stored: a quit in between loses nothing (REQ-PRV-42).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Late {
+    /// The message's date: the newest come first.
+    at: i64,
+    /// The class Fini gave the message without its source.
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    tries: u32,
+}
+
 /// Saved state: the ids each page of a resync listed, by page.
 const LISTED: &str = "resync/listed/";
 /// Saved state: the ids to ask for, because the resync did not list them.
@@ -137,6 +156,14 @@ pub struct AccountSync {
     listing: Option<Listing>,
     /// Stored messages whose source the provider was too busy to send.
     owed: Vec<String>,
+    /// The marks of [`LATE`], as saved.
+    late: HashMap<String, Late>,
+    /// Marked messages whose source is here, for [`AccountSync::take_late`].
+    late_ready: Vec<String>,
+    /// Those, and the ones taken, until [`AccountSync::late_done`].
+    late_out: HashSet<String>,
+    /// A marked source failed: the others wait for the next poll too.
+    late_paused: bool,
     /// Something was fetched in this cycle.
     progressed: bool,
     /// Messages held here that a resync did not list: each is asked for by its id, and
@@ -152,6 +179,16 @@ pub struct AccountSync {
     /// The user's chosen polling interval (REQ-SET-21): used whenever the window is not
     /// focused (hidden, closed, or in the background).
     poll_ms: u64,
+}
+
+/// Takes label `id` off a message's row, also where the row has it by name: Fini writes
+/// the name while Gmail has not given the label an id yet, and a name left behind would
+/// put the label back.
+fn take_label(m: &mut MessageMeta, id: &str, names: &HashMap<String, String>) {
+    m.mailboxes.remove(id);
+    if let Some(name) = names.get(id) {
+        m.mailboxes.remove(name);
+    }
 }
 
 impl AccountSync {
@@ -183,6 +220,10 @@ impl AccountSync {
             removed: Vec::new(),
             listing: None,
             owed: Vec::new(),
+            late: HashMap::new(),
+            late_ready: Vec::new(),
+            late_out: HashSet::new(),
+            late_paused: false,
             progressed: false,
             unlisted: VecDeque::new(),
             look_up_paused: true,
@@ -193,6 +234,13 @@ impl AccountSync {
         };
         s.refresh_pending();
         s.unlisted = s.store.saved_state(&s.account, UNLISTED).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        match s.store.saved_states(&s.account, LATE) {
+            Ok(marks) => {
+                let read = |(k, v): (String, Vec<u8>)| Some((k.strip_prefix(LATE)?.to_string(), serde_json::from_slice(&v).ok()?));
+                s.late = marks.into_iter().filter_map(read).collect();
+            }
+            Err(e) => tracing::warn!(account = %s.account.as_str(), error = %e, "sync: could not read which sources are still to come"),
+        }
         if let Some(p) = s.store.full_sync(&s.account) {
             s.status.state = full_sync_state(&p);
             s.status.first_sync = first_sync_progress(&p);
@@ -223,6 +271,73 @@ impl AccountSync {
     /// it is asked for again. The message is not to be classified without it.
     pub fn owes_source(&self, id: &str) -> bool {
         self.owed.iter().any(|o| o == id)
+    }
+
+    /// Messages that have been in the store without their source, and now have it, each
+    /// with the class Fini gave it without (`None`: it had its class already). The caller
+    /// works out again what depends on the source, then calls [`AccountSync::late_done`].
+    pub fn take_late(&mut self) -> Vec<(String, Option<String>)> {
+        let ready = std::mem::take(&mut self.late_ready);
+        ready.into_iter().map(|id| (id.clone(), self.late.get(&id).and_then(|l| l.class.clone()))).collect()
+    }
+
+    /// What the sources of these messages changed is stored: their marks go.
+    pub fn late_done(&mut self, ids: &[String]) {
+        self.forget_late(ids);
+    }
+
+    /// Fini classified these messages without their source, each as named. The marks are
+    /// saved before the classes are: a class without one would stay as it is.
+    pub fn classified_without_source(&mut self, classes: Vec<(String, String)>) {
+        if self.raw.is_none() {
+            return;
+        }
+        let mark = |(id, class): (String, String)| {
+            let held = self.late.get(&id).cloned();
+            let mark = held.or_else(|| Some(Late { at: self.store.message(&self.account, &id)?.internal_date_ms, ..Default::default() }))?;
+            Some((id, Late { class: Some(class), ..mark }))
+        };
+        let marks: Vec<_> = classes.into_iter().filter_map(mark).collect();
+        if let Err(e) = self.mark_late(marks) {
+            tracing::warn!(account = %self.account.as_str(), error = ?e, "sync: not saved that a source is still to come");
+        }
+    }
+
+    /// How many sources of inbox mail are still to come.
+    pub fn sources_to_come(&self) -> usize {
+        self.late.len()
+    }
+
+    fn mark_late(&mut self, marks: Vec<(String, Late)>) -> Result<(), ProviderError> {
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let saved = marks.iter().map(|(id, l)| (format!("{LATE}{id}"), Some(serde_json::to_vec(l).expect("serialisable")))).collect();
+        self.store.save_states(&self.account, saved).map_err(save_failed)?;
+        self.late.extend(marks);
+        Ok(())
+    }
+
+    fn forget_late(&mut self, ids: &[String]) {
+        let marked: Vec<&String> = ids.iter().filter(|id| self.late.contains_key(*id)).collect();
+        if marked.is_empty() {
+            return;
+        }
+        let gone = marked.iter().map(|id| (format!("{LATE}{id}"), None)).collect();
+        if let Err(e) = self.store.save_states(&self.account, gone) {
+            // The next launch does it again, from the source that is here.
+            tracing::warn!(account = %self.account.as_str(), error = %e, "sync: a mark that is done could not be removed");
+        }
+        for id in ids {
+            self.late.remove(id);
+            self.late_out.remove(id);
+        }
+        self.late_ready.retain(|id| !ids.contains(id));
+    }
+
+    /// Whether marked sources can be asked for now.
+    fn late_waits(&self) -> bool {
+        self.raw.is_some() && !self.late_paused && self.late.len() > self.late_out.len()
     }
 
     /// Messages the provider said are deleted for good since the last call.
@@ -260,6 +375,7 @@ impl AccountSync {
             // Pull the next poll in to the shorter interval.
             let now = self.clock.now_ms();
             self.next_due_ms = self.next_due_ms.min(now + FOCUSED_POLL_MS.min(self.poll_ms));
+            self.next_poll_ms = self.next_poll_ms.min(self.next_due_ms);
             self.status.next_due_ms = Some(self.next_due_ms);
         }
         self.focused = focused;
@@ -311,11 +427,12 @@ impl AccountSync {
     /// provider (REQ-PLT-16). Works offline and in every auth state; nothing is dropped.
     pub fn apply_local(&mut self, ops: Vec<LabelOp>) {
         let shape = self.provider.mailbox_shape();
+        let names = self.store.label_names(&self.account);
         for op in ops {
             for id in &op.message_ids {
                 if let Some(mut m) = self.store.message(&self.account, id) {
                     for l in &op.remove {
-                        m.mailboxes.remove(l);
+                        take_label(&mut m, l, &names);
                     }
                     for l in &op.add {
                         if shape == MailboxShape::Folder {
@@ -381,8 +498,9 @@ impl AccountSync {
                     self.save_unlisted();
                 }
                 self.status.catching_up = false;
-                // A full sync still going carries on at the next tick.
-                self.next_due_ms = if self.store.full_sync(&self.account).is_some() { now } else { now + self.poll_interval_ms() };
+                // A full sync still going, or sources still to come, carry on at the next tick.
+                let more = self.store.full_sync(&self.account).is_some() || self.late_waits();
+                self.next_due_ms = if more { now } else { now + self.poll_interval_ms() };
                 self.status.last_ok_ms = Some(now);
             }
             Err(e) => self.on_error(e, now),
@@ -403,6 +521,7 @@ impl AccountSync {
             set_aside = self.status.set_aside,
             full_sync_fetched = ?full,
             first_sync = ?self.status.first_sync,
+            sources_to_come = self.late.len(),
             api_calls_min = usage.map(|u| u.calls),
             api_units_min = usage.map(|u| u.units),
             next_in_s = self.next_due_ms.saturating_sub(now) / 1000,
@@ -418,14 +537,21 @@ impl AccountSync {
         with_priority(Priority::Interactive, self.flush_outbox()).await?;
         self.fetch_owed().await?;
         let budget = self.fetch_per_cycle.saturating_mul(WITH_SOURCE);
-        let backfilling = |p: &Option<FullSyncProgress>| p.as_ref().is_some_and(|p| p.reason == FullSyncReason::Initial && p.phase == FullSyncPhase::Backfill);
+        let backfilling = |p: &Option<FullSyncProgress>| p.as_ref().is_some_and(|p| p.reason == FullSyncReason::Initial && p.phase.in_background());
         let mut fetched = 0;
         let progress = self.store.full_sync(&self.account);
         if !backfilling(&progress) {
             match progress {
                 Some(_) => fetched = self.full_sync_step(budget).await?,
                 None if self.store.cursor(&self.account).is_none() => fetched = self.full_sync_step(budget).await?,
-                None => self.incremental().await?,
+                // While sources are still to come a cycle follows on the last at once: new
+                // mail is asked for as often as ever.
+                None if self.late_waits() && self.clock.now_ms() < self.next_poll_ms => {}
+                None => {
+                    self.incremental().await?;
+                    self.next_poll_ms = self.clock.now_ms() + self.poll_interval_ms();
+                    self.late_paused = false;
+                }
             }
         }
         // A first sync's backfill: new mail first (history.list, interactive), then one
@@ -456,8 +582,11 @@ impl AccountSync {
         match self.store.full_sync(&self.account) {
             None => self.status.state = SyncState::Ok,
             // Backfilling: new mail is current; the progress line says the rest.
-            Some(p) if p.reason == FullSyncReason::Initial && p.phase == FullSyncPhase::Backfill => self.status.state = SyncState::Ok,
+            Some(p) if p.reason == FullSyncReason::Initial && p.phase.in_background() => self.status.state = SyncState::Ok,
             Some(_) => {}
+        }
+        if self.store.full_sync(&self.account).is_none() && self.late_waits() {
+            with_priority(Priority::Backfill, self.late_step()).await?;
         }
         Ok(())
     }
@@ -600,11 +729,10 @@ impl AccountSync {
     /// inbox is not fetched here (its list row needs metadata only); its source comes when
     /// it is opened. A source already cached is read, not fetched; a message already
     /// verified is not verified again. A failed fetch leaves the message unverified;
-    /// classification and the reader fetch it when they need it. One the provider was too
-    /// busy for is owed and asked for again: the error says so.
-    async fn fetch_sources(&mut self, metas: &[MessageMeta]) -> Result<(), ProviderError> {
+    /// the caller gets it back with its error.
+    async fn fetch_sources(&mut self, metas: &[MessageMeta]) -> Vec<(String, ProviderError)> {
         if self.local_auth.is_none() && self.raw.is_none() {
-            return Ok(());
+            return vec![];
         }
         let dns = self.local_auth.clone();
         let mut work: Vec<(String, bool, Option<Vec<u8>>)> = vec![];
@@ -618,7 +746,7 @@ impl AccountSync {
             }
         }
         if work.is_empty() {
-            return Ok(());
+            return vec![];
         }
         let provider = self.provider.clone();
         let (cache, account) = (self.raw.clone(), self.account.clone());
@@ -638,16 +766,14 @@ impl AccountSync {
             .collect()
             .await;
         let mut checks = vec![];
-        let mut busy = None;
+        let mut missing = vec![];
         for (id, verify, raw) in fetched {
             let raw = match raw {
                 Ok(raw) => raw,
-                Err(e @ ProviderError::RateLimited { .. }) => {
-                    self.owed.push(id);
-                    busy = Some(e);
+                Err(e) => {
+                    missing.push((id, e));
                     continue;
                 }
-                Err(_) => continue,
             };
             self.progressed = true;
             if let Some(c) = &self.raw {
@@ -670,7 +796,77 @@ impl AccountSync {
                 self.store.set_local_auth(&self.account, &id, &result);
             }
         }
+        missing
+    }
+
+    /// Fetches the sources of inbox mail that is to be classified with them. One that did
+    /// not come is marked; one the provider was too busy for is owed too, and asked for
+    /// again before its message is classified: the error says so.
+    async fn need_sources(&mut self, metas: &[MessageMeta]) -> Result<(), ProviderError> {
+        let missing = self.fetch_sources(metas).await;
+        if self.raw.is_some() {
+            let at: HashMap<&str, i64> = metas.iter().map(|m| (m.provider_message_id.as_str(), m.internal_date_ms)).collect();
+            let new = missing.iter().filter(|(id, _)| !self.late.contains_key(id));
+            let marks = new.map(|(id, _)| (id.clone(), Late { at: at[id.as_str()], ..Default::default() })).collect();
+            self.mark_late(marks)?;
+        }
+        let mut busy = None;
+        for (id, e) in missing {
+            if matches!(e, ProviderError::RateLimited { .. }) {
+                self.owed.push(id);
+                busy = Some(e);
+            }
+        }
         busy.map_or(Ok(()), Err)
+    }
+
+    /// Fetches some of the sources still to come, newest first. Mail that left the inbox
+    /// meanwhile is not asked for; mail the user opened has its source already.
+    async fn late_step(&mut self) -> Result<(), ProviderError> {
+        // These run in the ticks between two polls, and here one follows on the other.
+        self.look_up_unlisted().await;
+        let started = self.clock.now_ms();
+        let mut left = self.fetch_per_cycle as usize;
+        while left > 0 && self.late_waits() && self.clock.now_ms().saturating_sub(started) < CYCLE_MS {
+            let mut next: Vec<(i64, String)> = self.late.iter().filter(|(id, _)| !self.late_out.contains(*id)).map(|(id, l)| (l.at, id.clone())).collect();
+            next.sort_unstable_by(|a, b| b.cmp(a));
+            // Half a cycle's at a time, to look at the clock in between.
+            next.truncate(left.min((self.fetch_per_cycle as usize).div_ceil(2)));
+            left -= next.len();
+            let (mut metas, mut gone) = (vec![], vec![]);
+            for (_, id) in next {
+                match self.store.message(&self.account, &id).filter(|m| m.mailboxes.contains("INBOX")) {
+                    Some(m) => metas.push(m),
+                    None => gone.push(id),
+                }
+            }
+            let missing = self.fetch_sources(&metas).await;
+            let here = metas.into_iter().map(|m| m.provider_message_id).filter(|id| !missing.iter().any(|(m, _)| m == id));
+            for id in here {
+                self.late_out.insert(id.clone());
+                self.late_ready.push(id);
+            }
+            let (mut again, mut stop) = (vec![], None);
+            for (id, e) in missing {
+                match e {
+                    ProviderError::NotFound => gone.push(id),
+                    ProviderError::Http { .. } | ProviderError::Protocol(_) => {
+                        let mark = self.late[&id].clone();
+                        tracing::warn!(account = %self.account.as_str(), error = ?e, tries = mark.tries + 1, "sync: a source still to come failed");
+                        self.late_paused = true;
+                        match mark.tries + 1 < LATE_TRIES {
+                            true => again.push((id, Late { tries: mark.tries + 1, ..mark })),
+                            false => gone.push(id),
+                        }
+                    }
+                    e => stop = Some(e),
+                }
+            }
+            self.forget_late(&gone);
+            self.mark_late(again)?;
+            stop.map_or(Ok(()), Err)?;
+        }
+        Ok(())
     }
 
     /// Asks again for the sources the provider was too busy to send.
@@ -679,21 +875,56 @@ impl AccountSync {
             return Ok(());
         }
         let metas: Vec<MessageMeta> = std::mem::take(&mut self.owed).iter().filter_map(|id| self.store.message(&self.account, id)).collect();
-        self.fetch_sources(&metas).await
+        self.need_sources(&metas).await
     }
 
     /// Fetches metadata and stores each message that came, whatever became of the others.
-    /// Returns the answered ids, the messages, and the first error.
-    async fn fetch_metas(&mut self, ids: &[String]) -> (HashSet<String>, Vec<MessageMeta>, Option<ProviderError>) {
+    /// Returns the answered ids, the messages, and the first error. With `later`, the
+    /// inbox mail among them is marked: its sources come last.
+    async fn fetch_metas(&mut self, ids: &[String], later: bool) -> (HashSet<String>, Vec<MessageMeta>, Option<ProviderError>) {
         let (kept, err) = self.provider.get_messages_kept(ids).await;
         let answered: HashSet<String> = kept.iter().map(|(id, _)| id.clone()).collect();
         let metas: Vec<MessageMeta> = kept.into_iter().filter_map(|(_, m)| m).collect();
+        if later && self.raw.is_some() {
+            let inbox = metas.iter().filter(|m| m.mailboxes.contains("INBOX"));
+            let marks = inbox.map(|m| (m.provider_message_id.clone(), Late { at: m.internal_date_ms, ..Default::default() })).collect();
+            if let Err(e) = self.mark_late(marks) {
+                return (HashSet::new(), vec![], Some(e));
+            }
+        }
         self.progressed |= !answered.is_empty();
         for meta in &metas {
             self.store.put_message(&self.account, meta.clone());
         }
         self.arrived.extend(metas.iter().map(|m| m.provider_message_id.clone()));
         (answered, metas, err)
+    }
+
+    /// The same with each message's source, in one call where the provider can. The row is
+    /// stored first, then the source.
+    async fn fetch_whole(&mut self, ids: &[String]) -> (HashSet<String>, Vec<MessageMeta>, Option<ProviderError>) {
+        let Some(cache) = self.raw.clone() else { return self.fetch_metas(ids, false).await };
+        let (mut answered, mut metas) = (HashSet::new(), vec![]);
+        // A few at a time: their sources are in memory together.
+        for ids in ids.chunks(FETCH_PER_CYCLE as usize) {
+            let (kept, err) = self.provider.get_whole_kept(ids).await;
+            self.progressed |= !kept.is_empty();
+            for (id, got) in kept {
+                if let Some((meta, raw)) = got {
+                    self.store.put_message(&self.account, meta.clone());
+                    self.arrived.push(id.clone());
+                    if let Some(raw) = raw {
+                        cache.put(&self.account, &id, &raw);
+                    }
+                    metas.push(meta);
+                }
+                answered.insert(id);
+            }
+            if err.is_some() {
+                return (answered, metas, err);
+            }
+        }
+        (answered, metas, None)
     }
 
     /// Replace label names with Gmail ids, creating labels that do not exist yet.
@@ -754,7 +985,7 @@ impl AccountSync {
             let initial = progress.reason == FullSyncReason::Initial;
             let size = match (initial, progress.phase) {
                 (false, _) => RESYNC_PAGE,
-                (true, FullSyncPhase::Backfill) => BACKFILL_PAGE,
+                (true, p) if p.in_background() => BACKFILL_PAGE,
                 (true, _) => PRIORITY_PAGE,
             };
             let here = |l: &Listing| l.phase == progress.phase && l.token == progress.next_page_token;
@@ -783,12 +1014,14 @@ impl AccountSync {
                     Listing { phase: progress.phase, token: progress.next_page_token.clone(), page, left, uncached }
                 }
             };
-            let each = if initial && progress.phase == FullSyncPhase::Inbox { WITH_SOURCE } else { 1 };
+            let whole = initial && progress.phase.with_source();
+            let later = initial && progress.phase.in_background();
+            let each = if whole { WITH_SOURCE } else { 1 };
             // Half a budget at a time, to look at the clock in between.
             let n = listing.left.len().min((budget - fetched).min(budget.div_ceil(2)).div_ceil(each) as usize);
             let missing: Vec<String> = listing.left.iter().take(n).cloned().collect();
             if !missing.is_empty() {
-                let (answered, metas, mut err) = self.fetch_metas(&missing).await;
+                let (answered, metas, mut err) = if whole { self.fetch_whole(&missing).await } else { self.fetch_metas(&missing, later).await };
                 listing.left.retain(|id| !answered.contains(id));
                 // New mail found by a full sync rather than history.list: mail a resync
                 // finds for the first time arrived in the gap, and mail dated after a first
@@ -801,9 +1034,9 @@ impl AccountSync {
                         self.new_mail.push(id.clone());
                     }
                 }
-                // A backfill loads metadata only: no source, no verification.
-                if !(initial && progress.phase == FullSyncPhase::Backfill) {
-                    err = self.fetch_sources(&metas).await.err().or(err);
+                // What loads in the background gets its sources when all rows are in.
+                if !later {
+                    err = self.need_sources(&metas).await.err().or(err);
                 }
                 progress.messages_fetched += answered.len() as u32;
                 fetched = fetched.saturating_add((answered.len() as u32).saturating_mul(each));
@@ -829,16 +1062,17 @@ impl AccountSync {
             pages += 1;
             if page.next_page_token.is_none() {
                 match (initial, progress.phase) {
-                    (true, FullSyncPhase::Inbox) => progress.phase = FullSyncPhase::Recent,
+                    (true, FullSyncPhase::Inbox | FullSyncPhase::RecentInbox) => progress.phase = FullSyncPhase::Recent,
+                    (true, FullSyncPhase::OlderInbox) => progress.phase = FullSyncPhase::Backfill,
                     (true, FullSyncPhase::Recent) => {
-                        // The inbox and recent mail are in: from here new mail arrives
-                        // through history.list while older mail backfills.
-                        progress.phase = FullSyncPhase::Backfill;
+                        // Recent mail is in: from here new mail arrives through
+                        // history.list while older mail backfills.
+                        progress.phase = FullSyncPhase::OlderInbox;
                         self.store.set_cursor(&self.account, Some(progress.cursor_at_start.clone()));
                         self.store.set_full_sync(&self.account, Some(progress.clone()));
                         self.status.state = SyncState::Ok;
                         self.status.first_sync = first_sync_progress(&progress);
-                        tracing::info!(account = %self.account.as_str(), fetched = progress.messages_fetched, "sync: inbox and recent mail loaded; backfilling");
+                        tracing::info!(account = %self.account.as_str(), fetched = progress.messages_fetched, "sync: recent mail loaded; backfilling");
                         return Ok(fetched);
                     }
                     (true, FullSyncPhase::Backfill) => {
@@ -948,6 +1182,7 @@ impl AccountSync {
     /// this Mac.
     fn forget_message(&mut self, id: String) {
         self.store.remove_message(&self.account, &id);
+        self.forget_late(std::slice::from_ref(&id));
         if let Some(Err(e)) = self.raw.as_ref().map(|r| r.remove(&self.account, &id)) {
             tracing::warn!(account = %self.account.as_str(), kind = ?e.kind(), "sync: the source of a deleted message is still on this Mac");
         }
@@ -973,7 +1208,7 @@ impl AccountSync {
         self.refresh_labels().await?;
         let cursor_at_start = self.provider.current_cursor().await?;
         let total = self.provider.message_total().await.unwrap_or(None);
-        let phase = if reason == FullSyncReason::Initial { FullSyncPhase::Inbox } else { FullSyncPhase::Backfill };
+        let phase = if reason == FullSyncReason::Initial { FullSyncPhase::RecentInbox } else { FullSyncPhase::Backfill };
         let started_ms = Some(self.clock.now_ms());
         let p = FullSyncProgress { reason, cursor_at_start, next_page_token: None, pages_done: 0, messages_fetched: 0, phase, total, started_ms };
         self.store.set_full_sync(&self.account, Some(p.clone()));
@@ -992,6 +1227,7 @@ impl AccountSync {
         let mut to_fetch: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut label_ids: HashSet<String> = HashSet::new();
+        let names = self.store.label_names(&self.account);
         for ch in cs.changes {
             match ch {
                 Change::MessageAdded(r) => {
@@ -1016,7 +1252,14 @@ impl AccountSync {
                 Change::LabelsRemoved { provider_message_id, mailbox_ids } => {
                     if let Some(mut m) = self.store.message(&self.account, &provider_message_id) {
                         for l in &mailbox_ids {
-                            m.mailboxes.remove(l);
+                            // Other labels of Fini's own keep their name here: mail in the
+                            // Screener stays there when Gmail drops the label (REQ-TRI-16).
+                            match names.get(l).map(|n| fini_core::Label::parse(n)) {
+                                Some(fini_core::Label::Class(_)) => take_label(&mut m, l, &names),
+                                _ => {
+                                    m.mailboxes.remove(l);
+                                }
+                            }
                         }
                         self.store.put_message(&self.account, m);
                     }
@@ -1026,9 +1269,9 @@ impl AccountSync {
         if !to_fetch.is_empty() {
             // What came is kept and shown even if the rest did not: the cursor stays, so
             // the next cycle asks for the rest only.
-            let (_, metas, err) = self.fetch_metas(&to_fetch).await;
+            let (_, metas, err) = self.fetch_whole(&to_fetch).await;
             self.new_mail.extend(metas.iter().map(|m| m.provider_message_id.clone()));
-            let sources = self.fetch_sources(&metas).await;
+            let sources = self.need_sources(&metas).await;
             err.map_or(Ok(()), Err)?;
             sources?;
         }

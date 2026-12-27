@@ -1,7 +1,7 @@
 //! A parsed message: raw bytes, the top-down header list, and the RFC 8621 body split.
 
 use crate::headers::{address_domain, first, parse_header_section, RawHeader};
-use mail_parser::MessageParser;
+use mail_parser::{Message, MessageParser, MessagePart};
 
 /// A text/plain body with its `format=flowed` parameters (RFC 3676).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,31 +169,42 @@ pub fn attachment_parts(raw: &[u8]) -> Vec<AttachmentPart> {
 /// [`attachment_parts`] and the HTML bodies (for the `cid:` rule), from one parse.
 pub fn parts_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
     let Some(m) = MessageParser::new().parse(raw) else { return (vec![], vec![]) };
-    let html = m.root().html_body().filter(|p| p.is_content_type("text", "html")).filter_map(|p| p.text().map(|t| t.into_owned())).collect();
-    let parts = m.attachments()
-        .map(|p| {
-            let mime_type = p
-                .content_type()
-                .map(|c| format!("{}/{}", c.ctype().to_ascii_lowercase(), c.subtype().unwrap_or("octet-stream").to_ascii_lowercase()))
-                .unwrap_or_else(|| "application/octet-stream".into());
-            let name = p.attachment_name().map(str::trim).filter(|n| !n.is_empty());
-            let invite = mime_type == "text/calendar" || mime_type == "application/ics" || name.is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
-            let (label, file_name) = match (name, invite) {
-                (Some(n), _) => (n.to_string(), n.to_string()),
-                (None, true) => (INVITE_LABEL.to_string(), "invite.ics".to_string()),
-                (None, false) => ("attachment".to_string(), "attachment".to_string()),
-            };
-            let content_id = p.content_id().map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_string());
-            let disposition = p.content_disposition().map(|d| d.ctype().to_ascii_lowercase());
-            let inline = match disposition.as_deref() {
-                Some("inline") => true,
-                Some(_) => false,
-                None => content_id.is_some(),
-            };
-            AttachmentPart { label, file_name, mime_type, bytes: p.decoded().into_owned(), content_id, inline, kind: if invite { PartKind::Invite } else { PartKind::File } }
-        })
-        .collect();
-    (parts, html)
+    (m.attachments().map(|p| attachment_part(&p)).collect(), html_of(&m))
+}
+
+/// Every part that is a file or an inline image, those the body draws too, in order: what
+/// is recorded of a message (REQ-ATT-01). With the HTML bodies, from one parse.
+pub fn all_files_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
+    let Some(m) = MessageParser::new().parse(raw) else { return (vec![], vec![]) };
+    let named = |p: &MessagePart| p.attachment_name().is_some_and(|n| !n.trim().is_empty());
+    let file = |p: &MessagePart| !p.is_multipart() && (p.is_attachment() || named(p) || (p.content_id().is_some() && !p.is_text()));
+    (m.root().parts().filter(file).map(|p| attachment_part(&p)).collect(), html_of(&m))
+}
+
+fn html_of(m: &Message) -> Vec<String> {
+    m.root().html_body().filter(|p| p.is_content_type("text", "html")).filter_map(|p| p.text().map(|t| t.into_owned())).collect()
+}
+
+fn attachment_part(p: &MessagePart) -> AttachmentPart {
+    let mime_type = p
+        .content_type()
+        .map(|c| format!("{}/{}", c.ctype().to_ascii_lowercase(), c.subtype().unwrap_or("octet-stream").to_ascii_lowercase()))
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let name = p.attachment_name().map(str::trim).filter(|n| !n.is_empty());
+    let invite = mime_type == "text/calendar" || mime_type == "application/ics" || name.is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
+    let (label, file_name) = match (name, invite) {
+        (Some(n), _) => (n.to_string(), n.to_string()),
+        (None, true) => (INVITE_LABEL.to_string(), "invite.ics".to_string()),
+        (None, false) => ("attachment".to_string(), "attachment".to_string()),
+    };
+    let content_id = p.content_id().map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_string());
+    let disposition = p.content_disposition().map(|d| d.ctype().to_ascii_lowercase());
+    let inline = match disposition.as_deref() {
+        Some("inline") => true,
+        Some(_) => false,
+        None => content_id.is_some(),
+    };
+    AttachmentPart { label, file_name, mime_type, bytes: p.decoded().into_owned(), content_id, inline, kind: if invite { PartKind::Invite } else { PartKind::File } }
 }
 
 /// The message's attachments: label and decoded size in bytes.

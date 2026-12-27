@@ -197,8 +197,7 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
 }
 
 /// With the store open, each inbox message's source is sealed into the raw cache
-/// when sync fetches it, `cache::on_sync` reads its structure for attachment
-/// metadata, the reader's body source serves it from the store, and new windows'
+/// when sync fetches it, attachment metadata is read from that source, the reader's body source serves it from the store, and new windows'
 /// attachment areas get their services. Mail outside the inbox syncs as metadata
 /// only; its source is fetched once when the reader asks for it, then sealed and
 /// served the same way (REQ-PRV-40).
@@ -243,10 +242,13 @@ async fn usr_25_synced_messages_reach_raw_cache_reader_and_attachment_services()
         // The reader's installed body source reads the same bytes.
         let got = fini_app::reader::shared().borrow().source.raw(&fini_core::ids::MessageId::new(id.clone()));
         assert_eq!(got.as_deref(), Some(want.as_slice()));
-        // cache::on_sync asked for an inbox message's structure.
-        if inbox.contains(id) {
-            assert!(e.mock.requests().iter().any(|r| r.path.ends_with(&format!("messages/{id}")) && r.query.contains("format=full")), "{id}: on_sync ran");
+        if !inbox.contains(id) {
+            continue;
         }
+        // Its attachments are read from the same source: Gmail is asked for neither the
+        // message's structure nor a file.
+        let asked = |path: &str, query: &str| path.contains(&format!("messages/{id}")) && (query.contains("format=full") || path.contains("/attachments/"));
+        assert!(!e.mock.requests().iter().any(|r| asked(&r.path, &r.query)), "{id}");
     }
     // The raw cache is sealed on disk: no plaintext body in the cache dir.
     let first = String::from_utf8_lossy(&mock_raw(&e.mock, &ids[0])).lines().find(|l| l.starts_with("Subject:")).unwrap().to_string();

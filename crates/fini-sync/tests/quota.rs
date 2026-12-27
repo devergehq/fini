@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use fini_gmail::pace::{units_for, Pacer, GMAIL_QUOTA_UNITS_PER_MIN};
 use fini_provider::model::*;
-use fini_provider::{AccountId, Provider, ProviderError, ProviderKind, ProviderResult};
+use fini_provider::{AccountId, Provider, ProviderError, ProviderKind, ProviderResult, WholeMessage};
 use fini_sync::auth::ReauthError;
 use fini_sync::store::SyncStore;
 use fini_sync::*;
@@ -111,6 +111,7 @@ impl Provider for Gmail {
         self.call("messages", None, 5).await?;
         let all: Vec<_> = match q {
             Some("in:inbox") => self.mail.iter().filter(|m| m.2).collect(),
+            Some("in:inbox newer_than:90d") => self.mail.iter().filter(|m| m.2 && m.1 > NOW_MS - 90 * DAY_MS).collect(),
             Some(_) => self.mail.iter().filter(|m| m.1 > NOW_MS - 90 * DAY_MS).collect(),
             None => self.mail.iter().collect(),
         };
@@ -121,6 +122,18 @@ impl Provider for Gmail {
     }
     async fn get_messages(&self, _: &[String]) -> ProviderResult<Vec<MessageMeta>> {
         unused()
+    }
+    async fn get_whole_kept(&self, ids: &[String]) -> (Vec<(String, Option<WholeMessage>)>, Option<ProviderError>) {
+        use futures::StreamExt as _;
+        let got: Vec<_> = futures::stream::iter(ids.iter().cloned()).map(|id| async move { (self.get_raw(&id).await, id) }).buffered(8).collect().await;
+        let (mut kept, mut err) = (vec![], None);
+        for (raw, id) in got {
+            match raw {
+                Ok(raw) => kept.push((id.clone(), self.meta(&id).map(|m| (m, Some(raw))))),
+                Err(e) => err = err.or(Some(e)),
+            }
+        }
+        (kept, err)
     }
     async fn get_messages_kept(&self, ids: &[String]) -> (Vec<(String, Option<MessageMeta>)>, Option<ProviderError>) {
         use futures::StreamExt as _;
@@ -227,7 +240,9 @@ impl Clock for Paused {
 }
 
 struct Run {
+    /// Until every row was there, and every source of inbox mail too.
     took: Duration,
+    sources: Duration,
     /// The longest time without a new message on the progress line.
     still: Duration,
     /// When the first inbox rows and the first page of them were there.
@@ -235,7 +250,7 @@ struct Run {
     first_page: Duration,
 }
 
-/// Runs a first sync to its end, as `runtime::start` does: a pass, a second's rest.
+/// Runs a first sync to its end and until the last source is there, as `runtime::start` does: a pass, a second's rest.
 async fn first_sync(gmail: &Arc<Gmail>) -> (Run, Arc<MemorySyncStore>) {
     let id = AccountId::new("pat");
     let store = Arc::new(MemorySyncStore::new());
@@ -263,14 +278,23 @@ async fn first_sync(gmail: &Arc<Gmail>) -> (Run, Arc<MemorySyncStore>) {
         assert!(t0.elapsed() < Duration::from_secs(12 * 3600), "never finished: {n} messages");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    (Run { took: t0.elapsed(), still, first_rows: first_rows.unwrap(), first_page: first_page.unwrap() }, store)
+    let took = t0.elapsed();
+    while sync.sources_to_come() > 0 {
+        sync.tick().await;
+        let late: Vec<String> = sync.take_late().into_iter().map(|(id, _)| id).collect();
+        sync.late_done(&late);
+        assert!(t0.elapsed() < Duration::from_secs(24 * 3600), "the sources never all came");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    (Run { took, sources: t0.elapsed(), still, first_rows: first_rows.unwrap(), first_page: first_page.unwrap() }, store)
 }
 
 /// Nothing is missing, and nothing Gmail answered was asked for again.
 fn everything_once(gmail: &Gmail, store: &MemorySyncStore) {
     assert_eq!(store.messages(&AccountId::new("pat")).len(), gmail.mail.len());
     let s = gmail.seen.lock().unwrap();
-    assert_eq!(s.metadata.len(), gmail.mail.len());
+    let recent_inbox = gmail.mail.iter().filter(|m| m.2 && m.1 > NOW_MS - 90 * DAY_MS).count();
+    assert_eq!(s.metadata.len(), gmail.mail.len() - recent_inbox, "recent inbox mail comes whole");
     let twice: Vec<_> = s.metadata.iter().filter(|(_, n)| **n > 1).collect();
     assert!(twice.is_empty(), "metadata paid for again: {twice:?}");
     assert_eq!(s.raw.len(), gmail.mail.iter().filter(|m| m.2).count(), "a source for each inbox message");
@@ -288,8 +312,10 @@ async fn prv_39_a_first_sync_stays_inside_the_quota() {
     assert!(run.first_rows < Duration::from_secs(5), "first rows after {:?}", run.first_rows);
     assert!(run.first_page < Duration::from_secs(60), "first page after {:?}", run.first_page);
     assert!(run.still < Duration::from_secs(20), "the count stood still for {:?}", run.still);
-    // 96,000 units: 16 minutes at the whole quota.
-    assert!(run.took < Duration::from_secs(22 * 60), "took {:?}", run.took);
+    // 432 recent inbox messages at 60 units, 2,568 rows at 20: 13 minutes at the whole
+    // quota. Then 168 older sources, 2 more.
+    assert!(run.took < Duration::from_secs(18 * 60), "took {:?}", run.took);
+    assert!(run.sources < Duration::from_secs(22 * 60), "sources after {:?}", run.sources);
 }
 
 /// During all of it, a message the user opens comes at once.
@@ -331,7 +357,8 @@ async fn prv_28_a_first_sync_finishes_when_gmail_charges_double() {
     everything_once(&gmail, &store);
     let refused = gmail.seen.lock().unwrap().refused;
     let minutes = run.took.as_secs() / 60;
-    // 128,000 units as Gmail counts: 22 minutes at the whole quota.
+    // 2,000 messages, 400 of them whole: 112,000 units as Gmail counts, 19 minutes at the
+    // whole quota.
     assert!(minutes < 35, "{minutes} minutes");
     assert!(refused as u64 <= 3 * minutes, "{refused} refusals in {minutes} minutes");
 }
