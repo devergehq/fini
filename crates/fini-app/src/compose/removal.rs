@@ -87,6 +87,8 @@ impl ComposeEngine {
         self.discarded.retain(|_, c| c.account != *account);
         self.known_drafts.retain(|k| k.account != *account);
         self.losers.retain(|l| l.account != *account);
+        // Its signatures went with it: no list read before brings them back.
+        self.seeds.retain(|(a, _)| a != account);
         for (_, _, r) in &mut self.opened {
             if r.as_ref().is_ok_and(|f| f.account == *account) {
                 *r = Err(NOT_OPENED.into());

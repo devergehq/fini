@@ -113,6 +113,10 @@ impl AccountSettings {
         v
     }
 
+    fn sends_from(&self, address: &str) -> bool {
+        self.from_addresses().iter().any(|x| x.eq_ignore_ascii_case(address.trim()))
+    }
+
     /// The name `address` is sent under (D183): the one typed in Settings,
     /// else the provider's; `None` when there is neither. Never the
     /// account's own label ("Deverge").
@@ -125,6 +129,19 @@ impl AccountSettings {
     pub fn default_from(&self) -> String {
         self.default_from.clone().filter(|f| self.from_addresses().contains(f)).unwrap_or_else(|| self.address.clone())
     }
+}
+
+/// Kept for `a`, or for an address it sends from.
+fn is_signature_of(a: &AccountSettings, r: &SignatureRow) -> bool {
+    r.account == a.id || a.sends_from(&r.address)
+}
+
+/// The stored pictures these signatures show, once each.
+pub fn pictures_of(rows: &[SignatureRow]) -> Vec<String> {
+    let mut out: Vec<String> = rows.iter().flat_map(|r| crate::compose::sig_images::refs(&r.html)).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 impl Settings {
@@ -181,13 +198,40 @@ impl Settings {
     }
 
     /// Remove Account: the row goes; the rest keep their order and colours.
-    /// `removing` has it until all that Fini kept for it is gone.
+    /// `removing` has it until all that Fini kept for it is gone. Its
+    /// signatures go too (D203), except one of an address that another
+    /// account sends from: that account has it from now on.
     pub fn remove_account(&mut self, id: &str) -> Option<AccountSettings> {
         let i = self.accounts.iter().position(|a| a.id == id)?;
         self.calendar.accounts.remove(id);
         let a = self.accounts.remove(i);
-        self.removing.push(Leaving { id: a.id.clone(), address: a.address.clone(), unconfirmed: false });
+        let mut gone = vec![];
+        for mut r in std::mem::take(&mut self.compose.signatures) {
+            if !is_signature_of(&a, &r) {
+                self.compose.signatures.push(r);
+            } else if let Some(other) = self.accounts.iter().find(|o| o.sends_from(&r.address)) {
+                r.account = other.id.clone();
+                self.compose.signatures.push(r);
+            } else {
+                gone.push(r);
+            }
+        }
+        let pictures = pictures_of(&gone).into_iter().filter(|n| crate::compose::sig_images::is_name(n)).collect();
+        self.removing.push(Leaving { id: a.id.clone(), address: a.address.clone(), pictures, ..Default::default() });
         Some(a)
+    }
+
+    /// What the question before a removal says about the signatures that go
+    /// with the account (D203); `None` when none with content does.
+    pub fn signatures_line(&self, id: &str) -> Option<String> {
+        let a = self.account(id)?;
+        let stays = |r: &SignatureRow| self.accounts.iter().any(|o| o.id != id && o.sends_from(&r.address));
+        let n = self.compose.signatures.iter().filter(|r| is_signature_of(a, r) && !stays(r) && !crate::compose::signature::is_empty(Some(&r.html))).count();
+        match n {
+            0 => None,
+            1 => Some("Its signature will be deleted too.".into()),
+            n => Some(format!("Its {n} signatures will be deleted too.")),
+        }
     }
 
     /// The drag in the accounts table: move `id` to 1-based `position`.

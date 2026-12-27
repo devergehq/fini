@@ -900,9 +900,17 @@ fn shots_draft_kept() {
 }
 
 /// Both questions before an account is removed, with and without text that is
-/// only on this Mac (REQ-SEC-29), offscreen for the PR (fixture data only).
+/// only on this Mac and a signature (REQ-SEC-29), offscreen for the PR (fixture data only).
 #[test]
 fn shots_remove_account() {
+    let sign = |shared: &fini_app::views::main::model::SharedRef, account: &str, with: bool| {
+        let mut s = shared.borrow_mut();
+        s.settings.compose.signatures.clear();
+        let from = s.settings.account(account).expect("in Settings").address.clone();
+        if with {
+            s.settings.set_signature(account, &from, "<b>Pat Example</b>").unwrap();
+        }
+    };
     let unsent = |shared: &fini_app::views::main::model::SharedRef, account: &str| {
         let eng = fini_app::compose::engine(shared);
         let mut e = eng.borrow_mut();
@@ -916,6 +924,7 @@ fn shots_remove_account() {
         settings_shot(&format!("remove-settings-{name}"), dark, 1000., 760., |v| {
             v.pane = fini_app::settings::schema::Pane::Accounts;
             let id = v.shared.borrow().settings.accounts[0].id.clone();
+            sign(&v.shared, &id, with);
             if with {
                 unsent(&v.shared, &id);
             }
@@ -931,6 +940,7 @@ fn shots_remove_account() {
         fini_app::design_capture::prepare_reader("reading");
         let mut model = fini_app::design_capture::scene_model(shared.clone(), "reading");
         let account = shared.borrow().mailbox.accounts[0].account.id.to_string();
+        sign(&shared, &account, with);
         if with {
             unsent(&shared, &account);
         }

@@ -182,6 +182,8 @@ pub struct SigEditor {
     pub inbox: Rc<RefCell<VecDeque<String>>>,
     /// Errors to show under the editor (an image that couldn't be kept).
     pub error: Option<String>,
+    /// Images stored since it opened; the page may not have posted them yet.
+    stored: Vec<String>,
 }
 
 impl SigEditor {
@@ -197,7 +199,7 @@ impl SigEditor {
                 w();
             }))
         });
-        SigEditor { account: account.into(), address: address.into(), html: html.into(), ready: false, images, host, native: None, inbox, error: None }
+        SigEditor { account: account.into(), address: address.into(), html: html.into(), ready: false, images, host, native: None, inbox, error: None, stored: vec![] }
     }
 
     fn eval(&self, js: &str) {
@@ -254,7 +256,13 @@ impl SigEditor {
         }
     }
 
-    fn fill(&self, id: &str, html: &str) {
+    /// The stored images this editor may still save.
+    pub fn pictures(&self) -> Vec<String> {
+        sig_images::refs(&self.html).into_iter().chain(self.stored.iter().cloned()).collect()
+    }
+
+    fn fill(&mut self, id: &str, html: &str) {
+        self.stored.extend(sig_images::refs(html));
         self.eval(&format!("fini.fill({}, {})", js_string(id), js_string(html)));
     }
 
