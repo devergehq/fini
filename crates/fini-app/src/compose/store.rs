@@ -54,6 +54,24 @@ pub struct StoredSend {
     /// Retries so far (backoff).
     pub attempts: u32,
     pub next_try_ms: i64,
+    /// Gmail no longer has the message's draft (REQ-CMP-54). With
+    /// [`SendState::Overdue`], the person is asked about it.
+    #[serde(default)]
+    pub draft_gone: bool,
+    /// The person was asked about it and chose *Send anyway*.
+    #[serde(default)]
+    pub send_anyway: bool,
+    /// What Fini knows of the draft: one that changed since is not deleted
+    /// after the send (REQ-CMP-10).
+    #[serde(default)]
+    pub seen: super::elsewhere::Seen,
+}
+
+impl StoredSend {
+    /// Waiting for an answer to "its draft is no longer in Gmail".
+    pub fn asks_about_draft(&self) -> bool {
+        self.state == SendState::Overdue && self.draft_gone
+    }
 }
 
 pub trait SendStore {

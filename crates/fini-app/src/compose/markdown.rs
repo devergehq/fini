@@ -1,6 +1,7 @@
 //! The body is Markdown (05 D2, REQ-CMP-17/19): CommonMark plus GFM tables,
 //! strikethrough and autolinks, converted to style-inlined HTML at send.
 
+use fini_render::form::Form;
 use pulldown_cmark::{html, Options, Parser};
 
 /// Inline styles for the elements Markdown produces, so clients that drop
@@ -15,6 +16,12 @@ const STYLES: &[(&str, &str)] = &[
     ("<ul>", "<ul style=\"margin:0 0 1em 0\">"),
     ("<ol>", "<ol style=\"margin:0 0 1em 0\">"),
 ];
+
+/// HTML without the styles [`to_html`] adds: they are no formatting of the
+/// person's own.
+pub fn unstyled(html: &str) -> String {
+    STYLES.iter().fold(html.to_string(), |h, (plain, styled)| h.replace(styled, plain))
+}
 
 /// Bare `http(s)://` URLs become `<…>` autolinks (GFM's extended autolink),
 /// except inside code spans and existing link syntax.
@@ -70,12 +77,25 @@ const PLAIN: &[&str] = &[
 
 /// Whether `md` could show a picture, or load anything else, that `html` does
 /// not have. A tag is harmless when it is plain, has one of [`STYLES`] or is a
-/// link with nothing but its address. Any other must stand in `html` word for
-/// word, with the text up to the next tag: mail apps read far more than
-/// `<img src="https://…">` as something to load.
+/// link with nothing but its address. A picture that `html` shows too, with
+/// nothing but its address and text, is no new one. Any other tag must stand
+/// in `html` word for word, with the text up to the next tag: mail apps read
+/// far more than `<img src="https://…">` as something to load.
 pub fn adds_picture(md: &str, html: &str) -> bool {
     let html = html.replace("\r\n", "\n");
-    to_html(md).split('<').skip(1).any(|s| !harmless(s) && !html.contains(&format!("<{}", s.trim_end())))
+    let shown = Form::read(&html, false).pictures();
+    let there = |s: &str| picture(s).is_some_and(|p| shown.contains(&p));
+    to_html(md).split('<').skip(1).any(|s| !harmless(s) && !there(s) && !html.contains(&format!("<{}", s.trim_end())))
+}
+
+/// The address of a picture as Markdown writes it, with no other attribute.
+fn picture(s: &str) -> Option<String> {
+    let (tag, _) = s.split_once('>')?;
+    let (src, alt) = tag.strip_prefix("img src=\"")?.strip_suffix("\" /")?.split_once("\" alt=\"")?;
+    if src.contains('"') || alt.contains('"') {
+        return None;
+    }
+    Form::read(&format!("<{tag}>"), false).pictures().pop()
 }
 
 /// `s` is a tag without its `<`, and what follows it.

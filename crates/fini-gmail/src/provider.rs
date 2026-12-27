@@ -777,6 +777,14 @@ impl Provider for GmailProvider {
         Ok(())
     }
 
+    async fn draft_now(&self, draft_id: &str) -> ProviderResult<Option<m::Draft>> {
+        match self.get_json::<Draft>(&format!("drafts/{draft_id}"), &[("format", "minimal".into())]).await {
+            Ok(d) => Ok(Some(draft_model(&d))),
+            Err(ProviderError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn get_draft(&self, draft_id: &str) -> ProviderResult<(m::Draft, Vec<u8>)> {
         let d: Draft = self.get_json(&format!("drafts/{draft_id}"), &[("format", "raw".into())]).await?;
         let raw = decode_b64url(d.message.raw.as_deref().ok_or_else(|| ProviderError::Protocol("no raw".into()))?)?;

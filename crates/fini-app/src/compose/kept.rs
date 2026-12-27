@@ -45,6 +45,9 @@ struct Entry {
 struct File {
     version: u32,
     drafts: Vec<Entry>,
+    /// Drafts in Gmail that are still to be deleted (REQ-CMP-10).
+    #[serde(default)]
+    losers: Vec<super::elsewhere::Loser>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +128,9 @@ fn digest(subject: &str, fields: [&str; 3], text: &str, files: &[String]) -> Str
 
 /// The text of a composer, as [`fingerprint`] reads it back from Gmail.
 pub(super) fn of_composer(c: &Composer) -> String {
+    if let Some(raw) = c.unsaved_raw() {
+        return fingerprint(raw);
+    }
     let files: Vec<String> = c.attachments.iter().filter(|a| a.inline_cid.is_none()).map(|a| a.name.clone()).collect();
     digest(&c.subject, [&c.to, &c.cc, &c.bcc], &mime::plain_part(c), &files)
 }
@@ -140,6 +146,11 @@ pub(super) fn fingerprint(raw: &[u8]) -> String {
 pub(super) fn message_id(raw: &[u8]) -> Option<String> {
     let p = fini_mime::ParsedMessage::parse(raw);
     p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Message-ID")).map(|h| bare(&h.value))
+}
+
+/// The Message-ID a save of this composer has in Gmail.
+pub(super) fn saved_id(c: &Composer) -> String {
+    c.unsaved_raw().and_then(|raw| message_id(raw)).unwrap_or_else(|| bare(&c.message_id))
 }
 
 pub(super) fn bare(id: &str) -> String {
@@ -163,17 +174,23 @@ fn write(path: &Path, f: &File) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-fn read(path: &Path) -> io::Result<Vec<Entry>> {
+fn read(path: &Path) -> io::Result<File> {
     match std::fs::read(path) {
         Ok(b) => {
             let f: File = serde_json::from_slice(&b).map_err(io::Error::other)?;
             if f.version != 1 {
                 return Err(io::Error::other("another version"));
             }
-            Ok(f.drafts)
+            Ok(f)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(File::new(vec![], vec![])),
         Err(e) => Err(e),
+    }
+}
+
+impl File {
+    fn new(drafts: Vec<Entry>, losers: Vec<super::elsewhere::Loser>) -> File {
+        File { version: 1, drafts, losers }
     }
 }
 
@@ -187,8 +204,8 @@ impl ComposeEngine {
     /// cannot be read is set aside, never written over. Whether it was read.
     pub fn keep_drafts_in(&mut self, path: PathBuf) -> bool {
         self.kept_read = true;
-        let entries = match read(&path) {
-            Ok(e) => e,
+        let file = match read(&path) {
+            Ok(f) => f,
             Err(e) => {
                 let to = aside(&path);
                 // The error's kind only: its text may quote the file.
@@ -199,12 +216,13 @@ impl ComposeEngine {
                     self.kept_file = None;
                     return false;
                 }
-                vec![]
+                File::new(vec![], vec![])
             }
         };
         self.kept_file = Some(path);
         let now = self.now();
-        for e in entries {
+        self.losers = file.losers;
+        for e in file.drafts {
             let id = self.alloc();
             let mut c = e.composer;
             c.id = id;
@@ -295,9 +313,9 @@ impl ComposeEngine {
 
     fn keep(&mut self, ids: Vec<ComposerId>) -> io::Result<()> {
         let Some(path) = &self.kept_file else {
-            return if ids.is_empty() { Ok(()) } else { Err(io::Error::other("no file for kept drafts")) };
+            return if ids.is_empty() && self.losers.is_empty() { Ok(()) } else { Err(io::Error::other("no file for kept drafts")) };
         };
-        if ids.is_empty() {
+        if ids.is_empty() && self.losers.is_empty() {
             return match std::fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => {
@@ -311,22 +329,21 @@ impl ComposeEngine {
             .map(|id| {
                 let c = &self.composers[id];
                 let k = self.kept.get(id);
-                let known = || Some(self.known_drafts.iter().find(|k| Some(&k.draft) == c.draft_id.as_ref())?.message.clone());
                 // Until Fini looked at it, what Gmail has now may be another
                 // device's: this text is still based on what it was.
-                let based_on = if self.unchecked(*id) { k.and_then(|k| k.based_on.clone()) } else { known().or_else(|| k?.based_on.clone()) };
+                let based_on = if self.unchecked(*id) { k.and_then(|k| k.based_on.clone()) } else { c.base.clone().filter(|_| c.draft_id.is_some()) };
                 let mut tried = k.map(|k| k.tried.clone()).unwrap_or_default();
                 let saved = !c.dirty();
                 // The id Gmail confirmed says more than the words.
                 if !saved || based_on.is_none() {
-                    tried.extend(self.out.get(id).cloned());
+                    tried.extend(c.unanswered.iter().chain(self.out.get(id)).cloned());
                     tried.push(of_composer(c));
                     tried.dedup();
                 }
                 Entry { composer: c.clone(), based_on, tried, ask: k.is_some_and(|k| k.check == Check::Ask), saved }
             })
             .collect();
-        write(path, &File { version: 1, drafts })?;
+        write(path, &File::new(drafts, self.losers.clone()))?;
         self.filed = ids.into_iter().collect();
         Ok(())
     }
@@ -410,7 +427,7 @@ impl ComposeEngine {
             let Some(c) = self.composers.get(id) else { continue };
             if matches!(k.check, Check::Due(at) if at <= now) && self.backends.contains_key(&c.account) {
                 k.check = Check::Asked;
-                self.jobs.push(Job::CheckKept { composer: *id, account: c.account.clone(), draft: c.draft_id.clone(), message_id: bare(&c.message_id) });
+                self.jobs.push(Job::CheckKept { composer: *id, account: c.account.clone(), draft: c.draft_id.clone(), message_id: saved_id(c) });
             }
         }
     }
@@ -436,9 +453,11 @@ impl ComposeEngine {
                     k.check = Check::Clear;
                     k.based_on = Some(d.provider_message_id.clone());
                     c.draft_id = Some(d.provider_draft_id.clone());
+                    c.base = Some(d.provider_message_id.clone());
+                    c.unanswered.clear();
                     let dirty = c.dirty();
-                    self.known_drafts.retain(|k| k.draft != d.provider_draft_id);
-                    self.known_drafts.push(KnownDraft { account, draft: d.provider_draft_id, message: d.provider_message_id, thread: d.thread_id, raw });
+                    self.wanted(&account, &d.provider_draft_id);
+                    self.remember(KnownDraft { account, draft: d.provider_draft_id, message: d.provider_message_id, thread: d.thread_id });
                     if dirty {
                         // Also when the words agree: a fingerprint does not
                         // see line breaks, or another file of the same name.
@@ -469,16 +488,14 @@ impl ComposeEngine {
     /// A text that is not in Gmail, whose draft there is another one now or
     /// gone: a new draft, once the person did something with it.
     fn on_its_own(&mut self, id: ComposerId, why: &str) {
-        let now = self.now();
         let (Some(k), Some(c)) = (self.kept.get_mut(&id), self.composers.get_mut(&id)) else { return };
         let edited = c.rev != k.opened_rev;
         k.check = if edited { Check::Clear } else { Check::Ask };
         k.based_on = None;
         k.tried.clear();
-        c.draft_id = None;
-        // A message of its own: the other one keeps its id.
-        c.message_id = Composer::new_message_id(&c.from, now, &format!("k{}", id.0));
         line(c, Some(why));
+        // A message of its own: the other one keeps its id.
+        self.apart(id);
         self.keep_kept();
         if edited {
             self.save_now(id);

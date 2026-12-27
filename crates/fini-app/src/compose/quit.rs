@@ -47,7 +47,7 @@ impl Results {
 }
 
 /// Save every unsaved draft to Gmail and wait for the answers. One that
-/// fails is not tried again, one with an open question is left as it is.
+/// fails is not tried again, one whose formatting is asked about is left as it is.
 pub fn save_unsaved(eng: &EngineRef, results: &Results, wait: Duration) {
     if !eng.borrow().online {
         return;
@@ -58,7 +58,7 @@ pub fn save_unsaved(eng: &EngineRef, results: &Results, wait: Duration) {
         let (jobs, backends) = {
             let mut e = eng.borrow_mut();
             for id in e.unsaved() {
-                if !failed.contains(&id) && e.get(id).is_some_and(|c| c.conflict.is_none()) {
+                if !failed.contains(&id) {
                     e.save_now(id);
                 }
             }
