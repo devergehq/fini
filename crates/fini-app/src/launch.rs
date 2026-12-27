@@ -95,7 +95,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             // under writer.lock; configured accounts reconnect (REQ-PRV-29).
             if let Some(c) = crate::accounts::production(&boot.writer_lock) {
                 // The store behind the reader (raw cache), the attachment strip and
-                // sync's per-message hook (cache::on_sync), before any window opens.
+                // sync's per-message hook (cache::from_source), before any window opens.
                 let settings = shared.borrow().settings.clone();
                 if let Some(store) = c.wipe.clone() {
                     let desktop = Arc::new(crate::attachments::desktop::MacDesktop);

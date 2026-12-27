@@ -138,7 +138,20 @@ pub async fn background(src: &dyn super::download::AttachmentSource, cache: &Cac
     out
 }
 
-/// Sync-time attachment work for one message: record every attachment's
+/// Sync-time attachment work for a message whose source is here (REQ-ATT-01, REQ-ATT-20):
+/// record its attachments and cloud links. Nothing is downloaded, and no file is copied:
+/// each is cut from the source when it is used. Records made from Gmail's list, by Fini
+/// 0.1.30 and earlier, stay, with the files cached for them.
+pub fn from_source(cache: &Cache, account: &fini_core::ids::AccountId, message: &str, raw: &[u8]) -> Result<(), StoreError> {
+    let id = fini_core::ids::MessageId::new(message);
+    if !cache.store.attachments_for_message(account, &id)?.is_empty() {
+        return Ok(());
+    }
+    let Some(m) = cache.store.message(account, &id)? else { return Ok(()) };
+    super::meta::from_source(account, message, m.thread_id.as_str(), m.date_ms, raw).iter().try_for_each(|r| cache.store.upsert_attachment(r))
+}
+
+/// The same for a message outside the inbox that Fini has no source of: record every attachment's
 /// metadata from the message structure (REQ-ATT-01) and its cloud links
 /// (REQ-ATT-20), then download what the background policy allows (REQ-ATT-02).
 pub async fn on_sync(src: &dyn super::download::AttachmentSource, cache: &Cache, account: &fini_core::ids::AccountId, message: &str, now_ms: i64) -> Result<Vec<AttachmentRecord>, SearchError> {

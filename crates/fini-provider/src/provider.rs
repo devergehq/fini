@@ -28,6 +28,9 @@ pub enum ProviderError {
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
 
+/// A message's metadata and, if it came along, its raw RFC 5322 source.
+pub type WholeMessage = (MessageMeta, Option<Vec<u8>>);
+
 impl ProviderError {
     /// The provider does not offer this operation (a default trait body).
     pub fn unsupported(op: &str) -> Self {
@@ -63,6 +66,13 @@ pub trait Provider: Send + Sync {
             }
             Err(e) => (vec![], Some(e)),
         }
+    }
+    /// Like [`Provider::get_messages_kept`], with each message's raw source where one call
+    /// gives both. `None` in place of a source: it did not come with the row, and is to be
+    /// asked for with [`Provider::get_raw`].
+    async fn get_whole_kept(&self, ids: &[String]) -> (Vec<(String, Option<WholeMessage>)>, Option<ProviderError>) {
+        let (kept, err) = self.get_messages_kept(ids).await;
+        (kept.into_iter().map(|(id, m)| (id, m.map(|m| (m, None)))).collect(), err)
     }
     /// One message's metadata now. `Ok(None)` only when the provider says that this
     /// message does not exist: Fini then removes it.

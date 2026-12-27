@@ -284,10 +284,10 @@ This file depends on statements in files being revised elsewhere. They must say 
 
 ## Requirements
 
-- **REQ-ATT-01** Attachment metadata (file name, type, size, sender, account, date, disposition) is stored for every synced message without downloading attachment bytes.
-  Acceptance: After a fresh sync of a test account, the library lists every attachment with correct metadata while the attachment cache directory is empty except for background downloads.
-- **REQ-ATT-02** Attachments under 10 MB on messages from the last 30 days are downloaded in the background, except files of the dangerous risk level.
-  Acceptance: After sync, a recent 2 MB PDF is cached, a recent 20 MB file and a 60-day-old 2 MB file are not, and a recent `.dmg` is not.
+- **REQ-ATT-01** Attachment metadata (file name, type, size, sender, account, date, disposition) is stored for every message whose source Fini has, read from that source with no further call to the provider. The bytes are read from the source when they are needed; no second copy is made at sync. Records made from Gmail's own attachment list by Fini 0.1.30 and earlier stay valid.
+  Acceptance: After a fresh sync of a test account, the library lists every attachment of the inbox with correct metadata, the attachment cache directory is empty, and the provider was asked for no attachment and no message structure.
+- **REQ-ATT-02** Attachments of a message whose source Fini has open from it without a download (REQ-ATT-01). For new mail that came without its source, attachments under 10 MB on messages from the last 30 days are downloaded in the background, except files of the dangerous risk level.
+  Acceptance: With its source stored, a message's attachment opens with no request to the provider. After sync of messages without a stored source, a recent 2 MB PDF is cached, a recent 20 MB file and a 60-day-old 2 MB file are not, and a recent `.dmg` is not.
 - **REQ-ATT-03** The attachment cache respects a configurable size cap (default 5 GB) with least-recently-used eviction, and never evicts pinned files.
   Acceptance: With the cap set to 100 MB, downloading 150 MB of files evicts the least recently used unpinned files until the cache is at or under 100 MB, and a pinned file remains.
 - **REQ-ATT-04** Quick Look attachment (`fini.attachment.quick_look`; keys: see `09-keyboard-commands.md`) on a focused attachment opens the system Quick Look panel on a decrypted copy in the per-session decrypt directory; the panel steps through the message's attachments; closing the panel deletes the copy and returns focus to the chip.

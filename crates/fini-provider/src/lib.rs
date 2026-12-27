@@ -20,4 +20,4 @@ pub mod trust_boundary;
 
 pub use auth_errors::{classify_google_oauth_error, classify_microsoft_oauth_error, AuthFailure};
 pub use model::*;
-pub use provider::{Provider, ProviderError, ProviderResult};
+pub use provider::{Provider, ProviderError, ProviderResult, WholeMessage};

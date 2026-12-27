@@ -41,15 +41,16 @@ struct H {
 
 /// One account as the app builds it: DKIM checked at sync, sources kept in the raw cache.
 async fn harness(mock: Arc<MockGmail>) -> H {
+    // The clock reads the real time, as in the app: the mock's mail is dated by it.
+    harness_over(mock, Arc::new(MemorySyncStore::new()), Arc::new(MemoryRawCache::new()), ManualClock::new(now_ms() as u64 + 60_000)).await
+}
+
+async fn harness_over(mock: Arc<MockGmail>, store: Arc<MemorySyncStore>, raw: Arc<MemoryRawCache>, clock: Arc<ManualClock>) -> H {
     mock.register_client(CLIENT_ID, SECRET);
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
     let account = AccountId::new("pat");
     let rt = mock.issue_refresh_token(CLIENT_ID);
     secrets.put(&fini_gmail::onboarding::refresh_token_key(&account), &SecretValue::from(rt.as_str())).unwrap();
-    let store = Arc::new(MemorySyncStore::new());
-    let raw = Arc::new(MemoryRawCache::new());
-    // The clock reads the real time, as in the app: the mock's mail is dated by it.
-    let clock = ManualClock::new(now_ms() as u64 + 60_000);
     let (sync, _creds) = gmail_account(GmailAccountConfig {
         account,
         display_name: "pat@example.com".into(),
@@ -98,13 +99,13 @@ fn now_ms() -> i64 {
 }
 
 /// The first sync of a 5,000-message mailbox (200 in the inbox, one an hour back from
-/// now) shows its first 50 inbox rows after at most N = 106 Gmail calls. N is
+/// now) shows its first 50 inbox rows after at most N = 56 Gmail calls. N is
 /// labels.list + profile (cursor) + profile (total) + one messages.list page of 50 inbox
-/// messages + 50 metadata gets + 50 source gets (the DKIM check, REQ-SEC-14) + sendAs:
-/// 1 + 2 + 1 + 50 + 50 + 1 = 105, plus one for slack. Before, the first cycle listed and
+/// messages + 50 gets of the whole message (row and source in one) + sendAs:
+/// 1 + 2 + 1 + 50 + 1 = 55, plus one for slack. Before 0.1.6, the first cycle listed and
 /// fetched the whole mailbox (5,000 metadata + 5,000 sources) before any row showed.
 #[tokio::test]
-async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_106_calls() {
+async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_56_calls() {
     let mock = MockGmail::start_empty().await;
     let ids = mock.add_mailbox(5000, 200, now_ms());
     let mut h = harness(mock).await;
@@ -115,16 +116,15 @@ async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_106_calls() {
         h.tick().await;
     }
     let calls = h.api_calls();
-    assert!(calls <= 106, "{calls} Gmail calls before the first inbox rows");
+    assert!(calls <= 56, "{calls} Gmail calls before the first inbox rows");
     // Newest first: the newest message is among the first loaded.
     assert!(h.store.message(&h.account(), &ids[0]).is_some());
     // Progress is visible: 50 of 5,000.
     assert_eq!(h.sync.status().first_sync, Some((50, 5000)));
 }
 
-/// The rest backfills: the inbox and the last 90 days at interactive priority with
-/// sources for inbox mail, everything older as metadata only. Every message's metadata
-/// is fetched once and every source at most once.
+/// The rest backfills: recent inbox mail whole, in one call each, everything else as
+/// metadata only. No message is asked for twice.
 #[tokio::test]
 async fn prv_42_backfill_is_metadata_only_and_each_source_is_fetched_once() {
     let mock = MockGmail::start_empty().await;
@@ -140,7 +140,7 @@ async fn prv_42_backfill_is_metadata_only_and_each_source_is_fetched_once() {
         assert!(ticks < 500, "first sync never finished");
     }
     assert_eq!(h.store.messages(&h.account()).len(), 5000);
-    assert_eq!(h.metadata_gets(), 5000, "each message's metadata once");
+    assert_eq!(h.metadata_gets(), 4800, "a row of its own only for mail outside the inbox");
     let raws = h.raw_gets();
     let unique: std::collections::BTreeSet<_> = raws.iter().collect();
     assert_eq!(raws.len(), unique.len(), "a source fetched twice");
@@ -199,7 +199,7 @@ async fn prv_42_mail_arriving_during_the_first_sync_is_new_mail() {
     mock.add_mailbox(400, 300, now_ms() - 3_600_000);
     let mut h = harness(mock).await;
     h.tick().await;
-    assert!(h.store.full_sync(&h.account()).is_some_and(|p| p.phase == FullSyncPhase::Inbox), "still loading the inbox");
+    assert!(h.store.full_sync(&h.account()).is_some_and(|p| p.phase == FullSyncPhase::RecentInbox), "still loading the inbox");
     assert!(h.sync.take_new_mail().is_empty());
     // Delivered now, after the sync began: the inbox listing (newest first) meets it.
     let late = h.mock.add_mailbox(1, 1, now_ms() + 120_000).remove(0);
@@ -274,4 +274,318 @@ async fn prv_12_a_deleted_message_takes_its_source() {
         assert!(!h.raw.contains(&a, &inbox[0]), "its source is still here (expired: {expired})");
         assert!(inbox[1..].iter().all(|id| h.raw.contains(&a, id)), "the others stay");
     }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// `inbox` messages of the inbox and one other from each of today and 200 days ago.
+fn old_and_new(mock: &MockGmail, inbox: usize) -> (Vec<String>, Vec<String>) {
+    let recent = mock.add_mailbox(inbox + 1, inbox, now_ms() - 3_600_000);
+    let older = mock.add_mailbox(inbox + 1, inbox, now_ms() - 200 * DAY_MS);
+    (recent, older)
+}
+
+impl H {
+    /// Every `messages.get`, in order: the id and the format.
+    fn gets(&self) -> Vec<(String, String)> {
+        let get = |r: fini_gmail::mock::LoggedRequest| {
+            let id = r.path.strip_prefix("/gmail/v1/users/me/messages/")?.to_string();
+            let format = r.query.split('&').find_map(|q| q.strip_prefix("format="))?.to_string();
+            (r.method == "GET").then_some((id, format))
+        };
+        self.mock.requests().into_iter().filter_map(get).collect()
+    }
+    fn formats_of(&self, id: &str) -> Vec<String> {
+        self.gets().into_iter().filter(|(i, _)| i == id).map(|(_, f)| f).collect()
+    }
+    /// Ticks until `done`, and fails when it takes too long.
+    async fn until(&mut self, what: &str, mut done: impl FnMut(&mut H) -> bool) {
+        for _ in 0..200 {
+            if done(self) {
+                return;
+            }
+            self.tick().await;
+        }
+        panic!("waited too long for {what}");
+    }
+    /// Ticks until every row is in.
+    async fn rows(&mut self) {
+        for _ in 0..200 {
+            self.tick().await;
+            if self.store.full_sync(&self.account()).is_none() && self.store.cursor(&self.account()).is_some() {
+                return;
+            }
+        }
+        panic!("the first sync never finished");
+    }
+    /// Takes what came late and says that it is worked in, as the app does.
+    fn work_in(&mut self) -> Vec<String> {
+        let ids: Vec<String> = self.sync.take_late().into_iter().map(|(id, _)| id).collect();
+        self.sync.late_done(&ids);
+        ids
+    }
+    fn marks(&self) -> Vec<String> {
+        self.store.saved_keys(&self.account()).into_iter().filter_map(|k| Some(k.strip_prefix("late/")?.to_string())).collect()
+    }
+    /// Fini quits and starts again over the same store, sources and Gmail.
+    async fn relaunch(self) -> H {
+        drop(self.sync);
+        harness_over(self.mock, self.store, self.raw, self.clock).await
+    }
+}
+
+/// What each message costs, by the mock's own count of Google's units: 60 for inbox mail
+/// of the last 90 days, 80 for older inbox mail, 20 for the rest. All rows come before
+/// the first source of an older message, and those come newest first.
+#[tokio::test]
+async fn prv_40_a_message_costs_60_80_or_20_units() {
+    let mock = MockGmail::start_empty().await;
+    let (recent, older) = old_and_new(&mock, 3);
+    let mut h = harness(mock).await;
+    h.mock.with(|s| s.quota_per_min = Some(100_000));
+    h.mock.clear_requests();
+    h.rows().await;
+    h.until("the older sources", |h| {
+        h.work_in();
+        h.marks().is_empty()
+    })
+    .await;
+    for id in &recent[..3] {
+        assert_eq!(h.formats_of(id), ["raw"]);
+    }
+    for id in &older[..3] {
+        assert_eq!(h.formats_of(id), ["metadata", "raw"]);
+    }
+    for id in [&recent[3], &older[3]] {
+        assert_eq!(h.formats_of(id), ["metadata"]);
+    }
+    let last: Vec<(String, String)> = h.gets().split_off(8);
+    assert_eq!(last, older[..3].iter().map(|id| (id.clone(), "raw".to_string())).collect::<Vec<_>>());
+    let of = |end: &str| h.mock.requests().iter().filter(|r| r.path.ends_with(end)).count() as u32;
+    let others = of("/profile") + 2 * of("/history") + 5 * (of("/messages") + of("/labels") + of("/sendAs"));
+    assert_eq!(h.mock.units_spent() - others, 3 * 60 + 3 * 80 + 2 * 20);
+}
+
+/// Fini quits in the middle of the older sources: the rest come after the next start,
+/// each once. A source that was here but not worked in is handed over again, unpaid.
+#[tokio::test]
+async fn prv_42_the_older_sources_go_on_after_a_quit() {
+    let mock = MockGmail::start_empty().await;
+    let (_, older) = old_and_new(&mock, 25);
+    let mut h = harness(mock).await;
+    h.rows().await;
+    assert_eq!(h.marks().len(), 25, "a mark for each older inbox message");
+    h.until("ten sources", |h| h.raw_gets().len() >= 25 + 10).await;
+    let first: Vec<String> = h.sync.take_late().into_iter().map(|(id, _)| id).collect();
+    assert!(h.marks().len() == 25, "a mark stays until its message is worked in");
+    h.sync.late_done(&first[..4]);
+    assert_eq!(h.marks().len(), 21);
+    let mut h = h.relaunch().await;
+    let mut late = vec![];
+    for _ in 0..40 {
+        h.tick().await;
+        late.extend(h.work_in());
+    }
+    late.sort();
+    let mut rest: Vec<String> = older[..25].iter().filter(|id| !first[..4].contains(id)).cloned().collect();
+    rest.sort();
+    assert_eq!(late, rest);
+    assert!(h.marks().is_empty());
+    let raws = h.raw_gets();
+    assert_eq!(raws.len(), 50);
+    assert_eq!(raws.iter().collect::<std::collections::BTreeSet<_>>().len(), 50, "a source paid for again");
+}
+
+/// Mail that left the inbox before its turn is not asked for; mail the user opened has
+/// its source already and costs nothing; mail deleted in Gmail loses its mark.
+#[tokio::test]
+async fn prv_42_a_late_source_is_asked_for_only_if_it_is_still_wanted() {
+    let mock = MockGmail::start_empty().await;
+    let (_, older) = old_and_new(&mock, 30);
+    let mut h = harness(mock).await;
+    h.rows().await;
+    let a = h.account();
+    // The last three in line; none of them has come yet.
+    let [done, opened, deleted] = [&older[27], &older[28], &older[29]];
+    assert!(h.raw_gets().iter().all(|id| ![done, opened, deleted].contains(&id)));
+    h.sync.apply_local(vec![fini_provider::LabelOp { message_ids: vec![done.clone()], add: vec![], remove: vec!["INBOX".into()] }]);
+    h.raw.put(&a, opened, b"Subject: opened\r\n\r\nb\r\n");
+    h.mock.external_delete(deleted);
+    h.sync.poll_now();
+    let mut late = vec![];
+    for _ in 0..40 {
+        h.tick().await;
+        late.extend(h.work_in());
+    }
+    assert!(h.marks().is_empty(), "{:?}", h.marks());
+    for id in [done, opened, deleted] {
+        assert!(!h.raw_gets().contains(id));
+    }
+    assert!(late.contains(opened) && !late.contains(done) && !late.contains(deleted));
+    assert_eq!(late.len(), 28);
+}
+
+/// A source that never comes does not keep the list from emptying: one that Gmail does
+/// not have is dropped at once, one that fails is asked for five times, a poll apart,
+/// and the others come meanwhile.
+#[tokio::test]
+async fn prv_42_a_source_that_never_comes_is_given_up() {
+    let mock = MockGmail::start_empty().await;
+    let (_, older) = old_and_new(&mock, 25);
+    let mut h = harness(mock).await;
+    // The first ten may come in the pass that lists the last rows.
+    let [missing, broken] = [&older[10], &older[11]];
+    h.until("the marks", |h| h.marks().len() >= 25).await;
+    assert!(h.raw_gets().iter().all(|id| ![missing, broken].contains(&id)));
+    h.mock.script(Some("GET"), &format!("messages/{missing}"), 404, fini_gmail::mock::fixtures::ERROR_404, None, 99);
+    h.mock.script(Some("GET"), &format!("messages/{broken}"), 400, "{}", None, 99);
+    let mut late = vec![];
+    for _ in 0..400 {
+        h.tick().await;
+        late.extend(h.work_in());
+    }
+    assert!(h.marks().is_empty(), "{:?}", h.marks());
+    let asked = |id: &String| h.raw_gets().iter().filter(|i| *i == id).count();
+    assert_eq!((asked(missing), asked(broken)), (1, 5));
+    assert_eq!(late.len(), 23);
+    assert!(h.store.message(&h.account(), missing).is_some(), "its row stays");
+    assert_eq!(h.sync.status().state, SyncState::Ok);
+}
+
+/// New mail is asked for at the poll interval while the older sources come, not before
+/// each of them.
+#[tokio::test]
+async fn prv_42_new_mail_is_polled_as_ever_while_sources_come() {
+    let mock = MockGmail::start_empty().await;
+    old_and_new(&mock, 300);
+    let mut h = harness(mock).await;
+    h.until("the marks", |h| h.marks().len() >= 300).await;
+    h.rows().await;
+    h.mock.clear_requests();
+    let new = h.mock.add_mailbox(1, 1, now_ms()).remove(0);
+    let mut came = None;
+    for s in 1..=25 {
+        h.tick().await;
+        h.work_in();
+        if h.store.message(&h.account(), &new).is_some() {
+            came.get_or_insert(s);
+        }
+    }
+    let polls = h.mock.requests().iter().filter(|r| r.path.ends_with("/history")).count();
+    assert!(polls <= 2, "{polls} polls in 25 seconds");
+    assert!(!h.marks().is_empty(), "the sources are still coming");
+    for _ in 0..10 {
+        h.tick().await;
+    }
+    assert!(h.store.message(&h.account(), &new).is_some(), "new mail did not come within a poll interval");
+    assert_eq!(h.formats_of(&new), ["raw"], "new mail in one call");
+    assert!(h.sync.take_new_mail().contains(&new));
+}
+
+/// A first sync that 0.1.30 or earlier left in the middle of the inbox goes on from the
+/// page it had reached, with the sources as it began, and ends with everything once.
+#[tokio::test]
+async fn prv_42_a_first_sync_left_by_0_1_30_goes_on() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_mailbox(130, 120, now_ms() - 80 * DAY_MS);
+    let mut h = harness(mock).await;
+    let old = serde_json::json!({
+        "reason": "Initial",
+        "cursor_at_start": "1000",
+        "next_page_token": "50",
+        "pages_done": 1,
+        "messages_fetched": 50,
+        "phase": "Inbox"
+    });
+    h.store.set_full_sync(&h.account(), Some(serde_json::from_value(old).unwrap()));
+    h.mock.clear_requests();
+    h.tick().await;
+    assert!(h.gets().iter().all(|(id, f)| ids[50..].contains(id) && f == "raw"), "{:?}", h.gets());
+    h.rows().await;
+    for _ in 0..40 {
+        h.tick().await;
+        h.work_in();
+    }
+    assert_eq!(h.store.messages(&h.account()).len(), 130);
+    assert!(ids[..120].iter().all(|id| h.raw.contains(&h.account(), id)));
+    let raws = h.raw_gets();
+    assert_eq!(raws.len(), 120);
+    assert_eq!(raws.iter().collect::<std::collections::BTreeSet<_>>().len(), 120);
+}
+
+/// Fini writes a class before Gmail has given its label an id, so the row has the label by
+/// name, and then by id too. Taken off again, here or in Gmail, it is gone under both.
+#[tokio::test]
+async fn prv_20_a_label_taken_off_leaves_no_name_behind() {
+    for in_gmail in [false, true] {
+        let mock = MockGmail::start_empty().await;
+        let id = mock.add_mailbox(1, 1, now_ms() - 3_600_000).remove(0);
+        let mut h = harness(mock).await;
+        h.rows().await;
+        let label = |add: &[&str], remove: &[&str]| fini_provider::LabelOp {
+            message_ids: vec![id.clone()],
+            add: add.iter().map(|l| l.to_string()).collect(),
+            remove: remove.iter().map(|l| l.to_string()).collect(),
+        };
+        h.sync.apply_local(vec![label(&["Fini/Important"], &[])]);
+        let poll = async |h: &mut H| {
+            h.sync.poll_now();
+            h.tick().await;
+        };
+        poll(&mut h).await;
+        poll(&mut h).await;
+        let names = h.store.label_names(&h.account());
+        let lid = names.iter().find(|(_, n)| *n == "Fini/Important").unwrap().0.clone();
+        let row = |h: &H| h.store.message(&h.account(), &id).unwrap().mailboxes;
+        assert!(row(&h).contains(&lid));
+        match in_gmail {
+            true => h.mock.external_modify(&id, &[], &[&lid]),
+            false => h.sync.apply_local(vec![label(&[], &[&lid])]),
+        }
+        poll(&mut h).await;
+        assert!(!row(&h).contains(&lid) && !row(&h).contains("Fini/Important"), "in Gmail: {in_gmail}, {:?}", row(&h));
+    }
+}
+
+/// Keeps sources, and notes each one that came before its message's row.
+struct RowFirst {
+    raw: MemoryRawCache,
+    store: Arc<MemorySyncStore>,
+    early: std::sync::Mutex<Vec<String>>,
+}
+
+impl RawCache for RowFirst {
+    fn get(&self, account: &AccountId, id: &str) -> Option<Vec<u8>> {
+        self.raw.get(account, id)
+    }
+    fn put(&self, account: &AccountId, id: &str, raw: &[u8]) {
+        if self.store.message(account, id).is_none() {
+            self.early.lock().unwrap().push(id.into());
+        }
+        self.raw.put(account, id, raw)
+    }
+    fn remove(&self, account: &AccountId, id: &str) -> std::io::Result<bool> {
+        self.raw.remove(account, id)
+    }
+}
+
+/// A source is kept only once its message's row is stored, for recent, older and new
+/// mail: a source without a row would belong to no account's mail.
+#[tokio::test]
+async fn prv_40_a_row_is_stored_before_its_source() {
+    let mock = MockGmail::start_empty().await;
+    let (recent, older) = old_and_new(&mock, 12);
+    let mut h = harness(mock).await;
+    let cache = Arc::new(RowFirst { raw: MemoryRawCache::new(), store: h.store.clone(), early: Default::default() });
+    h.sync = h.sync.with_raw_cache(cache.clone());
+    h.rows().await;
+    let new = h.mock.add_mailbox(1, 1, now_ms()).remove(0);
+    h.sync.poll_now();
+    h.until("every source", |h| {
+        h.work_in();
+        h.marks().is_empty() && cache.contains(&h.account(), &new)
+    })
+    .await;
+    assert!(recent[..12].iter().chain(&older[..12]).all(|id| cache.contains(&h.account(), id)));
+    assert_eq!(*cache.early.lock().unwrap(), Vec::<String>::new());
 }

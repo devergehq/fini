@@ -397,3 +397,115 @@ fn tri_15_always_alone_is_its_own_undo_step() {
     assert_eq!(taught(&t), None, "undone alone");
     assert_eq!(t.inbox.thread_class(&k), Some(MailClass::Marketing), "the thread keeps its class");
 }
+
+// ── Late sources (REQ-PRV-42) ──────────────────────────────────────────
+
+/// `it` as it looks before its source has come: no headers but its row's, no body, no
+/// check of its signature.
+fn without_source(it: &fini_rules::MailItem) -> fini_rules::MailItem {
+    fini_rules::MailItem::new(it.message.clone())
+}
+
+fn mail_key(it: &fini_rules::MailItem) -> MessageKey {
+    MessageKey { account: it.message.account_id.clone(), message: it.message.id.clone() }
+}
+
+fn class_now(t: &Triage, it: &fini_rules::MailItem) -> Option<MailClass> {
+    fini_core::class::class_of(&t.inbox.message(&mail_key(it)).unwrap().labels)
+}
+
+/// Loads `it` without its source, as a first sync does, and returns the class it got.
+fn load_early(t: &mut Triage, g: &mut Gmail, it: &fini_rules::MailItem) -> MailClass {
+    g.deliver(&it.message);
+    t.connect_account(&it.message.account_id.clone(), &[it.message.clone()], vec![without_source(it)], &[], NOW);
+    drain(t, g, NOW);
+    class_now(t, it).unwrap()
+}
+
+/// Its source comes: the class is worked out again and written to Gmail, and nothing
+/// else happens.
+#[test]
+fn prv_42_a_late_source_corrects_the_class_and_nothing_else() {
+    let (mut t, mut g) = (triage(), Gmail::default());
+    let alert = critical(DEVERGE, "alert", NOW);
+    let was = load_early(&mut t, &mut g, &alert);
+    assert_ne!(was, MailClass::Critical);
+    let labels = g.get(DEVERGE, "alert-m");
+    assert!(t.classify_late(alert.clone(), was));
+    assert_eq!(class_now(&t, &alert), Some(MailClass::Critical));
+    drain(&mut t, &mut g, NOW);
+    let mut want = labels;
+    want.remove(&Label::Class(was));
+    want.insert(Label::Class(MailClass::Critical));
+    assert_eq!(g.get(DEVERGE, "alert-m"), want);
+    assert!(t.toast.is_none());
+    assert_eq!(t.undo_len(), 0);
+    // The same again changes nothing: the class is no longer the one in the mark.
+    assert!(!t.classify_late(alert, was));
+    assert!(t.queue.is_idle());
+}
+
+/// A late source may also take mail out of Critical: here a rule put it there by its
+/// sender, and a rule for a header that only the source has comes first. It is the class
+/// Fini would have given at once with the source.
+#[test]
+fn prv_42_a_late_source_may_take_mail_out_of_critical() {
+    let rule = |id: &str, c, class| fini_rules::UserRule::class_rule(id, vec![c], class);
+    let header = fini_rules::Condition::Header { name: "X-Digest".into(), contains: Some("weekly".into()), regex: None };
+    let rules = [
+        rule("digest", header, MailClass::Marketing),
+        rule("ops", fini_rules::Condition::From { pattern: "*@ops.example".into() }, MailClass::Critical),
+    ];
+    let (mut t, mut g) = (triage(), Gmail::default());
+    rules.iter().for_each(|r| t.pipeline.push_rule(r).unwrap());
+    let digest = msg(DEVERGE, "d", "d-m", "bot@ops.example", "This week", NOW).h("X-Digest", "weekly");
+    assert_eq!(load_early(&mut t, &mut g, &digest), MailClass::Critical);
+    assert!(t.classify_late(digest.clone(), MailClass::Critical));
+    assert_eq!(class_now(&t, &digest), Some(MailClass::Marketing));
+    let mut at_once = triage();
+    rules.iter().for_each(|r| at_once.pipeline.push_rule(r).unwrap());
+    assert_eq!(at_once.ingest(digest, NOW).class, MailClass::Marketing);
+}
+
+/// What the user chose stays, and so does a class changed in Gmail meanwhile and that of
+/// mail out of the inbox.
+#[test]
+fn prv_42_a_late_source_changes_no_choice() {
+    for case in ["chosen", "chosen the same", "changed in Gmail", "done", "deleted"] {
+        let (mut t, mut g) = (triage(), Gmail::default());
+        let alert = critical(DEVERGE, "alert", NOW);
+        let was = load_early(&mut t, &mut g, &alert);
+        let k = key(DEVERGE, "alert");
+        match case {
+            "chosen" => drop(t.reclassify(&k, MailClass::Marketing, false, NOW)),
+            "chosen the same" => drop(t.reclassify(&k, was, false, NOW)),
+            "changed in Gmail" => {
+                let (add, remove) = ([Label::Class(MailClass::Marketing)].into(), [Label::Class(was)].into());
+                t.inbox.apply_delta(&DEVERGE.into(), &fini_core::LabelDelta { message: "alert-m".into(), add, remove });
+            }
+            "done" => drop(t.act(TriageAction::Done, &[k.clone()], NOW)),
+            _ => drop(t.inbox.remove_message(&mail_key(&alert))),
+        }
+        drain(&mut t, &mut g, NOW);
+        let before = t.inbox.message(&mail_key(&alert)).map(|m| m.labels.clone());
+        assert!(!t.classify_late(alert.clone(), was), "{case}");
+        assert_eq!(t.inbox.message(&mail_key(&alert)).map(|m| m.labels.clone()), before, "{case}");
+        assert!(t.queue.is_idle(), "{case}");
+    }
+}
+
+/// What a rule does besides classifying it did when the mail came, and does not do again
+/// when the source comes: a star the user took off stays off.
+#[test]
+fn prv_42_a_late_source_runs_no_rule_action() {
+    let from = vec![fini_rules::Condition::From { pattern: "*@accounts.google.com".into() }];
+    let star = fini_rules::UserRule { class: None, actions: vec![fini_rules::RuleAction::Star, fini_rules::RuleAction::Done], ..fini_rules::UserRule::class_rule("star", from, MailClass::Important) };
+    let (mut t, mut g) = (triage(), Gmail::default());
+    let alert = critical(DEVERGE, "alert", NOW);
+    let was = load_early(&mut t, &mut g, &alert);
+    t.pipeline.push_rule(&star).unwrap();
+    assert!(t.classify_late(alert.clone(), was));
+    drain(&mut t, &mut g, NOW);
+    let labels = g.get(DEVERGE, "alert-m");
+    assert!(!labels.contains(&Label::Starred) && labels.contains(&Label::Inbox), "{labels:?}");
+}

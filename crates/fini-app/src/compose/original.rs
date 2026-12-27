@@ -46,17 +46,8 @@ fn all<'a>(h: &'a [RawHeader], name: &str) -> impl Iterator<Item = &'a RawHeader
     h.iter().filter(move |x| x.name.eq_ignore_ascii_case(&name))
 }
 
-fn decode_words(s: &str) -> String {
-    // RFC 2047 words in display names: let mail-parser decode a one-header message.
-    if !s.contains("=?") {
-        return s.to_string();
-    }
-    let raw = format!("Subject: {s}\r\n\r\n");
-    ParsedMessage::parse(raw.as_bytes()).subject.unwrap_or_else(|| s.to_string())
-}
-
 fn decode_name(a: Address) -> Address {
-    Address { name: a.name.map(|n| decode_words(&n)), email: a.email }
+    Address { name: a.name.map(|n| fini_mime::headers::decode_words(&n)), email: a.email }
 }
 
 fn addrs(h: &[RawHeader], name: &str) -> Vec<Address> {

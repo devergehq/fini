@@ -24,13 +24,18 @@ pub enum FullSyncReason {
 }
 
 /// Which part of the mailbox a full sync is listing (REQ-PRV-42). A first sync lists the
-/// inbox, then the last 90 days, at interactive priority and fetching sources for inbox
-/// mail; then everything else at backfill priority, metadata only, while new mail keeps
-/// arriving through `history.list`. A resync after an expired cursor lists everything.
+/// last 90 days, first their inbox mail with its sources, then the rest; then the older
+/// inbox and everything else at backfill priority, rows only, while new mail keeps
+/// arriving through `history.list`. The older inbox's sources come after all of it. A
+/// resync after an expired cursor lists everything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FullSyncPhase {
+    /// The whole inbox with its sources: how Fini 0.1.30 and earlier began. One it left
+    /// half done goes on as it was, then takes the same way as the others.
     Inbox,
+    RecentInbox,
     Recent,
+    OlderInbox,
     /// All mail. Progress saved before phases existed resumes here.
     #[default]
     Backfill,
@@ -40,10 +45,21 @@ impl FullSyncPhase {
     /// The provider search the phase lists by (`None`: all mail).
     pub fn query(self) -> Option<&'static str> {
         match self {
-            FullSyncPhase::Inbox => Some("in:inbox"),
+            FullSyncPhase::Inbox | FullSyncPhase::OlderInbox => Some("in:inbox"),
+            FullSyncPhase::RecentInbox => Some("in:inbox newer_than:90d"),
             FullSyncPhase::Recent => Some("newer_than:90d"),
             FullSyncPhase::Backfill => None,
         }
+    }
+
+    /// Whether the phase fetches each message whole.
+    pub fn with_source(self) -> bool {
+        matches!(self, FullSyncPhase::Inbox | FullSyncPhase::RecentInbox)
+    }
+
+    /// Whether the account is in use already, with new mail arriving beside the phase.
+    pub fn in_background(self) -> bool {
+        matches!(self, FullSyncPhase::OlderInbox | FullSyncPhase::Backfill)
     }
 }
 

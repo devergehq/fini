@@ -878,3 +878,65 @@ async fn other_failures_of_a_read_are_offline_at_once() {
         assert_eq!(server.1.load(std::sync::atomic::Ordering::SeqCst), 1, "{what}");
     }
 }
+
+// ---------------- REQ-PRV-40: a message in one call ----------------
+
+/// The row of a message fetched whole is the row its metadata gives, for the mock's mail
+/// and for headers in RFC 2047 words, which Gmail decodes in its metadata.
+#[tokio::test]
+async fn prv_40_a_whole_message_gives_the_same_row_as_its_metadata() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let ids: Vec<String> = mock.with(|s| s.messages.keys().cloned().collect());
+    let (rows, err) = p.get_messages_kept(&ids).await;
+    assert_eq!((rows.len(), err), (ids.len(), None));
+    mock.clear_requests();
+    let (whole, err) = p.get_whole_kept(&ids).await;
+    assert_eq!(err, None);
+    assert_eq!(mock.requests().len(), ids.len(), "one call for each message");
+    for ((id, row), (id2, got)) in rows.into_iter().zip(whole) {
+        let (meta, raw) = got.unwrap();
+        assert_eq!((id.clone(), row.unwrap()), (id2, meta));
+        assert_eq!(raw, fini_gmail::mock::raw_of(&mock, &id));
+    }
+    let raw = "From: =?utf-8?Q?Zo=C3=AB_Q=2C_Ltd?= <zoe@example.org>\r\nto: \"Pat, P\" <pat@example.com>,\r\n =?utf-8?B?w4RubmE=?= <anna@example.org>\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\n =?utf-8?Q?_au_lait?=\r\nDelivered-To: a@example.com\r\nDelivered-To: b@example.com\r\nMessage-ID: <w@example.org>\r\n\r\nSubject: not this\r\n";
+    mock.with(|s| {
+        s.insert_message(fini_gmail::mock::MockMessage {
+            id: "words".into(),
+            thread_id: "t".into(),
+            labels: ["INBOX".to_string()].into(),
+            raw: raw.into(),
+            internal_date: 5,
+            snippet: "not this".into(),
+        })
+    });
+    let (mut whole, _) = p.get_whole_kept(&["words".into(), "gone".into()]).await;
+    assert_eq!(whole.pop().unwrap(), ("gone".into(), None));
+    let (m, _) = whole.pop().unwrap().1.unwrap();
+    let addr = |n: &str, e: &str| Address { name: Some(n.into()), email: e.into() };
+    assert_eq!(m.from, Some(addr("Zo\u{eb} Q, Ltd", "zoe@example.org")));
+    assert_eq!(m.to, [addr("Pat, P", "pat@example.com"), addr("\u{c4}nna", "anna@example.org")]);
+    assert_eq!(m.subject.as_deref(), Some("Caf\u{e9} au lait"));
+    assert_eq!(m.delivered_to, ["a@example.com", "b@example.com"]);
+    assert_eq!((m.rfc822_message_id.as_deref(), m.provider_thread_id.as_str(), m.internal_date_ms), (Some("<w@example.org>"), "t", 5));
+    assert!(m.mailboxes.contains("INBOX"));
+}
+
+/// One message whose source will not come does not hold up the others: its row comes
+/// without it. A refusal stops the rest and keeps what came.
+#[tokio::test]
+async fn prv_40_a_source_that_fails_leaves_the_row() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_mailbox(3, 3, 1_790_000_000_000);
+    let (p, _) = provider(&mock).await;
+    mock.script(Some("GET"), &format!("messages/{}", ids[1]), 400, "{}", None, 1);
+    let (got, err) = p.get_whole_kept(&ids).await;
+    assert_eq!(err, None);
+    let sources: Vec<bool> = got.iter().map(|(_, m)| m.as_ref().unwrap().1.is_some()).collect();
+    assert_eq!(sources, [true, false, true]);
+    assert_eq!(got[1].1.as_ref().unwrap().0.subject.as_deref(), Some("Mail 1"));
+    mock.script(Some("GET"), &format!("messages/{}", ids[2]), 429, fixtures::ERROR_429, None, 1);
+    let (got, err) = p.get_whole_kept(&ids).await;
+    assert!(matches!(err, Some(ProviderError::RateLimited { .. })));
+    assert_eq!(got.len(), 2);
+}

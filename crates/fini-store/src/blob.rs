@@ -164,6 +164,8 @@ impl BlobCache {
 
     /// Evict blobs not written for `max_age` (default policy: 180 days).
     /// Metadata stays in the database. Returns the number evicted.
+    /// Nothing calls this yet. Attachment records with a `srcN` part have no copy of their
+    /// own: they open from the message's stored source, so evicting that means fetching it again.
     pub fn evict_older_than(&self, max_age: Duration) -> Result<usize, StoreError> {
         let cutoff = SystemTime::now() - max_age;
         let mut n = 0;

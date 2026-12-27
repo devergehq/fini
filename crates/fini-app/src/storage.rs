@@ -2,7 +2,7 @@
 //!
 //! At launch, once the store is open, [`Storage::install`]:
 //! - gives sync a hook that seals each new message's raw source into the
-//!   encrypted raw cache and records its attachments (`cache::on_sync`);
+//!   encrypted raw cache and records its attachments from it (`cache::from_source`);
 //! - points the reader at a [`StoreBodySource`] (raw cache, then the store's
 //!   body blob; the DKIM/DMARC verdict sync recorded);
 //! - gives every new window's `AttachmentsArea` its services (the cache and
@@ -63,6 +63,12 @@ impl Storage {
                             eprintln!("fini: raw cache: {e}");
                         }
                     }
+                }
+                if let Ok(Some(source)) = raw.get(&m.message) {
+                    if let Err(e) = cache::from_source(&cache, &m.account, &m.message, &source) {
+                        tracing::warn!(error = %e, "attachments: records not stored");
+                    }
+                    return true;
                 }
                 let src = ProviderSource::new(m.account.clone(), m.provider.clone());
                 use crate::search::source::ErrorKind;

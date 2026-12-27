@@ -198,8 +198,7 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
 }
 
 /// With the store open, each inbox message's source is sealed into the raw cache
-/// when sync fetches it, `cache::on_sync` reads its structure for attachment
-/// metadata, the reader's body source serves it from the store, and new windows'
+/// when sync fetches it, attachment metadata is read from that source, the reader's body source serves it from the store, and new windows'
 /// attachment areas get their services. Mail outside the inbox syncs as metadata
 /// only; its source is fetched once when the reader asks for it, then sealed and
 /// served the same way (REQ-PRV-40).
@@ -244,10 +243,13 @@ async fn usr_25_synced_messages_reach_raw_cache_reader_and_attachment_services()
         // The reader's installed body source reads the same bytes.
         let got = fini_app::reader::shared().borrow().source.raw(&fini_core::ids::MessageId::new(id.clone()));
         assert_eq!(got.as_deref(), Some(want.as_slice()));
-        // cache::on_sync asked for an inbox message's structure.
-        if inbox.contains(id) {
-            assert!(e.mock.requests().iter().any(|r| r.path.ends_with(&format!("messages/{id}")) && r.query.contains("format=full")), "{id}: on_sync ran");
+        if !inbox.contains(id) {
+            continue;
         }
+        // Its attachments are read from the same source: Gmail is asked for neither the
+        // message's structure nor a file.
+        let asked = |path: &str, query: &str| path.contains(&format!("messages/{id}")) && (query.contains("format=full") || path.contains("/attachments/"));
+        assert!(!e.mock.requests().iter().any(|r| asked(&r.path, &r.query)), "{id}");
     }
     // The raw cache is sealed on disk: no plaintext body in the cache dir.
     let first = String::from_utf8_lossy(&mock_raw(&e.mock, &ids[0])).lines().find(|l| l.starts_with("Subject:")).unwrap().to_string();
@@ -305,7 +307,9 @@ async fn synced() -> Synced {
     let form = flow.form_mut().unwrap().clone();
     accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &fini_app::compose::engine(&shared)).unwrap();
     tick_until(&mut integ, &shared, |_| fini_sync::durable::fully_synced(&e.store, &account).unwrap()).await;
-    Synced { e, shared, settings, integ, storage, account }
+    let s = Synced { e, shared, settings, integ, storage, account };
+    s.mark("waiting");
+    s
 }
 
 impl Synced {
@@ -321,8 +325,16 @@ impl Synced {
     fn metas(&self) -> Vec<fini_provider::model::MessageMeta> {
         self.e.store.messages(&self.account)
     }
+    /// Messages, and everything sync saved for the account: a message's row, a mark that
+    /// its source is still to come (REQ-PRV-42), the cursor.
     fn rows(&self) -> usize {
-        self.metas().len() + self.e.store.message_ids(&self.account, "sync.msg:").unwrap().len()
+        self.metas().len() + self.e.store.state_with_prefix(&self.account, "").unwrap().len()
+    }
+    /// Sync notes that a message's source is still to come.
+    fn mark(&self, id: &str) {
+        let mark = br#"{"at":1,"class":null,"tries":0}"#.to_vec();
+        fini_sync::SyncStore::save_states(self.e.store.as_ref(), &self.account, vec![(format!("late/{id}"), Some(mark))]).unwrap();
+        assert!(!self.e.store.state_with_prefix(&self.account, "late/").unwrap().is_empty());
     }
 }
 
@@ -383,6 +395,7 @@ async fn sec_29_a_removal_waits_until_sync_has_let_go() {
     let late = async {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         store.put_message(&account, meta);
+        store.put_state(&account, "late/last", b"{}").unwrap();
         s.integ.tick(1_765_400_000_000).await;
     };
     let (r, ()) = tokio::join!(wipe, late);
@@ -401,6 +414,7 @@ async fn sec_29_a_removal_ends_though_sync_is_held_up() {
     assert!(!s.e.mock.has_grant(MOCK_CLIENT_ID), "revoked");
     assert_eq!((s.rows(), s.sources().len()), (0, 0));
     s.e.store.put_message(&s.account, meta);
+    s.mark("last");
     s.integ.tick(1_765_400_000_000).await;
     assert_eq!(s.rows(), 0, "what sync wrote last is still here");
 }
@@ -789,6 +803,7 @@ async fn sec_29_the_mark_goes_when_nothing_is_left() {
     let wiped = |s: &Synced| s.integ.hub.wiped.lock().unwrap().contains(&s.account);
     assert!(!wiped(&s) && marked(&s), "sync still has it");
     s.e.store.put_message(&s.account, meta);
+    s.mark("last");
     s.integ.tick(1_765_400_000_000).await;
     assert_eq!(s.rows(), 0);
     assert!(wiped(&s) && marked(&s), "a message is on its way");

@@ -489,6 +489,9 @@ pub struct Linked {
     held_new: HashSet<String>,
     held_arrived: HashSet<String>,
     owed_records: Vec<OwedRecords>,
+    /// Messages whose late source is worked in: their marks go once the classes are out
+    /// of triage's queue (REQ-PRV-42).
+    late_written: Vec<String>,
 }
 
 impl Linked {
@@ -719,7 +722,7 @@ impl Integration {
         self.hub.restore_triage(&id, store.clone());
         self.hub.providers.lock().unwrap().insert(id.clone(), provider.clone());
         self.hub.aliases.lock().unwrap().remove(&id);
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![] });
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![] });
         self.hub.bump();
     }
 
@@ -787,6 +790,8 @@ impl Integration {
         let ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
         for id in ids {
             let l = self.accounts.get_mut(&id).unwrap();
+            let written = std::mem::take(&mut l.late_written);
+            l.sync.late_done(&written);
             l.sync.tick().await;
             with_priority(Priority::Sync, self.after_sync(&id, now_ms)).await;
             self.hub.save_triage();
@@ -922,13 +927,11 @@ impl Integration {
                     let p = provider.clone();
                     let mid = m.provider_message_id.clone();
                     let cached = raw_cache.get(&pid, &mid);
-                    // Inbox mail, new or just loaded and not yet classified, whose source
-                    // sync failed to fetch: fetch it now, so nothing in the inbox is
-                    // classified (for good) without its headers and body.
+                    // New inbox mail whose source sync failed to fetch: fetch it now, so
+                    // that it is screened and announced by what it is. Other inbox mail is
+                    // classified without, and again when its source comes (REQ-PRV-42).
                     // Inbox mail only (REQ-PRV-40): mail elsewhere is fetched when opened.
-                    let inbox = m.mailboxes.contains("INBOX");
-                    let unclassified = arrived.contains(&mid) && fini_core::class::class_of(&labels_of(m, &names)).is_none();
-                    let fetch = cached.is_none() && inbox && (new_mail.contains(&mid) || unclassified);
+                    let fetch = cached.is_none() && m.mailboxes.contains("INBOX") && new_mail.contains(&mid);
                     async move {
                         match (cached, fetch) {
                             (Some(r), _) => Ok((Some(r), false)),
@@ -949,6 +952,7 @@ impl Integration {
                 chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_labels(id, &MessageId::new(m.as_str()))).cloned().collect()
             };
             let mut items = Vec::with_capacity(chunk.len());
+            let mut without_source = vec![];
             for (m, got) in chunk.iter().zip(raws) {
                 let (raw, fetched) = match got {
                     Ok(got) => got,
@@ -965,10 +969,10 @@ impl Integration {
                 // The class stored with the message is the record (REQ-PRV-41): it is
                 // hydrated, never classified again as a side effect of loading.
                 let stored = !is_new && fini_core::class::class_of(&labels).is_some();
-                // Attachment records (one `format=full` call) for inbox mail sync fetched
-                // this session: new mail and a first sync's inbox, never mail already
-                // held at launch.
-                if hook.is_some() && (is_new || (arrived.contains(&m.provider_message_id) && m.mailboxes.contains("INBOX"))) {
+                // Attachment records, from the source, for mail sync fetched this session:
+                // new mail and a first sync's inbox, never mail already held at launch.
+                // Inbox mail whose source comes later gets them with it.
+                if hook.is_some() && (is_new || (raw.is_some() && arrived.contains(&m.provider_message_id) && m.mailboxes.contains("INBOX"))) {
                     synced.push(SyncedMessage { account: id.clone(), provider: l.provider.clone(), message: m.provider_message_id.clone(), raw: None, now_ms });
                 }
                 // Sync verified DKIM/DMARC when it fetched the message and
@@ -978,6 +982,9 @@ impl Integration {
                     self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), crate::attachments::meta::summary(r));
                 }
                 let stored = stored || (!is_new && saved_labels.contains(&m.provider_message_id));
+                if raw.is_none() && !stored && m.mailboxes.contains("INBOX") {
+                    without_source.push(m.provider_message_id.clone());
+                }
                 items.push((is_new, stored, mail_item_verified(id, m, &names, raw.as_deref(), local)));
                 l.seen.insert(m.provider_message_id.clone(), labels);
             }
@@ -1022,6 +1029,13 @@ impl Integration {
                         None => posted.extend(out.notification),
                     }
                 }
+                let class = |m: String| {
+                    let k = fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m.as_str()) };
+                    let class = fini_core::class::class_of(&t.inbox.message(&k)?.labels)?;
+                    Some((m, Label::Class(class).name()))
+                };
+                let classes = without_source.into_iter().filter_map(class).collect();
+                l.sync.classified_without_source(classes);
             }
             loaded += chunk.len();
             // Let the window draw what has loaded so far.
@@ -1029,6 +1043,28 @@ impl Integration {
             if total > LOAD_CHUNK {
                 tracing::info!(account = %id.as_str(), loaded, of = total, "inbox: loading");
             }
+        }
+        // Sources that came after their messages: what depends on them is worked out now.
+        let late = l.sync.take_late();
+        let mut reclassified = 0usize;
+        for (mid, class) in &late {
+            let (Some(raw), Some(m)) = (raw_cache.get(&pid, mid), l.store.message(id, mid)) else { continue };
+            let it = mail_item_verified(id, &m, &names, Some(&raw), l.store.local_auth(id, mid));
+            let message = MessageId::new(mid.as_str());
+            self.hub.parts.lock().unwrap().insert(message.clone(), crate::attachments::meta::summary(&raw));
+            if let Some(a) = it.local_auth {
+                self.hub.local_auth.lock().unwrap().insert(message, a);
+            }
+            if let Some(Label::Class(was)) = class.as_deref().map(Label::parse) {
+                reclassified += self.hub.triage.lock().unwrap().classify_late(it.item, was) as usize;
+            }
+            if hook.is_some() {
+                synced.push(SyncedMessage { account: id.clone(), provider: l.provider.clone(), message: mid.clone(), raw: None, now_ms });
+            }
+        }
+        if !late.is_empty() {
+            tracing::info!(account = %id.as_str(), messages = late.len(), reclassified, to_come = l.sync.sources_to_come(), "inbox: sources that were still to come");
+            self.hub.bump();
         }
         if total > 0 {
             let t = self.hub.triage.lock().unwrap();
@@ -1054,6 +1090,7 @@ impl Integration {
                 }
             }
         }
+        l.late_written.extend(late.into_iter().map(|(id, _)| id));
     }
 
     fn revert(hub: &Hub, l: &mut Linked, refused: Vec<RejectedOp>) {

@@ -192,6 +192,19 @@ impl Provider for FakeGmail {
             next_page_token: None,
         })
     }
+    async fn list_messages_matching(&self, q: Option<&str>, t: Option<&str>, _size: u32) -> ProviderResult<Page<MessageRef>> {
+        let mut page = self.list_messages(t).await?;
+        let s = self.s.lock().unwrap();
+        page.items.retain(|r| {
+            let m = &s.messages[&r.provider_message_id];
+            q.unwrap_or("").split_whitespace().all(|w| match w {
+                "in:inbox" => m.labels.contains("INBOX"),
+                "newer_than:90d" => m.date > T0 as i64 - 90 * 86_400_000,
+                _ => panic!("{w}"),
+            })
+        });
+        Ok(page)
+    }
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<MessageMeta>> {
         self.check()?;
         self.gets.fetch_add(ids.len(), Ordering::SeqCst);
@@ -1549,6 +1562,140 @@ fn prv_28_attachment_records_are_asked_for_again_after_a_refusal() {
     let asked = asked.lock().unwrap();
     let times = |id: &str| asked.iter().filter(|x| *x == id).count();
     assert_eq!((times("busy"), times("fine")), (3, 1));
+}
+
+/// Mail of the inbox older than 90 days, as a first sync finds it: a Google alert, which
+/// only its signature makes Critical, and `n` others.
+fn with_old_mail(n: usize) -> World {
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.next_date = T0 as i64 - 200 * 86_400_000;
+    world.deliver("dev", "alert", MailClass::Critical);
+    for i in 0..n {
+        world.deliver("dev", &format!("old{i:02}"), MailClass::Marketing);
+    }
+    world
+}
+
+impl World {
+    fn class_in_fini(&self, id: &str) -> Option<MailClass> {
+        let k = fini_triage::MessageKey { account: AccountId::new("dev"), message: fini_core::ids::MessageId::new(id) };
+        self.hub().triage.lock().unwrap().inbox.message(&k).and_then(|m| fini_core::class::class_of(&m.labels))
+    }
+    fn sources_asked(&self, id: &str) -> usize {
+        self.gmail("dev").raw_order.lock().unwrap().iter().filter(|x| *x == id).count()
+    }
+    fn to_come(&self) -> usize {
+        self.integ.accounts[&fini_core::ids::AccountId::new("dev")].sync.sources_to_come()
+    }
+    /// Ticks until the alert is in the inbox, still without its source.
+    fn tick_until_alert(&mut self) -> MailClass {
+        self.gmail("dev").raw_refuse.lock().unwrap().insert("alert".into(), 1);
+        for _ in 0..20 {
+            self.tick();
+            if let Some(c) = self.class_in_fini("alert") {
+                assert_eq!(self.to_come(), 1);
+                return c;
+            }
+        }
+        panic!("the alert never came");
+    }
+}
+
+/// Older inbox mail shows before its source is there. When the source comes, the class
+/// is corrected in Fini, in Gmail and in the Dock's number, the files get their records,
+/// and nobody hears of it; it is asked for once.
+#[test]
+fn prv_42_a_source_that_comes_later_corrects_the_class_silently() {
+    let _shared = timing_shared();
+    let mut world = with_old_mail(0);
+    let recorded = Arc::new(Mutex::new(vec![]));
+    let log = recorded.clone();
+    *world.hub().sync_hook.lock().unwrap() = Some(Arc::new(move |m| {
+        log.lock().unwrap().push(m.message.clone());
+        Box::pin(async { true })
+    }));
+    let was = world.tick_until_alert();
+    assert_ne!(was, MailClass::Critical);
+    assert!(recorded.lock().unwrap().is_empty(), "nothing to read files from yet");
+    let critical = |w: &World| badge_inputs(&w.hub().triage.lock().unwrap()).1.critical;
+    assert_eq!(critical(&world), 0);
+    for _ in 0..6 {
+        world.tick();
+    }
+    assert_eq!(world.class_in_fini("alert"), Some(MailClass::Critical));
+    assert_eq!(critical(&world), 1);
+    let names = world.gmail("dev").label_names("alert");
+    assert!(names.contains("Fini/Critical") && names.iter().filter(|n| n.starts_with("Fini/")).count() == 1, "{names:?}");
+    assert_eq!(*recorded.lock().unwrap(), ["alert"]);
+    assert_eq!(world.to_come(), 0);
+    assert_eq!(world.sources_asked("alert"), 2, "refused once, then fetched once");
+    assert!(world.notes.0.lock().unwrap().is_empty());
+    let hub = world.hub();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.toast.is_none());
+    assert_eq!(t.undo_len(), 0);
+}
+
+/// A quit at any point before the class is stored: after the next start the class is
+/// corrected all the same, and a source that was here is not paid for again.
+#[test]
+fn prv_42_a_late_class_survives_a_quit() {
+    let _shared = timing_shared();
+    // After the alert came in; after its source was fetched, before its class was out.
+    for ticks in [0, 1] {
+        let mut world = with_old_mail(0);
+        world.tick_until_alert();
+        for _ in 0..ticks {
+            world.tick();
+        }
+        assert_eq!(world.class_in_fini("alert") == Some(MailClass::Critical), ticks == 1);
+        assert_eq!(world.to_come(), 1, "the mark stays until the class is out");
+        assert!(!world.gmail("dev").label_names("alert").contains("Fini/Critical"));
+        world.relaunch();
+        for _ in 0..6 {
+            world.tick();
+        }
+        assert_eq!(world.class_in_fini("alert"), Some(MailClass::Critical), "after {ticks} ticks");
+        assert!(world.gmail("dev").label_names("alert").contains("Fini/Critical"));
+        assert_eq!((world.to_come(), world.sources_asked("alert")), (0, 2));
+        assert!(world.notes.0.lock().unwrap().is_empty());
+    }
+}
+
+/// Mail that waited for a refused source when Fini quit, and came in without it at the
+/// next start, is classified again when the source comes.
+#[test]
+fn prv_42_recent_mail_waiting_at_a_quit_is_corrected_too() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.gmail("dev").raw_refuse.lock().unwrap().insert("alert".into(), 1);
+    world.deliver("dev", "alert", MailClass::Critical);
+    world.tick();
+    assert_eq!(world.class_in_fini("alert"), None, "it waits for its source");
+    assert_eq!(world.to_come(), 1);
+    world.relaunch();
+    for _ in 0..8 {
+        world.tick();
+    }
+    assert_eq!(world.class_in_fini("alert"), Some(MailClass::Critical));
+    assert_eq!(world.to_come(), 0);
+}
+
+/// Done before its turn: the mail stays Done and its source is never asked for.
+#[test]
+fn prv_42_mail_done_before_its_source_came_stays_done() {
+    let _shared = timing_shared();
+    let mut world = with_old_mail(0);
+    world.tick_until_alert();
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new("th-alert") };
+    let now = world.clock_ms();
+    world.hub().triage.lock().unwrap().act(fini_core::TriageAction::Done, &[k], now);
+    for _ in 0..6 {
+        world.tick();
+    }
+    let names = world.gmail("dev").label_names("alert");
+    assert!(!names.contains("INBOX") && !names.contains("Fini/Critical"), "{names:?}");
+    assert_eq!((world.to_come(), world.sources_asked("alert")), (0, 1), "asked for again after Done");
 }
 
 /// A second launch over a populated store builds the inbox from the store: no
