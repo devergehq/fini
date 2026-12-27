@@ -2340,7 +2340,6 @@ fn att_36_a_question_lies_over_the_sheet(cx: &mut TestAppContext) {
     }
 }
 
-/// In the narrowest window, with a long name, the buttons stay inside.
 /// The sheet lies under Find's bar, and ⌘F puts it away: a match behind it
 /// could not be seen.
 #[gpui::test]
@@ -2367,6 +2366,7 @@ fn src_13_the_bar_and_the_sheet(cx: &mut TestAppContext) {
     assert_eq!(o.view.read_with(o.vcx, |v, _| v.model.context()), "FindText");
 }
 
+/// In the narrowest window, with a long name, the buttons stay inside.
 #[gpui::test]
 fn att_36_the_sheet_fits_a_narrow_window(cx: &mut TestAppContext) {
     let long = format!("{}.html", "a-very-long-name-for-a-page-".repeat(6));
