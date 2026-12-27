@@ -12,7 +12,7 @@ use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const DAY: i64 = 24 * 60 * 60_000;
@@ -116,6 +116,10 @@ pub struct Row {
 impl Row {
     fn new(key: impl Into<String>, value: Option<Vec<u8>>) -> Row {
         Row { key: key.into(), value, replaced: None }
+    }
+
+    pub fn holds_events(&self) -> bool {
+        self.key.starts_with(EVENTS)
     }
 }
 
@@ -241,6 +245,12 @@ impl Agenda {
         self.reads.get(&(range, calendar.to_string()))
     }
 
+    /// When the near events of the shown calendars were read: the longest ago.
+    /// `None` until one has been.
+    pub fn read_at(&self) -> Option<i64> {
+        self.calendars().iter().filter(|c| c.shown).filter_map(|c| self.read(Range::Near, &c.id)).map(|r| r.read_ms).min()
+    }
+
     /// Take in what a read brought, and say which rows change.
     pub fn take(&mut self, out: Outcome, now: i64) -> Vec<Row> {
         let mut rows = vec![];
@@ -324,8 +334,9 @@ fn midnight(now: i64, days: i64, zone: &TimeZone) -> i64 {
 }
 
 /// Read what is due, one call after the other: the near events of every
-/// calendar first, for they remind. `have` is what was there before.
-pub async fn read(api: &dyn CalendarApi, have: &Agenda, now: i64, zone: &TimeZone) -> Outcome {
+/// calendar first, for they remind. `have` is what was there before, and
+/// `fetched` counts the events as they come.
+pub async fn read(api: &dyn CalendarApi, have: &Agenda, now: i64, zone: &TimeZone, fetched: &AtomicUsize) -> Outcome {
     let mut out = Outcome::default();
     let calendars = match have.listed.as_ref().filter(|l| fresh(now, l.read_ms)) {
         Some(l) => l.calendars.clone(),
@@ -343,7 +354,10 @@ pub async fn read(api: &dyn CalendarApi, have: &Agenda, now: i64, zone: &TimeZon
                 continue;
             }
             match api.events(&c.id, from_ms, to_ms).await {
-                Ok(events) => out.reads.push(Part::new(range, &c.id, Read { read_ms: now, to_ms, events: Arc::new(events) }, before)),
+                Ok(events) => {
+                    fetched.fetch_add(events.len(), Ordering::SeqCst);
+                    out.reads.push(Part::new(range, &c.id, Read { read_ms: now, to_ms, events: Arc::new(events) }, before))
+                }
                 // This calendar's own trouble, such as one no longer shared.
                 // Google's words are not logged: they may name the calendar,
                 // and its id is often someone's address.

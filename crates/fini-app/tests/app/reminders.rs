@@ -1061,7 +1061,7 @@ fn event(id: &str, start: &str) -> Event {
 
 /// Reads until everything that is due has come, on this thread.
 fn whole(cal: &OfflineCalendar, have: Option<Agenda>, now: i64) -> Outcome {
-    futures::executor::block_on(read_agenda(cal, &have.unwrap_or_default(), now, &dc::melbourne()))
+    futures::executor::block_on(read_agenda(cal, &have.unwrap_or_default(), now, &dc::melbourne(), &Default::default()))
 }
 
 fn background(cal: &OfflineCalendar) -> Vec<String> {

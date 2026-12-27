@@ -6,6 +6,8 @@
 //! goes to the invite card's own `Desk`, which needs the human caller.
 
 pub mod agenda;
+pub mod book;
+pub mod live;
 
 use crate::reader::invite;
 use agenda::{Agenda, Outcome};
@@ -135,6 +137,8 @@ pub struct Center {
     /// Accounts whose permission Google took away: nothing more is read, and
     /// the events already read still remind.
     pub lost: BTreeSet<AccountId>,
+    /// Goes up when events come, change or go.
+    pub changes: u64,
 }
 
 /// Whether the account's calendar is on (12 §7a): permission given, and not turned off.
@@ -260,6 +264,7 @@ impl Center {
             reminded.extend(self.reminded.remove(&a).unwrap_or_default());
             out.banners.extend(reminded.keys().filter_map(|k| reminder_of(&a, k)));
             self.agendas.remove(&a);
+            self.changes += 1;
             self.events.remove(&a);
             self.asked.remove(&a);
             self.snoozed.retain(|z| z.account != a);
@@ -300,7 +305,9 @@ impl Center {
             let lost = self.lost.contains(a) && s.account(a.as_str()).is_some() && s.calendar.accounts.get(a.as_str()) != Some(&false);
             on.contains(a) || lost
         };
+        let had = self.agendas.len();
         self.agendas.retain(|a, _| kept(a));
+        self.changes += u64::from(self.agendas.len() != had);
         self.events.retain(|a, _| kept(a));
         self.snoozed.retain(|z| kept(&z.account));
         self.asked.retain(|a, _| on.contains(a));
@@ -322,6 +329,18 @@ impl Center {
         out
     }
 
+    /// Read the accounts again at the next [`Self::refresh`] that were last
+    /// asked longer than `older_ms` ago. One that Google asked to wait waits.
+    pub fn read_again(&mut self, now: i64, older_ms: i64, except: impl Fn(&AccountId) -> bool) {
+        for (_, t) in self.asked.iter_mut().filter(|(a, t)| !except(a) && t.is_some_and(|t| !(0..older_ms).contains(&(now - t)))) {
+            *t = None;
+        }
+    }
+
+    pub fn agenda(&self, account: &AccountId) -> Option<&Agenda> {
+        self.agendas.get(account)
+    }
+
     /// What the store holds, so that a launch without a connection reminds.
     pub fn stored(&mut self, account: &AccountId, stored: Agenda) {
         // Turned off since, or read already.
@@ -330,6 +349,7 @@ impl Center {
         }
         self.events.insert(account.clone(), stored.upcoming());
         self.agendas.insert(account.clone(), stored);
+        self.changes += 1;
     }
 
     /// A read finished. What failed of it leaves the events as they were.
@@ -340,7 +360,9 @@ impl Center {
         }
         let whole = read.failed.is_none() && !read.reads.is_empty();
         let agenda = self.agendas.entry(account.clone()).or_default();
+        let before = agenda.calendars().to_vec();
         let rows = agenda.take(read, now);
+        self.changes += u64::from(rows.iter().any(agenda::Row::holds_events) || agenda.calendars() != before);
         let events = agenda.upcoming();
         if let Some(s) = crate::storage::installed().filter(|_| !rows.is_empty() && !invite::is_gone(account)) {
             agenda::store(&s.store, account, rows);
