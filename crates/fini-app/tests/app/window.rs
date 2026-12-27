@@ -223,10 +223,9 @@ fn key_25_text_undo_only_undoes_typing() {
     typed(&mut m, "hello");
     // Archive another thread with the mouse.
     let other = m.rows()[1].thread.clone();
-    m.focus = Pane::List;
-    m.click_row(1, false);
+    m.selection.insert(other.clone());
     m.run("fini.done");
-    m.focus = Pane::Compose;
+    assert!(!m.shared.borrow().mailbox.in_inbox(&other));
     keys(&mut m, "cmd-z");
     assert_eq!(m.compose.as_ref().unwrap().draft.body.text, "hell");
     assert!(!m.shared.borrow().mailbox.in_inbox(&other), "thread stays archived");

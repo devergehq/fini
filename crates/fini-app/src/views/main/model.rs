@@ -140,6 +140,9 @@ pub struct ComposeHost {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     OpenCompose(Box<Draft>),
+    /// The same for a reply whose conversation is gone (D205). It takes the
+    /// keyboard only if the person was `typing` in it.
+    ReplyAlone { draft: Box<Draft>, typing: bool },
     OpenViewer,
     OpenThread(ThreadId),
     Close,
@@ -357,7 +360,29 @@ pub struct WindowModel {
     pub frame: Option<Frame>,
     /// Feature areas, asked before the shell (see `crate::areas`).
     pub areas: Vec<Box<dyn crate::areas::Area>>,
+    reply_place: Option<ReplyPlace>,
+    /// The view's list, and the same with the open reply's row: see
+    /// [`WindowModel::list`].
+    with_reply: std::cell::RefCell<Option<(Rc<Vec<Row>>, Rc<Vec<Row>>)>>,
 }
+
+/// Where the conversation of the open reply was last shown.
+#[derive(Clone)]
+struct ReplyPlace {
+    thread: ThreadId,
+    at: usize,
+    view: View,
+    filter: Vec<AccountId>,
+    unread_only: bool,
+    back: Vec<View>,
+    forward: Vec<View>,
+}
+
+const REPLY_ASKS: &str = "Choose Edit anyway or Cancel in the reply first: its change is not saved.";
+
+/// Commands that can take a conversation out of the view, with the classify
+/// and Screener ones.
+const MOVES: [&str; 5] = ["fini.done", "fini.undone", "fini.mute", "fini.trash", "fini.spam"];
 
 const LIST_PAGE: usize = 20;
 
@@ -422,6 +447,8 @@ impl WindowModel {
             key_window: true,
             frame: None,
             areas: crate::areas::all(),
+            reply_place: None,
+            with_reply: Default::default(),
         }
     }
 
@@ -491,7 +518,30 @@ impl WindowModel {
     /// index refers to (D162). A row index read against any other list (the
     /// view's rows before the Notifications tab cut, say) names a different
     /// thread: 0.1.12 showed and answered the wrong mail that way.
+    ///
+    /// The conversation of an open reply has its row until the reply closes,
+    /// also when a sync takes it out of the view (D205).
     pub fn list(&self) -> Rc<Vec<Row>> {
+        let rows = self.view_list();
+        let Some(p) = self.reply_place.as_ref().filter(|p| p.view == self.view && p.filter == self.filter && self.inline_reply() == Some(&p.thread)) else { return rows };
+        let mut with = self.with_reply.borrow_mut();
+        if let Some((of, all)) = with.as_ref().filter(|(of, _)| Rc::ptr_eq(of, &rows)) {
+            debug_assert!(all.len() >= of.len());
+            return all.clone();
+        }
+        let mut all = rows.clone();
+        if !rows.iter().any(|r| r.thread == p.thread) {
+            if let Some(t) = self.shared.borrow().mailbox.thread(&p.thread) {
+                let band = rows.iter().take_while(|r| r.critical_band).count();
+                Rc::make_mut(&mut all).insert(p.at.clamp(band, rows.len()), Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band: false });
+            }
+        }
+        *with = Some((rows, all.clone()));
+        all
+    }
+
+    /// The list as the view has it.
+    fn view_list(&self) -> Rc<Vec<Row>> {
         if let Some(t) = &self.thread {
             let s = self.shared.borrow();
             return Rc::new(s.mailbox.thread(t).map(|th| vec![Row { thread: t.clone(), account: th.account_id.clone(), critical_band: false }]).unwrap_or_default());
@@ -513,6 +563,59 @@ impl WindowModel {
 
     pub fn rows(&self) -> Vec<Row> {
         (*self.list()).clone()
+    }
+
+    /// The conversation that the reply open in the reader is for.
+    fn inline_reply(&self) -> Option<&ThreadId> {
+        self.compose.as_ref().filter(|c| c.placement == Placement::Inline).and_then(|c| c.draft.reply_to.as_ref())
+    }
+
+    /// An open reply is drawn under its own conversation, never under another
+    /// (REQ-CMP-04, D205). Run after anything that may have moved either:
+    /// whoever goes to another conversation closes the reply, saved.
+    pub fn settle_reply(&mut self) {
+        let Some(t) = self.inline_reply().cloned() else {
+            self.reply_place = None;
+            self.with_reply.take();
+            return;
+        };
+        if self.areas.is_empty() {
+            return; // inside an area's command: after it
+        }
+        if self.shared.borrow().mailbox.thread(&t).is_none() {
+            return crate::compose::reply_alone(self);
+        }
+        if self.focused_thread().as_ref() == Some(&t) {
+            let rows = self.list();
+            self.reply_place = Some(ReplyPlace {
+                at: self.cursor_in(&rows),
+                thread: t,
+                view: self.view.clone(),
+                filter: self.filter.clone(),
+                unread_only: self.unread_only,
+                back: self.back.clone(),
+                forward: self.forward.clone(),
+            });
+            return;
+        }
+        if !crate::compose::leave_reply(self) {
+            self.back_to_reply();
+        }
+    }
+
+    /// The reply cannot close yet: its conversation is shown again, and why.
+    fn back_to_reply(&mut self) {
+        let Some(p) = self.reply_place.clone() else { return };
+        self.view = p.view;
+        self.filter = p.filter;
+        self.unread_only = p.unread_only;
+        self.back = p.back;
+        self.forward = p.forward;
+        self.search_preview = false;
+        let at = self.list().iter().position(|r| r.thread == p.thread);
+        self.set_cursor(at.unwrap_or(p.at));
+        self.focus = Pane::Compose;
+        self.hint = Some(REPLY_ASKS.into());
     }
 
     /// Where the cursor's row is now: the anchored thread's position while
@@ -1108,6 +1211,7 @@ impl WindowModel {
         crate::search::area(self, |a, w| a.settle(w));
         // The highlighted row follows its thread when the list moved (D162).
         self.settle_cursor();
+        self.settle_reply();
         let terms = crate::search::area(self, |a, w| a.highlight_terms(&w.view)).unwrap_or_default();
         crate::areas::with_area(self, |r: &mut crate::reader::ReaderArea, _| r.state.borrow_mut().highlight = terms.clone());
         self.highlight = terms;
@@ -1384,6 +1488,36 @@ impl WindowModel {
     /// Run a command by id. Unknown ids are refused; unshipped ones too
     /// (REQ-MNU-08).
     pub fn run_arg(&mut self, cmd: &str, arg: Option<&str>) -> bool {
+        self.settle_cursor();
+        let history = matches!(cmd, "fini.undo" | "fini.redo");
+        let moves = MOVES.contains(&cmd) || cmd.starts_with("fini.classify.") || cmd.starts_with("fini.screener.");
+        let reply = self.inline_reply().cloned().filter(|t| history || moves && self.targets().contains(t));
+        if reply.is_some() && moves && crate::compose::asks(self) {
+            self.ran.push(cmd.to_string());
+            self.back_to_reply();
+            return true;
+        }
+        self.taking(reply, |w| w.run_command(cmd, arg))
+    }
+
+    /// Do what the person asked, which may take `reply`, the open reply's
+    /// conversation, out of the view: then the reply closes, saved, and the
+    /// row goes. What a sync takes out stays until the reply closes (D205).
+    fn taking(&mut self, reply: Option<ThreadId>, act: impl FnOnce(&mut Self) -> bool) -> bool {
+        let listed = |w: &Self, t: &ThreadId| w.view_list().iter().any(|r| r.thread == *t);
+        let reply = reply.filter(|t| listed(self, t));
+        let handled = act(self);
+        if let Some(t) = reply.filter(|t| self.inline_reply() == Some(t)) {
+            let closes = self.kind == WindowKind::Thread && self.requests.iter().any(|r| matches!(r, Request::Close));
+            if (closes || !listed(self, &t)) && !crate::compose::leave_reply(self) {
+                self.back_to_reply();
+            }
+        }
+        self.settle_reply();
+        handled
+    }
+
+    fn run_command(&mut self, cmd: &str, arg: Option<&str>) -> bool {
         self.ran.push(cmd.to_string());
         if UNSHIPPED.contains(&cmd) {
             return false;
@@ -1876,7 +2010,7 @@ impl WindowModel {
     }
 
     /// Close the composer: content is saved as a draft, an empty one discarded (REQ-WIN-09).
-    fn close_compose(&mut self) {
+    pub(crate) fn close_compose(&mut self) {
         if let Some(c) = self.compose.take() {
             if c.draft.has_content() {
                 self.save_draft(&c.draft);
@@ -2121,6 +2255,7 @@ impl WindowModel {
         self.search_preview = false;
         self.set_cursor(i);
         self.focus = Pane::List;
+        self.settle_reply();
     }
 
     /// Right-click at `at` (window points): select the row, then open its
@@ -2396,7 +2531,15 @@ impl WindowModel {
                 if include_critical {
                     t.extend(critical);
                 }
-                self.triage(TriageAction::Done, t);
+                let reply = self.inline_reply().filter(|r| t.contains(r)).cloned();
+                if reply.is_some() && crate::compose::asks(self) {
+                    self.back_to_reply();
+                    return true;
+                }
+                self.taking(reply, |w| {
+                    w.triage(TriageAction::Done, t);
+                    true
+                });
             }
             Dialog::EmptyTrash { account, .. } => {
                 if let Some(a) = self.shared.borrow_mut().mailbox.account_mut(&account) {
