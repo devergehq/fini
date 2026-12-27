@@ -144,6 +144,9 @@ pub fn over(w: &WindowModel) -> Option<Question> {
         }
         return Some(Question { by_itself: true, ..q });
     }
+    if let Some(q) = crate::views::reader::invite::asked(w) {
+        return Some(q);
+    }
     if area_ref::<crate::help::HelpArea>(w).is_some_and(|h| h.open.is_some()) {
         return Some(Question::new("help-sheet", &["help-close"], Some("help-close"), "help-close"));
     }
@@ -219,6 +222,7 @@ pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<M
             v.model.dialog_confirm();
             return v.after_change(window, cx);
         }
+        id if id.starts_with("consent-") => return crate::views::reader::invite::answer(v, id, cx),
         _ => return crate::views::reader::answer(v, id, window, cx),
     };
     let arg = overdue.filter(|_| id.starts_with("overdue-") || id.starts_with("draft-gone-"));

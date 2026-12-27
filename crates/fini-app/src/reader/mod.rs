@@ -10,6 +10,7 @@
 
 pub mod fetch;
 pub mod find;
+pub mod invite;
 pub mod select;
 pub mod sender;
 pub mod source;
@@ -85,6 +86,8 @@ pub struct ReaderArea {
     /// The metadata panel's measured height down to its Thread row (D153);
     /// 0 until the first layout.
     pub(crate) metadata_fit: Rc<std::cell::Cell<f32>>,
+    /// The calendar consent sheet was asked for in this window.
+    pub(crate) consent: std::cell::Cell<bool>,
     /// The last frame drew this reader's questions (a link's real address,
     /// Open in browser), so they may have the keys.
     pub asking: std::cell::Cell<bool>,
@@ -95,7 +98,7 @@ impl Default for ReaderArea {
         let state = Rc::new(RefCell::new(ReaderState::default()));
         state.borrow_mut().metadata = shared().borrow().metadata_on_open;
         shared().borrow_mut().windows.push(Rc::downgrade(&state));
-        ReaderArea { state, metadata_fit: Rc::default(), asking: Default::default() }
+        ReaderArea { state, metadata_fit: Rc::default(), consent: Default::default(), asking: Default::default() }
     }
 }
 
@@ -273,7 +276,11 @@ impl Area for ReaderArea {
     }
 
     fn render(&self, slot: Slot, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
-        (slot == Slot::Reader).then(|| crate::views::reader::render(self, w, cx))
+        match slot {
+            Slot::Reader => Some(crate::views::reader::render(self, w, cx)),
+            Slot::Overlay if self.consent.get() => crate::views::reader::invite::sheet(w, cx),
+            _ => None,
+        }
     }
 }
 

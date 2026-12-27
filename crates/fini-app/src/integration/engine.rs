@@ -216,6 +216,8 @@ pub struct Hub {
     pub generation: AtomicU64,
     /// Each connected account's provider, for live search (`search::live`).
     pub providers: Mutex<BTreeMap<AccountId, Arc<dyn Provider>>>,
+    /// Each connected account's calendar, for invites (D179).
+    pub calendars: Mutex<crate::reader::invite::Calendars>,
     /// Each account's send-as aliases, primary excluded, once fetched (REQ-SRC-22).
     pub aliases: Mutex<BTreeMap<AccountId, Vec<String>>>,
     /// Every fetched message source, fetched once (REQ-PRV-40).
@@ -279,6 +281,7 @@ impl Hub {
             addresses: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
+            calendars: Mutex::default(),
             aliases: Mutex::default(),
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),
@@ -363,6 +366,11 @@ impl Hub {
     /// The accounts in Settings are these now.
     pub fn set_addresses(&self, s: &crate::settings::Settings) {
         *self.addresses.lock().unwrap() = s.accounts.iter().map(|a| (a.account_id(), a.address.clone())).collect();
+    }
+
+    /// The accounts in Settings, without `id`.
+    pub fn others(&self, id: &AccountId) -> Vec<AccountId> {
+        self.addresses.lock().unwrap().keys().filter(|a| *a != id).cloned().collect()
     }
 
     /// Whether an account in Settings other than `id` has this address.

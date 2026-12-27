@@ -121,6 +121,10 @@ fn run(cx: &mut TestAppContext, frame: &str) {
             let handle = cx.update(|cx| fini_app::views::settings::window(cx)).expect("settings window");
             VisualTestContext::from_window(handle.into(), cx)
         }
+        "invites" => {
+            let handle = cx.add_window(move |_, _| fini_app::design_capture::InviteBoard::new(dark));
+            VisualTestContext::from_window(handle.into(), cx)
+        }
         "compose" => {
             let s3 = shared.clone();
             let handle = cx.add_window(move |window, cx| MainView::new(fini_app::design_capture::compose_window(&s3), None, window, cx));
@@ -232,6 +236,26 @@ fn parity_compose_reply_inline() {
 #[test]
 fn parity_settings_accounts() {
     real_text("settings-accounts");
+}
+
+#[test]
+fn parity_reader_invite_cards_light() {
+    real_text("reader-invite-cards-light");
+}
+
+#[test]
+fn parity_reader_invite_cards_dark() {
+    real_text("reader-invite-cards-dark");
+}
+
+#[test]
+fn parity_calendar_consent_light() {
+    real_text("calendar-consent-light");
+}
+
+#[test]
+fn parity_calendar_consent_dark() {
+    real_text("calendar-consent-dark");
 }
 
 /// Lays the frame out with the macOS text system, so every text run has

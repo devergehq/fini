@@ -12,6 +12,10 @@ const frames = {
   "compose-new-message-light": "FBFUO",
   "compose-new-message-dark": "GqY3W",
   "compose-reply-inline": "HmJgX",
+  "reader-invite-cards-light": "bLLF7",
+  "reader-invite-cards-dark": "ql1Zk",
+  "calendar-consent-light": "ZD0Mx",
+  "calendar-consent-dark": "Bwu8P",
 };
 for (const [slug, id] of Object.entries(frames)) {
   const rows = [];

@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-consent-light.map.json",
+ "appearance": "dark"
+}

@@ -49,6 +49,7 @@ fn launch(e: &Env, mock: &MockGmail, clock: &Arc<ManualClock>, dns: Option<Share
         secrets: e.secrets.clone(),
         opener: Arc::new(NoBrowser),
         clock: clock.clone(),
+        calendar_granted: false,
     })
     .unwrap();
     let mut sync = AccountSync::new(account, "pat@example.com", provider, store.clone(), auth, clock.clone());

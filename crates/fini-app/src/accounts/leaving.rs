@@ -6,6 +6,7 @@
 
 use super::{removal_line, wipe, AccountId, Connector};
 use crate::integration::engine::Hub;
+use crate::integration::runtime::then;
 use crate::settings::Settings;
 use crate::views::main::model::{notice, SharedRef};
 use fini_core::wipe::RevokeOutcome;
@@ -68,10 +69,13 @@ pub fn finish(cx: &gpui::App, shared: &SharedRef, c: &Connector, hub: &Arc<Hub>,
         return;
     }
     let (c, hub, shared) = (c.clone(), hub.clone(), shared.clone());
-    crate::integration::runtime::then(cx, async move {
-        tokio::time::sleep(after).await;
-        finish_all(&c, &hub, marks, &left).await
-    }, move |lines, _| lines.into_iter().for_each(|l| notice(&shared, l)));
+    then(cx, async move { tokio::time::sleep(after).await }, move |(), cx| {
+        // Other accounts' invites whose event is in its calendar.
+        for (id, _) in &marks {
+            crate::reader::invite::forget(id, &hub.others(id));
+        }
+        then(cx, async move { finish_all(&c, &hub, marks, &left).await }, move |lines, _| lines.into_iter().for_each(|l| notice(&shared, l)));
+    });
 }
 
 /// One account after the other; what the person has to know.

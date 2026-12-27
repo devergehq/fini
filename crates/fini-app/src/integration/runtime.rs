@@ -88,6 +88,8 @@ pub struct UiLoop {
     applied: crate::settings::Settings,
     /// The local date and UTC offset last drawn.
     day: (i64, i32),
+    /// The time zone invites were last drawn in.
+    zone: jiff::tz::TimeZone,
     /// The UTC offset the triage engine has, for quiet hours.
     tz: Option<i32>,
     /// The sync after which each account's drafts were last asked for.
@@ -102,8 +104,9 @@ impl UiLoop {
             let s = shared.borrow();
             (s.settings.clone(), s.local_day())
         };
+        let zone = crate::reader::invite::desk().borrow().zone();
         set_undo_delay(&shared, &applied);
-        UiLoop { hub, shared, seen: 0, applied, day, tz: None, drafts: Default::default() }
+        UiLoop { hub, shared, seen: 0, applied, day, zone, tz: None, drafts: Default::default() }
     }
 
     /// One pass, with the Mac's UTC offset as it is now. Returns whether it
@@ -131,6 +134,12 @@ impl UiLoop {
             }
             s.local_day()
         };
+        // An invite's times are in the Mac's zone by name. jiff keeps the one it
+        // read for five minutes, so a new offset has it read again.
+        if day.1 != self.day.1 {
+            jiff::tz::reset_system_time_zone_cache();
+        }
+        let zone = crate::reader::invite::desk().borrow().zone();
         if self.tz != Some(day.1) {
             self.hub.triage.lock().unwrap().settings.tz_offset_min = day.1;
             self.tz = Some(day.1);
@@ -139,8 +148,8 @@ impl UiLoop {
         crate::accounts::leaving::settle(&self.hub, &self.shared);
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
-        let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day;
-        (self.seen, self.day) = (g, day);
+        let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day || zone != self.zone;
+        (self.seen, self.day, self.zone) = (g, day, zone);
         if redraw {
             open_threads(cx, &opens);
             cx.refresh_windows();

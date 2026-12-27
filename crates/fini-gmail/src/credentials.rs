@@ -30,6 +30,8 @@ pub struct GoogleCredentials {
     refresh_key: SecretKey,
     cached: Mutex<Option<AccessToken>>,
     grant: std::sync::Mutex<GrantInfo>,
+    /// Whether the grant covers the calendar scopes (REQ-PRV-31).
+    calendar: std::sync::atomic::AtomicBool,
 }
 
 impl GoogleCredentials {
@@ -42,6 +44,7 @@ impl GoogleCredentials {
             refresh_key,
             cached: Mutex::new(None),
             grant: std::sync::Mutex::new(GrantInfo::default()),
+            calendar: Default::default(),
         }
     }
 
@@ -70,6 +73,28 @@ impl GoogleCredentials {
         *self.grant.lock().unwrap() = g;
     }
 
+    pub fn calendar_granted(&self) -> bool {
+        self.calendar.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What was known at launch, before Google has answered; every token
+    /// response that names its scopes corrects it.
+    pub fn set_calendar_granted(&self, on: bool) {
+        self.calendar.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn note_scope(&self, tokens: &TokenResponse) {
+        if let Some(s) = &tokens.scope {
+            self.set_calendar_granted(oauth::has_scope(s, oauth::CALENDAR_EVENTS));
+        }
+    }
+
+    /// The optional scopes a re-authentication must ask for again, so signing
+    /// in again never drops the calendar.
+    pub fn optional_scopes(&self) -> Vec<String> {
+        if self.calendar_granted() { oauth::CALENDAR_SCOPES.map(String::from).to_vec() } else { vec![] }
+    }
+
     pub fn refresh_key(&self) -> &SecretKey {
         &self.refresh_key
     }
@@ -77,6 +102,7 @@ impl GoogleCredentials {
     /// Stores a token response from a sign-in or re-auth. The refresh token replaces the
     /// one stored for this account (never a second one).
     pub async fn install(&self, tokens: &TokenResponse, now_unix: u64) {
+        self.note_scope(tokens);
         if let Some(rt) = &tokens.refresh_token {
             let _ = self.secrets.put(&self.refresh_key, &SecretValue::from(rt.as_str()));
             self.set_grant_info(GrantInfo {
@@ -116,6 +142,7 @@ impl GoogleCredentials {
             .ok_or(TokenError::Auth(AuthFailure::InvalidGrant { code: "no_refresh_token".into() }))?;
         let client = self.client();
         let resp = oauth::refresh(http, endpoints, &client, &rt).await?;
+        self.note_scope(&resp);
         if let Some(new_rt) = &resp.refresh_token {
             let _ = self.secrets.put(&self.refresh_key, &SecretValue::from(new_rt.as_str()));
         }

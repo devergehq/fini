@@ -180,6 +180,8 @@ pub struct Card {
     /// The attachment chips as drawn (label, size, invite, risk of the file
     /// itself), worked out once from the raw source rather than on every frame.
     pub chips: Option<Vec<(String, u64, bool, crate::attachments::risk::Assessment)>>,
+    /// The invite it carries (REQ-ATT-22), read once from the raw source.
+    pub invite: Option<Option<Rc<fini_mime::invite::Invite>>>,
 }
 
 /// The raw source view (REQ-RDR-25).
@@ -547,6 +549,7 @@ impl ReaderState {
                     scroll_x: Default::default(),
                     hover: Default::default(),
                     chips: None,
+                    invite: None,
                 });
             }
         }

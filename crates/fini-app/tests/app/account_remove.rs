@@ -288,6 +288,14 @@ fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
     r.shared.borrow_mut().settings.remove_account(r.account.as_str()).unwrap();
     let c = accounts::connector().unwrap();
     let (shared, hub) = (r.shared.clone(), r.integ.hub.clone());
+    // An invite in another account's mail, whose event is in this one's calendar.
+    let other = AccountId::new("google-9");
+    shared.borrow_mut().settings.add_account(other.as_str(), ProviderKind::Gmail, "sam@example.com", "Sam", fini_core::account::Ownership::Mine);
+    hub.set_addresses(&shared.borrow().settings);
+    let desktop = Arc::new(fini_app::attachments::desktop::RecordingDesktop::default());
+    fini_app::storage::Storage::new(r.store.clone(), desktop, r.dir.path().join("Downloads")).install(Some(&hub));
+    let answer = serde_json::json!({ "answer": "yes", "calendar": r.account.as_str() });
+    r.store.put_state(&other, "invite:u-1", answer.to_string().as_bytes()).unwrap();
     let after = Duration::from_secs(1);
     r.vcx.update(|_, cx| accounts::leaving::finish(cx, &shared, &c, &hub, vec![], after));
     std::thread::sleep(after / 2);
@@ -297,7 +305,12 @@ fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
+        r.vcx.executor().advance_clock(Duration::from_millis(60));
+        r.vcx.run_until_parked();
     }
+    let invite = String::from_utf8(r.store.state_with_prefix(&other, "invite:").unwrap()[0].1.clone()).unwrap();
+    fini_app::storage::uninstall();
+    assert!(!invite.contains(r.account.as_str()), "that calendar cannot be asked any more: {invite}");
     assert!(!r.token() && r.store.messages(&r.account).is_empty());
     r.vcx.executor().advance_clock(Duration::from_millis(60));
     r.vcx.run_until_parked();
@@ -963,6 +976,24 @@ fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut
     assert!(r.mock.requests().is_empty(), "{:?}", r.mock.requests());
     assert_eq!(r.questions(), 0);
     assert!(r.store.messages(&r.account).is_empty());
+}
+
+/// Its calendar goes too: the connection, what was read of it, the answers
+/// given to its invites, and the reminders already posted.
+#[gpui::test]
+fn sec_29_the_calendar_of_a_removed_account_goes_with_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let id = r.account.clone();
+    assert!(r.integ.hub.calendars.lock().unwrap().contains_key(&id), "connected with its mail");
+    for k in ["invite:u-1|", "invite-seen:u-1|", "calendar:upcoming", "calendar:reminded", "calendar:badged"] {
+        r.store.put_state(&id, k, b"[]").unwrap();
+    }
+    r.remove(ADDRESS);
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    r.tick();
+    assert!(!r.integ.hub.calendars.lock().unwrap().contains_key(&id));
+    assert!(fini_app::reader::invite::is_gone(&id), "what comes late is not stored");
+    assert!(r.store.state_with_prefix(&id, "").unwrap().is_empty());
 }
 
 // ---- its text that is only on this Mac ------------------------------------

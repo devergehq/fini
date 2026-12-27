@@ -1,0 +1,195 @@
+//! Google Calendar over REST (D179, D182): `events.list` by `iCalUID`,
+//! `events.patch` of the user's own attendee, `events.import`. No mail is sent here.
+
+use crate::credentials::GoogleCredentials;
+use crate::oauth::{self, AuthFlowError, AuthRequestOptions, BrowserOpener, GoogleEndpoints, TokenError};
+use async_trait::async_trait;
+use fini_core::HumanCaller;
+use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, Consent, EventTime, NewEvent, Response};
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+/// Marks an event Fini added with Add to Google Calendar (a private property
+/// of the user's own copy), so the card still knows after a relaunch.
+const IMPORTED: &str = "finiImported";
+
+pub struct GoogleCalendar {
+    pub http: reqwest::Client,
+    pub endpoints: GoogleEndpoints,
+    pub creds: Arc<GoogleCredentials>,
+    pub opener: Arc<dyn BrowserOpener>,
+    /// The account's address: the login hint, and the only account a consent may be for.
+    pub address: String,
+    /// Unix seconds.
+    pub now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+fn event(v: &Value) -> Option<CalendarEvent> {
+    let s = |v: &Value| v.as_str().map(str::to_string);
+    Some(CalendarEvent {
+        id: s(&v["id"])?,
+        ical_uid: s(&v["iCalUID"]).unwrap_or_default(),
+        cancelled: v["status"] == "cancelled",
+        me: v["attendees"]
+            .as_array()
+            .and_then(|a| a.iter().find(|a| a["self"] == true))
+            .and_then(|a| Some((s(&a["email"])?, Response::parse(a["responseStatus"].as_str().unwrap_or_default())))),
+        mine: v["organizer"]["self"] == true || v["attendees"].as_array().is_some_and(|a| a.iter().any(|a| a["self"] == true && a["organizer"] == true)),
+        // Only Google's own https page is ever opened from here.
+        link: s(&v["htmlLink"]).filter(|l| url::Url::parse(l).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| h == "google.com" || h.ends_with(".google.com")))),
+        imported: v["extendedProperties"]["private"][IMPORTED] == "1",
+        original_start_ms: v["originalStartTime"]["dateTime"].as_str().and_then(rfc3339_ms),
+    })
+}
+
+/// `2026-12-22T15:00:00+11:00` or `…Z` as Unix ms.
+fn rfc3339_ms(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    // Days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let zone = s.get(19..)?;
+    let zone = &zone[zone.find(['Z', 'z', '+', '-'])?..];
+    let offset = match zone.as_bytes()[0] {
+        b'Z' | b'z' => 0,
+        sign => {
+            let mins = zone.get(1..3)?.parse::<i64>().ok()? * 60 + zone.get(4..6)?.parse::<i64>().ok()?;
+            if sign == b'-' { -mins } else { mins }
+        }
+    };
+    Some((days * 86_400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)? - offset * 60) * 1000)
+}
+
+impl GoogleCalendar {
+    async fn call(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, CalendarError> {
+        let mut url = self.endpoints.calendar.clone();
+        url.path_segments_mut().expect("https url").pop_if_empty().extend(["calendar", "v3", "calendars", "primary"]).extend(path);
+        for retried in [false, true] {
+            let token = self.creds.access_token(&self.http, &self.endpoints).await.map_err(|e| match e {
+                TokenError::Offline(e) => CalendarError::Offline(e),
+                e => CalendarError::Other(e.to_string()),
+            })?;
+            // The refresh that made this token may have said the permission is gone.
+            if !self.creds.calendar_granted() {
+                return Err(CalendarError::NotGranted);
+            }
+            let mut req = self.http.request(method.clone(), url.clone()).bearer_auth(&token).query(query);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let resp = req.send().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
+            let status = resp.status();
+            let text = resp.text().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
+            if status.is_success() {
+                return serde_json::from_str(&text).map_err(|e| CalendarError::Other(e.to_string()));
+            }
+            if status == StatusCode::UNAUTHORIZED && !retried {
+                self.creds.invalidate().await;
+                continue;
+            }
+            return Err(self.refusal(status, &text));
+        }
+        unreachable!("the second pass returns")
+    }
+
+    fn refusal(&self, status: StatusCode, body: &str) -> CalendarError {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        let said = |code: &str| {
+            let has = |list: &Value| list.as_array().is_some_and(|a| a.iter().any(|e| e["reason"] == code));
+            has(&v["error"]["errors"]) || has(&v["error"]["details"])
+        };
+        if status == StatusCode::FORBIDDEN && (said("accessNotConfigured") || said("SERVICE_DISABLED")) {
+            return CalendarError::ApiDisabled;
+        }
+        if status == StatusCode::FORBIDDEN && (said("insufficientPermissions") || said("ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
+            self.creds.set_calendar_granted(false);
+            return CalendarError::NotGranted;
+        }
+        CalendarError::Other(format!("Google Calendar answered {}: {}", status.as_u16(), v["error"]["message"].as_str().unwrap_or("no reason given")))
+    }
+}
+
+#[async_trait]
+impl CalendarApi for GoogleCalendar {
+    fn granted(&self) -> bool {
+        self.creds.calendar_granted()
+    }
+
+    async fn request_access(&self) -> Consent {
+        let opts = AuthRequestOptions {
+            login_hint: (!self.address.is_empty()).then(|| self.address.clone()),
+            extra_scopes: oauth::CALENDAR_SCOPES.map(String::from).to_vec(),
+        };
+        let r = match oauth::sign_in(&self.http, &self.endpoints, &self.creds.client(), self.opener.as_ref(), &opts, oauth::LOOPBACK_TIMEOUT).await {
+            Ok(r) => r.tokens,
+            Err(AuthFlowError::TimedOut) => return Consent::Declined,
+            Err(AuthFlowError::Refused(f)) if f.code() == "access_denied" => return Consent::Declined,
+            Err(e) => return Consent::Failed(e.to_string()),
+        };
+        // Installing tokens replaces the ones mail runs on, so they must be
+        // this account's and still cover mail (REQ-PRV-31).
+        let email = r.id_token.as_deref().and_then(oauth::id_token_email);
+        if let Some(e) = email.as_ref().filter(|e| **e != self.address.to_lowercase()) {
+            return Consent::WrongAccount(e.clone());
+        }
+        let scope = r.scope.clone().unwrap_or_default();
+        if !oauth::has_scope(&scope, oauth::CALENDAR_EVENTS) || !oauth::has_scope(&scope, oauth::BASE_SCOPES[0]) {
+            return Consent::Declined;
+        }
+        if email.is_none() {
+            return Consent::Failed("Google didn't say which account you signed in to, so Fini changed nothing. Try again.".into());
+        }
+        self.creds.install(&r, (self.now)()).await;
+        Consent::Granted
+    }
+
+    async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError> {
+        let v = self.call(Method::GET, &["events"], &[("iCalUID", uid)], None).await?;
+        Ok(v["items"].as_array().map(|a| a.iter().filter_map(event).collect()).unwrap_or_default())
+    }
+
+    async fn answer(&self, _human: &HumanCaller, id: &str, me: &str, response: Response) -> Result<CalendarEvent, CalendarError> {
+        // `attendeesOmitted`: "used to only update the participant's response" (D182).
+        let body = json!({ "attendeesOmitted": true, "attendees": [{ "email": me, "responseStatus": response.as_str() }] });
+        let v = self.call(Method::PATCH, &["events", id], &[("sendUpdates", "all")], Some(body)).await?;
+        event(&v).ok_or_else(|| CalendarError::Other("Google Calendar returned no event".into()))
+    }
+
+    async fn import(&self, _human: &HumanCaller, e: &NewEvent) -> Result<CalendarEvent, CalendarError> {
+        let time = |t: &EventTime| match t {
+            EventTime::At(s) => json!({ "dateTime": s }),
+            EventTime::Day(s) => json!({ "date": s }),
+        };
+        let body = json!({
+            "iCalUID": e.ical_uid,
+            "sequence": e.sequence,
+            "summary": e.summary,
+            "location": e.location,
+            "start": time(&e.start),
+            "end": time(&e.end),
+            "organizer": { "displayName": e.organizer.0, "email": e.organizer.1 },
+            "attendees": [{ "email": e.me, "responseStatus": "needsAction" }],
+            "extendedProperties": { "private": { IMPORTED: "1" } },
+        });
+        let v = self.call(Method::POST, &["events", "import"], &[], Some(body)).await?;
+        event(&v).ok_or_else(|| CalendarError::Other("Google Calendar returned no event".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rfc3339_times_are_instants() {
+        assert_eq!(super::rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(super::rfc3339_ms("2026-12-22T15:00:00+11:00"), super::rfc3339_ms("2026-12-22T04:00:00.000Z"));
+        assert_eq!(super::rfc3339_ms("2026-12-22T04:00:00Z"), Some(1_797_912_000_000));
+        for bad in ["", "2026-12-22", "2026-12-22T15:00:00", "2026-12-22T15:00:00+1"] {
+            assert_eq!(super::rfc3339_ms(bad), None, "{bad}");
+        }
+    }
+}
