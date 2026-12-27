@@ -136,6 +136,7 @@ impl UiLoop {
             self.tz = Some(day.1);
         }
         self.sync_drafts();
+        crate::accounts::leaving::settle(&self.hub, &self.shared);
         let g = mirror_if_changed(&self.hub, &self.shared, self.seen);
         let opens = take_open_requests(&self.hub);
         let redraw = g != self.seen || !opens.is_empty() || sources || day != self.day;
@@ -302,6 +303,7 @@ pub fn default_integration() -> Integration {
 /// account's Screener switch and identity (D35), and the poll interval
 /// (REQ-SET-21).
 pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
+    hub.set_addresses(s);
     {
         let mut t = hub.triage.lock().unwrap();
         let tz = t.settings.tz_offset_min;

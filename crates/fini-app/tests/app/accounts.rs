@@ -15,7 +15,7 @@ use fini_app::state::layout::WindowKind;
 use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
 use fini_core::account::Ownership;
 use fini_core::secret::MemorySecretStore;
-use fini_core::SecretStore;
+use fini_core::{SecretKey, SecretStore, SecretStoreError, SecretValue};
 use fini_provider::{AccountId, ProviderKind};
 use fini_store::{Store, StorePaths};
 use fini_sync::test_support::{MockGmail, MOCK_CLIENT_ID, MOCK_CLIENT_SECRET};
@@ -180,7 +180,8 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
     assert!(state(fini_app::integration::saved::STATE_KEY).is_some());
 
     // −: out of Settings and compose at once; the integration drops it on its next pass.
-    let wipe = accounts::remove(&account, &e.connector, &mut settings, &integ.hub, &compose);
+    let address = settings.remove_account(account.as_str()).unwrap().address;
+    let wipe = accounts::remove(&account, &address, &e.connector, &integ.hub, &compose);
     assert!(settings.account(account.as_str()).is_none());
     assert!(!compose.borrow().backends.contains_key(&account));
     let (report, ()) = tokio::join!(wipe, integ.tick(1_765_400_000_000));
@@ -309,7 +310,8 @@ async fn synced() -> Synced {
 
 impl Synced {
     fn remove(&mut self, wait: std::time::Duration) -> impl std::future::Future<Output = accounts::Removal> + Send + 'static {
-        accounts::remove_within(&self.account, &self.e.connector, &mut self.settings, &self.integ.hub, &fini_app::compose::engine(&self.shared), wait)
+        let address = self.settings.remove_account(self.account.as_str()).unwrap().address;
+        accounts::remove_within(&self.account, &address, &self.e.connector, &self.integ.hub, &fini_app::compose::engine(&self.shared), wait)
     }
     fn sources(&self) -> Vec<String> {
         let mut v: Vec<String> = self.storage.raw.files().unwrap().into_iter().map(|f| f.message_id).collect();
@@ -422,4 +424,388 @@ async fn prv_29_an_account_id_is_never_used_twice() {
         assert!(s.e.store.messages(&id).is_empty());
         assert!(seen.insert(id), "given out twice");
     }
+}
+
+// ---- a removal that was cut off is finished at the next start (D201) ----
+
+use fini_app::accounts::leaving;
+use fini_app::compose::store::{JsonFileStore, SendState, SendStore, Snapshot, StoredSend};
+use fini_app::integration::engine::Hub;
+
+const OTHER: &str = "google-9";
+
+fn message(account: &str, words: &str, state: SendState) -> StoredSend {
+    StoredSend {
+        key: format!("{account}-{words}"),
+        account: account.into(),
+        draft: None,
+        thread: None,
+        rfc822: format!("Subject: Plans\r\n\r\n{words}").into_bytes(),
+        release_at_ms: 0,
+        state,
+        done_thread: None,
+        snapshot: Snapshot { subject: words.into(), ..Default::default() },
+        attempts: 0,
+        next_try_ms: 0,
+        draft_gone: false,
+        send_anyway: false,
+        seen: Default::default(),
+    }
+}
+
+fn waiting() -> SendState {
+    SendState::Queued { error: "offline".into() }
+}
+
+/// A start of Fini on the files that the last one left.
+struct Start {
+    shared: SharedRef,
+    hub: Arc<Hub>,
+    left: Vec<AccountId>,
+}
+
+impl Synced {
+    fn dir(&self) -> std::path::PathBuf {
+        self.e._dir.path().to_path_buf()
+    }
+    fn outbox(&self) -> std::path::PathBuf {
+        self.dir().join("outbox.json")
+    }
+    fn drafts(&self) -> std::path::PathBuf {
+        self.dir().join("drafts.json")
+    }
+    /// The account's texts and a second account beside it, with a token, a
+    /// row and texts of its own; Settings as a removal writes them first.
+    fn cut_off(&mut self, sends: &[StoredSend]) {
+        let other = AccountId::new(OTHER);
+        self.settings.add_account(OTHER, ProviderKind::Gmail, "sam@example.com", "Sam", Ownership::Mine);
+        self.e.secrets.put(&fini_sync::google_refresh_token_key(&other), &SecretValue::new(b"t".to_vec())).unwrap();
+        let mut meta = self.metas()[0].clone();
+        meta.provider_message_id = "of-sam".into();
+        self.e.store.put_message(&other, meta);
+
+        let (shared, _w) = window();
+        let compose = fini_app::compose::engine(&shared);
+        let mut c = compose.borrow_mut();
+        c.keep_drafts_in(self.drafts());
+        for (a, words) in [(self.account.clone(), "draft-pat"), (other, "draft-sam")] {
+            let id = c.new_message(&a);
+            c.get_mut(id).unwrap().body = words.into();
+            c.edited(id);
+        }
+        c.keep_unsaved().unwrap();
+        let mut all = sends.to_vec();
+        all.push(message(OTHER, "send-sam", waiting()));
+        JsonFileStore { path: self.outbox() }.save(&all).unwrap();
+        assert!(self.has("draft-pat") && self.has("draft-sam"));
+
+        self.settings.remove_account(self.account.as_str()).unwrap();
+        self.settings.save(&self.dir()).unwrap();
+    }
+    fn has(&self, words: &str) -> bool {
+        [self.outbox(), self.drafts()].iter().any(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(words)))
+    }
+    fn token(&self, a: &AccountId) -> bool {
+        self.e.secrets.get(&fini_sync::google_refresh_token_key(a)).unwrap().is_some()
+    }
+    fn file(&self) -> Settings {
+        Settings::load(&self.dir())
+    }
+    /// What a start does before anything can be sent.
+    fn start(&self) -> Start {
+        let (shared, _w) = window();
+        shared.borrow_mut().settings = self.file();
+        let hub = Integration::new(fini_triage::Triage::with_defaults()).hub;
+        hub.set_addresses(&shared.borrow().settings);
+        self.storage.install(Some(&hub));
+        fini_app::compose::use_file_store(&shared, self.outbox());
+        fini_app::compose::engine(&shared).borrow_mut().keep_drafts_in(self.drafts());
+        let left = leaving::texts(&shared, &self.dir());
+        Start { shared, hub, left }
+    }
+    /// And in the background, until the marks are written.
+    async fn finish(&self, s: &Start, c: &Connector) -> Vec<String> {
+        let marks = s.shared.borrow().settings.removing.iter().map(|r| (AccountId::new(r.id.as_str()), r.address.clone())).collect();
+        let lines = leaving::finish_all(c, &s.hub, marks, &s.left).await;
+        leaving::settle(&s.hub, &s.shared);
+        s.shared.borrow().settings.save(&self.dir()).unwrap();
+        lines
+    }
+    fn all_gone(&self, when: &str) {
+        assert_eq!((self.rows(), self.sources().len()), (0, 0), "{when}: rows and sources");
+        assert!(!self.token(&self.account), "{when}: token");
+        assert!(!self.has("-pat"), "{when}: texts");
+        let text = std::fs::read_to_string(Settings::path_in(&self.dir())).unwrap();
+        assert!(!text.contains("removing") && !text.contains("pat@example.com"), "{when}: the mark and its address");
+        self.other_is_untouched(when);
+    }
+    fn other_is_untouched(&self, when: &str) {
+        let other = AccountId::new(OTHER);
+        assert!(self.token(&other) && self.e.store.messages(&other).len() == 1, "{when}: the other account");
+        assert!(self.has("draft-sam") && self.has("send-sam"), "{when}: its texts");
+        assert!(self.file().account(OTHER).is_some(), "{when}: in Settings");
+    }
+}
+
+/// Cut off after each step, the next start does the rest, and says nothing.
+#[tokio::test]
+async fn sec_29_a_removal_cut_off_after_any_step_is_finished_at_the_next_start() {
+    for step in ["settings", "texts", "token", "rows"] {
+        let mut s = synced().await;
+        s.cut_off(&[message(s.account.as_str(), "send-pat", waiting())]);
+        assert!(s.has("send-pat") && s.token(&s.account) && s.rows() > 0);
+        if step != "settings" {
+            s.start();
+            assert!(!s.has("-pat"));
+        }
+        if step == "token" || step == "rows" {
+            s.e.secrets.delete_account(&s.account).unwrap();
+        }
+        if step == "rows" {
+            s.e.store.wipe_account(&s.account, s.e.secrets.as_ref(), None).unwrap();
+            // Sources whose rows are gone are the sweep's.
+            for f in s.storage.raw.files().unwrap() {
+                std::fs::remove_file(f.path).unwrap();
+            }
+        }
+        let start = s.start();
+        assert!(!s.has("-pat"), "{step}: the texts go before anything can be sent");
+        assert!(!fini_app::compose::engine(&start.shared).borrow().has_sends(&s.account));
+        assert_eq!(s.finish(&start, &s.e.connector).await, Vec::<String>::new(), "{step}");
+        assert!(start.shared.borrow().mailbox.notices.is_empty(), "{step}");
+        s.all_gone(step);
+        assert_eq!(s.e.mock.has_grant(MOCK_CLIENT_ID), step == "token" || step == "rows", "{step}: revoked while there is a token");
+        // Once more changes nothing.
+        let again = s.start();
+        assert!(s.finish(&again, &s.e.connector).await.is_empty());
+        s.all_gone(step);
+    }
+}
+
+/// Offline at the next start: the token is deleted, and the person is told
+/// that the access is still there.
+#[tokio::test]
+async fn sec_29_a_finished_removal_says_that_the_access_was_not_revoked() {
+    let mut s = synced().await;
+    s.cut_off(&[]);
+    s.e.mock.go_offline();
+    let lines = s.finish(&s.start(), &s.e.connector).await;
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("Removed pat@example.com from this Mac, but its access could not be revoked: "), "{lines:?}");
+    s.all_gone("offline");
+}
+
+/// A step fails: one line, the mark stays, the start after it does the rest.
+#[tokio::test]
+async fn sec_29_a_step_that_fails_is_tried_again_at_the_start_after() {
+    struct Locked(Arc<dyn SecretStore>);
+    impl SecretStore for Locked {
+        fn get(&self, k: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError> {
+            self.0.get(k)
+        }
+        fn put(&self, k: &SecretKey, v: &SecretValue) -> Result<(), SecretStoreError> {
+            self.0.put(k, v)
+        }
+        fn delete(&self, _: &SecretKey) -> Result<bool, SecretStoreError> {
+            Err(SecretStoreError::Platform("locked".into()))
+        }
+        fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
+            self.0.keys()
+        }
+    }
+    let mut s = synced().await;
+    s.cut_off(&[]);
+    let c = Connector { secrets: Arc::new(Locked(s.e.secrets.clone())), ..s.e.connector.clone() };
+    let lines = s.finish(&s.start(), &c).await;
+    assert!(lines.len() == 1 && lines[0].starts_with("Removed pat@example.com from Fini; cleanup failed: "), "{lines:?}");
+    assert_eq!(s.file().removing.len(), 1, "the mark stays");
+    s.finish(&s.start(), &s.e.connector).await;
+    s.all_gone("the start after");
+}
+
+/// No store at a start (the Keychain is locked): nothing is done but the
+/// texts, and the mark waits.
+#[tokio::test]
+async fn sec_29_without_the_store_the_mark_waits() {
+    let mut s = synced().await;
+    s.cut_off(&[]);
+    let c = Connector { wipe: None, ..s.e.connector.clone() };
+    assert!(s.finish(&s.start(), &c).await.is_empty());
+    assert!(s.token(&s.account) && s.rows() > 0);
+    assert_eq!(s.file().removing.len(), 1);
+    s.finish(&s.start(), &s.e.connector).await;
+    s.all_gone("with the store");
+}
+
+/// The Outbox cannot be written: the mark stays until it can.
+#[tokio::test]
+async fn sec_29_texts_that_could_not_be_deleted_keep_the_mark() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = synced().await;
+    s.cut_off(&[message(s.account.as_str(), "send-pat", waiting())]);
+    let rights = |m| std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(m)).unwrap();
+    rights(0o500);
+    let start = s.start();
+    rights(0o700);
+    assert_eq!(start.left, [s.account.clone()]);
+    s.finish(&start, &s.e.connector).await;
+    assert!(s.has("send-pat") && s.rows() == 0);
+    assert_eq!(s.file().removing.len(), 1);
+    s.finish(&s.start(), &s.e.connector).await;
+    s.all_gone("when the files can be written");
+}
+
+/// Only a mark starts a clean-up, and an account in Settings wins over one.
+#[tokio::test]
+async fn sec_29_an_account_in_settings_wins_over_a_mark() {
+    let mut s = synced().await;
+    let here = s.settings.account(s.account.as_str()).unwrap().clone();
+    s.cut_off(&[message(s.account.as_str(), "send-pat", SendState::Sending)]);
+    s.settings.accounts.push(here);
+    s.settings.save(&s.dir()).unwrap();
+    assert_eq!(std::fs::read_to_string(Settings::path_in(&s.dir())).unwrap().matches("\"removing\"").count(), 1, "the file has both");
+    let rows = s.rows();
+    let start = s.start();
+    assert!(start.shared.borrow().settings.removing.is_empty(), "the mark is dropped");
+    s.finish(&start, &s.e.connector).await;
+    assert!(s.token(&s.account) && s.rows() == rows && s.has("send-pat") && s.has("draft-pat"));
+
+    // Neither here nor marked: nothing is known about it, nothing happens.
+    s.settings.accounts.clear();
+    s.settings.removing.clear();
+    s.settings.save(&s.dir()).unwrap();
+    s.finish(&s.start(), &s.e.connector).await;
+    assert!(s.token(&s.account) && s.rows() == rows && s.has("send-pat") && s.has("draft-pat"));
+}
+
+/// The same address is in Fini again, under a new id: revoking the old token
+/// would end the new one's access too, so it is only deleted.
+#[tokio::test]
+async fn sec_28_the_same_address_again_keeps_its_access() {
+    for live in [false, true] {
+        let mut s = synced().await;
+        let again = AccountId::new("google-7");
+        s.cut_off(&[]);
+        s.settings.add_account(again.as_str(), ProviderKind::Gmail, "Pat@Example.com", "Pat", Ownership::Mine);
+        s.settings.save(&s.dir()).unwrap();
+        s.e.secrets.put(&fini_sync::google_refresh_token_key(&again), &SecretValue::new(b"new".to_vec())).unwrap();
+        s.e.store.put_message(&again, s.metas()[0].clone());
+        let start = s.start();
+        if live {
+            let compose = fini_app::compose::engine(&start.shared);
+            let r = accounts::remove_within(&s.account, "pat@example.com", &s.e.connector, &start.hub, &compose, std::time::Duration::ZERO).await;
+            let r = r.unwrap().unwrap();
+            assert!(r.to_text().contains("Access not revoked: the same address is in Fini again; tokens deleted\n"));
+            assert_eq!(accounts::removal_line("pat@example.com", &Ok(Some(r))), "Removed pat@example.com.");
+        } else {
+            assert!(s.finish(&start, &s.e.connector).await.is_empty(), "nothing to say");
+            assert!(s.file().removing.is_empty());
+        }
+        assert!(s.e.mock.has_grant(MOCK_CLIENT_ID), "the access is still there");
+        assert!(!s.token(&s.account) && s.token(&again));
+        assert_eq!((s.rows(), s.e.store.messages(&again).len()), (0, 1));
+    }
+}
+
+/// Two removals were cut off: both are finished.
+#[tokio::test]
+async fn sec_29_two_cut_off_removals_are_both_finished() {
+    let mut s = synced().await;
+    let second = AccountId::new("google-5");
+    s.settings.add_account(second.as_str(), ProviderKind::Gmail, "lee@example.com", "Lee", Ownership::Mine);
+    s.e.secrets.put(&fini_sync::google_refresh_token_key(&second), &SecretValue::new(b"l".to_vec())).unwrap();
+    s.e.store.put_message(&second, s.metas()[0].clone());
+    s.settings.remove_account(second.as_str()).unwrap();
+    s.cut_off(&[message(s.account.as_str(), "send-pat", SendState::Sending), message(second.as_str(), "send-lee", SendState::Sending)]);
+    assert_eq!(s.file().removing.len(), 2);
+    let start = s.start();
+    let said = start.shared.borrow().mailbox.notices.clone();
+    assert_eq!(said, ["Fini could not confirm that a message from lee@example.com and one from pat@example.com was sent. Check Sent in Gmail."]);
+    start.shared.borrow_mut().settings.removing.iter_mut().for_each(|r| r.unconfirmed = false);
+    s.finish(&start, &s.e.connector).await;
+    assert!(!s.token(&second) && s.e.store.messages(&second).is_empty() && !s.has("send-lee"));
+    s.all_gone("both");
+}
+
+/// A message was on its way when Fini closed. It is deleted, and the person
+/// is told until they have read it, at the start after too.
+#[tokio::test]
+async fn sec_29_a_message_nobody_can_answer_for_is_said_until_it_is_read() {
+    const LINE: &str = "Fini could not confirm that a message from pat@example.com was sent. Check Sent in Gmail.";
+    let mut s = synced().await;
+    s.cut_off(&[message(s.account.as_str(), "send-pat", SendState::Sending)]);
+    for _ in 0..2 {
+        let start = s.start();
+        assert!(!s.has("send-pat"), "deleted");
+        assert_eq!(start.shared.borrow().mailbox.notices, [LINE]);
+        s.finish(&start, &s.e.connector).await;
+        assert!(s.rows() == 0 && !s.token(&s.account), "the rest does not wait for it");
+        assert_eq!(s.file().removing.len(), 1, "not read yet");
+    }
+    let start = s.start();
+    s.finish(&start, &s.e.connector).await;
+    let mut w = WindowModel::new(start.shared.clone(), WindowKind::Viewer);
+    assert!(w.banners().iter().any(|b| b.text == LINE), "on screen");
+    w.click_banner();
+    leaving::settle(&start.hub, &start.shared);
+    start.shared.borrow().settings.save(&s.dir()).unwrap();
+    s.all_gone("read");
+    assert!(s.start().shared.borrow().mailbox.notices.is_empty());
+}
+
+/// Settings could not keep that a message was on its way: the message stays
+/// where it is, and it is said at a start that can.
+#[tokio::test]
+async fn sec_29_the_message_goes_only_once_the_fact_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = synced().await;
+    s.cut_off(&[message(s.account.as_str(), "send-pat", SendState::Sending)]);
+    let rights = |m| std::fs::set_permissions(s.dir(), std::fs::Permissions::from_mode(m)).unwrap();
+    rights(0o500);
+    let start = s.start();
+    rights(0o700);
+    assert!(s.has("send-pat"));
+    // What a start makes of a send that was on its way.
+    fini_app::compose::engine(&start.shared).borrow_mut().recover();
+    assert_eq!(s.start().shared.borrow().mailbox.notices.len(), 1);
+    assert!(!s.has("send-pat"));
+}
+
+/// In a removal that is not cut off the mark goes last: after what sync
+/// still wrote, and after a message on its way.
+#[tokio::test]
+async fn sec_29_the_mark_goes_when_nothing_is_left() {
+    let mut s = synced().await;
+    let compose = fini_app::compose::engine(&s.shared);
+    let meta = s.metas()[0].clone();
+    compose.borrow_mut().sends.push(message(s.account.as_str(), "send-pat", SendState::Sending));
+    let r = s.remove(std::time::Duration::from_millis(50)).await;
+    assert!(r.unwrap().is_some());
+    s.shared.borrow_mut().settings = s.settings.clone();
+    let marked = |s: &Synced| {
+        leaving::settle(&s.integ.hub, &s.shared);
+        !s.shared.borrow().settings.removing.is_empty()
+    };
+    let wiped = |s: &Synced| s.integ.hub.wiped.lock().unwrap().contains(&s.account);
+    assert!(!wiped(&s) && marked(&s), "sync still has it");
+    s.e.store.put_message(&s.account, meta);
+    s.integ.tick(1_765_400_000_000).await;
+    assert_eq!(s.rows(), 0);
+    assert!(wiped(&s) && marked(&s), "a message is on its way");
+    compose.borrow_mut().sends.clear();
+    assert!(!marked(&s), "nothing is left");
+}
+
+/// Sync let go between the wait and the late wipe: the late wipe still runs.
+#[test]
+fn sec_29_what_waits_for_sync_runs_also_when_sync_has_just_let_go() {
+    let hub = Integration::new(fini_triage::Triage::with_defaults()).hub;
+    let a = AccountId::new("google-1");
+    let ran = Arc::new(AtomicUsize::new(0));
+    hub.removed.lock().unwrap().insert(a.clone());
+    let r = ran.clone();
+    hub.when_let_go(&a, move || {
+        r.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
 }

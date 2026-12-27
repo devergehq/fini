@@ -184,6 +184,8 @@ fn mnu_12_revoke_and_remove_revokes_wipes_and_the_account_stays_gone(cx: &mut Te
     assert!(r.store.messages(&r.account).is_empty(), "its mail is wiped");
     assert!(!r.in_settings());
     assert_eq!(said, format!("Removed {ADDRESS}."));
+    accounts::leaving::settle(&r.integ.hub, &r.shared);
+    r.vcx.update(|_, cx| sv::poll(cx));
     assert!(!r.settings_file().contains(ADDRESS), "and saved so");
     for _ in 0..3 {
         r.tick();
@@ -226,6 +228,81 @@ fn mnu_12_without_sync_the_account_stays(cx: &mut TestAppContext) {
     let said = r.said();
     r.untouched();
     assert_eq!(said, "Sync is not running");
+}
+
+/// Settings could not be written: nothing was deleted, closed or stopped, and
+/// the account goes on as before.
+#[gpui::test]
+fn sec_29_without_the_settings_write_the_account_goes_on(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = rig(cx);
+    let t = reply(&mut r);
+    let before = r.shared.borrow().settings.clone();
+    // As the store last wrote it: the account is in the file.
+    r.vcx.update(|_, cx| sv::change(cx, &fini_app::app::shared(cx), |_| Ok(()))).unwrap();
+    let file = r.settings_file();
+    let dir = r.dir.path().join("settings");
+    let rights = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    rights(0o500);
+    r.remove(ADDRESS);
+    rights(0o700);
+    let said = r.said();
+    assert!(said.starts_with("The account was not removed: "), "{said}");
+    r.untouched();
+    assert_eq!(r.shared.borrow().settings, before);
+    assert_eq!(r.settings_file(), file);
+    let compose = fini_app::compose::engine(&r.shared);
+    assert!(compose.borrow().backends.contains_key(&r.account), "it still sends and saves");
+    assert!(compose.borrow().composers.values().any(|c| c.body.contains("Half-written reply")), "the draft is open");
+    assert!(r.view.read_with(r.vcx, |v, _| v.model.compose.is_some()), "in its window");
+    for _ in 0..3 {
+        r.tick();
+    }
+    r.untouched();
+    assert!(r.integ.accounts.contains_key(&r.account), "sync has it");
+    assert!(marked(&mut r, &t));
+}
+
+/// The account leaves the file and its mark comes in with one write, before
+/// anything is deleted; the mark leaves once nothing is left.
+#[gpui::test]
+fn sec_29_the_mark_is_written_first_and_goes_last(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    // Sync does not run: it has not let go yet, so nothing is wiped.
+    r.remove(ADDRESS);
+    let file: serde_json::Value = serde_json::from_str(&r.settings_file()).unwrap();
+    assert_eq!(file["accounts"], serde_json::json!([]));
+    assert_eq!(file["removing"], serde_json::json!([{ "id": r.account.as_str(), "address": ADDRESS }]));
+    assert!(r.token() && !r.store.messages(&r.account).is_empty(), "nothing deleted yet");
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    accounts::leaving::settle(&r.integ.hub, &r.shared);
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let text = r.settings_file();
+    assert!(!text.contains("removing") && !text.contains(ADDRESS), "{text}");
+}
+
+/// The start goes on at once; the clean-up comes later, in the background.
+#[gpui::test]
+fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.shared.borrow_mut().settings.remove_account(r.account.as_str()).unwrap();
+    let c = accounts::connector().unwrap();
+    let (shared, hub) = (r.shared.clone(), r.integ.hub.clone());
+    let after = Duration::from_secs(1);
+    r.vcx.update(|_, cx| accounts::leaving::finish(cx, &shared, &c, &hub, vec![], after));
+    std::thread::sleep(after / 2);
+    assert!(r.token() && !r.store.messages(&r.account).is_empty(), "nothing done while the window opens");
+    for _ in 0..500 {
+        if r.integ.hub.wiped.lock().unwrap().contains(&r.account) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!r.token() && r.store.messages(&r.account).is_empty());
+    r.vcx.executor().advance_clock(Duration::from_millis(60));
+    r.vcx.run_until_parked();
+    assert!(r.shared.borrow().mailbox.notices.is_empty(), "and says nothing");
+    assert!(accounts::leaving::AFTER >= Duration::from_secs(5));
 }
 
 /// Live mail has no Trash or Spam count and nothing empties them yet: the

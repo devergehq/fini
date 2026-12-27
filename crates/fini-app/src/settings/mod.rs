@@ -68,6 +68,9 @@ pub struct Settings {
     pub notify: Notify,
     pub privacy: Privacy,
     pub advanced: Advanced,
+    /// Accounts whose removal is not finished (REQ-SEC-29, D201). An account
+    /// comes here in the same write that takes it out of `accounts`.
+    pub removing: Vec<Leaving>,
     /// Top-level keys this version does not know; preserved, ignored.
     pub extra: Extra,
 }
@@ -93,6 +96,7 @@ impl Default for Settings {
             notify: Notify::default(),
             privacy: Privacy::default(),
             advanced: Advanced::default(),
+            removing: vec![],
             extra: Extra::new(),
         }
     }
@@ -125,6 +129,9 @@ impl Settings {
     /// it (sanitised), logo URL included. The old fields are never written.
     pub fn migrated(mut self) -> Settings {
         use crate::compose::signature::{markdown_html, sanitize};
+        // An account that is here is not being removed, whatever a mark says.
+        let accounts = &self.accounts;
+        self.removing.retain(|r| !accounts.iter().any(|a| a.id == r.id));
         for r in &mut self.compose.signatures {
             let legacy = !r.text.is_empty() || !r.source.is_empty() || !r.fini.is_empty() || !r.gmail.is_empty();
             if !legacy {
@@ -383,6 +390,8 @@ struct SettingsFile {
     notify: Notify,
     privacy: Privacy,
     advanced: Advanced,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    removing: Vec<Leaving>,
     #[serde(flatten)]
     extra: Extra,
 }
@@ -402,6 +411,7 @@ impl Serialize for Settings {
             notify: self.notify.clone(),
             privacy: self.privacy.clone(),
             advanced: self.advanced.clone(),
+            removing: self.removing.clone(),
             extra: self.extra.clone(),
         };
         f.serialize(ser)
@@ -436,6 +446,7 @@ impl<'de> Deserialize<'de> for Settings {
             notify: f.notify,
             privacy: f.privacy,
             advanced: f.advanced,
+            removing: f.removing,
             extra: f.extra,
         };
         Ok(s)

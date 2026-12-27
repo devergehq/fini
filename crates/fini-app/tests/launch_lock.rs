@@ -415,3 +415,30 @@ fn tri_42_a_notification_clicked_during_the_wait_opens_its_mail_after_the_start(
     assert_eq!(open, Some(key.thread));
     over(cx);
 }
+
+/// A second start while the first Fini still finishes a removal: it touches
+/// nothing until it has the lock. Then the texts are gone before a window
+/// could send them, and the message that was on its way is said.
+#[gpui::test]
+fn sec_29_a_start_beside_a_clean_up_waits_for_the_lock(cx: &mut TestAppContext) {
+    let mut m = mac();
+    let mut s = fini_app::settings::Settings::load(m.dir.path());
+    let address = s.remove_account("deverge").expect("in the fixture").address;
+    s.save(m.dir.path()).unwrap();
+    JsonFileStore { path: m.path("outbox.json") }.save(&[on_its_way()]).unwrap();
+    let before = m.files();
+    m.start(cx);
+    wait(cx, Duration::from_secs(20));
+    assert!(!m.has_started());
+    assert_eq!(m.files(), before, "the first one's files are left alone");
+
+    m.first_ends(cx);
+    assert!(m.has_started());
+    assert!(JsonFileStore { path: m.path("outbox.json") }.load().is_empty(), "gone, and not sent");
+    let line = format!("Fini could not confirm that a message from {address} was sent. Check Sent in Gmail.");
+    assert!(m.shared().borrow().mailbox.notices.contains(&line));
+    let s = fini_app::settings::Settings::load(m.dir.path());
+    assert_eq!((s.removing.len(), s.removing[0].unconfirmed), (1, true), "kept until it is read");
+    assert!(s.account("deverge").is_none() && s.accounts.len() == 2);
+    over(cx);
+}

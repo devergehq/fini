@@ -3,7 +3,7 @@
 //! (REQ-PRV-01, D120).
 
 use crate::auth::{AccountAuth, Clock, GmailAuth};
-use fini_core::wipe::WipeReport;
+use fini_core::wipe::{RevokeOutcome, WipeReport};
 use fini_core::SecretStore;
 use fini_gmail::{GmailProvider, GoogleCredentials, GoogleEndpoints, GoogleOAuthClient};
 use fini_provider::{AccountId, Provider};
@@ -168,12 +168,23 @@ pub fn google_refresh_token_key(account: &AccountId) -> fini_core::SecretKey {
 /// revoke the grant at Google's revoke endpoint first, while the refresh token still exists,
 /// then wipe the store and the Keychain items with that outcome in the report. The wipe runs
 /// whatever the revoke did; an unreachable Google shows as "Revoke failed" in the report.
+/// `keep_grant`: the same address is in Fini again, under another id. Then
+/// the token is only deleted: "Revocation removes all OAuth 2.0 scopes
+/// previously granted to a project, invalidating any issued access or refresh
+/// tokens for all clients registered under that project"
+/// (developers.google.com/identity/protocols/oauth2/native-app, "Token
+/// revocation", page of 2026-12-10, read 2026-12-27), the new account's too.
 pub async fn remove_google_account(
     store: &fini_store::Store,
     secrets: &dyn SecretStore,
     origin: &GoogleOrigin,
     account: &AccountId,
+    keep_grant: bool,
 ) -> Result<WipeReport, fini_store::StoreError> {
-    let revoke = fini_gmail::revoke_grant(&fini_gmail::http_client(), &origin.endpoints(), secrets, account).await;
+    let revoke = if keep_grant {
+        Some(RevokeOutcome::Kept)
+    } else {
+        fini_gmail::revoke_grant(&fini_gmail::http_client(), &origin.endpoints(), secrets, account).await
+    };
     store.wipe_account(account, secrets, revoke)
 }
