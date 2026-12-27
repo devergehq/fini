@@ -197,6 +197,42 @@ fn mail_rev_changes_with_every_write_to_the_mail() {
     step("an account removed", true, &mut |t| assert!(t.inbox.remove_account(&id).is_some()));
 }
 
+/// Who the user writes to is read again only when `sent_rev` changes: with
+/// every write to a sent message, and with nothing done to other mail.
+#[test]
+fn sent_rev_changes_with_the_sent_mail_alone() {
+    use fini_core::{Account, AccountId, Label, LabelDelta, Message, Ownership, ProviderKind};
+    use fini_triage::{AccountInfo, MessageKey, Triage};
+    let id = AccountId::new("a");
+    let key = |m: &str| MessageKey { account: AccountId::new("a"), message: fini_core::ids::MessageId::new(m) };
+    let msg = |m: &str, l: &[Label]| {
+        let mut x = Message::fixture(m, m, "a");
+        x.labels = l.iter().cloned().collect();
+        fini_rules::MailItem::new(x)
+    };
+    let delta = |m: &str, add: &[Label], remove: &[Label]| LabelDelta { message: key(m).message, add: add.iter().cloned().collect(), remove: remove.iter().cloned().collect() };
+    let mut t = Triage::with_defaults();
+    t.add_account(AccountInfo::new(Account::new(AccountId::new("a"), "a@fini.example", ProviderKind::Gmail, Ownership::Mine), "A", "account.1"));
+    let mut step = |what: &str, changes: bool, f: &mut dyn FnMut(&mut Triage)| {
+        let rev = t.inbox.sent_rev();
+        f(&mut t);
+        assert_eq!(t.inbox.sent_rev() != rev, changes, "{what}");
+    };
+    step("mail received", false, &mut |t| drop(t.ingest(msg("in", &[Label::Inbox, Label::Unread]), 0)));
+    step("mail sent", true, &mut |t| drop(t.ingest(msg("out", &[Label::Sent]), 0)));
+    step("received mail read", false, &mut |t| t.inbox.apply_delta(&id, &delta("in", &[], &[Label::Unread])));
+    step("received mail done", false, &mut |t| t.inbox.apply_delta(&id, &delta("in", &[], &[Label::Inbox])));
+    step("sent mail starred", false, &mut |t| t.inbox.apply_delta(&id, &delta("out", &[Label::Starred], &[])));
+    step("no longer sent", true, &mut |t| t.inbox.apply_delta(&id, &delta("out", &[], &[Label::Sent])));
+    step("sent", true, &mut |t| t.inbox.apply_delta(&id, &delta("out", &[Label::Sent], &[])));
+    step("read again without Sent", true, &mut |t| drop(t.ingest(msg("out", &[Label::Inbox]), 0)));
+    step("a message's fields", true, &mut |t| t.inbox.message_mut(&key("out")).unwrap().to.clear());
+    step("received mail deleted", false, &mut |t| assert!(t.inbox.remove_message(&key("in")).is_some()));
+    step("more mail sent", true, &mut |t| drop(t.ingest(msg("out2", &[Label::Sent]), 0)));
+    step("sent mail deleted", true, &mut |t| assert!(t.inbox.remove_message(&key("out2")).is_some()));
+    step("an account removed", true, &mut |t| assert!(t.inbox.remove_account(&id).is_some()));
+}
+
 /// A window takes only the threads named here, so every way to write to the
 /// mail must name its thread, or say that it can't.
 #[test]

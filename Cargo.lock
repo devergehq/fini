@@ -2053,6 +2053,7 @@ name = "fini-core"
 version = "0.1.28"
 dependencies = [
  "idna",
+ "psl",
  "serde",
  "zeroize",
 ]
