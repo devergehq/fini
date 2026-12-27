@@ -302,7 +302,22 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     .top_0()
     .left_0()
     .size_full();
-    let mut root = div()
+    // What lies over the message lies under Find's bar.
+    let mut below = div().relative().flex_1().min_h_0().flex().flex_col().child(find::leave_field(col, w, cx));
+    if let Some(p) = panel {
+        below = below.child(p);
+    }
+    if let Some(d) = crate::views::attachments::sheet::sheet(w, &t, cx) {
+        below = below.child(d);
+    }
+    // One question at a time, and only one that is drawn has the keys.
+    if question::over(w).is_none() {
+        area.asking.set(true);
+        if let Some(d) = confirm_sheet(area, &t, w, cx).or_else(|| export_sheet(area, &t, w, cx)) {
+            below = below.child(d);
+        }
+    }
+    div()
         .id("reader")
         .debug_selector(|| "reader".into())
         .role(Role::Document)
@@ -313,21 +328,8 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         .flex_col()
         .child(measure)
         .children(find::bar(area, w, &t, cx))
-        .child(find::leave_field(col, w, cx));
-    if let Some(p) = panel {
-        root = root.child(p);
-    }
-    if let Some(d) = crate::views::attachments::sheet::sheet(w, &t, cx) {
-        root = root.child(d);
-    }
-    // One question at a time, and only one that is drawn has the keys.
-    if question::over(w).is_none() {
-        area.asking.set(true);
-        if let Some(d) = confirm_sheet(area, &t, w, cx).or_else(|| export_sheet(area, &t, w, cx)) {
-            root = root.child(d);
-        }
-    }
-    root.into_any_element()
+        .child(below)
+        .into_any_element()
 }
 
 /// Laid over a card the reader was sent to: once the card's place is known, the
