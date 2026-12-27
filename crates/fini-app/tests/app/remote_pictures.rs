@@ -337,6 +337,74 @@ fn rdr_39_quotes_colours_and_width_download_nothing_again(cx: &mut TestAppContex
     assert_eq!(server.asked().len(), 2);
 }
 
+/// The other appearance draws the message again, with what was chosen for it:
+/// pictures loaded once, quotes opened, and nothing asked of a server twice.
+#[gpui::test]
+fn rdr_11_the_appearance_changes_and_load_once_and_opened_quotes_stay(cx: &mut TestAppContext) {
+    let server = Server::default();
+    let body = format!("{}<div class=\"gmail_quote\"><blockquote>{}</blockquote></div>", img(50, 200, "a", ""), img(50, 100, "b", ""));
+    let mut o = open(cx, &server, RemoteMode::Ask, &[html(&body)]);
+    o.all_in();
+    assert!(server.asked().is_empty(), "not allowed yet");
+    o.state.borrow_mut().choose(0, RemoteChoice::LoadOnce);
+    o.state.borrow_mut().link(0, "fini-action:expand-quotes", "");
+    o.redraw();
+    o.all_in();
+    let (whole, asked) = (o.height(), server.asked().len());
+    assert!(whole > 300.0 && asked == 2, "both pictures: {whole}, {asked}");
+    for (to, dark) in [(gpui::WindowAppearance::Dark, true), (gpui::WindowAppearance::Light, false)] {
+        o.view.update(o.vcx, |v, cx| v.system_appearance_changed(to, cx));
+        o.redraw();
+        o.all_in();
+        assert_eq!(o.state.borrow().dark, Some(dark), "it did change");
+        assert!(o.state.borrow().cards[0].body.as_ref().unwrap().quotes_expanded, "dark {dark}: the quotes stay open");
+        assert!((o.height() - whole).abs() < 2.0, "dark {dark}: the pictures stay: {} of {whole}", o.height());
+        assert!(o.state.borrow().cards[0].body.as_ref().unwrap().banner.as_ref().is_none_or(|b| b.choices.is_empty()), "dark {dark}: nothing left to allow");
+        assert_eq!(server.asked().len(), 2, "dark {dark}: nothing downloaded again");
+    }
+    // Once is once: opened again, it asks again.
+    o.state.borrow_mut().show(None, vec![], false, Instant::now());
+    o.redraw();
+    assert!(o.height() < 60.0, "blocked again: {}", o.height());
+}
+
+/// Pictures nobody allowed stay blocked in the other appearance.
+#[gpui::test]
+fn rdr_11_the_appearance_changes_and_blocked_pictures_stay_blocked(cx: &mut TestAppContext) {
+    let server = Server::default();
+    let mut o = open(cx, &server, RemoteMode::Ask, &[html(&img(50, 200, "a", ""))]);
+    o.view.update(o.vcx, |v, cx| v.system_appearance_changed(gpui::WindowAppearance::Dark, cx));
+    o.redraw();
+    o.all_in();
+    assert_eq!(o.state.borrow().dark, Some(true));
+    assert!(server.asked().is_empty() && o.height() < 60.0, "{:?}, {}", server.asked(), o.height());
+    assert!(!o.state.borrow().cards[0].body.as_ref().unwrap().banner.as_ref().unwrap().choices.is_empty(), "and can still be allowed");
+}
+
+/// The plain text someone switched to, and Adapted colours, stay too. The
+/// message is laid out once for the change.
+#[gpui::test]
+fn rdr_15_the_appearance_changes_and_the_plain_text_stays(cx: &mut TestAppContext) {
+    let server = Server::default();
+    let raw = b"From: Vendor <news@vendor.com>\r\nTo: me@example.com\r\nSubject: Both\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nIn plain words\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>In colour</p>\r\n--b--\r\n".to_vec();
+    let mut o = open(cx, &server, RemoteMode::Ask, &[raw]);
+    o.state.borrow_mut().show_plain(0, true);
+    o.redraw();
+    let first = o.generation();
+    o.view.update(o.vcx, |v, cx| v.system_appearance_changed(gpui::WindowAppearance::Dark, cx));
+    o.redraw();
+    {
+        let s = o.state.borrow();
+        let b = s.cards[0].body.as_ref().unwrap();
+        assert!(b.showing_plain && matches!(b.body, Body::Plain(_)));
+    }
+    assert_eq!(o.generation(), first + 1);
+    o.state.borrow_mut().show_plain(0, false);
+    o.redraw();
+    let s = o.state.borrow();
+    assert_eq!(s.cards[0].body.as_ref().unwrap().dark.as_ref().map(|d| d.scheme), Some(fini_render::render::Scheme::Dark), "the HTML is in the new appearance");
+}
+
 /// An account is removed. Its wipe never starts: its future is dropped.
 fn remove_account(id: &str) {
     use fini_app::accounts;
