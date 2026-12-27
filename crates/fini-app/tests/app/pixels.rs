@@ -949,6 +949,46 @@ fn pixels_the_edges_in_an_email_mix_with_the_ground_behind_it() {
     }
 }
 
+/// The sheet that shows an HTML or SVG attachment, light and dark, offscreen
+/// for the PR (made-up files only): a page, a drawing, one that can't be shown.
+#[test]
+fn shots_attachment_sheet() {
+    use fini_app::attachments as att;
+    let page = "<html><body style='font-family:Helvetica;margin:24px'><h1 style='color:#0b5394'>Harbour Kayaks</h1><p>Invoice 1042, 12 December 2026. Thank you for your order.</p><img src='https://example.com/logo.png'><table width='100%' cellpadding='10' style='border-collapse:collapse'><tr style='background:#e8eef7'><th align='left'>Item</th><th align='right'>Amount</th></tr><tr><td>Two-seat kayak, one week</td><td align='right'>$420.00</td></tr><tr><td>Life jackets</td><td align='right'>$36.00</td></tr></table><p><a href='https://example.com/'>View this invoice online</a></p></body></html>";
+    let drawing = "<svg xmlns='http://www.w3.org/2000/svg' width='420' height='260'><rect width='420' height='260' rx='16' fill='#e8eef7'/><circle cx='120' cy='130' r='70' fill='#0b5394'/><path d='M230 190 L300 70 L370 190 Z' fill='#f2a33a'/></svg>";
+    for dark in [false, true] {
+        for (state, file, body) in [("page", "invoice-1042.html", page), ("drawing", "logo.svg", drawing), ("cannot", "broken.svg", "not a drawing")] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("invite", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            fini_app::design_capture::prepare_reader("invite");
+            let mut model = fini_app::design_capture::scene_model(shared.clone(), "invite");
+            let thread = model.focused_thread().unwrap();
+            let raw = format!("From: a@client.example\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: application/octet-stream; name=\"{file}\"\r\nContent-Disposition: attachment; filename=\"{file}\"\r\n\r\n{body}\r\n--m--\r\n");
+            let (record, bytes) = att::meta::from_raw(&"client".into(), &fini_core::ids::MessageId::new("m"), &thread, "", 0, raw.as_bytes()).remove(0);
+            let sheet = att::sheet::Sheet::new(record, thread, bytes, crate::drawing::program().into());
+            att::area(&mut model, |a, _| a.sheet = Some(std::rc::Rc::new(std::cell::RefCell::new(sheet))));
+            let handle = cx.open_window(size(px(1440.), px(900.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap();
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, _| window.refresh()).unwrap();
+            }
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle.into()).expect("headless render");
+            cx.update_window(handle.into(), |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("attachment-sheet-{state}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
 /// How GPUI shortens a file's name on its chip, in the app's own font: the
 /// ending stays, and no letter or emoji is cut in two.
 #[test]

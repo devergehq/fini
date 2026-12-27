@@ -572,7 +572,7 @@ fn cmp_56_a_quit_that_would_lose_text_is_refused() {
     r.quit();
 }
 
-/// Send Now and Quit, chosen with Enter, and then the quit is refused: the
+/// Send Now and Quit, chosen with Tab and Enter, and then the quit is refused: the
 /// sheet is gone and the keys work again, Enter too.
 #[test]
 fn cmp_56_after_a_refused_quit_the_keys_work_again() {
@@ -610,7 +610,8 @@ fn cmp_56_after_a_refused_quit_the_keys_work_again() {
 
     r.keys(main.1, "cmd-q");
     assert_eq!(r.eng.borrow().quit, Some(QuitState::Asking));
-    r.keys(main.1, "enter");
+    // The ring starts on Cancel (D197).
+    r.keys(main.1, "shift-tab enter");
     for _ in 0..3 {
         r.settle(&w);
         // The app's own ticker takes the quit on.

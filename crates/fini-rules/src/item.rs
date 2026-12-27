@@ -126,13 +126,7 @@ impl MailItem {
     /// `List-Id` without the angle brackets and display phrase, lower case:
     /// `"CI <ci.example.github.com>"` → `ci.example.github.com`.
     pub fn list_id(&self) -> Option<String> {
-        let v = self.header("List-Id")?;
-        let inner = match (v.rfind('<'), v.rfind('>')) {
-            (Some(s), Some(e)) if e > s => &v[s + 1..e],
-            _ => v,
-        };
-        let inner = inner.trim().to_ascii_lowercase();
-        (!inner.is_empty()).then_some(inner)
+        list_id(self.header("List-Id")?)
     }
 
     pub fn from_email(&self) -> String {
@@ -182,6 +176,16 @@ impl MailItem {
     pub fn recipients(&self) -> impl Iterator<Item = String> + '_ {
         self.message.to.iter().chain(self.message.cc.iter()).map(|a| a.email.trim().to_ascii_lowercase())
     }
+}
+
+/// A `List-Id` header's value as [`MailItem::list_id`] gives it.
+pub fn list_id(v: &str) -> Option<String> {
+    let inner = match (v.rfind('<'), v.rfind('>')) {
+        (Some(s), Some(e)) if e > s => &v[s + 1..e],
+        _ => v,
+    };
+    let inner = inner.trim().to_ascii_lowercase();
+    (!inner.is_empty()).then_some(inner)
 }
 
 #[cfg(test)]

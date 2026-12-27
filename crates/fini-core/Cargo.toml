@@ -15,4 +15,5 @@ test-support = []
 [dependencies]
 zeroize = { version = "1.8", features = ["derive"] }
 idna = "1"
+psl = "2.1.276"
 serde = { version = "1", features = ["derive"] }

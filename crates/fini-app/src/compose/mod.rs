@@ -39,13 +39,14 @@ use crate::state::layout::WindowKind;
 use crate::state::mailbox::View;
 use crate::state::text::TextBuffer;
 use crate::state::toast::{Toast, Undoes};
-use crate::views::main::model::{ComposeHost, Pane, Placement, Request, Shared, SharedRef, WindowModel};
+use crate::views::main::model::{ComposeHost, Dialog, Pane, Placement, Request, Shared, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use composer::{ComposerId, Field, Kind, SigState};
 use engine::{DraftRef, OpenDraft, Picker, PickerKind, QuitState};
 use gpui::{AnyElement, Context};
 use fini_core::ids::{AccountId, DraftId, ThreadId};
 use fini_core::label::Label;
+use fini_core::security::phishing::reply_question;
 use fini_core::triage::TriageAction;
 use fini_core::undo::UndoEntry;
 use std::cell::{Cell, RefCell};
@@ -696,6 +697,18 @@ impl ComposeArea {
         }
         let msg = w.shared.borrow().mailbox.latest(&t).cloned();
         let Some(msg) = msg else { return false };
+        // A sender the provider could not confirm: ask first (REQ-SEC-15).
+        let confirmed = w.reply_anyway.take();
+        if confirmed.as_ref().is_some_and(|id| *id != msg.id) {
+            return true; // another message is in focus by now: nothing was asked about it
+        }
+        if kind != Kind::Forward && confirmed.is_none() {
+            let notice = crate::reader::sender::notice(&w.shared, &msg);
+            if let Some(question) = reply_question(notice.as_ref()) {
+                w.dialog = Some(Dialog::ReplyAnyway { question, message: msg.id, all: kind == Kind::ReplyAll, arg: arg.map(str::to_string) });
+                return true;
+            }
+        }
         // Text selected in this thread's reader becomes the quote (REQ-CMP-21).
         let picked = crate::reader::states().into_iter().find_map(|s| {
             let mut s = s.borrow_mut();

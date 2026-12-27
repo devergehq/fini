@@ -2015,6 +2015,7 @@ dependencies = [
  "fini-store",
  "fini-sync",
  "fini-triage",
+ "flate2",
  "futures",
  "gpui",
  "gpui_platform",
@@ -2052,6 +2053,7 @@ name = "fini-core"
 version = "0.1.28"
 dependencies = [
  "idna",
+ "psl",
  "serde",
  "zeroize",
 ]
