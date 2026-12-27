@@ -47,6 +47,9 @@ fn win_24_rate_limited_says_when_it_retries() {
     assert_eq!(state_text(&s, TZ), ("Rate limited, retrying at 13:03:04".to_string(), Tone::Warning));
     let soon = AccountStatus { catching_up: true, ..Default::default() };
     assert_eq!(state_text(&soon, TZ).0, "Rate limited, retrying soon");
+    // A wait of a few seconds is not worth a mention.
+    let short = AccountStatus { short_wait: true, ..s.clone() };
+    assert_eq!(state_text(&short, TZ), ("Syncing".to_string(), Tone::Busy));
     // An auth or provider error outranks backing off.
     let err = AccountStatus { state: SyncState::Error { reason: "403 Insufficient Permission".into() }, catching_up: true, ..Default::default() };
     assert_eq!(state_text(&err, TZ).0, "Error: 403 Insufficient Permission");
@@ -61,7 +64,7 @@ fn win_24_account_block_rows() {
         last_ok_ms: Some((T - 95_000) as u64),
         next_due_ms: Some((T + 25_000) as u64),
         set_aside: 40,
-        first_sync: None,
+        ..Default::default()
     };
     let b = account_block(&AccountId::new("google-1"), "Deverge", &s, T, TZ);
     assert_eq!(b.state, "Catching up");

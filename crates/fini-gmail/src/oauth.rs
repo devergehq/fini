@@ -27,9 +27,9 @@ pub struct GoogleEndpoints {
     pub api: Url,
     /// Token revocation (REQ-SEC-28).
     pub revoke: Url,
-    /// The quota units a second each account's calls are paced to (REQ-PRV-39). Google's
-    /// endpoints get 60 % of Gmail's 250; `0` paces nothing (a local mock has no quota).
-    pub units_per_sec: u32,
+    /// The quota each account's calls are kept under, in units a minute (REQ-PRV-39); `0`
+    /// limits nothing (a local mock has no quota).
+    pub units_per_min: u32,
 }
 
 impl Default for GoogleEndpoints {
@@ -39,7 +39,7 @@ impl Default for GoogleEndpoints {
             token: Url::parse("https://oauth2.googleapis.com/token").expect("static url"),
             api: Url::parse("https://gmail.googleapis.com").expect("static url"),
             revoke: Url::parse("https://oauth2.googleapis.com/revoke").expect("static url"),
-            units_per_sec: crate::pace::DEFAULT_UNITS_PER_SEC,
+            units_per_min: crate::pace::GMAIL_QUOTA_UNITS_PER_MIN,
         }
     }
 }
@@ -52,7 +52,7 @@ impl GoogleEndpoints {
             token: origin.join("/token").expect("join"),
             api: origin.clone(),
             revoke: origin.join("/revoke").expect("join"),
-            units_per_sec: 0,
+            units_per_min: 0,
         }
     }
 }

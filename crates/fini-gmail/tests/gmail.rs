@@ -342,7 +342,9 @@ async fn prv_28_rate_limit_responses_map_to_rate_limited() {
     let op = p.translate("18c1a0000000a001", &TriageVerb::Done);
     assert_eq!(p.apply_label_ops(&[op.clone()]).await, Err(ProviderError::RateLimited { retry_after_ms: Some(2000) }));
     mock.script(Some("POST"), "batchModify", 403, fixtures::ERROR_403_RATE, None, 1);
-    assert_eq!(p.apply_label_ops(&[op]).await, Err(ProviderError::RateLimited { retry_after_ms: None }));
+    // No `Retry-After`: the error says how long the account waits by itself.
+    let e = p.apply_label_ops(&[op]).await.unwrap_err();
+    assert!(matches!(e, ProviderError::RateLimited { retry_after_ms: Some(ms) } if ms <= 2_000), "{e:?}");
 }
 
 // ---------------- history.list ----------------

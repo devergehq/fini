@@ -126,6 +126,10 @@ pub struct MockState {
     pub unlisted: BTreeSet<String>,
     /// `messages.list` of this label answers 500.
     pub label_list_fails: Option<String>,
+    /// Refuse calls above this many quota units in any 60 seconds of tokio time, as Gmail
+    /// does. A refused call is not counted.
+    pub quota_per_min: Option<u32>,
+    spent: VecDeque<(tokio::time::Instant, u32)>,
     /// The list of drafts is behind: it has none, though each draft answers.
     pub drafts_list_lags: bool,
 }
@@ -200,6 +204,32 @@ impl MockState {
             });
         }
         true
+    }
+
+    /// Whether this call goes over the quota; one that does not is counted. The costs are
+    /// written out here on purpose: a wrong entry in `pace::units_for` must show.
+    fn charge(&mut self, method: &str, path: &str, format: Option<&str>) -> bool {
+        let (Some(quota), Some(rest)) = (self.quota_per_min, path.strip_prefix("/gmail/v1/users/me/")) else { return false };
+        let now = tokio::time::Instant::now();
+        while self.spent.front().is_some_and(|(t, _)| now.duration_since(*t).as_secs() >= 60) {
+            self.spent.pop_front();
+        }
+        let light = matches!(format, Some("metadata" | "minimal"));
+        let cost = match rest.split('/').collect::<Vec<_>>()[..] {
+            ["messages", _] | ["drafts", _] if method == "GET" => if light { 20 } else { 60 },
+            ["threads", _] if method == "GET" => if light { 40 } else { 120 },
+            ["messages", _, "attachments", _] | ["messages", _, "trash"] => 20,
+            ["messages", "batchModify"] => 50,
+            ["history"] => 2,
+            ["profile"] => 1,
+            ["drafts"] if method == "POST" => 10,
+            _ => 5,
+        };
+        if self.spent.iter().map(|(_, u)| u).sum::<u32>() + cost > quota {
+            return true;
+        }
+        self.spent.push_back((now, cost));
+        false
     }
 
     /// Forget the answers set with `script` and `hang_up`.
@@ -495,6 +525,11 @@ impl MockGmail {
         self.with(|s| s.messages.get(id).map(|m| m.labels.clone()).unwrap_or_default())
     }
 
+    /// Quota units charged in the last minute, with `quota_per_min` set.
+    pub fn units_spent(&self) -> u32 {
+        self.with(|s| s.spent.iter().map(|(_, u)| u).sum())
+    }
+
     pub fn requests(&self) -> Vec<LoggedRequest> {
         self.with(|s| s.requests.clone())
     }
@@ -556,6 +591,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
     let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
 
     let mut s = state.lock().unwrap();
+    let over = s.charge(&method, &path, q.get("format").map(String::as_str));
     s.requests.push(LoggedRequest {
         method: method.clone(),
         path: path.clone(),
@@ -565,6 +601,10 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         client_id: form.get("client_id").cloned(),
         body: String::from_utf8_lossy(&body).into_owned(),
     });
+
+    if over {
+        return json(429, fixtures::ERROR_429);
+    }
 
     // Scripted responses first.
     if let Some(i) = s

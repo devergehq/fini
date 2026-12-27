@@ -1,19 +1,28 @@
 //! Client-side pacing of Gmail API calls (REQ-PRV-39).
 //!
-//! Gmail allows 250 quota units per user per second and answers anything faster with
-//! `429`. Fini paces itself instead of reacting: every call of one account draws its
-//! documented quota cost from one token bucket that refills at [`DEFAULT_UNITS_PER_SEC`]
-//! (60 % of the quota), so the account stays under the limit without ever seeing a 429.
+//! Gmail allows a user [`GMAIL_QUOTA_UNITS_PER_MIN`] quota units a minute and answers
+//! anything above with `429`. Fini paces itself instead of reacting: every call of one
+//! account draws its cost ([`units_for`]) from one budget, and no 61 seconds in a row
+//! carry more than that budget.
 //!
-//! Two priorities share the bucket. [`Priority::Interactive`] (the default: anything the
-//! user is waiting on, and new mail) is served first. [`Priority::Backfill`] (old mail
-//! loading in the background) waits while any interactive call is queued, and leaves
-//! [`BACKFILL_RESERVE`] of the bucket for the next interactive call, so a backfill never
-//! makes an opened message wait for its body. Run work at backfill priority with
-//! [`with_priority`].
+//! Three priorities share it. [`Priority::Interactive`] (the default: what the user is
+//! waiting for) goes first and may use [`USER_SHARE`] of the quota. [`Priority::Sync`]
+//! (new mail, and the inbox of a first sync) may use [`SYNC_SHARE`], so some of every
+//! minute is always left for a message the user opens. [`Priority::Backfill`] (old mail in
+//! the background) comes last. Set one with [`with_priority`].
 //!
-//! A `429` with `Retry-After` stops every call of the account for that long
-//! ([`Pacer::hold_for`]).
+//! The first [`START_SHARE`] of a minute goes out at once, so a first page of mail shows
+//! quickly; after that, sync's calls are spread over the minute rather than sent in a
+//! lump followed by silence.
+//!
+//! When Gmail refuses a call all the same ([`Ticket::refused`]):
+//! - the account waits, longer with each refusal in a row, and at least as long as a
+//!   `Retry-After`. Several calls refused together count once.
+//! - afterwards one call goes alone; the others follow when it is answered. What the user
+//!   waits for goes first, and may try before a wait that Fini chose itself is over.
+//! - the account's budget shrinks to a little under what Gmail had let through, and grows
+//!   back slowly. That carries a cost that is wrong in the table, and another device that
+//!   spends the same user's quota.
 //!
 //! Time is `tokio::time`, so tests pause and advance it.
 
@@ -22,24 +31,58 @@ use std::future::Future;
 use std::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
-/// Gmail's per-user quota (units a second).
-pub const GMAIL_QUOTA_UNITS_PER_SEC: u32 = 250;
-/// Fini's budget: 60 % of the quota.
-pub const DEFAULT_UNITS_PER_SEC: u32 = GMAIL_QUOTA_UNITS_PER_SEC * 60 / 100;
-/// Share of the bucket a backfill call may not use: kept for interactive calls.
-pub const BACKFILL_RESERVE: f64 = 0.3;
-/// The bucket holds this many seconds of budget (the largest burst).
-pub const BURST_SECS: f64 = 0.5;
-/// How long the bucket stops after a 429 that named no `Retry-After`.
-pub const DEFAULT_HOLD_MS: u64 = 1_000;
+/// Gmail's quota for one user of one Cloud project, in units a minute, since 1 May 2026.
+/// Projects used between November 2025 and April 2026 keep a larger one; Fini cannot tell
+/// which kind it runs on, so it keeps to this. Source: see [`units_for`].
+pub const GMAIL_QUOTA_UNITS_PER_MIN: u32 = 6_000;
+/// Share of the quota all calls together may use.
+pub const USER_SHARE: f64 = 0.95;
+/// Share of the quota used up to which sync may go on.
+pub const SYNC_SHARE: f64 = 0.85;
+/// Share of the quota used up to which a backfill may go on.
+pub const BACKFILL_SHARE: f64 = 0.80;
+/// Share of the quota that may go out without spreading.
+pub const START_SHARE: f64 = 0.50;
+
+/// What the budget is counted over: a minute, and a second for calls that take
+/// unequally long to reach Gmail.
+const WINDOW: Duration = Duration::from_secs(61);
+/// Idle time that sync may make up for (it pauses for a second between two passes).
+const CREDIT: Duration = Duration::from_secs(2);
+/// The wait after a first refusal without `Retry-After`; doubled by each one after it.
+const FIRST_HOLD_MS: u64 = 1_000;
+/// The longest wait Fini chooses itself.
+const MAX_HOLD_MS: u64 = 60_000;
+/// What the user waits for is tried again this long after a refusal, unless Gmail named a
+/// time.
+const USER_HOLD: Duration = Duration::from_secs(3);
+/// The longest that work the user does not wait for waits here; for longer it is told to
+/// come back.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The budget grows back by this share of the full one for each minute without a refusal.
+const REGROWTH: f64 = 0.05;
+/// The smallest share of the budget refusals leave.
+const LEAST: f64 = 0.1;
 
 /// Which queue a call waits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
-    /// The user is waiting, or it is new mail. Served first.
+    /// The user is waiting. Served first.
     Interactive,
+    /// New mail and the inbox.
+    Sync,
     /// Old mail loading in the background.
     Backfill,
+}
+
+impl Priority {
+    fn share(self) -> f64 {
+        match self {
+            Priority::Interactive => USER_SHARE,
+            Priority::Sync => SYNC_SHARE,
+            Priority::Backfill => BACKFILL_SHARE,
+        }
+    }
 }
 
 tokio::task_local! {
@@ -56,30 +99,45 @@ pub fn current_priority() -> Priority {
     PRIORITY.try_with(|p| *p).unwrap_or(Priority::Interactive)
 }
 
-/// Gmail's documented quota cost of one request (developers.google.com/gmail/api/reference/quota).
-/// `path` is relative to `/gmail/v1/users/me/`.
-pub fn units_for(method: &str, path: &str) -> u32 {
+/// Gmail's quota cost of one request. `path` is relative to `/gmail/v1/users/me/`;
+/// `format` is the request's `format`, which since 1 May 2026 decides what a message costs.
+///
+/// Source: <https://developers.google.com/workspace/gmail/api/guides/quotas>, as quoted by
+/// web search on 2026-12-27; the page itself was not read. Google's release notes of
+/// 1 May 2026 list the methods whose cost changed: `drafts.get`,
+/// `messages.attachments.get`, `messages.get`, `messages.trash`, `threads.get` and
+/// `threads.trash`. Marks below:
+/// - (a) quoted from Google's current page;
+/// - (b) from Google's page before May 2026, and not among the changed methods;
+/// - (c) from third parties only;
+/// - (d) not confirmed.
+pub fn units_for(method: &str, path: &str, format: Option<&str>) -> u32 {
     let parts: Vec<&str> = path.split('/').collect();
+    // `full` is Gmail's default.
+    let whole = !matches!(format, Some("metadata" | "minimal"));
     match (method, parts.as_slice()) {
-        ("GET", ["profile"]) => 1,
-        ("GET", ["labels", ..]) => 1,
-        ("POST", ["labels"]) | ("PUT" | "PATCH", ["labels", _]) | ("DELETE", ["labels", _]) => 5,
-        ("GET", ["messages"]) => 5,
-        ("POST", ["messages", "batchModify"]) => 50,
-        ("POST", ["messages", "batchDelete"]) => 50,
-        ("POST", ["messages"]) | ("POST", ["messages", "import"]) => 25,
-        ("POST", ["messages", "send"]) => 100,
-        ("GET", ["messages", _]) => 5,
-        ("GET", ["messages", _, "attachments", _]) => 5,
-        ("POST", ["messages", _, "modify" | "trash" | "untrash"]) => 5,
-        ("GET", ["history"]) => 2,
-        ("GET", ["threads"]) | ("GET", ["threads", _]) => 10,
-        ("GET", ["drafts"]) | ("GET", ["drafts", _]) => 5,
-        ("POST", ["drafts"]) | ("DELETE", ["drafts", _]) => 10,
-        ("PUT", ["drafts", _]) => 15,
-        ("POST", ["drafts", "send"]) => 100,
-        ("GET", ["settings", ..]) => 1,
-        _ => 5,
+        ("GET", ["profile"]) => 1,                                                         // (d)
+        ("GET", ["labels", ..]) => 1,                                                      // (d)
+        ("POST", ["labels"]) | ("PUT" | "PATCH" | "DELETE", ["labels", _]) => 5,           // (d)
+        ("GET", ["messages"]) => 5,                                                        // (a)
+        ("POST", ["messages", "batchModify" | "batchDelete"]) => 50,                       // (b)
+        ("POST", ["messages"]) | ("POST", ["messages", "import"]) => 25,                   // (a)
+        ("POST", ["messages", "send"]) => 100,                                             // (a)
+        ("GET", ["messages", _]) => if whole { 60 } else { 20 },                           // (a)
+        ("GET", ["messages", _, "attachments", _]) => 20,                                  // (a)
+        ("POST", ["messages", _, "trash"]) => 20,                                          // (a)
+        ("POST", ["messages", _, "modify" | "untrash"]) => 5,                              // (a)
+        ("GET", ["history"]) => 2,                                                         // (a)
+        ("GET", ["threads"]) => 10,                                                        // (d)
+        ("GET", ["threads", _]) => if whole { 120 } else { 40 },                           // (c)
+        ("GET", ["drafts"]) => 5,                                                          // (d)
+        ("GET", ["drafts", _]) => if whole { 60 } else { 20 },                             // (a)
+        ("POST", ["drafts"]) => 10,                                                        // (a)
+        ("DELETE", ["drafts", _]) => 10,                                                   // (d)
+        ("PUT", ["drafts", _]) => 15,                                                      // (b)
+        ("POST", ["drafts", "send"]) => 100,                                               // (d)
+        ("GET", ["settings", ..]) => 1,                                                    // (b)
+        _ => 5,                                                                            // (d)
     }
 }
 
@@ -91,121 +149,233 @@ pub struct Usage {
 }
 
 struct State {
-    tokens: f64,
-    last: Instant,
-    hold_until: Option<Instant>,
-    /// Interactive calls waiting for tokens.
-    interactive_waiting: usize,
-    /// (when, units) of every call in the last minute.
+    /// (when, units) of every call the budget still counts.
     recent: VecDeque<(Instant, u32)>,
+    /// When sync's next call may go, once the start of the minute is used up.
+    next: Instant,
+    /// Calls waiting, by priority.
+    waiting: [usize; 3],
+    /// No call before this, by Fini's own choice.
+    hold: Option<Instant>,
+    /// No call before this, by Gmail's `Retry-After`.
+    named: Option<Instant>,
+    /// Refusals since the last call that worked.
+    refusals: u32,
+    last_refusal: Instant,
+    /// Calls let go so far, and how many had been at the last refusal: one let go before
+    /// it and refused after it says nothing new.
+    let_go: u64,
+    let_go_at_refusal: u64,
+    /// The one call that is out to see whether Gmail answers again.
+    trying: bool,
+    /// Share of the budget in use: 1 until Gmail refuses.
+    room: f64,
+    room_since: Instant,
+    rng: u64,
     total_calls: u64,
     total_units: u64,
 }
 
-/// One account's token bucket. Shared by every call the account's provider makes.
+/// One account's budget. Shared by every call the account's provider makes.
 pub struct Pacer {
-    /// Units a second; `0` paces nothing (a local mock has no quota).
-    rate: u32,
-    capacity: f64,
+    /// The quota, in units a minute; `0` spreads and limits nothing (a local mock).
+    quota: u32,
     state: Mutex<State>,
 }
 
+/// Gmail refused a moment ago: ask again after this many milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held(pub u64);
+
+/// A call that may go. Say how it was answered; dropped without a word (the connection
+/// failed, the caller gave up) it says nothing about Gmail.
+pub struct Ticket<'a> {
+    pacer: &'a Pacer,
+    nr: u64,
+    trying: bool,
+}
+
+impl Ticket<'_> {
+    /// Gmail took the call (whatever it answered, other than "too many").
+    pub fn worked(self) {
+        let mut s = self.pacer.state.lock().unwrap();
+        if s.refusals > 0 && self.nr >= s.let_go_at_refusal {
+            s.refusals = 0;
+            s.hold = None;
+            s.named = None;
+        }
+    }
+
+    /// Gmail refused the call for its quota. Returns how long the account now waits, in ms.
+    pub fn refused(self, retry_after_ms: Option<u64>) -> u64 {
+        let now = Instant::now();
+        let mut s = self.pacer.state.lock().unwrap();
+        if s.refusals == 0 || self.nr >= s.let_go_at_refusal {
+            s.refusals += 1;
+            s.last_refusal = now;
+            s.let_go_at_refusal = s.let_go;
+            let cap = FIRST_HOLD_MS.saturating_mul(1 << (s.refusals - 1).min(20)).min(MAX_HOLD_MS);
+            let ms = cap / 2 + s.random() % (cap / 2 + 1);
+            s.hold = Some(now + Duration::from_millis(ms));
+            // The first of a run says how much Gmail lets through; those after it only
+            // that the minute is not over.
+            if s.refusals == 1 && self.pacer.quota > 0 {
+                let through = Pacer::used(&s, now) as f64 * 0.9 / (self.pacer.quota as f64 * SYNC_SHARE);
+                s.room = through.clamp(s.room / 2.0, s.room).max(LEAST);
+                s.room_since = now;
+            }
+        }
+        if let Some(ms) = retry_after_ms {
+            s.named = s.named.max(Some(now + Duration::from_millis(ms)));
+        }
+        s.hold.max(s.named).map_or(0, |h| h.saturating_duration_since(now).as_millis() as u64)
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if self.trying {
+            self.pacer.state.lock().unwrap().trying = false;
+        }
+    }
+}
+
+impl State {
+    fn random(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+}
+
+enum Turn {
+    Go,
+    Wait(Duration),
+    Held(Duration),
+}
+
+/// How soon a call looks again when it waits for another call rather than for a time.
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
 impl Pacer {
-    /// A bucket refilling at `units_per_sec`, holding half a second's worth: any one
-    /// second then spends at most 1.5 × the rate (225 of Gmail's 250 at the default).
-    /// `0` is unpaced.
-    pub fn new(units_per_sec: u32) -> Self {
-        let capacity = units_per_sec as f64 * BURST_SECS;
+    /// A budget for `quota` units a minute; `0` is unlimited.
+    pub fn new(quota: u32) -> Self {
+        let now = Instant::now();
+        // Two devices must not wait equally long; `RandomState` differs by process.
+        let seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), quota);
         Pacer {
-            rate: units_per_sec,
-            capacity,
+            quota,
             state: Mutex::new(State {
-                tokens: capacity,
-                last: Instant::now(),
-                hold_until: None,
-                interactive_waiting: 0,
                 recent: VecDeque::new(),
+                next: now,
+                waiting: [0; 3],
+                hold: None,
+                named: None,
+                refusals: 0,
+                last_refusal: now,
+                let_go: 0,
+                let_go_at_refusal: 0,
+                trying: false,
+                room: 1.0,
+                room_since: now,
+                rng: seed | 1,
                 total_calls: 0,
                 total_units: 0,
             }),
         }
     }
 
-    pub fn units_per_sec(&self) -> u32 {
-        self.rate
+    fn used(s: &State, now: Instant) -> u32 {
+        s.recent.iter().filter(|(t, _)| now.saturating_duration_since(*t) < WINDOW).map(|(_, u)| *u).sum()
     }
 
-    fn refill(&self, s: &mut State, now: Instant) {
-        let dt = now.saturating_duration_since(s.last).as_secs_f64();
-        s.tokens = (s.tokens + dt * self.rate as f64).min(self.capacity);
-        s.last = now;
-    }
-
-    fn record(s: &mut State, now: Instant, units: u32) {
-        s.recent.push_back((now, units));
-        s.total_calls += 1;
-        s.total_units += units as u64;
-        while s.recent.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_secs(60)) {
+    fn turn(&self, s: &mut State, now: Instant, units: u32, p: Priority) -> Turn {
+        while s.recent.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) >= WINDOW) {
             s.recent.pop_front();
         }
-    }
-
-    /// Wait until a call costing `units` may go, at the running task's priority.
-    pub async fn acquire(&self, units: u32) {
-        self.acquire_at(units, current_priority()).await
-    }
-
-    /// Wait until a call costing `units` may go at priority `p`.
-    pub async fn acquire_at(&self, units: u32, p: Priority) {
-        let interactive = p == Priority::Interactive;
-        // Counts this call among the waiting interactive calls until it returns or is
-        // dropped mid-wait (a cancelled search), so backfill never waits for a ghost.
-        struct Waiting<'a>(&'a Pacer, bool);
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.state.lock().unwrap().interactive_waiting -= 1;
+        let user = p == Priority::Interactive;
+        let own = if user { s.hold.map(|h| h.min(s.last_refusal + USER_HOLD)) } else { s.hold };
+        if let Some(until) = own.max(s.named).filter(|h| *h > now) {
+            return Turn::Held(until - now);
+        }
+        if s.waiting[..p as usize].iter().any(|n| *n > 0) || (s.refusals > 0 && s.trying) {
+            return Turn::Wait(LOOK_AGAIN);
+        }
+        if self.quota == 0 {
+            return Turn::Go;
+        }
+        while s.room < 1.0 && now.saturating_duration_since(s.room_since) >= Duration::from_secs(60) {
+            s.room = (s.room + REGROWTH).min(1.0);
+            s.room_since += Duration::from_secs(60);
+        }
+        let full = self.quota as f64 * s.room;
+        let limit = (full * p.share()).max(units as f64);
+        let mut used: u32 = s.recent.iter().map(|(_, u)| *u).sum();
+        if (used + units) as f64 > limit {
+            // Wait until enough of it is more than a minute ago.
+            for (t, u) in &s.recent {
+                used -= u;
+                if (used + units) as f64 <= limit {
+                    return Turn::Wait(*t + WINDOW - now);
                 }
             }
         }
-        let mut queued = Waiting(self, false);
+        if user || (used + units) as f64 <= full * START_SHARE {
+            return Turn::Go;
+        }
+        if s.next > now {
+            return Turn::Wait(s.next - now);
+        }
+        // What is left, spread over the time until some of the minute is free again.
+        let ends = s.recent.front().map_or(WINDOW, |(t, _)| *t + WINDOW - now).as_secs_f64().max(0.001);
+        let rate = ((limit - used as f64) / ends).min(limit / WINDOW.as_secs_f64());
+        let from = now.checked_sub(CREDIT).map_or(s.next, |t| s.next.max(t));
+        s.next = from + Duration::from_secs_f64(units as f64 / rate);
+        Turn::Go
+    }
+
+    /// Wait until a call costing `units` may go, at the running task's priority.
+    pub async fn acquire(&self, units: u32) -> Result<Ticket<'_>, Held> {
+        self.acquire_at(units, current_priority()).await
+    }
+
+    /// Wait until a call costing `units` may go at priority `p`. Only what the user waits
+    /// for sits out the wait after a refusal, or any other long one, here; other work gets
+    /// [`Held`], so that it can keep what it has and let the rest of the app go on.
+    pub async fn acquire_at(&self, units: u32, p: Priority) -> Result<Ticket<'_>, Held> {
+        // Counted among the waiting until this returns or is dropped mid-wait (a cancelled
+        // search), so nothing waits for a call that is gone.
+        struct Waiting<'a>(&'a Pacer, Priority, bool);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if self.2 {
+                    self.0.state.lock().unwrap().waiting[self.1 as usize] -= 1;
+                }
+            }
+        }
+        let mut queued = Waiting(self, p, false);
         loop {
             let wait = {
                 let mut s = self.state.lock().unwrap();
                 let now = Instant::now();
-                self.refill(&mut s, now);
-                let held = s.hold_until.filter(|h| *h > now);
-                let cost = (units as f64).min(self.capacity);
-                let wait = if let Some(h) = held {
-                    Some(h - now)
-                } else if self.rate == 0 {
-                    None
-                } else if interactive {
-                    (s.tokens < cost).then(|| Duration::from_secs_f64((cost - s.tokens) / self.rate as f64))
-                } else {
-                    let need = cost + self.capacity * BACKFILL_RESERVE;
-                    if s.interactive_waiting > 0 {
-                        Some(Duration::from_millis(10))
-                    } else {
-                        (s.tokens < need).then(|| Duration::from_secs_f64((need - s.tokens) / self.rate as f64))
+                match self.turn(&mut s, now, units, p) {
+                    Turn::Go => {
+                        s.recent.push_back((now, units));
+                        s.total_calls += 1;
+                        s.total_units += units as u64;
+                        let nr = s.let_go;
+                        s.let_go += 1;
+                        let trying = s.refusals > 0;
+                        s.trying |= trying;
+                        return Ok(Ticket { pacer: self, nr, trying });
                     }
-                };
-                match wait {
-                    None => {
-                        if self.rate > 0 {
-                            s.tokens -= cost;
-                        }
-                        if queued.1 {
-                            s.interactive_waiting -= 1;
-                            queued.1 = false;
-                        }
-                        Self::record(&mut s, now, units);
-                        return;
-                    }
-                    Some(w) => {
-                        if interactive && !queued.1 {
-                            queued.1 = true;
-                            s.interactive_waiting += 1;
+                    Turn::Held(w) if p != Priority::Interactive => return Err(Held(w.as_millis() as u64 + 1)),
+                    Turn::Wait(w) if p != Priority::Interactive && w > PATIENCE => return Err(Held(w.as_millis() as u64 + 1)),
+                    Turn::Held(w) | Turn::Wait(w) => {
+                        if !queued.2 {
+                            queued.2 = true;
+                            s.waiting[p as usize] += 1;
                         }
                         w
                     }
@@ -215,26 +385,15 @@ impl Pacer {
         }
     }
 
-    /// Stop every call for `ms` (a 429's `Retry-After`) and empty the bucket.
-    pub fn hold_for(&self, ms: u64) {
-        let mut s = self.state.lock().unwrap();
-        let until = Instant::now() + Duration::from_millis(ms);
-        s.hold_until = Some(s.hold_until.map_or(until, |h| h.max(until)));
-        s.tokens = 0.0;
-        s.last = until;
-    }
-
     /// Calls and units in the last minute.
     pub fn usage(&self) -> Usage {
-        let mut s = self.state.lock().unwrap();
+        let s = self.state.lock().unwrap();
         let now = Instant::now();
-        while s.recent.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_secs(60)) {
-            s.recent.pop_front();
-        }
-        Usage { calls: s.recent.len() as u32, units: s.recent.iter().map(|(_, u)| *u).sum() }
+        let last = s.recent.iter().filter(|(t, _)| now.saturating_duration_since(*t) < Duration::from_secs(60));
+        last.fold(Usage::default(), |u, (_, n)| Usage { calls: u.calls + 1, units: u.units + n })
     }
 
-    /// Calls and units since the bucket was made.
+    /// Calls and units since the budget was made.
     pub fn totals(&self) -> (u64, u64) {
         let s = self.state.lock().unwrap();
         (s.total_calls, s.total_units)
@@ -243,106 +402,10 @@ impl Pacer {
 
 impl Default for Pacer {
     fn default() -> Self {
-        Pacer::new(DEFAULT_UNITS_PER_SEC)
+        Pacer::new(GMAIL_QUOTA_UNITS_PER_MIN)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn prv_39_costs_follow_gmail_quota_table() {
-        assert_eq!(units_for("GET", "messages/abc"), 5);
-        assert_eq!(units_for("GET", "messages"), 5);
-        assert_eq!(units_for("GET", "history"), 2);
-        assert_eq!(units_for("GET", "labels"), 1);
-        assert_eq!(units_for("POST", "messages/batchModify"), 50);
-        assert_eq!(units_for("GET", "profile"), 1);
-        assert_eq!(units_for("GET", "threads/t1"), 10);
-        assert_eq!(units_for("GET", "messages/m/attachments/a"), 5);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn prv_39_rate_stays_under_budget() {
-        let p = Pacer::new(150);
-        let t0 = Instant::now();
-        for _ in 0..300 {
-            p.acquire_at(5, Priority::Interactive).await;
-        }
-        // 1,500 units at 150/s after a half-second (75-unit) burst: at least 9.5 s.
-        let secs = t0.elapsed().as_secs_f64();
-        assert!(secs >= 9.4, "{secs}");
-        let rate = 1500.0 / secs;
-        assert!(rate <= 150.0 * 1.12, "{rate} units/s");
-        assert_eq!(p.usage(), Usage { calls: 300, units: 1500 });
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn prv_39_interactive_goes_ahead_of_backfill() {
-        let p = Arc::new(Pacer::new(150));
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut tasks = vec![];
-        for i in 0..40 {
-            let (p, order) = (p.clone(), order.clone());
-            tasks.push(tokio::spawn(async move {
-                with_priority(Priority::Backfill, async {
-                    p.acquire(5).await;
-                })
-                .await;
-                order.lock().unwrap().push(format!("b{i}"));
-            }));
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let started = Instant::now();
-        let (p2, order2) = (p.clone(), order.clone());
-        let interactive = tokio::spawn(async move {
-            p2.acquire(5).await;
-            order2.lock().unwrap().push("i".into());
-        });
-        interactive.await.unwrap();
-        // The interactive call waited at most the time to refill its own 5 units.
-        assert!(started.elapsed() <= Duration::from_millis(100), "{:?}", started.elapsed());
-        for t in tasks {
-            t.await.unwrap();
-        }
-        let o = order.lock().unwrap();
-        let pos = o.iter().position(|x| x == "i").unwrap();
-        assert!(pos < o.len() - 1, "backfill calls still queued when interactive went: {o:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn prv_39_a_cancelled_interactive_wait_does_not_stall_backfill() {
-        let p = Arc::new(Pacer::new(150));
-        p.acquire_at(75, Priority::Interactive).await; // drain the bucket
-        let p2 = p.clone();
-        let waiting = tokio::spawn(async move { p2.acquire_at(75, Priority::Interactive).await });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        waiting.abort();
-        let _ = waiting.await;
-        let t0 = Instant::now();
-        p.acquire_at(5, Priority::Backfill).await;
-        assert!(t0.elapsed() < Duration::from_secs(2), "backfill stalled: {:?}", t0.elapsed());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn prv_39_hold_stops_every_call() {
-        let p = Pacer::new(150);
-        p.hold_for(3_000);
-        let t0 = Instant::now();
-        p.acquire(1).await;
-        assert!(t0.elapsed() >= Duration::from_secs(3));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unpaced_bucket_never_waits_but_still_counts() {
-        let p = Pacer::new(0);
-        let t0 = Instant::now();
-        for _ in 0..1000 {
-            p.acquire(50).await;
-        }
-        assert_eq!(t0.elapsed(), Duration::ZERO);
-        assert_eq!(p.usage().units, 50_000);
-    }
-}
+#[path = "pace_tests.rs"]
+mod tests;

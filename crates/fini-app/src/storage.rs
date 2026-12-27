@@ -63,8 +63,14 @@ impl Storage {
                     }
                 }
                 let src = ProviderSource::new(m.account.clone(), m.provider.clone());
-                if let Err(e) = cache::on_sync(&src, &cache, &m.account, &m.message, m.now_ms).await {
-                    eprintln!("fini: attachments on sync: {e}");
+                use crate::search::source::ErrorKind;
+                match cache::on_sync(&src, &cache, &m.account, &m.message, m.now_ms).await {
+                    Ok(_) => true,
+                    Err(e) if matches!(e.kind, ErrorKind::Busy | ErrorKind::Offline) => false,
+                    Err(e) => {
+                        eprintln!("fini: attachments on sync: {}", e.reason);
+                        true
+                    }
                 }
             })
         })
