@@ -67,8 +67,13 @@ async fn serve(s: Server) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec
     (url, got, head)
 }
 
+/// So that a limit that does not work fails its test and does not hang it.
+async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), what).await.expect("still waiting")
+}
+
 async fn get(http: &Http, url: &str) -> Result<fini_http::Reply, Error> {
-    http.send(http.request(Method::GET, format!("http://{url}/"))).await
+    within(http.send(http.request(Method::GET, format!("http://{url}/")))).await
 }
 
 const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n";
@@ -78,7 +83,7 @@ async fn prv_44_an_upload_that_takes_longer_than_the_limit_goes_through_whole() 
     let (url, _, got) = serve(Server { every: MS(5), says: &[OK, "ok"], ..SILENT }).await;
     let body: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
     let (http, start) = (http(), Instant::now());
-    let r = http.send(http.request(Method::POST, format!("http://{url}/")).body(body.clone())).await.unwrap();
+    let r = within(http.send(http.request(Method::POST, format!("http://{url}/")).body(body.clone()))).await.unwrap();
     assert_eq!(r.text().await.unwrap(), "ok");
     assert!(start.elapsed() > MS(1000), "well past the limit on silence: {:?}", start.elapsed());
     let got = got.lock().unwrap();
@@ -99,7 +104,7 @@ async fn prv_44_a_silent_server_ends_the_request() {
 async fn prv_44_an_upload_that_stops_part_way_ends() {
     let (url, got, _) = serve(Server { take: 100_000, ..SILENT }).await;
     let (http, start) = (http(), Instant::now());
-    let e = http.send(http.request(Method::POST, format!("http://{url}/")).body(vec![0; 30_000_000])).await.unwrap_err();
+    let e = within(http.send(http.request(Method::POST, format!("http://{url}/")).body(vec![0; 30_000_000]))).await.unwrap_err();
     assert!(matches!(e, Error::Silent), "{e:?}");
     assert!(start.elapsed() < MS(2800), "the silence limit, not the answer's: {:?}", start.elapsed());
     assert!(got.load(SeqCst) < 30_000_000);
@@ -112,7 +117,7 @@ async fn prv_44_the_answer_to_a_large_request_gets_longer() {
     for (size, least, most) in [(1_000, MS(400), MS(2800)), (200_000, MS(3000), MS(30_000))] {
         let (url, ..) = serve(SILENT).await;
         let start = Instant::now();
-        let e = http.send(http.request(Method::POST, format!("http://{url}/")).body(vec![0; size])).await.unwrap_err();
+        let e = within(http.send(http.request(Method::POST, format!("http://{url}/")).body(vec![0; size]))).await.unwrap_err();
         assert!(matches!(e, Error::Silent), "{e:?}");
         assert!((least..most).contains(&start.elapsed()), "{size}: {:?}", start.elapsed());
     }
@@ -125,7 +130,7 @@ async fn prv_44_an_answer_may_be_slow_but_not_stop() {
     assert_eq!(get(&http(), &url).await.unwrap().text().await.unwrap(), "abcdef");
     assert!(start.elapsed() > MS(400));
     let (url, ..) = serve(Server { says: &["HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nabc"], ..SILENT }).await;
-    let e = get(&http(), &url).await.unwrap().text().await.unwrap_err();
+    let e = within(get(&http(), &url).await.unwrap().text()).await.unwrap_err();
     assert!(matches!(e, Error::Silent), "{e:?}");
 }
 
@@ -138,7 +143,7 @@ async fn prv_44_no_connection_is_told_from_no_answer() {
     let mute = format!("https://{}/", serve(SILENT).await.0);
     let http = http();
     for url in [nobody, mute] {
-        let e = http.send(http.request(Method::GET, &url)).await.unwrap_err();
+        let e = within(http.send(http.request(Method::GET, &url))).await.unwrap_err();
         assert!(e.unreached(), "{url}: {e:?}");
         assert!(!e.to_string().contains("127.0.0.1"), "{e}");
     }
