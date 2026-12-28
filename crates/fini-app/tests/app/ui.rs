@@ -916,6 +916,36 @@ fn fini_menu_services_is_the_system_submenu(cx: &mut TestAppContext) {
     });
 }
 
+/// In the narrowest sidebar an account's long name gives way: "⚠ auth", the triangle
+/// and the count stay whole and in the row (D212).
+#[gpui::test]
+fn win_22_a_long_account_name_never_pushes_out_what_follows(cx: &mut TestAppContext) {
+    let (view, vcx, shared) = open_active(cx);
+    let [long, other] = [0, 1].map(|i| shared.borrow().mailbox.accounts[i].id().clone());
+    {
+        let a = &mut shared.borrow_mut().mailbox.accounts[0];
+        a.account.display_name = "The Northwind Trading Company of Melbourne".into();
+        a.health = fini_app::state::mailbox::Health::AuthExpired;
+    }
+    view.update(vcx, |v, cx| {
+        v.model.layout.sidebar_width = 180.;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let i = view.read_with(vcx, |v, _| (0..v.model.sidebar().len()).find(|&i| v.model.sidebar_account(i).is_some_and(|a| a == long))).unwrap();
+    let mut at = |sel: String| vcx.debug_bounds(Box::leak(sel.clone().into_boxed_str())).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
+    let row = at(format!("sidebar-item-{long}"));
+    let [name, auth, triangle, count] = [format!("sidebar-label-{long}"), format!("sidebar-auth-{i}"), format!("sidebar-disclosure-{i}"), format!("sidebar-count-{i}")].map(&mut at);
+    assert!(row.size.width <= px(180.));
+    assert!(name.size.width >= px(10.), "some of the name is left: {name:?}");
+    for (a, b) in [(name, auth), (auth, triangle), (triangle, count)] {
+        assert!(a.right() <= b.left(), "{a:?} before {b:?}");
+    }
+    assert!(auth.size.width > px(25.) && triangle.size.width == px(22.) && count.right() <= row.right(), "{auth:?} {triangle:?} {count:?}");
+    // One line: as high as the row beside it.
+    assert_eq!(row.size.height, at(format!("sidebar-item-{other}")).size.height);
+}
+
 // ⌘-hold sidebar hints (D161) ------------------------------------------------
 
 /// The main window, active (as the frontmost window is): the hints only
