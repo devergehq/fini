@@ -1059,8 +1059,6 @@ mod tests {
         assert_eq!((w.lanes(), w.order.len()), (2, 4), "each once for the arrow keys");
     }
 
-    /// The days of a week share one scale: on the day the clocks change an
-    /// event stands at its time on the clock, as on the other days.
     #[test]
     fn win_35_a_month_is_shown_in_whole_weeks() {
         let weeks = |first, d: &str| {
@@ -1101,6 +1099,22 @@ mod tests {
         assert!(Month::new(&b, m.days.clone(), Accounts::of([])).order.is_empty(), "hidden accounts");
     }
 
+    /// October has a day of 23 hours, April one of 25: each date is there once,
+    /// and an event at either end of the day stays on it.
+    #[test]
+    fn win_35_a_month_in_which_the_clocks_change_has_every_day_once() {
+        for (d, today, before, after) in [("2026-10-04", "2026-10-01", "+10:00", "+11:00"), ("2027-04-04", "2027-04-01", "+11:00", "+10:00")] {
+            let at = |t: &str, z: &str| format!("{d}T{t}:00{z}");
+            let b = wide(own(vec![event("early", &at("00:10", before), &at("00:40", before)), event("late", &at("23:10", after), &at("23:50", after))]), today, Weekday::Monday);
+            let m = Month::new(&b, weeks_of_month(&b, day(&b, d)), Accounts::ALL);
+            let dates: Vec<_> = m.days.clone().map(|n| b.days[n].date).collect();
+            assert!(dates.windows(2).all(|w| w[0].tomorrow().unwrap() == w[1]), "{dates:?}");
+            assert_eq!(m.cells.iter().zip(&dates).filter(|(c, _)| !c.is_empty()).map(|(c, d)| (d.to_string(), c.len())).collect::<Vec<_>>(), [(d.to_string(), 2)]);
+        }
+    }
+
+    /// The days of a week share one scale: on the day the clocks change an
+    /// event stands at its time on the clock, as on the other days.
     #[test]
     fn win_34_events_stand_by_the_clock_when_the_clocks_change() {
         for (d, today, hours, offset) in [("2026-10-04", "2026-10-01", 23, "+11:00"), ("2027-04-04", "2027-04-01", 25, "+10:00")] {

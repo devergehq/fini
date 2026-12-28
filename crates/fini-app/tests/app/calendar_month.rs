@@ -6,8 +6,10 @@ use super::calendar_view::*;
 use fini_app::calendar::area::Mode;
 use fini_app::design_capture as dc;
 use fini_app::views::calendar::{subtitle, title};
+use fini_provider::calendar::{Event, Guest, Person, Response};
 use gpui::{px, size, TestAppContext};
 
+const ME: &str = "patrick@client.example";
 const DAY: i64 = 24 * HOUR;
 
 /// The frame's December, 1440 by 944.
@@ -276,4 +278,76 @@ fn win_31_narrow_the_menu_changes_the_view(cx: &mut TestAppContext) {
     w.click("cal-view-menu");
     w.click("cal-view-agenda");
     assert!(w.page().mode == Mode::Agenda && w.has("cal-list") && !w.has("cal-dots"));
+}
+
+#[gpui::test]
+fn set_27_a_months_weeks_start_on_the_day_in_settings(cx: &mut TestAppContext) {
+    let (mut w, _cal) = looped(cx, true, vec![event("Review", dc::CALENDAR_NOW + HOUR)]);
+    w.settle();
+    calendar(&mut w);
+    w.click("cal-view-month");
+    w.settle();
+    for (day, want) in [("sunday", "2026-11-29"), ("saturday", "2026-11-28"), ("monday", "2026-11-30")] {
+        w.shared.borrow_mut().settings.calendar.week_start = day.into();
+        w.settle();
+        let p = w.page();
+        assert_eq!((heading(&w), p.book.days[p.week.start].date.to_string(), p.order().len()), ("December 2026".into(), want.into(), 1), "{day}");
+    }
+}
+
+/// Abroad the month begins at the midnight of the Mac's zone.
+#[gpui::test]
+fn win_33_another_time_zone_moves_the_months_events(cx: &mut TestAppContext) {
+    // 12:30 am on 1 January in Melbourne, still 2:30 pm on 31 December in Paris.
+    let at = "2027-01-01T00:30:00+11:00".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    let (mut w, _cal) = looped(cx, true, vec![event("Party", at)]);
+    w.settle();
+    calendar(&mut w);
+    w.click("cal-view-month");
+    w.settle();
+    let on = |w: &Win| {
+        let p = w.page();
+        p.order().iter().map(|at| p.book.days[at.0].date.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!((on(&w), subtitle(&w.page())), (vec!["2027-01-01".to_string()], "This month · No events".into()));
+    fini_app::reader::invite::desk().borrow_mut().set_zone(jiff::tz::TimeZone::get("Europe/Paris").unwrap());
+    let now = w.shared.borrow().now_ms;
+    w.clock(now + 6 * MIN);
+    w.settle();
+    assert_eq!(on(&w), ["2026-12-31"]);
+    assert!(subtitle(&w.page()).starts_with("This month · 1 event"), "{}", subtitle(&w.page()));
+}
+
+/// A key answers the chosen invite that has no answer yet, and no other.
+#[gpui::test]
+fn win_35_a_key_answers_the_chosen_invite(cx: &mut TestAppContext) {
+    let guest = |name: &str, address: &str, answer, me: bool| Guest { person: Person { name: name.into(), address: address.into() }, answer, organizer: !me, optional: false, me };
+    let guests = vec![guest("Ava Lindqvist", "ava@northwind.example", Response::Accepted, false), guest("Patrick", ME, Response::NeedsAction, true)];
+    let asked = Event { mine: false, organizer: guests[0].person.clone(), guests, ..event("Board", dc::CALENDAR_NOW + 3 * HOUR) };
+    let (mut w, cal) = looped(cx, true, vec![event("Own", dc::CALENDAR_NOW + HOUR), asked]);
+    w.settle();
+    calendar(&mut w);
+    w.click("cal-view-month");
+    w.settle();
+    let mut sent = || std::mem::take(&mut *cal.calls.lock().unwrap()).into_iter().filter(|c| c.starts_with("answer")).collect::<Vec<_>>();
+    assert_eq!(w.on().0, "Own");
+    w.keys("y");
+    assert!(sent().is_empty());
+    w.keys("down m");
+    assert_eq!((w.on().0, sent()), ("Board".into(), vec![format!("answer Board {ME} tentative")]));
+    w.keys("n");
+    assert!(sent().is_empty(), "a key does not change an answer");
+    assert_eq!(w.page().mode, Mode::Month);
+}
+
+#[gpui::test]
+fn win_35_a_click_on_empty_space_does_nothing(cx: &mut TestAppContext) {
+    let mut w = december(cx);
+    let before = (w.on(), state(&w), w.page().day);
+    for n in [11, 21, 34] {
+        let b = w.at(&format!("cal-month-cell-{n}")).unwrap();
+        w.vcx.simulate_click(gpui::point(b.right() - px(8.), b.bottom() - px(8.)), gpui::Modifiers::none());
+        w.settle();
+        assert_eq!((w.on(), state(&w), w.page().day, w.page().card), (before.0.clone(), before.1.clone(), before.2, None), "{n}");
+    }
 }
