@@ -170,6 +170,36 @@ fn win_34_a_days_name_opens_that_day(cx: &mut TestAppContext) {
     w.keys("left left left left left left left left left");
     w.click("cal-week-day-0");
     assert_eq!(w.page().mode, Mode::Week);
+    // Nor do the arrows go there from the first day of the range.
+    w.click("cal-week-day-6");
+    w.keys("left");
+    assert_eq!((heading(&w), w.page().leads(-1)), ("Sunday 1 November".into(), false));
+}
+
+/// Week and Agenda hold different days, so the same place in the two is another
+/// event: what was clicked is what opens.
+#[gpui::test]
+fn win_34_the_event_that_was_clicked_opens(cx: &mut TestAppContext) {
+    // 5 November is the tenth day of the weeks, 1 January that of Agenda.
+    let (past, ahead) = (dc::CALENDAR_NOW - 47 * DAY, dc::CALENDAR_NOW + 10 * DAY);
+    let (mut w, _cal) = week(cx, vec![event("Past", past), event("Ahead", ahead)]);
+    let place = |b: &fini_app::calendar::book::Book, name: &str| b.days.iter().position(|d| d.items.iter().any(|i| &*b.entries[i.entry].title == name));
+    weeks(&mut w, -7);
+    assert_eq!((heading(&w), weekly(&w)), ("2 – 8 November".into(), vec!["Past".to_string()]));
+    assert_eq!((place(&w.page().book, "Past"), place(&live::book(), "Ahead")), (Some(10), Some(10)), "the test needs the same place");
+    let title = |w: &Win| w.page().detail.expect("open").entry.title.to_string();
+    let sel = block(&w, "Past");
+    w.click(&sel);
+    assert_eq!((title(&w), heading(&w)), ("Past".into(), "Thursday 5 November".into()));
+    // The same for a day's name, and for the switch.
+    w.click("cal-back-to");
+    w.click("cal-week-day-3");
+    assert_eq!((heading(&w), w.gridded()), ("Thursday 5 November".into(), vec!["Past".to_string()]));
+    w.click("cal-back-to");
+    w.keys("t right");
+    let sel = block(&w, "Ahead");
+    w.click(&sel);
+    assert_eq!((title(&w), heading(&w), w.page().day), ("Ahead".into(), "Friday 1 January".into(), 10));
 }
 
 /// The sidebar's meeting is Agenda's, whatever is on screen.
@@ -361,6 +391,107 @@ fn win_33_a_far_invites_answer_waits_offline(cx: &mut TestAppContext) {
     mail_came(&mut w);
     assert_eq!(sent(&cal), [format!("answer Board {ME} tentative")]);
     assert_eq!(answer_of(&w, "Board"), Some(Response::Tentative));
+}
+
+/// All that is on disk and holds `word`: the rows of every table, read through
+/// the store because the file is encrypted, and the bytes of every file.
+fn on_disk(root: &std::path::Path, word: &str) -> Vec<String> {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.path().is_dir() { files(&e.path(), out) } else { out.push(e.path()) }
+        }
+    }
+    let store = fini_app::storage::installed().unwrap().store;
+    let mut found = store
+        .read(|c| {
+            let list = |sql: &str| -> Result<Vec<String>, fini_store::StoreError> { Ok(c.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?) };
+            let mut found = vec![];
+            for table in list("SELECT name FROM sqlite_master WHERE type = 'table'")? {
+                for column in list(&format!("SELECT name FROM pragma_table_info('{table}')"))? {
+                    let n: i64 = c.query_row(&format!("SELECT count(*) FROM \"{table}\" WHERE instr(lower(CAST(\"{column}\" AS TEXT)), lower(?1)) > 0"), [word], |r| r.get(0))?;
+                    if n > 0 {
+                        found.push(format!("{table}.{column}"));
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .unwrap();
+    let mut all = vec![];
+    files(root, &mut all);
+    assert!(all.iter().any(|f| f.ends_with("fini.db")) && all.iter().any(|f| f.starts_with(root.join("logs"))), "{all:?}");
+    let has = |f: &&std::path::PathBuf| String::from_utf8_lossy(&std::fs::read(f).unwrap()).to_lowercase().contains(&word.to_lowercase());
+    found.extend(all.iter().filter(has).map(|f| f.display().to_string()));
+    found
+}
+
+/// The privacy page's promise: of an event opened outside today and the next 30
+/// days, the description, the guests and the meeting link are never saved.
+#[gpui::test]
+fn sec_29_an_opened_far_event_leaves_nothing_on_disk(cx: &mut TestAppContext) {
+    let mut e = invite("Echidna board", FEB);
+    e.guests[0].person = Person { name: "Quokka Bandicoot".into(), address: "quokka7719@guest.example".into() };
+    e.organizer = e.guests[0].person.clone();
+    e.description = "Numbat agenda 7719".into();
+    e.join = Some(("Google Meet".into(), "https://meet.example.test/wombat-7719".into()));
+    let secret = ["quokka", "bandicoot", "guest.example", "numbat", "wombat", "meet.example.test"];
+
+    let (mut w, cal) = looped(cx, true, vec![e]);
+    let store = fini_app::storage::installed().unwrap().store;
+    let root = store.paths().data_dir.ancestors().nth(2).unwrap().to_path_buf();
+    // The app's own log, of this thread.
+    let log = fini_platform::log::RotatingRedactedWriter::new(&root.join("logs")).unwrap();
+    let _log = tracing::subscriber::set_default(fini_platform::log::subscriber(log));
+    tracing::info!("the log is on");
+    w.settle();
+    calendar(&mut w);
+    w.click("cal-view-week");
+    weeks(&mut w, 7);
+
+    let cached = || -> Vec<_> {
+        let mut dirs = vec![store.paths().cache_dir.clone()];
+        let mut out = vec![];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if e.path().is_dir() { dirs.push(e.path()) } else { out.push(e.path()) }
+            }
+        }
+        out.sort();
+        out
+    };
+    let before = cached();
+    let clean = |when: &str| {
+        fini_app::calendar::agenda::wait_stored();
+        assert!(on_disk(&root, "Echidna board").iter().any(|f| f.starts_with("account_state")), "{when}: the search finds what is kept");
+        for word in secret {
+            assert_eq!(on_disk(&root, word), Vec::<String>::new(), "{when}: {word}");
+        }
+        // The caches are encrypted file by file: nothing may have come there.
+        assert_eq!(cached(), before, "{when}");
+    };
+    clean("the month was read");
+    w.keys("enter");
+    let d = w.page().detail.unwrap().entry;
+    assert_eq!((d.copies[0].event().guests.len(), d.copies[0].event().join.is_some()), (2, true), "all of it is on screen");
+    clean("it is open");
+
+    *cal.failing.lock().unwrap() = Some(CalendarError::Offline("no route".into()));
+    let now = w.shared.borrow().now_ms;
+    w.clock(now + 6 * MIN);
+    w.settle();
+    w.click("cal-answer-0-yes");
+    assert!(sent(&cal).is_empty());
+    clean("the answer waits");
+    let waiting = store.state_with_prefix(&AccountId::new("client"), "calendar:waiting").unwrap();
+    assert!(waiting.len() == 1 && String::from_utf8_lossy(&waiting[0].1).contains("Echidna board"));
+
+    *cal.failing.lock().unwrap() = None;
+    mail_came(&mut w);
+    assert_eq!(sent(&cal), [format!("answer Echidna board {ME} accepted")]);
+    clean("the answer went");
+    w.click("cal-back-to");
+    w.click("sidebar-item-inbox");
+    clean("the view is left");
 }
 
 /// Each window says what it shows, and one that closed lets go.
