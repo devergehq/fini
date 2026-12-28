@@ -319,14 +319,12 @@ pub enum TokenError {
 }
 
 async fn post_token(
-    http: &reqwest::Client,
+    http: &crate::Http,
     endpoints: &GoogleEndpoints,
     form: &[(&str, &str)],
 ) -> Result<TokenResponse, TokenError> {
     let resp = http
-        .post(endpoints.token.clone())
-        .form(form)
-        .send()
+        .send(http.request(reqwest::Method::POST, endpoints.token.clone()).form(form))
         .await
         .map_err(|e| TokenError::Offline(e.to_string()))?;
     let status = resp.status().as_u16();
@@ -344,7 +342,7 @@ async fn post_token(
 
 /// Exchanges the authorization code (with the PKCE verifier) for tokens.
 pub async fn exchange_code(
-    http: &reqwest::Client,
+    http: &crate::Http,
     endpoints: &GoogleEndpoints,
     client: &GoogleOAuthClient,
     code: &str,
@@ -368,7 +366,7 @@ pub async fn exchange_code(
 
 /// Refreshes an access token with the stored refresh token.
 pub async fn refresh(
-    http: &reqwest::Client,
+    http: &crate::Http,
     endpoints: &GoogleEndpoints,
     client: &GoogleOAuthClient,
     refresh_token: &str,
@@ -411,7 +409,7 @@ pub struct SignInResult {
 /// Runs one interactive sign-in: binds the loopback listener, opens the browser, waits for
 /// the redirect (5 minutes), and exchanges the code.
 pub async fn sign_in(
-    http: &reqwest::Client,
+    http: &crate::Http,
     endpoints: &GoogleEndpoints,
     client: &GoogleOAuthClient,
     opener: &dyn BrowserOpener,

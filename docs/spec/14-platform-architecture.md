@@ -70,6 +70,7 @@ fini/
     fini-sync       sync scheduler, outbox replay of label operations, backoff, per-account status
     fini-provider   `trait Provider` (read, sync, labels, drafts; no send method) and the unified label/folder model
     fini-gmail      Gmail REST provider: history.list incremental sync, batchModify, drafts. No send code
+    fini-http       how long Fini waits for a provider: one limit on silence for every request (REQ-PRV-44)
     fini-send       the only send code: `SendProvider` implementations for Gmail, and later Graph, SMTP and JMAP.
                       Entry points require 15's `HumanCaller` (D32)
     fini-mime       mail-parser + mail-auth wrapper, HTML→text, header model

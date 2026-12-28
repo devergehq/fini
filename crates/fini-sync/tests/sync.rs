@@ -968,6 +968,29 @@ fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 // ---------------- REQ-PLT-16 ----------------
 
+/// Gmail takes a request and never answers, whichever of the first ones it is:
+/// that cycle ends as offline by itself, and a later one gets the mail.
+#[tokio::test]
+async fn prv_44_mail_sync_goes_on_after_a_silent_server() {
+    for path in ["/token", "/labels", "/messages"] {
+        let H { mock, clock, store, creds, .. } = harness().await;
+        let http = fini_gmail::Http::new(fini_http::Limits { silence: std::time::Duration::from_millis(300), ..Default::default() });
+        let provider = Arc::new(fini_gmail::GmailProvider::new(http.clone(), mock.endpoints(), creds.clone(), "pat@example.com"));
+        let auth = Arc::new(GmailAuth { creds, http, endpoints: mock.endpoints(), opener: Arc::new(Browser::default()), clock: clock.clone(), login_hint: None });
+        let mut sync = AccountSync::new(AccountId::new("pat"), "pat", provider, store, auth, clock.clone());
+        mock.stall(None, path, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(20), sync.tick()).await.unwrap_or_else(|_| panic!("{path}: the cycle never ended"));
+        assert_eq!(sync.status().state, SyncState::Offline, "{path}");
+        assert!(sync.inbox().is_empty(), "{path}");
+        for _ in 0..600 {
+            clock.advance(1000);
+            sync.tick().await;
+        }
+        assert_eq!(sync.status().state, SyncState::Ok, "{path}");
+        assert!(!sync.inbox().is_empty(), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn plt_16_offline_done_applies_at_once_and_replays_in_order_on_reconnect() {
     let mut h = harness().await;

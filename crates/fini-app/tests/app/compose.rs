@@ -1622,6 +1622,7 @@ fn file_in_sent(a: &Account, change: impl Fn(String) -> String) {
 }
 
 const UNREACHED: &str = "Not sent: Could not reach Gmail — will retry";
+const UNSURE: &str = "Not sure this was sent. Fini will check Sent before trying again.";
 
 #[test]
 fn cmp_31_a_send_that_met_no_network_goes_out_by_itself() {
@@ -1693,7 +1694,7 @@ fn cmp_31_a_lost_reply_never_sends_a_second_copy() {
         env.advance(10_001);
         tick(&env);
         assert_eq!(env.sent(&env.me).len(), 1, "accepted");
-        assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED, "but Fini heard nothing");
+        assert_eq!(env.eng.borrow().outbox()[0].1, UNSURE, "but Fini heard nothing");
         *env.me.send.drop_reply.lock().unwrap() = false;
         if kept {
             file_in_sent(&env.me, |s| change.map_or(s.clone(), |f| f(s)));
@@ -1702,6 +1703,145 @@ fn cmp_31_a_lost_reply_never_sends_a_second_copy() {
         tick(&env);
         assert_eq!(env.sent(&env.me).len(), if kept { 1 } else { 2 });
         assert!(env.eng.borrow().sends.is_empty(), "and the Outbox is empty");
+    }
+}
+
+/// Short limits on silence for `me`, for sending and for reading.
+fn impatient(env: &Env) {
+    let ms = std::time::Duration::from_millis;
+    let limits = fini_http::Limits { connect: ms(2_000), silence: ms(300), answer: ms(300) };
+    let drafts = fini_sync::test_support::google_account_with(&env.me.gmail, "me", "pat@example.com", limits).provider;
+    let send = Arc::new(GmailSendProvider::with_base_url(env.me.send.url.clone(), Arc::new(StaticTokens("ya29.test"))).with_limits(limits));
+    env.eng.borrow_mut().register(AccountId::new("me"), Backend { drafts, send });
+    env.pump();
+}
+
+/// `Plan` was sent and Gmail took it, but the connection broke, or Gmail said
+/// nothing until Fini's limit. It is not in Sent yet.
+fn cut_off(env: &Env, stalled: bool) -> WindowModel {
+    impatient(env);
+    let mut w = env.window();
+    let how = if stalled { &env.me.send.stall_reply } else { &env.me.send.drop_reply };
+    *how.lock().unwrap() = true;
+    send_titled(env, &mut w, "Plan", "Hello");
+    env.advance(10_001);
+    tick(env);
+    *how.lock().unwrap() = false;
+    assert_eq!(env.sent(&env.me).len(), 1, "accepted");
+    assert_eq!(env.eng.borrow().outbox(), [("Plan".to_string(), UNSURE.to_string())]);
+    env.me.gmail.clear_requests();
+    w
+}
+
+/// Gmail may still be working on it: for a minute a look in Sent proves
+/// nothing, whatever asks for another try.
+#[test]
+fn cmp_31_nothing_hurries_the_look_for_a_message_that_may_have_gone() {
+    for stalled in [false, true] {
+        for what in ["send now", "online", "account back", "relaunch"] {
+            let env = env();
+            let mut w = cut_off(&env, stalled);
+            env.advance(1_000);
+            let mut now = (env.shared.clone(), env.eng.clone());
+            match what {
+                "send now" => {
+                    let key = env.eng.borrow().sends[0].key.clone();
+                    w.run_arg("fini.outbox.send_now", Some(&key));
+                }
+                "online" => {
+                    w.run("fini.toggle_offline");
+                    w.run("fini.toggle_offline");
+                }
+                "account back" => {
+                    set_health(&env, "me", Health::Paused);
+                    tick(&env);
+                    set_health(&env, "me", Health::Ok);
+                }
+                _ => now = relaunch(&env, 0),
+            }
+            let turn = |ms: i64| {
+                now.1.borrow_mut().advance(ms);
+                compose::tick_engine(&now.0, &now.1);
+                env.rt.block_on(compose::pump(&now.1));
+            };
+            turn(0);
+            turn(58_000);
+            let why = format!("{what}, stalled {stalled}");
+            assert_eq!(env.me.gmail.requests().iter().filter(|r| r.query.contains("SENT")).count(), 0, "{why}: no look yet");
+            assert_eq!(env.sent(&env.me).len(), 1, "{why}: nothing sent");
+            assert_eq!(now.1.borrow().outbox(), [("Plan".to_string(), UNSURE.to_string())], "{why}");
+            // Only now has Gmail put it in Sent.
+            file_in_sent(&env.me, |s| s);
+            turn(2_000);
+            assert_eq!(env.sent(&env.me).len(), 1, "{why}: one copy");
+            assert_eq!(now.1.borrow().outbox(), [], "{why}: found in Sent");
+        }
+    }
+}
+
+/// The look itself meets a silent server, or a sign-in that ended: the message
+/// still may have gone, and says so.
+#[test]
+fn cmp_31_a_look_in_sent_that_fails_leaves_it_unsure() {
+    let env = env();
+    let _w = cut_off(&env, true);
+    file_in_sent(&env.me, |s| s);
+    env.me.gmail.stall(Some("GET"), "/messages", 1);
+    env.advance(60_001);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNSURE, "the look ended by itself");
+    env.me.gmail.script(Some("GET"), "/messages", 401, "{}", None, 2);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, "Not sure this was sent. Sign in again so Fini can check Sent.");
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!((env.sent(&env.me).len(), env.eng.borrow().sends.len()), (1, 0), "found in Sent");
+}
+
+/// It is not in Sent after all: it goes out, and what that try says counts.
+#[test]
+fn cmp_31_once_sent_was_looked_through_it_is_not_unsure_any_more() {
+    let env = env();
+    let _w = cut_off(&env, false);
+    *env.me.send.fail_status.lock().unwrap() = Some(400);
+    env.advance(60_001);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, "Not sent: Gmail 400 Bad Request: mock failure");
+    assert_eq!(env.eng.borrow().sends[0].unsure_since_ms, None);
+}
+
+/// Edit, Discard, a waiting update and the account's removal all say that the
+/// message may have gone.
+#[test]
+fn cmp_31_a_person_is_told_that_it_may_have_gone() {
+    for what in ["edit", "discard", "update", "remove", "removed elsewhere"] {
+        let env = env();
+        let mut w = cut_off(&env, false);
+        let key = env.eng.borrow().sends[0].key.clone();
+        match what {
+            "edit" => {
+                w.run_arg("fini.outbox.edit", Some(&key));
+                let e = env.eng.borrow();
+                let c = e.composers.values().last().unwrap();
+                assert_eq!(c.warnings, ["This message may already have been sent. Check Sent before you send it again."]);
+            }
+            "discard" => {
+                env.eng.borrow_mut().outbox_action(&key, "discard");
+                assert_eq!(env.eng.borrow().notices, ["Discarded here, but the message may already have been sent. Check Sent."]);
+            }
+            "update" => assert_eq!(env.eng.borrow().blocking_send().unwrap(), "“Plan” may already have been sent and is waiting in the Outbox"),
+            "remove" => {
+                env.eng.borrow_mut().remove_account(&AccountId::new("me"));
+                let e = env.eng.borrow();
+                assert!(e.notices[0].contains("could not confirm that a message was sent"), "{:?}", e.notices);
+            }
+            _ => {
+                env.eng.borrow_mut().backends.remove(&AccountId::new("me"));
+                tick(&env);
+                assert_eq!(env.eng.borrow().outbox()[0].1, "Not sure this was sent: its account was removed. Edit or Discard");
+            }
+        }
     }
 }
 
@@ -1792,6 +1932,12 @@ fn cmp_31_after_a_relaunch_waiting_messages_go_out() {
         all.push(other);
     }
     let (shared, eng) = relaunch(&env, 3 * 3_600_000);
+    // The one that was on its way may have gone: a look in Sent must be able to tell.
+    assert_eq!(env.sent(&env.me).len(), 2);
+    assert_eq!(eng.borrow().outbox()[0], ("Two".to_string(), UNSURE.to_string()));
+    eng.borrow_mut().advance(60_000);
+    compose::tick_engine(&shared, &eng);
+    env.rt.block_on(compose::pump(&eng));
     assert_eq!(env.sent(&env.me).len(), 3, "every message of the working account, once");
     assert_eq!(eng.borrow().outbox(), vec![("Five".to_string(), "Not sent: Gmail 503 Service Unavailable — will retry".to_string())]);
     *env.dev.send.fail_status.lock().unwrap() = None;
@@ -2987,7 +3133,7 @@ fn cmp_54_send_anyway_with_a_lost_reply_still_sends_one() {
     w.run_arg("fini.outbox.send_now", Some(&key));
     env.pump();
     *env.me.send.drop_reply.lock().unwrap() = false;
-    assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNSURE);
     file_in_sent(&env.me, |s| s);
     env.advance(60_001);
     tick(&env);
@@ -3034,7 +3180,12 @@ fn cmp_54_finis_own_send_is_never_asked_about() {
         gone_elsewhere(&env, &draft);
         let eng = if ended {
             env.store.0.borrow_mut()[0].state = SendState::Sending;
-            relaunch(&env, 60_001).1
+            // When the try ended is not known, so the wait starts at the launch.
+            let (shared, eng) = relaunch(&env, 60_001);
+            eng.borrow_mut().advance(60_000);
+            compose::tick_engine(&shared, &eng);
+            env.rt.block_on(compose::pump(&eng));
+            eng
         } else {
             env.advance(60_001);
             tick(&env);
@@ -3923,7 +4074,9 @@ fn cmp_31_a_waiting_message_goes_only_from_its_own_account() {
             }
             let key = {
                 let mut e = env.eng.borrow_mut();
-                assert_eq!(e.outbox_status(&e.sends[0]), "Not sent: its From address is not one of this account. Edit or Discard", "{what}");
+                // One that was on its way at the quit may have gone.
+                let says = if was == SendState::Sending { "Not sure this was sent" } else { "Not sent" };
+                assert_eq!(e.outbox_status(&e.sends[0]), format!("{says}: its From address is not one of this account. Edit or Discard"), "{what}");
                 assert!(e.cannot_go(&e.sends[0]) && !e.busy(), "{what}");
                 let key = e.sends[0].key.clone();
                 e.outbox_action(&key, "send_now");
