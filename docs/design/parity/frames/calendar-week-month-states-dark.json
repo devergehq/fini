@@ -1,0 +1,1825 @@
+{
+ "frame": "calendar-week-month-states-dark",
+ "pen_id": "OJUke",
+ "scene": "calendar-week-month",
+ "appearance": "dark",
+ "window": "calendar-week-month",
+ "size": [
+  1440,
+  944
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "Board Title",
+   "path": "Calendar — Week and Month States — Dark / Board Title",
+   "role": "text",
+   "bounds": [
+    48,
+    44,
+    462,
+    24
+   ],
+   "selector": "cal-board-title",
+   "check": "xyh",
+   "text": {
+    "content": "Week and Month: narrow window, and a full day",
+    "size": 20,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Full Day Card",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card",
+   "role": "region",
+   "bounds": [
+    1032,
+    96,
+    360,
+    299
+   ],
+   "selector": "cal-card",
+   "check": "xywh"
+  },
+  {
+   "name": "Full Day Title",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Full Day Header / Full Day Title",
+   "role": "text",
+   "bounds": [
+    1048,
+    110,
+    306,
+    18
+   ],
+   "selector": "cal-card-title",
+   "check": "xyh",
+   "text": {
+    "content": "Tuesday 22 December",
+    "size": 15,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Full Day Needs",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Quarterly numbers review Full Day Row / Full Day Needs",
+   "role": "text",
+   "bounds": [
+    1293,
+    304.5,
+    83,
+    15
+   ],
+   "selector": "cal-card-event-5-needs",
+   "check": "xyh",
+   "text": {
+    "content": "Needs answer",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "warn",
+    "colour": "#F2B45A"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Sam Ortiz — annual leave Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Sam Ortiz — annual leave Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    136,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Sam Ortiz — annual leave Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Sam Ortiz — annual leave Full Day Row / Sam Ortiz — annual leave Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    144.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-0-time",
+   "check": "xyh",
+   "text": {
+    "content": "All day",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Sam Ortiz — annual leave Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Sam Ortiz — annual leave Full Day Row / Sam Ortiz — annual leave Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    144,
+    261,
+    16
+   ],
+   "selector": "cal-card-event-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Sam Ortiz — annual leave",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Standup Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    168,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Standup Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Standup Full Day Row / Standup Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    176.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-1-time",
+   "check": "xyh",
+   "text": {
+    "content": "9:00",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Standup Full Day Row / Standup Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    176,
+    261,
+    16
+   ],
+   "selector": "cal-card-event-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Standup",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Design review: onboarding Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Design review: onboarding Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    200,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Design review: onboarding Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Design review: onboarding Full Day Row / Design review: onboarding Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    208.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-2-time",
+   "check": "xyh",
+   "text": {
+    "content": "10:30",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Design review: onboarding Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Design review: onboarding Full Day Row / Design review: onboarding Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    208,
+    261,
+    16
+   ],
+   "selector": "cal-card-event-2-title",
+   "check": "xyh",
+   "text": {
+    "content": "Design review: onboarding",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Northwind weekly sync Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Northwind weekly sync Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    232,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-3",
+   "check": "xywh"
+  },
+  {
+   "name": "Northwind weekly sync Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Northwind weekly sync Full Day Row / Northwind weekly sync Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    240.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-3-time",
+   "check": "xyh",
+   "text": {
+    "content": "11:00",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Northwind weekly sync Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Northwind weekly sync Full Day Row / Northwind weekly sync Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    240,
+    261,
+    16
+   ],
+   "selector": "cal-card-event-3-title",
+   "check": "xyh",
+   "text": {
+    "content": "Northwind weekly sync",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Lunch with Mia Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Lunch with Mia Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    264,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-4",
+   "check": "xywh"
+  },
+  {
+   "name": "Lunch with Mia Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Lunch with Mia Full Day Row / Lunch with Mia Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    272.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-4-time",
+   "check": "xyh",
+   "text": {
+    "content": "1:00",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Lunch with Mia Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Lunch with Mia Full Day Row / Lunch with Mia Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    272,
+    261,
+    16
+   ],
+   "selector": "cal-card-event-4-title",
+   "check": "xyh",
+   "text": {
+    "content": "Lunch with Mia",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Quarterly numbers review Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Quarterly numbers review Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    296,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-5",
+   "check": "xywh"
+  },
+  {
+   "name": "Quarterly numbers review Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Quarterly numbers review Full Day Row / Quarterly numbers review Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    304.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-5-time",
+   "check": "xyh",
+   "text": {
+    "content": "3:00",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Quarterly numbers review Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Quarterly numbers review Full Day Row / Quarterly numbers review Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    304,
+    168,
+    16
+   ],
+   "selector": "cal-card-event-5-title",
+   "check": "xyh",
+   "text": {
+    "content": "Quarterly numbers review",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Dentist Full Day Row",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Dentist Full Day Row",
+   "role": "region",
+   "bounds": [
+    1032,
+    328,
+    360,
+    32
+   ],
+   "selector": "cal-card-event-6",
+   "check": "xywh"
+  },
+  {
+   "name": "Dentist Full Day Time",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Dentist Full Day Row / Dentist Full Day Time",
+   "role": "text",
+   "bounds": [
+    1048,
+    336.5,
+    44,
+    15
+   ],
+   "selector": "cal-card-event-6-time",
+   "check": "xyh",
+   "text": {
+    "content": "4:30",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Dentist Full Day Name",
+   "path": "Calendar — Week and Month States — Dark / Full Day Card / Dentist Full Day Row / Dentist Full Day Name",
+   "role": "text",
+   "bounds": [
+    1115,
+    336,
+    261,
+    16
+   ],
+   "selector": "cal-card-event-6-title",
+   "check": "xyh",
+   "text": {
+    "content": "Dentist",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid",
+   "role": "region",
+   "bounds": [
+    532,
+    329,
+    460,
+    237
+   ],
+   "selector": "cal-dots",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Mon Cell / Narrow Mon Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Mon Cell / Narrow Mon Label",
+   "role": "text",
+   "bounds": [
+    564.9,
+    337,
+    24,
+    13
+   ],
+   "selector": "cal-weekday-0",
+   "check": "xyh",
+   "text": {
+    "content": "Mon",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Tue Cell / Narrow Tue Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Tue Cell / Narrow Tue Label",
+   "role": "text",
+   "bounds": [
+    628.6,
+    337,
+    20,
+    13
+   ],
+   "selector": "cal-weekday-1",
+   "check": "xyh",
+   "text": {
+    "content": "Tue",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "danger",
+    "colour": "#FF8A80"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Wed Cell / Narrow Wed Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Wed Cell / Narrow Wed Label",
+   "role": "text",
+   "bounds": [
+    687.8,
+    337,
+    25,
+    13
+   ],
+   "selector": "cal-weekday-2",
+   "check": "xyh",
+   "text": {
+    "content": "Wed",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Thu Cell / Narrow Thu Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Thu Cell / Narrow Thu Label",
+   "role": "text",
+   "bounds": [
+    751.5,
+    337,
+    21,
+    13
+   ],
+   "selector": "cal-weekday-3",
+   "check": "xyh",
+   "text": {
+    "content": "Thu",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Fri Cell / Narrow Fri Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Fri Cell / Narrow Fri Label",
+   "role": "text",
+   "bounds": [
+    816.7,
+    337,
+    14,
+    13
+   ],
+   "selector": "cal-weekday-4",
+   "check": "xyh",
+   "text": {
+    "content": "Fri",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Sat Cell / Narrow Sat Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Sat Cell / Narrow Sat Label",
+   "role": "text",
+   "bounds": [
+    876.4,
+    337,
+    18,
+    13
+   ],
+   "selector": "cal-weekday-5",
+   "check": "xyh",
+   "text": {
+    "content": "Sat",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Grid / Narrow Weekdays / Narrow Sun Cell / Narrow Sun Label",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Weekdays / Narrow Sun Cell / Narrow Sun Label",
+   "role": "text",
+   "bounds": [
+    936.6,
+    337,
+    21,
+    13
+   ],
+   "selector": "cal-weekday-6",
+   "check": "xyh",
+   "text": {
+    "content": "Sun",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 30",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 30",
+   "role": "region",
+   "bounds": [
+    546,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 30 / Narrow Day Mark 30 / Narrow Day Number 30",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 30 / Narrow Day Mark 30 / Narrow Day Number 30",
+   "role": "text",
+   "bounds": [
+    568.9,
+    359,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-0",
+   "check": "xyh",
+   "text": {
+    "content": "30",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 1",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 1",
+   "role": "region",
+   "bounds": [
+    607.7,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 1 / Narrow Day Mark 1 / Narrow Day Number 1",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 1 / Narrow Day Mark 1 / Narrow Day Number 1",
+   "role": "text",
+   "bounds": [
+    635.6,
+    359,
+    6,
+    15
+   ],
+   "selector": "cal-dots-number-1",
+   "check": "xyh",
+   "text": {
+    "content": "1",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 2",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 2",
+   "role": "region",
+   "bounds": [
+    669.4,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 2 / Narrow Day Mark 2 / Narrow Day Number 2",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 2 / Narrow Day Mark 2 / Narrow Day Number 2",
+   "role": "text",
+   "bounds": [
+    696.3,
+    359,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-2",
+   "check": "xyh",
+   "text": {
+    "content": "2",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 3",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 3",
+   "role": "region",
+   "bounds": [
+    731.1,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-3",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 3 / Narrow Day Mark 3 / Narrow Day Number 3",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 3 / Narrow Day Mark 3 / Narrow Day Number 3",
+   "role": "text",
+   "bounds": [
+    758,
+    359,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-3",
+   "check": "xyh",
+   "text": {
+    "content": "3",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 4",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 4",
+   "role": "region",
+   "bounds": [
+    792.9,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-4",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 4 / Narrow Day Mark 4 / Narrow Day Number 4",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 4 / Narrow Day Mark 4 / Narrow Day Number 4",
+   "role": "text",
+   "bounds": [
+    819.2,
+    359,
+    9,
+    15
+   ],
+   "selector": "cal-dots-number-4",
+   "check": "xyh",
+   "text": {
+    "content": "4",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 5",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 5",
+   "role": "region",
+   "bounds": [
+    854.6,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-5",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 5 / Narrow Day Mark 5 / Narrow Day Number 5",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 5 / Narrow Day Mark 5 / Narrow Day Number 5",
+   "role": "text",
+   "bounds": [
+    881.4,
+    359,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-5",
+   "check": "xyh",
+   "text": {
+    "content": "5",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 6",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 6",
+   "role": "region",
+   "bounds": [
+    916.3,
+    350,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-6",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 1 / Narrow Day 6 / Narrow Day Mark 6 / Narrow Day Number 6",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 1 / Narrow Day 6 / Narrow Day Mark 6 / Narrow Day Number 6",
+   "role": "text",
+   "bounds": [
+    943.1,
+    359,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-6",
+   "check": "xyh",
+   "text": {
+    "content": "6",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 7",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 7",
+   "role": "region",
+   "bounds": [
+    546,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-7",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 7 / Narrow Day Mark 7 / Narrow Day Number 7",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 7 / Narrow Day Mark 7 / Narrow Day Number 7",
+   "role": "text",
+   "bounds": [
+    572.9,
+    401,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-7",
+   "check": "xyh",
+   "text": {
+    "content": "7",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 8",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 8",
+   "role": "region",
+   "bounds": [
+    607.7,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-8",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 8 / Narrow Day Mark 8 / Narrow Day Number 8",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 8 / Narrow Day Mark 8 / Narrow Day Number 8",
+   "role": "text",
+   "bounds": [
+    634.6,
+    401,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-8",
+   "check": "xyh",
+   "text": {
+    "content": "8",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 9",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 9",
+   "role": "region",
+   "bounds": [
+    669.4,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-9",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 9 / Narrow Day Mark 9 / Narrow Day Number 9",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 9 / Narrow Day Mark 9 / Narrow Day Number 9",
+   "role": "text",
+   "bounds": [
+    696.3,
+    401,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-9",
+   "check": "xyh",
+   "text": {
+    "content": "9",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 10",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 10",
+   "role": "region",
+   "bounds": [
+    731.1,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-10",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 10 / Narrow Day Mark 10 / Narrow Day Number 10",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 10 / Narrow Day Mark 10 / Narrow Day Number 10",
+   "role": "text",
+   "bounds": [
+    755,
+    401,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-10",
+   "check": "xyh",
+   "text": {
+    "content": "10",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 11",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 11",
+   "role": "region",
+   "bounds": [
+    792.9,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-11",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 11 / Narrow Day Mark 11 / Narrow Day Number 11",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 11 / Narrow Day Mark 11 / Narrow Day Number 11",
+   "role": "text",
+   "bounds": [
+    818.2,
+    401,
+    11,
+    15
+   ],
+   "selector": "cal-dots-number-11",
+   "check": "xyh",
+   "text": {
+    "content": "11",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 12",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 12",
+   "role": "region",
+   "bounds": [
+    854.6,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-12",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 12 / Narrow Day Mark 12 / Narrow Day Number 12",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 12 / Narrow Day Mark 12 / Narrow Day Number 12",
+   "role": "text",
+   "bounds": [
+    878.9,
+    401,
+    13,
+    15
+   ],
+   "selector": "cal-dots-number-12",
+   "check": "xyh",
+   "text": {
+    "content": "12",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 13",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 13",
+   "role": "region",
+   "bounds": [
+    916.3,
+    392,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-13",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 2 / Narrow Day 13 / Narrow Day Mark 13 / Narrow Day Number 13",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 2 / Narrow Day 13 / Narrow Day Mark 13 / Narrow Day Number 13",
+   "role": "text",
+   "bounds": [
+    940.1,
+    401,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-13",
+   "check": "xyh",
+   "text": {
+    "content": "13",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 14",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 14",
+   "role": "region",
+   "bounds": [
+    546,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-14",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 14 / Narrow Day Mark 14 / Narrow Day Number 14",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 14 / Narrow Day Mark 14 / Narrow Day Number 14",
+   "role": "text",
+   "bounds": [
+    569.9,
+    443,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-14",
+   "check": "xyh",
+   "text": {
+    "content": "14",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 15",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 15",
+   "role": "region",
+   "bounds": [
+    607.7,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-15",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 15 / Narrow Day Mark 15 / Narrow Day Number 15",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 15 / Narrow Day Mark 15 / Narrow Day Number 15",
+   "role": "text",
+   "bounds": [
+    632.1,
+    443,
+    13,
+    15
+   ],
+   "selector": "cal-dots-number-15",
+   "check": "xyh",
+   "text": {
+    "content": "15",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 16",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 16",
+   "role": "region",
+   "bounds": [
+    669.4,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-16",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 16 / Narrow Day Mark 16 / Narrow Day Number 16",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 16 / Narrow Day Mark 16 / Narrow Day Number 16",
+   "role": "text",
+   "bounds": [
+    693.3,
+    443,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-16",
+   "check": "xyh",
+   "text": {
+    "content": "16",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 17",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 17",
+   "role": "region",
+   "bounds": [
+    731.1,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-17",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 17 / Narrow Day Mark 17 / Narrow Day Number 17",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 17 / Narrow Day Mark 17 / Narrow Day Number 17",
+   "role": "text",
+   "bounds": [
+    755.5,
+    443,
+    13,
+    15
+   ],
+   "selector": "cal-dots-number-17",
+   "check": "xyh",
+   "text": {
+    "content": "17",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 18",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 18",
+   "role": "region",
+   "bounds": [
+    792.9,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-18",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 18 / Narrow Day Mark 18 / Narrow Day Number 18",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 18 / Narrow Day Mark 18 / Narrow Day Number 18",
+   "role": "text",
+   "bounds": [
+    816.7,
+    443,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-18",
+   "check": "xyh",
+   "text": {
+    "content": "18",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 19",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 19",
+   "role": "region",
+   "bounds": [
+    854.6,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-19",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 19 / Narrow Day Mark 19 / Narrow Day Number 19",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 19 / Narrow Day Mark 19 / Narrow Day Number 19",
+   "role": "text",
+   "bounds": [
+    878.4,
+    443,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-19",
+   "check": "xyh",
+   "text": {
+    "content": "19",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 20",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 20",
+   "role": "region",
+   "bounds": [
+    916.3,
+    434,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-20",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 3 / Narrow Day 20 / Narrow Day Mark 20 / Narrow Day Number 20",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 3 / Narrow Day 20 / Narrow Day Mark 20 / Narrow Day Number 20",
+   "role": "text",
+   "bounds": [
+    939.1,
+    443,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-20",
+   "check": "xyh",
+   "text": {
+    "content": "20",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 21",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 21",
+   "role": "region",
+   "bounds": [
+    546,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-21",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 21 / Narrow Day Mark 21 / Narrow Day Number 21",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 21 / Narrow Day Mark 21 / Narrow Day Number 21",
+   "role": "text",
+   "bounds": [
+    570.4,
+    485,
+    13,
+    15
+   ],
+   "selector": "cal-dots-number-21",
+   "check": "xyh",
+   "text": {
+    "content": "21",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 22",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 22",
+   "role": "region",
+   "bounds": [
+    607.7,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-22",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 22 / Narrow Day Mark 22 / Narrow Day Number 22",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 22 / Narrow Day Mark 22 / Narrow Day Number 22",
+   "role": "text",
+   "bounds": [
+    630.6,
+    485,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-22",
+   "check": "xyh",
+   "text": {
+    "content": "22",
+    "size": 12.5,
+    "weight": 600,
+    "colour_token": "bg",
+    "colour": "#1C1C1E"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 23",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 23",
+   "role": "region",
+   "bounds": [
+    669.4,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-23",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 23 / Narrow Day Mark 23 / Narrow Day Number 23",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 23 / Narrow Day Mark 23 / Narrow Day Number 23",
+   "role": "text",
+   "bounds": [
+    692.3,
+    485,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-23",
+   "check": "xyh",
+   "text": {
+    "content": "23",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 24",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 24",
+   "role": "region",
+   "bounds": [
+    731.1,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-24",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 24 / Narrow Day Mark 24 / Narrow Day Number 24",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 24 / Narrow Day Mark 24 / Narrow Day Number 24",
+   "role": "text",
+   "bounds": [
+    754,
+    485,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-24",
+   "check": "xyh",
+   "text": {
+    "content": "24",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 25",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 25",
+   "role": "region",
+   "bounds": [
+    792.9,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-25",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 25 / Narrow Day Mark 25 / Narrow Day Number 25",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 25 / Narrow Day Mark 25 / Narrow Day Number 25",
+   "role": "text",
+   "bounds": [
+    815.7,
+    485,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-25",
+   "check": "xyh",
+   "text": {
+    "content": "25",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 26",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 26",
+   "role": "region",
+   "bounds": [
+    854.6,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-26",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 26 / Narrow Day Mark 26 / Narrow Day Number 26",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 26 / Narrow Day Mark 26 / Narrow Day Number 26",
+   "role": "text",
+   "bounds": [
+    877.4,
+    485,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-26",
+   "check": "xyh",
+   "text": {
+    "content": "26",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 27",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 27",
+   "role": "region",
+   "bounds": [
+    916.3,
+    476,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-27",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 4 / Narrow Day 27 / Narrow Day Mark 27 / Narrow Day Number 27",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 4 / Narrow Day 27 / Narrow Day Mark 27 / Narrow Day Number 27",
+   "role": "text",
+   "bounds": [
+    939.6,
+    485,
+    15,
+    15
+   ],
+   "selector": "cal-dots-number-27",
+   "check": "xyh",
+   "text": {
+    "content": "27",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 28",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 28",
+   "role": "region",
+   "bounds": [
+    546,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-28",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 28 / Narrow Day Mark 28 / Narrow Day Number 28",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 28 / Narrow Day Mark 28 / Narrow Day Number 28",
+   "role": "text",
+   "bounds": [
+    568.9,
+    527,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-28",
+   "check": "xyh",
+   "text": {
+    "content": "28",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 29",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 29",
+   "role": "region",
+   "bounds": [
+    607.7,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-29",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 29 / Narrow Day Mark 29 / Narrow Day Number 29",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 29 / Narrow Day Mark 29 / Narrow Day Number 29",
+   "role": "text",
+   "bounds": [
+    630.6,
+    527,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-29",
+   "check": "xyh",
+   "text": {
+    "content": "29",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 30",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 30",
+   "role": "region",
+   "bounds": [
+    669.4,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-30",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 30 / Narrow Day Mark 30 / Narrow Day Number 30",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 30 / Narrow Day Mark 30 / Narrow Day Number 30",
+   "role": "text",
+   "bounds": [
+    692.3,
+    527,
+    16,
+    15
+   ],
+   "selector": "cal-dots-number-30",
+   "check": "xyh",
+   "text": {
+    "content": "30",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 31",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 31",
+   "role": "region",
+   "bounds": [
+    731.1,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-31",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 31 / Narrow Day Mark 31 / Narrow Day Number 31",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 31 / Narrow Day Mark 31 / Narrow Day Number 31",
+   "role": "text",
+   "bounds": [
+    755,
+    527,
+    14,
+    15
+   ],
+   "selector": "cal-dots-number-31",
+   "check": "xyh",
+   "text": {
+    "content": "31",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 1",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 1",
+   "role": "region",
+   "bounds": [
+    792.9,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-32",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 1 / Narrow Day Mark 1 / Narrow Day Number 1",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 1 / Narrow Day Mark 1 / Narrow Day Number 1",
+   "role": "text",
+   "bounds": [
+    820.7,
+    527,
+    6,
+    15
+   ],
+   "selector": "cal-dots-number-32",
+   "check": "xyh",
+   "text": {
+    "content": "1",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 2",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 2",
+   "role": "region",
+   "bounds": [
+    854.6,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-33",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 2 / Narrow Day Mark 2 / Narrow Day Number 2",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 2 / Narrow Day Mark 2 / Narrow Day Number 2",
+   "role": "text",
+   "bounds": [
+    881.4,
+    527,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-33",
+   "check": "xyh",
+   "text": {
+    "content": "2",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 3",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 3",
+   "role": "region",
+   "bounds": [
+    916.3,
+    518,
+    61.7,
+    42
+   ],
+   "selector": "cal-dots-day-34",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Month Week 5 / Narrow Day 3 / Narrow Day Mark 3 / Narrow Day Number 3",
+   "path": "Calendar — Week and Month States — Dark / Narrow Month Window / Narrow Month Grid / Narrow Month Week 5 / Narrow Day 3 / Narrow Day Mark 3 / Narrow Day Number 3",
+   "role": "text",
+   "bounds": [
+    943.1,
+    527,
+    8,
+    15
+   ],
+   "selector": "cal-dots-number-34",
+   "check": "xyh",
+   "text": {
+    "content": "3",
+    "size": 12.5,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  }
+ ]
+}

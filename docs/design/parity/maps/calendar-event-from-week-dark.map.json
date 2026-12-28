@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-event-from-week-light.map.json",
+ "appearance": "dark"
+}

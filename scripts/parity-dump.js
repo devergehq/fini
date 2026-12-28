@@ -24,6 +24,16 @@ const frames = {
   "calendar-states-dark": "Oq1wu",
   "calendar-event-detail-light": "yrlad",
   "calendar-event-detail-dark": "v6DuBS",
+  "calendar-week-light": "WIvoh",
+  "calendar-week-dark": "nTUf9",
+  "calendar-month-light": "wH715",
+  "calendar-month-dark": "N2TfK",
+  "calendar-week-month-states-light": "YYOLy",
+  "calendar-week-month-states-dark": "OJUke",
+  "calendar-event-from-week-light": "P46I2",
+  "calendar-event-from-week-dark": "i0SAzE",
+  "calendar-agenda-past-day-light": "n4u0ko",
+  "calendar-agenda-past-day-dark": "bgX2v",
 };
 for (const [slug, id] of Object.entries(frames)) {
   const rows = [];

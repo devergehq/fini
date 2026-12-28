@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-month-light.map.json",
+ "appearance": "dark"
+}
