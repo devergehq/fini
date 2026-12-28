@@ -853,3 +853,27 @@ async fn sec_29_the_calendar_goes_before_the_wipe_also_when_sync_is_busy() {
     s.integ.tick(1_765_400_000_000).await;
     assert_eq!(rows(), 0, "nor from one after it");
 }
+
+/// At launch each account comes back with its name, and with the short label
+/// it had before D215 as a word for searches. A second account of the same
+/// name makes both show their address, also one that is not connected yet.
+#[tokio::test]
+async fn set_07_names_and_the_old_label_are_there_after_a_launch() {
+    let mut s = synced().await;
+    let id = s.account.clone();
+    s.settings.account_mut(id.as_str()).unwrap().name = "Work".into();
+    s.settings.account_mut(id.as_str()).unwrap().label = "OLD".into();
+    let mut integ = Integration::new(fini_triage::Triage::with_defaults());
+    let compose = fini_app::compose::engine(&s.shared);
+    runtime::apply_settings(&integ.hub, &s.settings);
+    assert_eq!(accounts::reconnect_all(&s.e.connector, &s.settings, &integ.hub, &compose), 1);
+    let called = |hub: &Hub| hub.adds.lock().unwrap().iter().map(|a| a.info.name.clone()).collect::<Vec<_>>();
+    assert_eq!(called(&integ.hub), ["Work"]);
+    s.settings.add_account(OTHER, ProviderKind::Gmail, "sam@example.com", "work", Ownership::Mine);
+    runtime::apply_settings(&integ.hub, &s.settings);
+    assert_eq!(called(&integ.hub), ["pat@example.com"], "before the first tick");
+    integ.tick(1_765_400_000_000).await;
+    let t = integ.hub.triage.lock().unwrap();
+    let a = t.inbox.account(&id).unwrap();
+    assert_eq!((a.name.as_str(), a.search_word.as_str()), ("pat@example.com", "OLD"));
+}

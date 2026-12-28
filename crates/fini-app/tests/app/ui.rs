@@ -924,7 +924,7 @@ fn win_22_a_long_account_name_never_pushes_out_what_follows(cx: &mut TestAppCont
     let [long, other] = [0, 1].map(|i| shared.borrow().mailbox.accounts[i].id().clone());
     {
         let a = &mut shared.borrow_mut().mailbox.accounts[0];
-        a.account.display_name = "The Northwind Trading Company of Melbourne".into();
+        a.name = "The Northwind Trading Company of Melbourne".into();
         a.health = fini_app::state::mailbox::Health::AuthExpired;
     }
     view.update(vcx, |v, cx| {
@@ -1137,4 +1137,56 @@ fn a_long_file_name_stays_inside_the_compose_window(cx: &mut TestAppContext) {
         assert!(chip.right() <= px(wide), "at {wide}: {chip:?}");
         assert!(remove.right() <= chip.right() && remove.size.width > px(8.), "at {wide}: {remove:?} in {chip:?}");
     }
+}
+
+// One name per account (D215) -------------------------------------------------
+
+/// The filter tag: one dot, the name cut at its end, and the × always there.
+#[gpui::test]
+fn win_23_a_long_name_leaves_the_tag_its_cross(cx: &mut TestAppContext) {
+    let (view, vcx, shared) = open_active(cx);
+    let id = shared.borrow().mailbox.accounts[0].id().clone();
+    for (name, wide) in [("The Northwind Trading Company of Melbourne", 1300.), ("The Northwind Trading Company of Melbourne", 700.), ("Me", 1300.)] {
+        shared.borrow_mut().mailbox.accounts[0].name = name.into();
+        vcx.simulate_resize(size(px(wide), px(800.)));
+        view.update(vcx, |v, cx| {
+            v.model.filter = vec![id.clone()];
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let [tag, text, cross] = ["filter-token", "filter-token-name", "filter-token-x"].map(|s| vcx.debug_bounds(s).unwrap_or_else(|| panic!("{s} is not drawn at {wide}")));
+        assert!(tag.size.width <= px(160.), "{name} at {wide}: {tag:?}");
+        assert!(text.size.width > px(8.) && text.right() <= cross.left(), "{name} at {wide}: {text:?} {cross:?}");
+        assert!(cross.size.width > px(4.) && cross.right() <= tag.right(), "{name} at {wide}: {cross:?} in {tag:?}");
+        view.read_with(vcx, |v, _| assert!(!v.model.filter_tokens()[0].name.contains('●')));
+    }
+    let cross = vcx.debug_bounds("filter-token-x").unwrap();
+    vcx.simulate_click(cross.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |v, _| v.model.filter.is_empty()));
+}
+
+/// In a sentence, a title and a menu a name has 40 characters at most, so that
+/// what follows it is still read.
+#[gpui::test]
+fn win_23_a_long_name_is_cut_in_sentences(cx: &mut TestAppContext) {
+    let (view, vcx, shared) = open_active(cx);
+    let long = "The Northwind Trading Company of Melbourne";
+    let cut = "The Northwind Trading Company of Melbou…";
+    assert_eq!(cut.chars().count(), 40);
+    let id = {
+        let a = &mut shared.borrow_mut().mailbox.accounts[0];
+        a.name = long.into();
+        a.health = fini_app::state::mailbox::Health::AuthExpired;
+        a.id().clone()
+    };
+    view.update(vcx, |v, _| v.model.filter = vec![id]);
+    view.read_with(vcx, |v, _| {
+        let m = &v.model;
+        assert!(m.title().contains(&format!("· {cut} — Fini")), "{}", m.title());
+        assert!(m.banners().iter().any(|b| b.text == format!("{cut}: sign-in expired. Press ⏎ to sign in again.")));
+        assert_eq!(m.dynamic().accounts[0].label, cut);
+        assert_eq!(shared.borrow().mailbox.accounts[0].unhealthy_line().unwrap(), format!("{cut}: sign-in expired"));
+        assert_eq!(m.filter_tokens()[0].name, long, "the tag cuts by width, and is read whole");
+    });
 }

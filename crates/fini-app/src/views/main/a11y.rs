@@ -13,7 +13,7 @@ pub fn row_label(mb: &Mailbox, t: &ThreadId) -> String {
     let msg = mb.latest(t);
     let sender = msg.map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default();
     let subject = mb.thread(t).map(|t| t.subject.clone()).unwrap_or_default();
-    let account = mb.thread(t).and_then(|th| mb.account(&th.account_id)).map(|a| a.short_label.clone()).unwrap_or_default();
+    let account = mb.thread(t).and_then(|th| mb.account(&th.account_id)).map(|a| a.name()).unwrap_or_default();
     let class = mb.display_class(t).short_name();
     let mut parts = vec![sender, subject, account, class.to_string()];
     if mb.is_unread(t) {
@@ -22,8 +22,7 @@ pub fn row_label(mb: &Mailbox, t: &ThreadId) -> String {
     parts.join(", ")
 }
 
-/// The text of a tooltip, whole (the account address on a short label,
-/// REQ-APP-08; a sender's line; a file's name).
+/// The text of a tooltip, whole (an account's name and address, REQ-APP-08; a sender's line; a file's name).
 struct Tooltip {
     theme: Theme,
     text: SharedString,

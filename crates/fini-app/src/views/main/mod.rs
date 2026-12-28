@@ -19,7 +19,7 @@ use gpui::{
 };
 use crate::keymap::keystroke::Stroke;
 use crate::views::question;
-use model::{Dialog, Overlay, Pane, Placement, WindowModel, AUTH_MARK};
+use model::{account_and_address, Dialog, Overlay, Pane, Placement, WindowModel, AUTH_MARK};
 
 pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<crate::compose::engine::QuitState>);
 
@@ -609,21 +609,26 @@ impl MainView {
             if !scope.is_empty() {
                 title = title.child(text(scope, h(t, "text.tertiary"), 400.0).probe("toolbar-scope"));
             }
-            for (i, (tok, color)) in tokens.into_iter().enumerate() {
+            for (i, tok) in tokens.into_iter().enumerate() {
                 title = title.child(
                     div()
                         .id(("filter-token", i))
                         .debug_selector(|| "filter-token".into())
                         .role(Role::Button)
-                        .aria_label(format!("Account filter {tok}, clear"))
+                        .aria_label(format!("Account filter {}, clear", tok.name))
+                        .tooltip(a11y::tooltip(t, account_and_address(&tok.name, &tok.email)))
+                        .max_w(px(160.))
+                        .min_w(px(40.))
                         .flex()
                         .items_center()
                         .gap(px(SPACING[1]))
                         .px(px(SPACING[1]))
                         .rounded(px(RADIUS_CHIP))
                         .bg(h(t, "bg.badge"))
-                        .child(div().size(px(8.)).rounded_full().bg(crate::theme::to_hsla(t.account_color(color))))
-                        .child(label(t, tok, "text.primary", "font.footer"))
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(crate::theme::to_hsla(t.account_color(tok.color))))
+                        // A long name ends in "…"; the × is always there (D215).
+                        .child(label(t, tok.name, "text.primary", "font.footer").min_w_0().truncate().probe("filter-token-name"))
+                        .child(label(t, "×", "text.primary", "font.footer").flex_none().probe("filter-token-x"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.model.click_filter_clear();
                             this.after_change(window, cx);
@@ -1538,7 +1543,7 @@ impl MainView {
         };
         let time = date.map(|d| crate::timefmt::list_time(d, s.clock_ms(), s.tz_offset_min)).unwrap_or_default();
         let acc = mb.account(&r.account);
-        let short = acc.map(|a| a.short_label.clone()).unwrap_or_default();
+        let name = acc.map(|a| a.name()).unwrap_or_default();
         let email = acc.map(|a| a.account.email.clone()).unwrap_or_default();
         let color = acc.map(|a| a.color).unwrap_or(0);
         let unread = mb.is_unread(&r.thread);
@@ -1784,7 +1789,7 @@ impl MainView {
                         .top(px(0.))
                         .bottom(px(0.))
                         .w(px(8.))
-                        .tooltip(a11y::tooltip(t, format!("{short} · {email}")))
+                        .tooltip(a11y::tooltip(t, if name == email { email.clone() } else { format!("{name} · {email}") }))
                         .child(
                             div()
                                 .debug_selector(move || format!("account-marker-{i}"))

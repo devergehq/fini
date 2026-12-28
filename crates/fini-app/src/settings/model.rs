@@ -169,7 +169,9 @@ pub struct AccountSettings {
     pub address: String,
     /// Description; the provider's display name by default.
     pub name: String,
-    /// Short label, 2–4 characters.
+    /// The short label accounts had before D215. Never shown and never written
+    /// anew: a search that names the account by it goes on working.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// Account palette colour, 1..=8 (13's eight account colours).
     pub color: u8,

@@ -216,7 +216,6 @@ pub const CONTROLS: &[Control] = &[
     later(c(General, "Update channel", "general.update_channel", Segmented(&[("\"stable\"", "Stable"), ("\"beta\"", "Beta")]))),
     // 2. Accounts (per account; edited by the Accounts pane)
     x(Accounts, "Description", Text),
-    x(Accounts, "Short label", Text),
     x(Accounts, "Colour", Swatches),
     x(Accounts, "Ownership", Radio(&[("\"mine\"", "Mine"), ("\"administered\"", "I administer this Workspace"), ("\"client\"", "Client's Workspace")])),
     later(x(Accounts, "Include in unified views", Toggle)),
@@ -479,7 +478,6 @@ pub fn restore_pane(s: &mut Settings, pane: Pane) {
             for a in &mut s.accounts {
                 a.unified = true;
                 a.sync_enabled = true;
-                a.label = super::accounts::default_label(&a.address);
             }
         }
         Pane::InboxTriage => {

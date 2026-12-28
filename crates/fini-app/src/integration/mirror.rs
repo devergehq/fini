@@ -69,7 +69,7 @@ impl ShownStatus {
 #[derive(Clone, PartialEq, Debug)]
 struct ShownAccount {
     account: Account,
-    short_name: String,
+    name: String,
     needs_auth: bool,
     synced: bool,
 }
@@ -78,7 +78,7 @@ impl ShownAccount {
     fn of(i: &AccountInfo) -> ShownAccount {
         ShownAccount {
             account: i.account.clone(),
-            short_name: i.short_name.clone(),
+            name: i.name.clone(),
             needs_auth: i.health == AccountHealth::AuthNeeded,
             synced: i.last_sync_ms.is_some(),
         }
@@ -269,14 +269,14 @@ fn mirror_changes(t: &Triage, mb: &mut Mailbox, changed: Option<BTreeSet<ThreadK
     for info in t.inbox.accounts.values() {
         let id = &info.account.id;
         if mb.registry.get(id).is_none() {
-            mb.registry.add(id.clone(), info.account.provider, info.account.email.clone(), info.short_name.clone());
+            mb.registry.add(id.clone(), info.account.provider, info.account.email.clone(), info.name.clone());
         }
         let shown = ShownAccount::of(info);
         let last_sync = shown.synced.then(|| "now".to_string());
         match mb.account_mut(id) {
             Some(e) => {
                 e.account = shown.account;
-                e.short_label = shown.short_name;
+                e.name = shown.name;
                 if last_sync.is_some() {
                     e.last_sync = last_sync;
                 }
@@ -286,7 +286,7 @@ fn mirror_changes(t: &Triage, mb: &mut Mailbox, changed: Option<BTreeSet<ThreadK
             }
             None => mb.accounts.push(AccountEntry {
                 account: shown.account,
-                short_label: shown.short_name,
+                name: shown.name,
                 color: 0,
                 health: Health::Ok,
                 last_sync,

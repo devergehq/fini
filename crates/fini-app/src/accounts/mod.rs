@@ -330,14 +330,16 @@ pub struct Linked {
     pub calendar: Option<Arc<dyn fini_provider::calendar::CalendarApi>>,
 }
 
-/// Hand an account in Settings to sync and compose: its name, short label
-/// and colour come from Settings, whatever provider it syncs through.
+/// Hand an account in Settings to sync and compose: its name and
+/// colour come from Settings, whatever provider it syncs through.
 pub fn connect(account: &AccountId, settings: &Settings, hub: &Hub, compose: &EngineRef, l: Linked) -> Result<(), String> {
     let id = account.as_str();
-    let label = settings.account(id).map(|a| a.label.clone()).unwrap_or_default();
+    let name = settings.shown_name_of(id);
     let colour = settings.account_colour_token(id).unwrap_or("account.1");
     let core = settings.core_account(id).ok_or("account not in settings")?;
-    hub.connect(NewAccount { info: fini_triage::AccountInfo::new(core, &label, colour), provider: l.provider.clone(), store: l.store, auth: l.auth, clock: l.clock });
+    let mut info = fini_triage::AccountInfo::new(core, &name, colour);
+    info.search_word = settings.account(id).map(|a| a.label.clone()).unwrap_or_default();
+    hub.connect(NewAccount { info, provider: l.provider.clone(), store: l.store, auth: l.auth, clock: l.clock });
     crate::reader::invite::connected(account);
     if let Some(c) = l.calendar {
         hub.calendars.lock().unwrap().insert(account.clone(), c);

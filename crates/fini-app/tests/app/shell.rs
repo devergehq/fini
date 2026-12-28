@@ -81,7 +81,7 @@ fn tri_03_sidebar_account_filter_limits_views_and_survives_relaunch() {
         assert!(acc.iter().all(|a| a == "dev"), "{v:?}: {acc:?}");
     }
     m.go(View::Inbox);
-    assert_eq!(m.filter_tokens()[0].0, "● DEV ×");
+    assert_eq!(m.filter_tokens()[0].name, "DEV");
 
     // Quit: the session is written; relaunch: read back into a new model.
     let dir = std::env::temp_dir().join(format!("fini-tri03-{}", std::process::id()));
@@ -92,7 +92,7 @@ fn tri_03_sidebar_account_filter_limits_views_and_survives_relaunch() {
     let _ = std::fs::remove_dir_all(&dir);
     let r = WindowModel::restore(shared.clone(), &back.windows[0]);
     assert_eq!(r.filter, vec![AccountId::new("dev")], "same filter active after relaunch");
-    assert_eq!(r.filter_tokens()[0].0, "● DEV ×", "shown in the toolbar");
+    assert_eq!(r.filter_tokens()[0].name, "DEV", "shown in the toolbar");
     assert_eq!(r.title(), "Inbox · DEV — Fini");
     assert!(accounts_of(&r).iter().all(|a| a == "dev"));
     // ⌘0 clears it, and that clearing persists too.
@@ -130,10 +130,10 @@ fn item(account: &str, thread: &str, from: &str, subject: &str, date: i64) -> Ma
 /// live `fini_triage::Triage` behind the hub.
 fn counts_hub() -> Arc<Hub> {
     let mut t = Triage::with_defaults();
-    for (id, short, name) in [("me", "ME", "Personal"), ("dev", "DEV", "Deverge")] {
+    for (id, name) in [("me", "Personal"), ("dev", "Deverge")] {
         let mut account = Account::new(AccountId::new(id), format!("{id}@example.com"), ProviderKind::Gmail, Ownership::Mine);
         account.display_name = name.into();
-        let info = AccountInfo::new(account, short, "#3b82f6");
+        let info = AccountInfo::new(account, name, "#3b82f6");
         t.add_account(info);
     }
     for i in 0..2 {
@@ -218,7 +218,7 @@ pub fn one_account_some_read() -> SharedRef {
     let mut t = Triage::with_defaults();
     let mut account = Account::new(AccountId::new("me"), "me@example.com".to_string(), ProviderKind::Gmail, Ownership::Mine);
     account.display_name = "Personal".into();
-    t.add_account(AccountInfo::new(account, "ME", "#3b82f6"));
+    t.add_account(AccountInfo::new(account, "Personal", "#3b82f6"));
     let mut add = |id: String, from: &str, subject: &str, reason: Option<&str>, read: bool, n: i64| {
         let mut it = item("me", &id, from, subject, NOW - n);
         if let Some(r) = reason {
@@ -343,8 +343,8 @@ fn prv_10_ctrl_tab_cycles_sidebar_list_reader_banner() {
 }
 
 /// The sidebar's account rows carry the account's name, as the sidebar frame
-/// draws them ("Personal", "Deverge", "Client"), not the short label, and a
-/// row still filters to its own account, even when two share a name (D158).
+/// draws them ("Personal", "Deverge", "Client"; D158), and its address while two
+/// share a name (D215). A row filters to its own account.
 #[test]
 fn win_sidebar_account_rows_show_the_account_name() {
     use fini_app::state::fixture::Builder;
@@ -353,10 +353,15 @@ fn win_sidebar_account_rows_show_the_account_name() {
         .account("dev", "DEV", "patrick.dorival@deverge.com.au")
         .account("me2", "ME2", "pat.two@gmail.com")
         .build();
-    for a in &mut mb.accounts {
-        a.account.display_name = a.account.email.clone();
+    // The names Settings shows them by: what onboarding stored before D158 (the
+    // address) is no name, so two of them would both be "Personal" (D215).
+    let mut settings = fini_app::settings::Settings::default();
+    for a in &mb.accounts {
+        settings.add_account(a.id().as_str(), fini_core::ProviderKind::Gmail, &a.account.email, &a.account.email, fini_core::Ownership::Mine);
     }
-    mb.accounts[1].account.display_name = "Deverge".into();
+    for (a, (_, name)) in mb.accounts.iter_mut().zip(settings.shown_names()) {
+        a.name = name;
+    }
     let s: fini_app::views::main::model::SharedRef = std::rc::Rc::new(std::cell::RefCell::new(fini_app::views::main::model::Shared::new(
         mb,
         fini_app::keymap::Keymap::defaults(fini_app::keymap::Platform::Mac, fini_app::keymap::Preset::Fini),
@@ -365,7 +370,7 @@ fn win_sidebar_account_rows_show_the_account_name() {
     let rows = w.sidebar();
     let accounts: Vec<(usize, String)> = rows.iter().enumerate().filter(|(i, _)| w.sidebar_account(*i).is_some()).map(|(i, (l, _))| (i, l.clone())).collect();
     let names: Vec<&str> = accounts.iter().map(|(_, l)| l.as_str()).collect();
-    assert_eq!(names, ["Personal", "Deverge", "Personal"]);
+    assert_eq!(names, ["pat@gmail.com", "Deverge", "pat.two@gmail.com"]);
     let ids: Vec<String> = accounts.iter().map(|(i, _)| w.sidebar_account(*i).unwrap().to_string()).collect();
     assert_eq!(ids, ["me", "dev", "me2"], "each row is its own account");
     w.click_sidebar(accounts[2].0);

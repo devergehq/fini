@@ -35,8 +35,8 @@ pub enum Health {
 #[derive(Clone, Debug)]
 pub struct AccountEntry {
     pub account: Account,
-    /// 2–4 character label (`DEV`, `ME`, `ACME`).
-    pub short_label: String,
+    /// The name the account is shown by, everywhere (D215).
+    pub name: String,
     /// Index into the eight account colours (REQ-APP-08).
     pub color: usize,
     pub health: Health,
@@ -52,21 +52,25 @@ impl AccountEntry {
     pub fn id(&self) -> &AccountId {
         &self.account.id
     }
-    /// The account's full label, as the sidebar and the reader's account chip
-    /// show it ("Deverge", "Personal"); the short label is for tight places (D158).
+    /// The account's name ("Deverge", "Personal"), or its address while another
+    /// account has the same name (`Settings::shown_names`).
     pub fn name(&self) -> String {
-        crate::settings::accounts::account_name(&self.account.display_name, &self.account.email)
+        self.name.clone()
+    }
+    /// [`name`](Self::name) for a sentence, a menu or a title: 40 characters at most.
+    pub fn brief(&self) -> String {
+        fini_core::account::brief_name(&self.name)
     }
     pub fn needs_reauth(&self) -> bool {
         self.health == Health::AuthExpired
     }
     pub fn unhealthy_line(&self) -> Option<String> {
         match &self.health {
-            Health::AuthExpired => Some(format!("{}: sign-in expired", self.short_label)),
-            Health::ProviderError { status, .. } => Some(format!("{}: provider error ({status})", self.short_label)),
-            Health::Stopped => Some(format!("{}: error", self.short_label)),
-            Health::RateLimited { .. } => Some(format!("{}: rate limited", self.short_label)),
-            Health::Paused => Some(format!("{}: paused", self.short_label)),
+            Health::AuthExpired => Some(format!("{}: sign-in expired", self.brief())),
+            Health::ProviderError { status, .. } => Some(format!("{}: provider error ({status})", self.brief())),
+            Health::Stopped => Some(format!("{}: error", self.brief())),
+            Health::RateLimited { .. } => Some(format!("{}: rate limited", self.brief())),
+            Health::Paused => Some(format!("{}: paused", self.brief())),
             _ => None,
         }
     }

@@ -114,12 +114,12 @@ impl AccountFilter {
         }
     }
 
-    /// Toolbar text for the filter ("All accounts", or the short names).
+    /// Toolbar text for the filter ("All accounts", or the names).
     pub fn label(&self, inbox: &Inbox) -> String {
         match self {
             AccountFilter::All => "All accounts".into(),
             AccountFilter::Only(s) => {
-                s.iter().map(|a| inbox.account(a).map(|i| i.short_name.clone()).unwrap_or_else(|| a.0.clone())).collect::<Vec<_>>().join(", ")
+                s.iter().map(|a| inbox.account(a).map(|i| i.name.clone()).unwrap_or_else(|| a.0.clone())).collect::<Vec<_>>().join(", ")
             }
         }
     }
@@ -139,7 +139,7 @@ pub struct Markers {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub key: ThreadKey,
-    pub account_short_name: String,
+    pub account_name: String,
     pub account_color: String,
     pub sender: String,
     pub subject: String,
@@ -181,7 +181,7 @@ impl CriticalBand {
 /// One account's line in the inbox-zero state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncLine {
-    pub short_name: String,
+    pub name: String,
     pub last_sync_ms: Option<i64>,
 }
 
@@ -267,7 +267,7 @@ impl Inbox {
         }
         Row {
             key: k.clone(),
-            account_short_name: acct.map(|a| a.short_name.clone()).unwrap_or_default(),
+            account_name: acct.map(|a| a.name.clone()).unwrap_or_default(),
             account_color: acct.map(|a| a.color.clone()).unwrap_or_default(),
             sender: latest.map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default(),
             subject: latest.map(|m| m.subject.clone()).unwrap_or_default(),
@@ -298,8 +298,8 @@ impl Inbox {
         EmptyState {
             view_name: view.name().into(),
             message: "Nothing here",
-            sync: in_view.iter().map(|a| SyncLine { short_name: a.short_name.clone(), last_sync_ms: a.last_sync_ms }).collect(),
-            unhealthy: in_view.iter().filter_map(|a| a.health.line().map(|l| (a.short_name.clone(), l))).collect(),
+            sync: in_view.iter().map(|a| SyncLine { name: a.name.clone(), last_sync_ms: a.last_sync_ms }).collect(),
+            unhealthy: in_view.iter().filter_map(|a| a.health.line().map(|l| (a.name.clone(), l))).collect(),
         }
     }
 }

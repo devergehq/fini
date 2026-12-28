@@ -376,7 +376,7 @@ impl Triage {
             let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
             policy.decide_at(minute, &acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
                 thread: key.clone(),
-                account: self.inbox.account(&acct).map(|a| a.short_name.clone()).unwrap_or_else(|| acct.0.clone()),
+                account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
                 sender: match policy.preview {
                     true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
                     false => HIDDEN_TITLE.into(),

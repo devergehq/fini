@@ -34,7 +34,7 @@ fn tri_02_every_row_carries_its_account_marker_and_short_name() {
     }
     for r in t.list().rows {
         let info = t.inbox.account(&r.key.account).unwrap();
-        assert_eq!(r.account_short_name, info.short_name);
+        assert_eq!(r.account_name, info.name);
         assert_eq!(r.account_color, info.color);
         assert!(!r.account_color.is_empty());
     }

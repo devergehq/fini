@@ -277,8 +277,6 @@ impl AccountSync {
         s
     }
 
-    /// Keep every fetched source in `raw`, and read it from there before fetching
-    /// (REQ-PRV-40): the DKIM check, classification and the reader share one copy.
     /// A cycle, or what follows on one, panicked: what this holds may be changed half
     /// way. It is read again from the store, as at launch. What was still to be handed
     /// over stays, and so do the user's choices.
@@ -297,6 +295,8 @@ impl AccountSync {
         *self = s;
     }
 
+    /// Keep every fetched source in `raw`, and read it from there before fetching
+    /// (REQ-PRV-40): the DKIM check, classification and the reader share one copy.
     pub fn with_raw_cache(mut self, raw: Arc<dyn RawCache>) -> Self {
         self.raw = Some(raw);
         self
