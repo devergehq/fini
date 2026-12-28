@@ -11,6 +11,7 @@ test-support = ["hyper/server", "dep:hyper-util", "dep:http-body-util", "dep:byt
 [dependencies]
 tracing = "0.1"
 fini-core = { path = "../fini-core" }
+fini-http = { path = "../fini-http" }
 fini-provider = { path = "../fini-provider" }
 fini-mime = { path = "../fini-mime" }
 async-trait = "0.1"

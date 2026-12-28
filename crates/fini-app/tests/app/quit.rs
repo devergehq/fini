@@ -716,6 +716,7 @@ fn cmp_56_after_a_refused_quit_the_keys_work_again() {
             draft_gone: false,
             send_anyway: false,
             seen: Default::default(),
+            unsure_since_ms: None,
         });
     };
     held(&r, "k1");

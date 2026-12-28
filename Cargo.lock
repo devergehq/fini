@@ -2006,6 +2006,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "fini-core",
+ "fini-http",
  "fini-mime",
  "fini-platform",
  "fini-provider",
@@ -2069,6 +2070,7 @@ dependencies = [
  "bytes",
  "fini-core",
  "fini-gmail",
+ "fini-http",
  "fini-mime",
  "fini-platform",
  "fini-provider",
@@ -2086,6 +2088,16 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "fini-http"
+version = "0.1.35"
+dependencies = [
+ "bytes",
+ "http-body",
+ "reqwest",
+ "tokio",
 ]
 
 [[package]]
@@ -2209,6 +2221,7 @@ version = "0.1.35"
 dependencies = [
  "base64 0.22.1",
  "fini-core",
+ "fini-http",
  "fini-send",
  "reqwest",
  "serde_json",
@@ -2257,6 +2270,7 @@ dependencies = [
  "base64 0.22.1",
  "fini-core",
  "fini-gmail",
+ "fini-http",
  "fini-mime",
  "fini-provider",
  "fini-store",

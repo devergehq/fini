@@ -68,7 +68,7 @@ pub trait AccountAuth: Send + Sync {
 /// Gmail's `AccountAuth`: OAuth with PKCE and the loopback redirect.
 pub struct GmailAuth {
     pub creds: Arc<GoogleCredentials>,
-    pub http: reqwest::Client,
+    pub http: fini_gmail::Http,
     pub endpoints: GoogleEndpoints,
     pub opener: Arc<dyn BrowserOpener>,
     pub clock: Arc<dyn Clock>,

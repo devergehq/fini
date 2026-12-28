@@ -2,7 +2,7 @@
 //! so they can drive a Google account without naming the provider crate (REQ-PRV-01).
 
 use crate::auth::{AccountAuth, ManualClock};
-use crate::google::{google_account, BrowserOpener, GoogleAccountSpec, GoogleOrigin};
+use crate::google::{BrowserOpener, GoogleAccountSpec, GoogleOrigin};
 use fini_core::secret::MemorySecretStore;
 use fini_core::{SecretStore, SecretValue};
 use fini_provider::{AccountId, Provider};
@@ -30,12 +30,27 @@ pub fn google_account_on_mock(
     account: impl Into<AccountId>,
     address: &str,
 ) -> (Arc<dyn Provider>, Arc<dyn AccountAuth>, Arc<dyn SecretStore>) {
-    let account = account.into();
+    let (a, secrets) = build(mock, account.into(), address, Default::default(), false);
+    (a.provider, a.auth, secrets)
+}
+
+/// The same with its calendar, which was granted, and other limits on silence
+/// than the app's.
+pub fn google_account_with(
+    mock: &MockGmail,
+    account: impl Into<AccountId>,
+    address: &str,
+    limits: fini_http::Limits,
+) -> crate::google::GoogleAccount {
+    build(mock, account.into(), address, limits, true).0
+}
+
+fn build(mock: &MockGmail, account: AccountId, address: &str, limits: fini_http::Limits, calendar_granted: bool) -> (crate::google::GoogleAccount, Arc<dyn SecretStore>) {
     mock.register_client(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-    let rt = mock.issue_refresh_token(MOCK_CLIENT_ID);
+    let rt = if calendar_granted { mock.issue_calendar_token(MOCK_CLIENT_ID) } else { mock.issue_refresh_token(MOCK_CLIENT_ID) };
     secrets.put(&crate::google::google_refresh_token_key(&account), &SecretValue::from(rt.as_str())).expect("memory store");
-    let (p, a) = google_account(GoogleAccountSpec {
+    let spec = GoogleAccountSpec {
         account,
         address: address.into(),
         client_id: MOCK_CLIENT_ID.into(),
@@ -44,8 +59,7 @@ pub fn google_account_on_mock(
         secrets: secrets.clone(),
         opener: Arc::new(NoBrowser),
         clock: ManualClock::new(0),
-        calendar_granted: false,
-    })
-    .expect("test client is valid");
-    (p, a, secrets)
+        calendar_granted,
+    };
+    (crate::google::parts_over(spec, fini_gmail::Http::new(limits)).expect("test client is valid"), secrets)
 }
