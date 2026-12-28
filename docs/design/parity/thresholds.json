@@ -231,5 +231,115 @@
    1440,
    944
   ]
+ },
+ "calendar-week-light": {
+  "scene": "calendar-week",
+  "appearance": "light",
+  "max_mean_abs_diff": 3.3,
+  "max_changed_px": 3.8,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-week-dark": {
+  "scene": "calendar-week",
+  "appearance": "dark",
+  "max_mean_abs_diff": 3.3,
+  "max_changed_px": 3.8,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-month-light": {
+  "scene": "calendar-month",
+  "appearance": "light",
+  "max_mean_abs_diff": 3.5,
+  "max_changed_px": 4.2,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-month-dark": {
+  "scene": "calendar-month",
+  "appearance": "dark",
+  "max_mean_abs_diff": 3.5,
+  "max_changed_px": 4.2,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-week-month-states-light": {
+  "scene": "calendar-week-month",
+  "appearance": "light",
+  "max_mean_abs_diff": 7.3,
+  "max_changed_px": 6.3,
+  "window": "calendar-week-month",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-week-month-states-dark": {
+  "scene": "calendar-week-month",
+  "appearance": "dark",
+  "max_mean_abs_diff": 7.3,
+  "max_changed_px": 6.3,
+  "window": "calendar-week-month",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-event-from-week-light": {
+  "scene": "calendar-from-week",
+  "appearance": "light",
+  "max_mean_abs_diff": 4.8,
+  "max_changed_px": 5.7,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-event-from-week-dark": {
+  "scene": "calendar-from-week",
+  "appearance": "dark",
+  "max_mean_abs_diff": 4.8,
+  "max_changed_px": 5.7,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-agenda-past-day-light": {
+  "scene": "calendar-past-day",
+  "appearance": "light",
+  "max_mean_abs_diff": 3.9,
+  "max_changed_px": 4.6,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
+ },
+ "calendar-agenda-past-day-dark": {
+  "scene": "calendar-past-day",
+  "appearance": "dark",
+  "max_mean_abs_diff": 3.9,
+  "max_changed_px": 4.6,
+  "window": "main",
+  "size": [
+   1440,
+   944
+  ]
  }
 }

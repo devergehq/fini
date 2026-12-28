@@ -22,7 +22,16 @@ const LINE: f32 = 24.;
 const CARD: f32 = 360.;
 const CARD_ROW: f32 = 32.;
 /// The card without its events.
-const CARD_REST: f32 = 79.;
+const CARD_REST: f32 = 75.;
+
+/// Today's card by itself, for the board of the frame "Week and Month States".
+pub fn todays_card(v: &MainView, cx: &mut Context<MainView>) -> Option<AnyElement> {
+    let t = v.theme();
+    let a = crate::areas::area_ref::<CalendarArea>(&v.model)?;
+    let p = a.page(&v.model).filter(|p| p.mode == Mode::Month)?;
+    let tall = CARD_REST + CARD_ROW * p.drawn.month.cells[p.today - p.week.start].len() as f32;
+    Some(Draw { t: &t, p: &p, a, narrow: false }.day_card(p.today, tall, cx).into_any_element())
+}
 
 impl Draw<'_> {
     pub(super) fn month(&self, w: f32, cx: &mut Context<MainView>) -> AnyElement {

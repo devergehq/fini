@@ -1,0 +1,2172 @@
+{
+ "frame": "calendar-agenda-past-day-light",
+ "pen_id": "n4u0ko",
+ "scene": "calendar-past-day",
+ "appearance": "light",
+ "window": "main",
+ "size": [
+  1440,
+  944
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "Titlebar",
+   "path": "Calendar — Agenda on a Past Day — Light / Titlebar",
+   "role": "region",
+   "bounds": [
+    0,
+    0,
+    1440,
+    44
+   ],
+   "selector": "toolbar",
+   "check": "xywh"
+  },
+  {
+   "name": "Toolbar View",
+   "path": "Calendar — Agenda on a Past Day — Light / Titlebar / Toolbar Title / Toolbar View",
+   "role": "text",
+   "bounds": [
+    240,
+    14,
+    57,
+    16
+   ],
+   "selector": "view-title",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Toolbar Scope",
+   "path": "Calendar — Agenda on a Past Day — Light / Titlebar / Toolbar Title / Toolbar Scope",
+   "role": "text",
+   "bounds": [
+    305,
+    14,
+    166,
+    16
+   ],
+   "selector": "toolbar-scope",
+   "check": "xyh",
+   "text": {
+    "content": "All accounts · next 30 days",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Toolbar Search",
+   "path": "Calendar — Agenda on a Past Day — Light / Titlebar / Toolbar Search",
+   "role": "region",
+   "bounds": [
+    1040,
+    8,
+    320,
+    28
+   ],
+   "selector": "search",
+   "check": "xywh"
+  },
+  {
+   "name": "Toolbar Search Placeholder",
+   "path": "Calendar — Agenda on a Past Day — Light / Titlebar / Toolbar Search / Toolbar Search Placeholder",
+   "role": "text",
+   "bounds": [
+    1072,
+    14.5,
+    263,
+    15
+   ],
+   "selector": "search-placeholder",
+   "check": "xyh",
+   "text": {
+    "content": "Search all accounts",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Sidebar",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar",
+   "role": "region",
+   "bounds": [
+    0,
+    44,
+    224,
+    863
+   ],
+   "selector": "sidebar",
+   "check": "xywh"
+  },
+  {
+   "name": "Brand Row",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Brand Row",
+   "role": "region",
+   "bounds": [
+    12,
+    64,
+    200,
+    18
+   ],
+   "selector": "sidebar-brand",
+   "check": "xywh"
+  },
+  {
+   "name": "App Name",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Brand Row / App Name",
+   "role": "text",
+   "bounds": [
+    20,
+    64,
+    26,
+    18
+   ],
+   "selector": "sidebar-app-name",
+   "check": "xyh",
+   "text": {
+    "content": "Fini",
+    "size": 15,
+    "weight": 700,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Views Heading",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Views Heading",
+   "role": "text",
+   "bounds": [
+    12,
+    106,
+    40,
+    13
+   ],
+   "selector": "sidebar-heading-views",
+   "check": "xyh",
+   "text": {
+    "content": "VIEWS",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Inbox Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Inbox Item",
+   "role": "region",
+   "bounds": [
+    12,
+    129,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-inbox",
+   "check": "xywh"
+  },
+  {
+   "name": "Inbox Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Inbox Item / Inbox Label",
+   "role": "text",
+   "bounds": [
+    44,
+    135,
+    137,
+    16
+   ],
+   "selector": "sidebar-label-inbox",
+   "check": "xyh",
+   "text": {
+    "content": "Inbox",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Important Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Important Item",
+   "role": "region",
+   "bounds": [
+    12,
+    159,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-important",
+   "check": "xywh"
+  },
+  {
+   "name": "Important Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Important Item / Important Label",
+   "role": "text",
+   "bounds": [
+    58,
+    165,
+    129,
+    16
+   ],
+   "selector": "sidebar-label-important",
+   "check": "xyh",
+   "text": {
+    "content": "Important",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Other Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Other Item",
+   "role": "region",
+   "bounds": [
+    12,
+    189,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-other",
+   "check": "xywh"
+  },
+  {
+   "name": "Other Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Other Item / Other Label",
+   "role": "text",
+   "bounds": [
+    58,
+    195,
+    123,
+    16
+   ],
+   "selector": "sidebar-label-other",
+   "check": "xyh",
+   "text": {
+    "content": "Other",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Notifications Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Notifications Item",
+   "role": "region",
+   "bounds": [
+    12,
+    219,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-notifications",
+   "check": "xywh"
+  },
+  {
+   "name": "Notifications Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Notifications Item / Notifications Label Box / Notifications Label",
+   "role": "text",
+   "bounds": [
+    72,
+    225,
+    78,
+    16
+   ],
+   "selector": "sidebar-label-notifications",
+   "check": "xyh",
+   "text": {
+    "content": "Notifications",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Marketing Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Marketing Item",
+   "role": "region",
+   "bounds": [
+    12,
+    249,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-marketing",
+   "check": "xywh"
+  },
+  {
+   "name": "Marketing Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Marketing Item / Marketing Label",
+   "role": "text",
+   "bounds": [
+    72,
+    255,
+    114,
+    16
+   ],
+   "selector": "sidebar-label-marketing",
+   "check": "xyh",
+   "text": {
+    "content": "Marketing",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Screener Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Screener Item",
+   "role": "region",
+   "bounds": [
+    12,
+    279,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-screener",
+   "check": "xywh"
+  },
+  {
+   "name": "Screener Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Screener Item / Screener Label",
+   "role": "text",
+   "bounds": [
+    44,
+    285,
+    142,
+    16
+   ],
+   "selector": "sidebar-label-screener",
+   "check": "xyh",
+   "text": {
+    "content": "Screener",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Agent drafts Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Agent drafts Item",
+   "role": "region",
+   "bounds": [
+    12,
+    309,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-agent-drafts",
+   "check": "xywh"
+  },
+  {
+   "name": "Agent drafts Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Agent drafts Item / Agent drafts Label",
+   "role": "text",
+   "bounds": [
+    44,
+    315,
+    160,
+    16
+   ],
+   "selector": "sidebar-label-agent-drafts",
+   "check": "xyh",
+   "text": {
+    "content": "Agent drafts",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Starred Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Starred Item",
+   "role": "region",
+   "bounds": [
+    12,
+    339,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-starred",
+   "check": "xywh"
+  },
+  {
+   "name": "Starred Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Starred Item / Starred Label",
+   "role": "text",
+   "bounds": [
+    44,
+    345,
+    160,
+    16
+   ],
+   "selector": "sidebar-label-starred",
+   "check": "xyh",
+   "text": {
+    "content": "Starred",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Muted Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Muted Item",
+   "role": "region",
+   "bounds": [
+    12,
+    399,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-muted",
+   "check": "xywh"
+  },
+  {
+   "name": "Muted Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Views Section / Muted Item / Muted Label",
+   "role": "text",
+   "bounds": [
+    44,
+    405,
+    160,
+    16
+   ],
+   "selector": "sidebar-label-muted",
+   "check": "xyh",
+   "text": {
+    "content": "Muted",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Accounts Heading",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Accounts Heading",
+   "role": "text",
+   "bounds": [
+    12,
+    570,
+    68,
+    13
+   ],
+   "selector": "sidebar-heading-accounts",
+   "check": "xyh",
+   "text": {
+    "content": "ACCOUNTS",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "All accounts Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / All accounts Item",
+   "role": "region",
+   "bounds": [
+    12,
+    593,
+    200,
+    30
+   ],
+   "selector": "sidebar-all-accounts",
+   "check": "xywh"
+  },
+  {
+   "name": "All accounts Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / All accounts Item / All accounts Label",
+   "role": "text",
+   "bounds": [
+    45,
+    600,
+    134,
+    16
+   ],
+   "selector": "sidebar-label-all-accounts",
+   "check": "xyh",
+   "text": {
+    "content": "All accounts",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Personal Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Personal Item",
+   "role": "region",
+   "bounds": [
+    12,
+    625,
+    200,
+    30
+   ],
+   "selector": "sidebar-item-personal",
+   "check": "xywh"
+  },
+  {
+   "name": "Personal Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
+   "role": "text",
+   "bounds": [
+    38,
+    632,
+    148,
+    16
+   ],
+   "selector": "sidebar-label-personal",
+   "check": "xyh",
+   "text": {
+    "content": "Personal",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Deverge Item",
+   "role": "region",
+   "bounds": [
+    12,
+    657,
+    200,
+    30
+   ],
+   "selector": "sidebar-item-deverge",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Label",
+   "role": "text",
+   "bounds": [
+    38,
+    664,
+    144,
+    16
+   ],
+   "selector": "sidebar-label-deverge",
+   "check": "xyh",
+   "text": {
+    "content": "Deverge",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Client Item",
+   "role": "region",
+   "bounds": [
+    12,
+    689,
+    200,
+    30
+   ],
+   "selector": "sidebar-item-client",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Accounts Section / Client Item / Client Label",
+   "role": "text",
+   "bounds": [
+    38,
+    696,
+    148,
+    16
+   ],
+   "selector": "sidebar-label-client",
+   "check": "xyh",
+   "text": {
+    "content": "Client",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Heading",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Calendar Heading",
+   "role": "text",
+   "bounds": [
+    12,
+    451,
+    65,
+    13
+   ],
+   "selector": "sidebar-heading-calendar",
+   "check": "xyh",
+   "text": {
+    "content": "CALENDAR",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Item",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Calendar Item",
+   "role": "region",
+   "bounds": [
+    12,
+    474,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-calendar",
+   "check": "xywh"
+  },
+  {
+   "name": "Calendar Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Calendar Item / Calendar Label",
+   "role": "text",
+   "bounds": [
+    44,
+    480,
+    142,
+    16
+   ],
+   "selector": "sidebar-label-calendar",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Count",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Calendar Item / Calendar Count",
+   "role": "text",
+   "bounds": [
+    196,
+    480.5,
+    8,
+    15
+   ],
+   "selector": "sidebar-countv-calendar",
+   "check": "ryh",
+   "text": {
+    "content": "2",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Next Meeting Row",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Next Meeting Row",
+   "role": "region",
+   "bounds": [
+    12,
+    504,
+    200,
+    42
+   ],
+   "selector": "sidebar-next-meeting",
+   "check": "xywh"
+  },
+  {
+   "name": "Next Meeting Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Next Meeting Row / Next Meeting Label",
+   "role": "text",
+   "bounds": [
+    44,
+    508,
+    152,
+    15
+   ],
+   "selector": "sidebar-next-label",
+   "check": "xyh",
+   "text": {
+    "content": "Next · 10:30 Design review",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Next Meeting Sub",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Sidebar / Calendar Section / Next Meeting Row / Next Meeting Sub",
+   "role": "text",
+   "bounds": [
+    44,
+    531,
+    124,
+    13
+   ],
+   "selector": "sidebar-next-sub",
+   "check": "xyh",
+   "text": {
+    "content": "in 25 min · Google Meet",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Reading Pane",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane",
+   "role": "region",
+   "bounds": [
+    224,
+    44,
+    1216,
+    863
+   ],
+   "selector": "calendar",
+   "check": "xywh"
+  },
+  {
+   "name": "Calendar Header",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header",
+   "role": "region",
+   "bounds": [
+    224,
+    44,
+    1216,
+    82
+   ],
+   "selector": "cal-header",
+   "check": "xywh"
+  },
+  {
+   "name": "Date Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Date Column / Date Title",
+   "role": "text",
+   "bounds": [
+    345,
+    64,
+    239,
+    27
+   ],
+   "selector": "cal-title",
+   "check": "xyh",
+   "text": {
+    "content": "Thursday 17 December",
+    "size": 22,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Date Subtitle",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Date Column / Date Subtitle",
+   "role": "text",
+   "bounds": [
+    345,
+    95,
+    121,
+    15
+   ],
+   "selector": "cal-subtitle",
+   "check": "xyh",
+   "text": {
+    "content": "5 days ago · 2 events",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Day Nav",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Day Nav",
+   "role": "region",
+   "bounds": [
+    1086,
+    73,
+    116,
+    28
+   ],
+   "selector": "cal-nav",
+   "check": "xywh"
+  },
+  {
+   "name": "chevron-left Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Day Nav / chevron-left Button",
+   "role": "region",
+   "bounds": [
+    1088,
+    75,
+    26,
+    24
+   ],
+   "selector": "cal-previous",
+   "check": "xywh"
+  },
+  {
+   "name": "Today Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Day Nav / Today Button",
+   "role": "region",
+   "bounds": [
+    1116,
+    75.5,
+    56,
+    23
+   ],
+   "selector": "cal-today",
+   "check": "xywh"
+  },
+  {
+   "name": "Today Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Day Nav / Today Button / Today Label",
+   "role": "text",
+   "bounds": [
+    1126,
+    79.5,
+    36,
+    15
+   ],
+   "selector": "cal-today-label",
+   "check": "xyh",
+   "text": {
+    "content": "Today",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "chevron-right Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Day Nav / chevron-right Button",
+   "role": "region",
+   "bounds": [
+    1174,
+    75,
+    26,
+    24
+   ],
+   "selector": "cal-next",
+   "check": "xywh"
+  },
+  {
+   "name": "View Switch",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch",
+   "role": "region",
+   "bounds": [
+    1218,
+    73.5,
+    194,
+    27
+   ],
+   "selector": "cal-views",
+   "check": "xywh"
+  },
+  {
+   "name": "Needs Answer Strip",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip",
+   "role": "region",
+   "bounds": [
+    224,
+    126,
+    1216,
+    91
+   ],
+   "selector": "cal-strip",
+   "check": "xywh"
+  },
+  {
+   "name": "Needs Answer Heading",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Heading",
+   "role": "text",
+   "bounds": [
+    252,
+    126,
+    151,
+    13
+   ],
+   "selector": "cal-asks",
+   "check": "xyh",
+   "text": {
+    "content": "NEEDS YOUR ANSWER · 2",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "warn",
+    "colour": "#8A4B00"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Body",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body",
+   "role": "region",
+   "bounds": [
+    224,
+    217,
+    1216,
+    690
+   ],
+   "selector": "cal-body",
+   "check": "xywh"
+  },
+  {
+   "name": "Agenda List",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Agenda List",
+   "role": "region",
+   "bounds": [
+    224,
+    217,
+    440,
+    690
+   ],
+   "selector": "cal-list",
+   "check": "xywh"
+  },
+  {
+   "name": "Day Grid Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Day Grid Header / Day Grid Title",
+   "role": "text",
+   "bounds": [
+    728,
+    227,
+    44,
+    15
+   ],
+   "selector": "cal-grid-title",
+   "check": "xyh",
+   "text": {
+    "content": "THU 17",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Day Grid Sub",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Day Grid Header / Day Grid Sub",
+   "role": "text",
+   "bounds": [
+    780,
+    227,
+    63,
+    15
+   ],
+   "selector": "cal-grid-sub",
+   "check": "yh",
+   "text": {
+    "content": "5 days ago",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Hours",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours",
+   "role": "region",
+   "bounds": [
+    664,
+    250,
+    776,
+    657
+   ],
+   "selector": "cal-grid",
+   "check": "xywh"
+  },
+  {
+   "name": "Personal Legend Chip",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Personal Legend Chip",
+   "role": "region",
+   "bounds": [
+    840,
+    75.5,
+    79,
+    23
+   ],
+   "selector": "cal-chip-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Personal Legend Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Personal Legend Chip / Personal Legend Label",
+   "role": "text",
+   "bounds": [
+    861,
+    79.5,
+    50,
+    15
+   ],
+   "selector": "cal-chip-label-0",
+   "check": "xyh",
+   "text": {
+    "content": "Personal",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Personal Legend Dot",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Personal Legend Chip / Personal Legend Dot",
+   "role": "shape",
+   "bounds": [
+    848,
+    83.5,
+    7,
+    7
+   ],
+   "selector": "cal-chip-dot-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Legend Chip",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Deverge Legend Chip",
+   "role": "region",
+   "bounds": [
+    925,
+    75.5,
+    77,
+    23
+   ],
+   "selector": "cal-chip-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Legend Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Deverge Legend Chip / Deverge Legend Label",
+   "role": "text",
+   "bounds": [
+    946,
+    79.5,
+    48,
+    15
+   ],
+   "selector": "cal-chip-label-1",
+   "check": "xyh",
+   "text": {
+    "content": "Deverge",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Legend Dot",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Deverge Legend Chip / Deverge Legend Dot",
+   "role": "shape",
+   "bounds": [
+    933,
+    83.5,
+    7,
+    7
+   ],
+   "selector": "cal-chip-dot-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Legend Chip",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Client Legend Chip",
+   "role": "region",
+   "bounds": [
+    1008,
+    75.5,
+    62,
+    23
+   ],
+   "selector": "cal-chip-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Legend Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Client Legend Chip / Client Legend Label",
+   "role": "text",
+   "bounds": [
+    1029,
+    79.5,
+    33,
+    15
+   ],
+   "selector": "cal-chip-label-2",
+   "check": "xyh",
+   "text": {
+    "content": "Client",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Legend Dot",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Account Legend / Client Legend Chip / Client Legend Dot",
+   "role": "shape",
+   "bounds": [
+    1016,
+    83.5,
+    7,
+    7
+   ],
+   "selector": "cal-chip-dot-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Agenda Segment",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch / Agenda Segment",
+   "role": "region",
+   "bounds": [
+    1220,
+    75.5,
+    69,
+    23
+   ],
+   "selector": "cal-view-agenda",
+   "check": "xywh"
+  },
+  {
+   "name": "Agenda Segment Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch / Agenda Segment / Agenda Segment Label",
+   "role": "text",
+   "bounds": [
+    1232,
+    79.5,
+    45,
+    15
+   ],
+   "selector": "cal-view-agenda-label",
+   "check": "xyh",
+   "text": {
+    "content": "Agenda",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Week Segment",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch / Week Segment",
+   "role": "region",
+   "bounds": [
+    1291,
+    75.5,
+    56,
+    23
+   ],
+   "selector": "cal-view-week",
+   "check": "xywh"
+  },
+  {
+   "name": "Week Segment Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch / Week Segment / Week Segment Label",
+   "role": "text",
+   "bounds": [
+    1303,
+    79.5,
+    32,
+    15
+   ],
+   "selector": "cal-view-week-label",
+   "check": "xyh",
+   "text": {
+    "content": "Week",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Segment",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch / Month Segment",
+   "role": "region",
+   "bounds": [
+    1349,
+    75.5,
+    61,
+    23
+   ],
+   "selector": "cal-view-month",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Segment Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / View Switch / Month Segment / Month Segment Label",
+   "role": "text",
+   "bounds": [
+    1361,
+    79.5,
+    37,
+    15
+   ],
+   "selector": "cal-view-month-label",
+   "check": "xyh",
+   "text": {
+    "content": "Month",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Invite Card",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card",
+   "role": "region",
+   "bounds": [
+    252,
+    147,
+    574,
+    54
+   ],
+   "selector": "cal-ask-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Invite Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Text / Client Invite Title",
+   "role": "text",
+   "bounds": [
+    264,
+    157,
+    164,
+    16
+   ],
+   "selector": "cal-ask-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Quarterly numbers review",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Invite Meta",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Text / Client Invite Meta",
+   "role": "text",
+   "bounds": [
+    264,
+    176,
+    324,
+    15
+   ],
+   "selector": "cal-ask-0-meta",
+   "check": "xyh",
+   "text": {
+    "content": "Today 3:00 – 3:30 pm · Ava Lindqvist, Northwind · Teams",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Yes Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Yes Button",
+   "role": "region",
+   "bounds": [
+    665,
+    162.5,
+    41,
+    23
+   ],
+   "selector": "cal-ask-0-yes",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Yes Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Yes Button / Client Yes Label",
+   "role": "text",
+   "bounds": [
+    675,
+    166.5,
+    21,
+    15
+   ],
+   "selector": "cal-ask-0-yes-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 12,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Maybe Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Maybe Button",
+   "role": "region",
+   "bounds": [
+    712,
+    162.5,
+    59,
+    23
+   ],
+   "selector": "cal-ask-0-maybe",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Maybe Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Maybe Button / Client Maybe Label",
+   "role": "text",
+   "bounds": [
+    722,
+    166.5,
+    39,
+    15
+   ],
+   "selector": "cal-ask-0-maybe-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client No Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client No Button",
+   "role": "region",
+   "bounds": [
+    777,
+    162.5,
+    37,
+    23
+   ],
+   "selector": "cal-ask-0-no",
+   "check": "xywh"
+  },
+  {
+   "name": "Client No Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client No Button / Client No Label",
+   "role": "text",
+   "bounds": [
+    787,
+    166.5,
+    17,
+    15
+   ],
+   "selector": "cal-ask-0-no-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Invite Card",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card",
+   "role": "region",
+   "bounds": [
+    838,
+    147,
+    574,
+    54
+   ],
+   "selector": "cal-ask-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Invite Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Text / Deverge Invite Title",
+   "role": "text",
+   "bounds": [
+    850,
+    157,
+    79,
+    16
+   ],
+   "selector": "cal-ask-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Team dinner",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Invite Meta",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Text / Deverge Invite Meta",
+   "role": "text",
+   "bounds": [
+    850,
+    176,
+    292,
+    15
+   ],
+   "selector": "cal-ask-1-meta",
+   "check": "xyh",
+   "text": {
+    "content": "Thu 24 Dec 7:00 – 9:30 pm · Theo Marsh · Lygon St",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Yes Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Yes Button",
+   "role": "region",
+   "bounds": [
+    1251,
+    162.5,
+    41,
+    23
+   ],
+   "selector": "cal-ask-1-yes",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Yes Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Yes Button / Deverge Yes Label",
+   "role": "text",
+   "bounds": [
+    1261,
+    166.5,
+    21,
+    15
+   ],
+   "selector": "cal-ask-1-yes-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 12,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Maybe Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Maybe Button",
+   "role": "region",
+   "bounds": [
+    1298,
+    162.5,
+    59,
+    23
+   ],
+   "selector": "cal-ask-1-maybe",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Maybe Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Maybe Button / Deverge Maybe Label",
+   "role": "text",
+   "bounds": [
+    1308,
+    166.5,
+    39,
+    15
+   ],
+   "selector": "cal-ask-1-maybe-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge No Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge No Button",
+   "role": "region",
+   "bounds": [
+    1363,
+    162.5,
+    37,
+    23
+   ],
+   "selector": "cal-ask-1-no",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge No Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge No Button / Deverge No Label",
+   "role": "text",
+   "bounds": [
+    1373,
+    166.5,
+    17,
+    15
+   ],
+   "selector": "cal-ask-1-no-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "8 am Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 8 am Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    262,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-7",
+   "check": "xywh"
+  },
+  {
+   "name": "8 am Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 8 am Label",
+   "role": "text",
+   "bounds": [
+    676,
+    255,
+    26,
+    13
+   ],
+   "selector": "cal-hour-7",
+   "check": "xyh",
+   "text": {
+    "content": "8 am",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "9 am Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 9 am Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    318,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-8",
+   "check": "xywh"
+  },
+  {
+   "name": "9 am Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 9 am Label",
+   "role": "text",
+   "bounds": [
+    676,
+    311,
+    26,
+    13
+   ],
+   "selector": "cal-hour-8",
+   "check": "xyh",
+   "text": {
+    "content": "9 am",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "10 am Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 10 am Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    374,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-9",
+   "check": "xywh"
+  },
+  {
+   "name": "10 am Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 10 am Label",
+   "role": "text",
+   "bounds": [
+    676,
+    367,
+    31,
+    13
+   ],
+   "selector": "cal-hour-9",
+   "check": "xyh",
+   "text": {
+    "content": "10 am",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "11 am Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 11 am Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    430,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-10",
+   "check": "xywh"
+  },
+  {
+   "name": "11 am Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 11 am Label",
+   "role": "text",
+   "bounds": [
+    676,
+    423,
+    28,
+    13
+   ],
+   "selector": "cal-hour-10",
+   "check": "xyh",
+   "text": {
+    "content": "11 am",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "12 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 12 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    486,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-11",
+   "check": "xywh"
+  },
+  {
+   "name": "12 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 12 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    479,
+    31,
+    13
+   ],
+   "selector": "cal-hour-11",
+   "check": "xyh",
+   "text": {
+    "content": "12 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "1 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 1 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    542,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-12",
+   "check": "xywh"
+  },
+  {
+   "name": "1 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 1 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    535,
+    24,
+    13
+   ],
+   "selector": "cal-hour-12",
+   "check": "xyh",
+   "text": {
+    "content": "1 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "2 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 2 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    598,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-13",
+   "check": "xywh"
+  },
+  {
+   "name": "2 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 2 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    591,
+    27,
+    13
+   ],
+   "selector": "cal-hour-13",
+   "check": "xyh",
+   "text": {
+    "content": "2 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "3 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 3 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    654,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-14",
+   "check": "xywh"
+  },
+  {
+   "name": "3 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 3 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    647,
+    27,
+    13
+   ],
+   "selector": "cal-hour-14",
+   "check": "xyh",
+   "text": {
+    "content": "3 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "4 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 4 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    710,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-15",
+   "check": "xywh"
+  },
+  {
+   "name": "4 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 4 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    703,
+    27,
+    13
+   ],
+   "selector": "cal-hour-15",
+   "check": "xyh",
+   "text": {
+    "content": "4 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "5 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 5 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    766,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-16",
+   "check": "xywh"
+  },
+  {
+   "name": "5 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 5 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    759,
+    26,
+    13
+   ],
+   "selector": "cal-hour-16",
+   "check": "xyh",
+   "text": {
+    "content": "5 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "6 pm Line",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 6 pm Line",
+   "role": "shape",
+   "bounds": [
+    728,
+    822,
+    664,
+    1
+   ],
+   "selector": "cal-hour-line-17",
+   "check": "xywh"
+  },
+  {
+   "name": "6 pm Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / 6 pm Label",
+   "role": "text",
+   "bounds": [
+    676,
+    815,
+    27,
+    13
+   ],
+   "selector": "cal-hour-17",
+   "check": "xyh",
+   "text": {
+    "content": "6 pm",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Back Button",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Back Button",
+   "role": "region",
+   "bounds": [
+    252,
+    73.5,
+    77,
+    27
+   ],
+   "selector": "cal-back-to",
+   "check": "xywh"
+  },
+  {
+   "name": "Back Label",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Header / Back Button / Back Label",
+   "role": "text",
+   "bounds": [
+    282,
+    79.5,
+    37,
+    15
+   ],
+   "selector": "cal-back-to-label",
+   "check": "xyh",
+   "text": {
+    "content": "Month",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Past Day Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Agenda List / Past Day Header / Past Day Title",
+   "role": "text",
+   "bounds": [
+    252,
+    237,
+    56,
+    15
+   ],
+   "selector": "cal-line-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Thursday",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Past Day Sub",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Agenda List / Past Day Header / Past Day Sub",
+   "role": "text",
+   "bounds": [
+    316,
+    237,
+    110,
+    15
+   ],
+   "selector": "cal-line-0-sub",
+   "check": "xyh",
+   "text": {
+    "content": "17 Dec · 5 days ago",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Today Day Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Agenda List / Today Day Header / Today Day Title",
+   "role": "text",
+   "bounds": [
+    252,
+    360,
+    36,
+    15
+   ],
+   "selector": "cal-line-3-title",
+   "check": "xyh",
+   "text": {
+    "content": "Today",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Today Day Sub",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Agenda List / Today Day Header / Today Day Sub",
+   "role": "text",
+   "bounds": [
+    296,
+    360,
+    65,
+    15
+   ],
+   "selector": "cal-line-3-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Tue 22 Dec",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Block",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / Standup Block",
+   "role": "region",
+   "bounds": [
+    730,
+    319,
+    660,
+    26
+   ],
+   "selector": "cal-block-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Standup Block Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / Standup Block / Standup Block Title",
+   "role": "text",
+   "bounds": [
+    738,
+    322,
+    86,
+    15
+   ],
+   "selector": "cal-block-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Standup · 9:00",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Team lunch Block",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / Team lunch Block",
+   "role": "region",
+   "bounds": [
+    730,
+    515,
+    660,
+    54
+   ],
+   "selector": "cal-block-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Lunch with Mia Block Title",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / Team lunch Block / Lunch with Mia Block Title",
+   "role": "text",
+   "bounds": [
+    738,
+    518,
+    68,
+    15
+   ],
+   "selector": "cal-block-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Team lunch",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Lunch with Mia Block Sub",
+   "path": "Calendar — Agenda on a Past Day — Light / Body / Reading Pane / Calendar Body / Day Grid / Hours / Team lunch Block / Lunch with Mia Block Sub",
+   "role": "text",
+   "bounds": [
+    738,
+    534,
+    136,
+    13
+   ],
+   "selector": "cal-block-1-sub",
+   "check": "xyh",
+   "text": {
+    "content": "12:30 – 1:30 pm · Lygon St",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  }
+ ]
+}

@@ -934,7 +934,8 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
     if matches!(scene, "calendar-week" | "calendar-from-week" | "calendar-past-day") {
         use crate::calendar::area::{CalendarArea, Mode};
         crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| {
-            a.turn(w, Mode::Week);
+            // The frame of a day that has passed comes from Month.
+            a.turn(w, if scene == "calendar-past-day" { Mode::Month } else { Mode::Week });
             let past = jiff::civil::date(2026, 12, 17);
             let day = a.page(w).and_then(|p| p.book.days.iter().position(|d| d.date == past));
             if let Some(day) = day.filter(|_| scene == "calendar-past-day") {
@@ -1286,6 +1287,47 @@ pub fn show_calendar(shared: &SharedRef, agendas: Vec<(&'static str, crate::cale
     live::publish_wide(Some(std::sync::Arc::new(book::Book::wide(with.clone(), melbourne(), today, declined, live::week_start(&s.settings)))));
     live::publish(std::sync::Arc::new(book::Book::new(with, melbourne(), today, declined)));
     live::set_status(live::states(&s.settings, |a| of(a)?.read_at(), |_| 0, |_| None, |_| Default::default()));
+}
+
+/// The frame "Calendar — Week and Month States": Week and Month in a narrow
+/// window, and a full day's card, at the frame's places.
+pub struct WeekMonthBoard {
+    week: gpui::Entity<crate::views::main::MainView>,
+    month: gpui::Entity<crate::views::main::MainView>,
+}
+
+impl WeekMonthBoard {
+    pub fn new(shared: &SharedRef, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> WeekMonthBoard {
+        use crate::calendar::area::{CalendarArea, Mode};
+        use gpui::AppContext;
+        let mut of = |mode: Mode| {
+            let mut model = scene_model(shared.clone(), "calendar-month");
+            crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| a.turn(w, mode));
+            cx.new(|cx| crate::views::main::MainView::new(model, None, window, cx))
+        };
+        WeekMonthBoard { week: of(Mode::Week), month: of(Mode::Month) }
+    }
+}
+
+impl gpui::Render for WeekMonthBoard {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::views::{calendar, probe::Probe, reader::tx};
+        use gpui::{div, px, IntoElement, ParentElement, Styled};
+        let t = self.month.read(cx).model.shared.borrow().theme();
+        let line = t.hsla("border.subtle");
+        let mut out = vec![];
+        for (view, x) in [(&self.week, 48.), (&self.month, 532.)] {
+            let pane = view.update(cx, |v, cx| calendar::pane(v, &t, 460., cx));
+            let bar = div().h(px(39.)).flex_none().bg(t.hsla("bg.sidebar")).border_b_1().border_color(line).pl(px(70.)).flex().items_center();
+            let bar = bar.child(tx("  Calendar", 13., 16., 600., t.hsla("text.primary"), false));
+            let window = div().absolute().left(px(x)).top(px(96.)).w(px(460.)).h(px(742.)).overflow_hidden().rounded(px(10.)).border_1().border_color(line).bg(t.hsla("bg.window")).flex().flex_col();
+            out.push(window.child(bar).child(div().flex_1().min_h_0().child(pane)).into_any_element());
+        }
+        let card = self.month.update(cx, |v, cx| calendar::month::todays_card(v, cx));
+        out.push(div().absolute().left(px(1032.)).top(px(96.)).children(card).into_any_element());
+        let title = tx("Week and Month: narrow window, and a full day", 20., 24., 600., t.hsla("text.primary"), false).probe("cal-board-title");
+        div().relative().size_full().bg(t.hsla("bg.window")).child(div().absolute().left(px(48.)).top(px(44.)).child(title)).children(out)
+    }
 }
 
 /// The frame "Calendar — States": the view's own panels and its narrow pane,

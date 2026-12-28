@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-agenda-past-day-light.map.json",
+ "appearance": "dark"
+}

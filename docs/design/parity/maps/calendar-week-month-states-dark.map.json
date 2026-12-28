@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-week-month-states-light.map.json",
+ "appearance": "dark"
+}

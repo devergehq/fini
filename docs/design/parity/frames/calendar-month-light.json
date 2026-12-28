@@ -1,0 +1,3444 @@
+{
+ "frame": "calendar-month-light",
+ "pen_id": "wH715",
+ "scene": "calendar-month",
+ "appearance": "light",
+ "window": "main",
+ "size": [
+  1440,
+  944
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "Titlebar",
+   "path": "Calendar — Month — Light / Titlebar",
+   "role": "region",
+   "bounds": [
+    0,
+    0,
+    1440,
+    44
+   ],
+   "selector": "toolbar",
+   "check": "xywh"
+  },
+  {
+   "name": "Toolbar View",
+   "path": "Calendar — Month — Light / Titlebar / Toolbar Title / Toolbar View",
+   "role": "text",
+   "bounds": [
+    240,
+    14,
+    57,
+    16
+   ],
+   "selector": "view-title",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Toolbar Scope",
+   "path": "Calendar — Month — Light / Titlebar / Toolbar Title / Toolbar Scope",
+   "role": "text",
+   "bounds": [
+    305,
+    14,
+    76,
+    16
+   ],
+   "selector": "toolbar-scope",
+   "check": "xyh",
+   "text": {
+    "content": "All accounts",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Toolbar Search",
+   "path": "Calendar — Month — Light / Titlebar / Toolbar Search",
+   "role": "region",
+   "bounds": [
+    1040,
+    8,
+    320,
+    28
+   ],
+   "selector": "search",
+   "check": "xywh"
+  },
+  {
+   "name": "Toolbar Search Placeholder",
+   "path": "Calendar — Month — Light / Titlebar / Toolbar Search / Toolbar Search Placeholder",
+   "role": "text",
+   "bounds": [
+    1072,
+    14.5,
+    263,
+    15
+   ],
+   "selector": "search-placeholder",
+   "check": "xyh",
+   "text": {
+    "content": "Search all accounts",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Sidebar",
+   "path": "Calendar — Month — Light / Body / Sidebar",
+   "role": "region",
+   "bounds": [
+    0,
+    44,
+    224,
+    863
+   ],
+   "selector": "sidebar",
+   "check": "xywh"
+  },
+  {
+   "name": "Brand Row",
+   "path": "Calendar — Month — Light / Body / Sidebar / Brand Row",
+   "role": "region",
+   "bounds": [
+    12,
+    64,
+    200,
+    18
+   ],
+   "selector": "sidebar-brand",
+   "check": "xywh"
+  },
+  {
+   "name": "App Name",
+   "path": "Calendar — Month — Light / Body / Sidebar / Brand Row / App Name",
+   "role": "text",
+   "bounds": [
+    20,
+    64,
+    26,
+    18
+   ],
+   "selector": "sidebar-app-name",
+   "check": "xyh",
+   "text": {
+    "content": "Fini",
+    "size": 15,
+    "weight": 700,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Views Heading",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Views Heading",
+   "role": "text",
+   "bounds": [
+    12,
+    106,
+    40,
+    13
+   ],
+   "selector": "sidebar-heading-views",
+   "check": "xyh",
+   "text": {
+    "content": "VIEWS",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Inbox Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Inbox Item",
+   "role": "region",
+   "bounds": [
+    12,
+    129,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-inbox",
+   "check": "xywh"
+  },
+  {
+   "name": "Inbox Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Inbox Item / Inbox Label",
+   "role": "text",
+   "bounds": [
+    44,
+    135,
+    137,
+    16
+   ],
+   "selector": "sidebar-label-inbox",
+   "check": "xyh",
+   "text": {
+    "content": "Inbox",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Important Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Important Item",
+   "role": "region",
+   "bounds": [
+    12,
+    159,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-important",
+   "check": "xywh"
+  },
+  {
+   "name": "Important Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Important Item / Important Label",
+   "role": "text",
+   "bounds": [
+    58,
+    165,
+    129,
+    16
+   ],
+   "selector": "sidebar-label-important",
+   "check": "xyh",
+   "text": {
+    "content": "Important",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Other Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Other Item",
+   "role": "region",
+   "bounds": [
+    12,
+    189,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-other",
+   "check": "xywh"
+  },
+  {
+   "name": "Other Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Other Item / Other Label",
+   "role": "text",
+   "bounds": [
+    58,
+    195,
+    123,
+    16
+   ],
+   "selector": "sidebar-label-other",
+   "check": "xyh",
+   "text": {
+    "content": "Other",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Notifications Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Notifications Item",
+   "role": "region",
+   "bounds": [
+    12,
+    219,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-notifications",
+   "check": "xywh"
+  },
+  {
+   "name": "Notifications Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Notifications Item / Notifications Label Box / Notifications Label",
+   "role": "text",
+   "bounds": [
+    72,
+    225,
+    78,
+    16
+   ],
+   "selector": "sidebar-label-notifications",
+   "check": "xyh",
+   "text": {
+    "content": "Notifications",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Marketing Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Marketing Item",
+   "role": "region",
+   "bounds": [
+    12,
+    249,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-marketing",
+   "check": "xywh"
+  },
+  {
+   "name": "Marketing Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Marketing Item / Marketing Label",
+   "role": "text",
+   "bounds": [
+    72,
+    255,
+    114,
+    16
+   ],
+   "selector": "sidebar-label-marketing",
+   "check": "xyh",
+   "text": {
+    "content": "Marketing",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Screener Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Screener Item",
+   "role": "region",
+   "bounds": [
+    12,
+    279,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-screener",
+   "check": "xywh"
+  },
+  {
+   "name": "Screener Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Screener Item / Screener Label",
+   "role": "text",
+   "bounds": [
+    44,
+    285,
+    142,
+    16
+   ],
+   "selector": "sidebar-label-screener",
+   "check": "xyh",
+   "text": {
+    "content": "Screener",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Agent drafts Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Agent drafts Item",
+   "role": "region",
+   "bounds": [
+    12,
+    309,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-agent-drafts",
+   "check": "xywh"
+  },
+  {
+   "name": "Agent drafts Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Agent drafts Item / Agent drafts Label",
+   "role": "text",
+   "bounds": [
+    44,
+    315,
+    160,
+    16
+   ],
+   "selector": "sidebar-label-agent-drafts",
+   "check": "xyh",
+   "text": {
+    "content": "Agent drafts",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Starred Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Starred Item",
+   "role": "region",
+   "bounds": [
+    12,
+    339,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-starred",
+   "check": "xywh"
+  },
+  {
+   "name": "Starred Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Starred Item / Starred Label",
+   "role": "text",
+   "bounds": [
+    44,
+    345,
+    160,
+    16
+   ],
+   "selector": "sidebar-label-starred",
+   "check": "xyh",
+   "text": {
+    "content": "Starred",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Muted Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Muted Item",
+   "role": "region",
+   "bounds": [
+    12,
+    399,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-muted",
+   "check": "xywh"
+  },
+  {
+   "name": "Muted Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Views Section / Muted Item / Muted Label",
+   "role": "text",
+   "bounds": [
+    44,
+    405,
+    160,
+    16
+   ],
+   "selector": "sidebar-label-muted",
+   "check": "xyh",
+   "text": {
+    "content": "Muted",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Accounts Heading",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Accounts Heading",
+   "role": "text",
+   "bounds": [
+    12,
+    570,
+    68,
+    13
+   ],
+   "selector": "sidebar-heading-accounts",
+   "check": "xyh",
+   "text": {
+    "content": "ACCOUNTS",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "All accounts Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / All accounts Item",
+   "role": "region",
+   "bounds": [
+    12,
+    593,
+    200,
+    30
+   ],
+   "selector": "sidebar-all-accounts",
+   "check": "xywh"
+  },
+  {
+   "name": "All accounts Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / All accounts Item / All accounts Label",
+   "role": "text",
+   "bounds": [
+    45,
+    600,
+    134,
+    16
+   ],
+   "selector": "sidebar-label-all-accounts",
+   "check": "xyh",
+   "text": {
+    "content": "All accounts",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Personal Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Personal Item",
+   "role": "region",
+   "bounds": [
+    12,
+    625,
+    200,
+    30
+   ],
+   "selector": "sidebar-item-personal",
+   "check": "xywh"
+  },
+  {
+   "name": "Personal Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
+   "role": "text",
+   "bounds": [
+    38,
+    632,
+    148,
+    16
+   ],
+   "selector": "sidebar-label-personal",
+   "check": "xyh",
+   "text": {
+    "content": "Personal",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Deverge Item",
+   "role": "region",
+   "bounds": [
+    12,
+    657,
+    200,
+    30
+   ],
+   "selector": "sidebar-item-deverge",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Label",
+   "role": "text",
+   "bounds": [
+    38,
+    664,
+    144,
+    16
+   ],
+   "selector": "sidebar-label-deverge",
+   "check": "xyh",
+   "text": {
+    "content": "Deverge",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Client Item",
+   "role": "region",
+   "bounds": [
+    12,
+    689,
+    200,
+    30
+   ],
+   "selector": "sidebar-item-client",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Accounts Section / Client Item / Client Label",
+   "role": "text",
+   "bounds": [
+    38,
+    696,
+    148,
+    16
+   ],
+   "selector": "sidebar-label-client",
+   "check": "xyh",
+   "text": {
+    "content": "Client",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Heading",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Calendar Heading",
+   "role": "text",
+   "bounds": [
+    12,
+    451,
+    65,
+    13
+   ],
+   "selector": "sidebar-heading-calendar",
+   "check": "xyh",
+   "text": {
+    "content": "CALENDAR",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Item",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Calendar Item",
+   "role": "region",
+   "bounds": [
+    12,
+    474,
+    200,
+    28
+   ],
+   "selector": "sidebar-item-calendar",
+   "check": "xywh"
+  },
+  {
+   "name": "Calendar Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Calendar Item / Calendar Label",
+   "role": "text",
+   "bounds": [
+    44,
+    480,
+    142,
+    16
+   ],
+   "selector": "sidebar-label-calendar",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Count",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Calendar Item / Calendar Count",
+   "role": "text",
+   "bounds": [
+    196,
+    480.5,
+    8,
+    15
+   ],
+   "selector": "sidebar-countv-calendar",
+   "check": "ryh",
+   "text": {
+    "content": "2",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Next Meeting Row",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Next Meeting Row",
+   "role": "region",
+   "bounds": [
+    12,
+    504,
+    200,
+    42
+   ],
+   "selector": "sidebar-next-meeting",
+   "check": "xywh"
+  },
+  {
+   "name": "Next Meeting Label",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Next Meeting Row / Next Meeting Label",
+   "role": "text",
+   "bounds": [
+    44,
+    508,
+    152,
+    15
+   ],
+   "selector": "sidebar-next-label",
+   "check": "xyh",
+   "text": {
+    "content": "Next · 10:30 Design review",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Next Meeting Sub",
+   "path": "Calendar — Month — Light / Body / Sidebar / Calendar Section / Next Meeting Row / Next Meeting Sub",
+   "role": "text",
+   "bounds": [
+    44,
+    531,
+    124,
+    13
+   ],
+   "selector": "sidebar-next-sub",
+   "check": "xyh",
+   "text": {
+    "content": "in 25 min · Google Meet",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Reading Pane",
+   "path": "Calendar — Month — Light / Body / Reading Pane",
+   "role": "region",
+   "bounds": [
+    224,
+    44,
+    1216,
+    863
+   ],
+   "selector": "calendar",
+   "check": "xywh"
+  },
+  {
+   "name": "Calendar Header",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header",
+   "role": "region",
+   "bounds": [
+    224,
+    44,
+    1216,
+    82
+   ],
+   "selector": "cal-header",
+   "check": "xywh"
+  },
+  {
+   "name": "Date Title",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Date Column / Date Title",
+   "role": "text",
+   "bounds": [
+    252,
+    64,
+    168,
+    27
+   ],
+   "selector": "cal-title",
+   "check": "xyh",
+   "text": {
+    "content": "December 2026",
+    "size": 22,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Date Subtitle",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Date Column / Date Subtitle",
+   "role": "text",
+   "bounds": [
+    252,
+    95,
+    307,
+    15
+   ],
+   "selector": "cal-subtitle",
+   "check": "xyh",
+   "text": {
+    "content": "This month · 42 events · next: Design review in 25 min",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Day Nav",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Day Nav",
+   "role": "region",
+   "bounds": [
+    1086,
+    73,
+    116,
+    28
+   ],
+   "selector": "cal-nav",
+   "check": "xywh"
+  },
+  {
+   "name": "chevron-left Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Day Nav / chevron-left Button",
+   "role": "region",
+   "bounds": [
+    1088,
+    75,
+    26,
+    24
+   ],
+   "selector": "cal-previous",
+   "check": "xywh"
+  },
+  {
+   "name": "Today Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Day Nav / Today Button",
+   "role": "region",
+   "bounds": [
+    1116,
+    75.5,
+    56,
+    23
+   ],
+   "selector": "cal-today",
+   "check": "xywh"
+  },
+  {
+   "name": "Today Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Day Nav / Today Button / Today Label",
+   "role": "text",
+   "bounds": [
+    1126,
+    79.5,
+    36,
+    15
+   ],
+   "selector": "cal-today-label",
+   "check": "xyh",
+   "text": {
+    "content": "Today",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "chevron-right Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Day Nav / chevron-right Button",
+   "role": "region",
+   "bounds": [
+    1174,
+    75,
+    26,
+    24
+   ],
+   "selector": "cal-next",
+   "check": "xywh"
+  },
+  {
+   "name": "View Switch",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch",
+   "role": "region",
+   "bounds": [
+    1218,
+    73.5,
+    194,
+    27
+   ],
+   "selector": "cal-views",
+   "check": "xywh"
+  },
+  {
+   "name": "Needs Answer Strip",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip",
+   "role": "region",
+   "bounds": [
+    224,
+    126,
+    1216,
+    91
+   ],
+   "selector": "cal-strip",
+   "check": "xywh"
+  },
+  {
+   "name": "Needs Answer Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Heading",
+   "role": "text",
+   "bounds": [
+    252,
+    126,
+    151,
+    13
+   ],
+   "selector": "cal-asks",
+   "check": "xyh",
+   "text": {
+    "content": "NEEDS YOUR ANSWER · 2",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "warn",
+    "colour": "#8A4B00"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Body",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body",
+   "role": "region",
+   "bounds": [
+    224,
+    217,
+    1216,
+    690
+   ],
+   "selector": "cal-body",
+   "check": "xywh"
+  },
+  {
+   "name": "Personal Legend Chip",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Personal Legend Chip",
+   "role": "region",
+   "bounds": [
+    840,
+    75.5,
+    79,
+    23
+   ],
+   "selector": "cal-chip-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Personal Legend Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Personal Legend Chip / Personal Legend Label",
+   "role": "text",
+   "bounds": [
+    861,
+    79.5,
+    50,
+    15
+   ],
+   "selector": "cal-chip-label-0",
+   "check": "xyh",
+   "text": {
+    "content": "Personal",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Personal Legend Dot",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Personal Legend Chip / Personal Legend Dot",
+   "role": "shape",
+   "bounds": [
+    848,
+    83.5,
+    7,
+    7
+   ],
+   "selector": "cal-chip-dot-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Legend Chip",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Deverge Legend Chip",
+   "role": "region",
+   "bounds": [
+    925,
+    75.5,
+    77,
+    23
+   ],
+   "selector": "cal-chip-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Legend Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Deverge Legend Chip / Deverge Legend Label",
+   "role": "text",
+   "bounds": [
+    946,
+    79.5,
+    48,
+    15
+   ],
+   "selector": "cal-chip-label-1",
+   "check": "xyh",
+   "text": {
+    "content": "Deverge",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Legend Dot",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Deverge Legend Chip / Deverge Legend Dot",
+   "role": "shape",
+   "bounds": [
+    933,
+    83.5,
+    7,
+    7
+   ],
+   "selector": "cal-chip-dot-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Legend Chip",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Client Legend Chip",
+   "role": "region",
+   "bounds": [
+    1008,
+    75.5,
+    62,
+    23
+   ],
+   "selector": "cal-chip-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Legend Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Client Legend Chip / Client Legend Label",
+   "role": "text",
+   "bounds": [
+    1029,
+    79.5,
+    33,
+    15
+   ],
+   "selector": "cal-chip-label-2",
+   "check": "xyh",
+   "text": {
+    "content": "Client",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Legend Dot",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / Account Legend / Client Legend Chip / Client Legend Dot",
+   "role": "shape",
+   "bounds": [
+    1016,
+    83.5,
+    7,
+    7
+   ],
+   "selector": "cal-chip-dot-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Agenda Segment",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch / Agenda Segment",
+   "role": "region",
+   "bounds": [
+    1220,
+    75.5,
+    68,
+    23
+   ],
+   "selector": "cal-view-agenda",
+   "check": "xywh"
+  },
+  {
+   "name": "Agenda Segment Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch / Agenda Segment / Agenda Segment Label",
+   "role": "text",
+   "bounds": [
+    1232,
+    79.5,
+    44,
+    15
+   ],
+   "selector": "cal-view-agenda-label",
+   "check": "xyh",
+   "text": {
+    "content": "Agenda",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Week Segment",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch / Week Segment",
+   "role": "region",
+   "bounds": [
+    1290,
+    75.5,
+    56,
+    23
+   ],
+   "selector": "cal-view-week",
+   "check": "xywh"
+  },
+  {
+   "name": "Week Segment Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch / Week Segment / Week Segment Label",
+   "role": "text",
+   "bounds": [
+    1302,
+    79.5,
+    32,
+    15
+   ],
+   "selector": "cal-view-week-label",
+   "check": "xyh",
+   "text": {
+    "content": "Week",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Segment",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch / Month Segment",
+   "role": "region",
+   "bounds": [
+    1348,
+    75.5,
+    62,
+    23
+   ],
+   "selector": "cal-view-month",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Segment Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Header / View Switch / Month Segment / Month Segment Label",
+   "role": "text",
+   "bounds": [
+    1360,
+    79.5,
+    38,
+    15
+   ],
+   "selector": "cal-view-month-label",
+   "check": "xyh",
+   "text": {
+    "content": "Month",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Invite Card",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card",
+   "role": "region",
+   "bounds": [
+    252,
+    147,
+    574,
+    54
+   ],
+   "selector": "cal-ask-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Invite Title",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Text / Client Invite Title",
+   "role": "text",
+   "bounds": [
+    264,
+    157,
+    164,
+    16
+   ],
+   "selector": "cal-ask-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Quarterly numbers review",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Invite Meta",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Text / Client Invite Meta",
+   "role": "text",
+   "bounds": [
+    264,
+    176,
+    324,
+    15
+   ],
+   "selector": "cal-ask-0-meta",
+   "check": "xyh",
+   "text": {
+    "content": "Today 3:00 – 3:30 pm · Ava Lindqvist, Northwind · Teams",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Yes Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Yes Button",
+   "role": "region",
+   "bounds": [
+    665,
+    162.5,
+    41,
+    23
+   ],
+   "selector": "cal-ask-0-yes",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Yes Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Yes Button / Client Yes Label",
+   "role": "text",
+   "bounds": [
+    675,
+    166.5,
+    21,
+    15
+   ],
+   "selector": "cal-ask-0-yes-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 12,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client Maybe Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Maybe Button",
+   "role": "region",
+   "bounds": [
+    712,
+    162.5,
+    59,
+    23
+   ],
+   "selector": "cal-ask-0-maybe",
+   "check": "xywh"
+  },
+  {
+   "name": "Client Maybe Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client Maybe Button / Client Maybe Label",
+   "role": "text",
+   "bounds": [
+    722,
+    166.5,
+    39,
+    15
+   ],
+   "selector": "cal-ask-0-maybe-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Client No Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client No Button",
+   "role": "region",
+   "bounds": [
+    777,
+    162.5,
+    37,
+    23
+   ],
+   "selector": "cal-ask-0-no",
+   "check": "xywh"
+  },
+  {
+   "name": "Client No Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Client Invite Card / Client Invite Buttons / Client No Button / Client No Label",
+   "role": "text",
+   "bounds": [
+    787,
+    166.5,
+    17,
+    15
+   ],
+   "selector": "cal-ask-0-no-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Invite Card",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card",
+   "role": "region",
+   "bounds": [
+    838,
+    147,
+    574,
+    54
+   ],
+   "selector": "cal-ask-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Invite Title",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Text / Deverge Invite Title",
+   "role": "text",
+   "bounds": [
+    850,
+    157,
+    79,
+    16
+   ],
+   "selector": "cal-ask-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Team dinner",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Invite Meta",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Text / Deverge Invite Meta",
+   "role": "text",
+   "bounds": [
+    850,
+    176,
+    292,
+    15
+   ],
+   "selector": "cal-ask-1-meta",
+   "check": "xyh",
+   "text": {
+    "content": "Thu 24 Dec 7:00 – 9:30 pm · Theo Marsh · Lygon St",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Yes Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Yes Button",
+   "role": "region",
+   "bounds": [
+    1251,
+    162.5,
+    41,
+    23
+   ],
+   "selector": "cal-ask-1-yes",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Yes Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Yes Button / Deverge Yes Label",
+   "role": "text",
+   "bounds": [
+    1261,
+    166.5,
+    21,
+    15
+   ],
+   "selector": "cal-ask-1-yes-label",
+   "check": "xyh",
+   "text": {
+    "content": "Yes",
+    "size": 12,
+    "weight": 500,
+    "colour_token": null,
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge Maybe Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Maybe Button",
+   "role": "region",
+   "bounds": [
+    1298,
+    162.5,
+    59,
+    23
+   ],
+   "selector": "cal-ask-1-maybe",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge Maybe Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge Maybe Button / Deverge Maybe Label",
+   "role": "text",
+   "bounds": [
+    1308,
+    166.5,
+    39,
+    15
+   ],
+   "selector": "cal-ask-1-maybe-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Deverge No Button",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge No Button",
+   "role": "region",
+   "bounds": [
+    1363,
+    162.5,
+    37,
+    23
+   ],
+   "selector": "cal-ask-1-no",
+   "check": "xywh"
+  },
+  {
+   "name": "Deverge No Label",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Needs Answer Strip / Needs Answer Row / Deverge Invite Card / Deverge Invite Buttons / Deverge No Button / Deverge No Label",
+   "role": "text",
+   "bounds": [
+    1373,
+    166.5,
+    17,
+    15
+   ],
+   "selector": "cal-ask-1-no-label",
+   "check": "xyh",
+   "text": {
+    "content": "No",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Mon Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Mon Month Heading",
+   "role": "text",
+   "bounds": [
+    236,
+    226,
+    25,
+    13
+   ],
+   "selector": "cal-weekday-0",
+   "check": "xyh",
+   "text": {
+    "content": "Mon",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Tue Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Tue Month Heading",
+   "role": "text",
+   "bounds": [
+    409.7,
+    226,
+    21,
+    13
+   ],
+   "selector": "cal-weekday-1",
+   "check": "xyh",
+   "text": {
+    "content": "Tue",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "danger",
+    "colour": "#B42318"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Wed Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Wed Month Heading",
+   "role": "text",
+   "bounds": [
+    583.4,
+    226,
+    26,
+    13
+   ],
+   "selector": "cal-weekday-2",
+   "check": "xyh",
+   "text": {
+    "content": "Wed",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Thu Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Thu Month Heading",
+   "role": "text",
+   "bounds": [
+    757.1,
+    226,
+    22,
+    13
+   ],
+   "selector": "cal-weekday-3",
+   "check": "xyh",
+   "text": {
+    "content": "Thu",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Fri Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Fri Month Heading",
+   "role": "text",
+   "bounds": [
+    930.9,
+    226,
+    15,
+    13
+   ],
+   "selector": "cal-weekday-4",
+   "check": "xyh",
+   "text": {
+    "content": "Fri",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Sat Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Sat Month Heading",
+   "role": "text",
+   "bounds": [
+    1104.6,
+    226,
+    19,
+    13
+   ],
+   "selector": "cal-weekday-5",
+   "check": "xyh",
+   "text": {
+    "content": "Sat",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Sun Month Heading",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Sun Month Heading",
+   "role": "text",
+   "bounds": [
+    1278.3,
+    226,
+    22,
+    13
+   ],
+   "selector": "cal-weekday-6",
+   "check": "xyh",
+   "text": {
+    "content": "Sun",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0",
+   "role": "region",
+   "bounds": [
+    224,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Month Number Row 0 / Month Number 0",
+   "role": "text",
+   "bounds": [
+    236,
+    256.5,
+    42,
+    15
+   ],
+   "selector": "cal-month-number-0",
+   "check": "xyh",
+   "text": {
+    "content": "30 Nov",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 1",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 1",
+   "role": "region",
+   "bounds": [
+    397.7,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 1",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 1 / Month Number Row 1 / Month Number 1",
+   "role": "text",
+   "bounds": [
+    409.7,
+    256.5,
+    6,
+    15
+   ],
+   "selector": "cal-month-number-1",
+   "check": "xyh",
+   "text": {
+    "content": "1",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 2",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 2",
+   "role": "region",
+   "bounds": [
+    571.4,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 2",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 2 / Month Number Row 2 / Month Number 2",
+   "role": "text",
+   "bounds": [
+    583.4,
+    256.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-2",
+   "check": "xyh",
+   "text": {
+    "content": "2",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 3",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 3",
+   "role": "region",
+   "bounds": [
+    745.1,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-3",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 3",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 3 / Month Number Row 3 / Month Number 3",
+   "role": "text",
+   "bounds": [
+    757.1,
+    256.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-3",
+   "check": "xyh",
+   "text": {
+    "content": "3",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 4",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 4",
+   "role": "region",
+   "bounds": [
+    918.9,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-4",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 4",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 4 / Month Number Row 4 / Month Number 4",
+   "role": "text",
+   "bounds": [
+    930.9,
+    256.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-4",
+   "check": "xyh",
+   "text": {
+    "content": "4",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 5",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 5",
+   "role": "region",
+   "bounds": [
+    1092.6,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-5",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 5",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 5 / Month Number Row 5 / Month Number 5",
+   "role": "text",
+   "bounds": [
+    1104.6,
+    256.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-5",
+   "check": "xyh",
+   "text": {
+    "content": "5",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 6",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 6",
+   "role": "region",
+   "bounds": [
+    1266.3,
+    247,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-6",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 6",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 6 / Month Number Row 6 / Month Number 6",
+   "role": "text",
+   "bounds": [
+    1278.3,
+    256.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-6",
+   "check": "xyh",
+   "text": {
+    "content": "6",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 7",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 7",
+   "role": "region",
+   "bounds": [
+    224,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-7",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 7",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 7 / Month Number Row 7 / Month Number 7",
+   "role": "text",
+   "bounds": [
+    236,
+    388.5,
+    7,
+    15
+   ],
+   "selector": "cal-month-number-7",
+   "check": "xyh",
+   "text": {
+    "content": "7",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 8",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 8",
+   "role": "region",
+   "bounds": [
+    397.7,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-8",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 8",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 8 / Month Number Row 8 / Month Number 8",
+   "role": "text",
+   "bounds": [
+    409.7,
+    388.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-8",
+   "check": "xyh",
+   "text": {
+    "content": "8",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 9",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 9",
+   "role": "region",
+   "bounds": [
+    571.4,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-9",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 9",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 9 / Month Number Row 9 / Month Number 9",
+   "role": "text",
+   "bounds": [
+    583.4,
+    388.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-9",
+   "check": "xyh",
+   "text": {
+    "content": "9",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 10",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 10",
+   "role": "region",
+   "bounds": [
+    745.1,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-10",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 10",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 10 / Month Number Row 10 / Month Number 10",
+   "role": "text",
+   "bounds": [
+    757.1,
+    388.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-10",
+   "check": "xyh",
+   "text": {
+    "content": "10",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 11",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 11",
+   "role": "region",
+   "bounds": [
+    918.9,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-11",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 11",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 11 / Month Number Row 11 / Month Number 11",
+   "role": "text",
+   "bounds": [
+    930.9,
+    388.5,
+    11,
+    15
+   ],
+   "selector": "cal-month-number-11",
+   "check": "xyh",
+   "text": {
+    "content": "11",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 12",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 12",
+   "role": "region",
+   "bounds": [
+    1092.6,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-12",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 12",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 12 / Month Number Row 12 / Month Number 12",
+   "role": "text",
+   "bounds": [
+    1104.6,
+    388.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-12",
+   "check": "xyh",
+   "text": {
+    "content": "12",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 13",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 13",
+   "role": "region",
+   "bounds": [
+    1266.3,
+    379,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-13",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 13",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 13 / Month Number Row 13 / Month Number 13",
+   "role": "text",
+   "bounds": [
+    1278.3,
+    388.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-13",
+   "check": "xyh",
+   "text": {
+    "content": "13",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 14",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 14",
+   "role": "region",
+   "bounds": [
+    224,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-14",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 14",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 14 / Month Number Row 14 / Month Number 14",
+   "role": "text",
+   "bounds": [
+    236,
+    520.5,
+    14,
+    15
+   ],
+   "selector": "cal-month-number-14",
+   "check": "xyh",
+   "text": {
+    "content": "14",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 15",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 15",
+   "role": "region",
+   "bounds": [
+    397.7,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-15",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 15",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 15 / Month Number Row 15 / Month Number 15",
+   "role": "text",
+   "bounds": [
+    409.7,
+    520.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-15",
+   "check": "xyh",
+   "text": {
+    "content": "15",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 16",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 16",
+   "role": "region",
+   "bounds": [
+    571.4,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-16",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 16",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 16 / Month Number Row 16 / Month Number 16",
+   "role": "text",
+   "bounds": [
+    583.4,
+    520.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-16",
+   "check": "xyh",
+   "text": {
+    "content": "16",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 17",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 17",
+   "role": "region",
+   "bounds": [
+    745.1,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-17",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 17",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 17 / Month Number Row 17 / Month Number 17",
+   "role": "text",
+   "bounds": [
+    757.1,
+    520.5,
+    12,
+    15
+   ],
+   "selector": "cal-month-number-17",
+   "check": "xyh",
+   "text": {
+    "content": "17",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 18",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 18",
+   "role": "region",
+   "bounds": [
+    918.9,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-18",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 18",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 18 / Month Number Row 18 / Month Number 18",
+   "role": "text",
+   "bounds": [
+    930.9,
+    520.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-18",
+   "check": "xyh",
+   "text": {
+    "content": "18",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 19",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 19",
+   "role": "region",
+   "bounds": [
+    1092.6,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-19",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 19",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 19 / Month Number Row 19 / Month Number 19",
+   "role": "text",
+   "bounds": [
+    1104.6,
+    520.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-19",
+   "check": "xyh",
+   "text": {
+    "content": "19",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 20",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 20",
+   "role": "region",
+   "bounds": [
+    1266.3,
+    511,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-20",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 20",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 20 / Month Number Row 20 / Month Number 20",
+   "role": "text",
+   "bounds": [
+    1278.3,
+    520.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-20",
+   "check": "xyh",
+   "text": {
+    "content": "20",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 21",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 21",
+   "role": "region",
+   "bounds": [
+    224,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-21",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 21",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 21 / Month Number Row 21 / Month Number 21",
+   "role": "text",
+   "bounds": [
+    236,
+    652.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-21",
+   "check": "xyh",
+   "text": {
+    "content": "21",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22",
+   "role": "region",
+   "bounds": [
+    397.7,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-22",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Today Number",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Month Number Row 22 / Month Today Mark / Month Today Number",
+   "role": "text",
+   "bounds": [
+    409.2,
+    652.5,
+    15,
+    15
+   ],
+   "selector": "cal-month-number-22",
+   "check": "xyh",
+   "text": {
+    "content": "22",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "bg",
+    "colour": "#FFFFFF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 23",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 23",
+   "role": "region",
+   "bounds": [
+    571.4,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-23",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 23",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 23 / Month Number Row 23 / Month Number 23",
+   "role": "text",
+   "bounds": [
+    583.4,
+    652.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-23",
+   "check": "xyh",
+   "text": {
+    "content": "23",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 24",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 24",
+   "role": "region",
+   "bounds": [
+    745.1,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-24",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 24",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 24 / Month Number Row 24 / Month Number 24",
+   "role": "text",
+   "bounds": [
+    757.1,
+    652.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-24",
+   "check": "xyh",
+   "text": {
+    "content": "24",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 25",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 25",
+   "role": "region",
+   "bounds": [
+    918.9,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-25",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 25",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 25 / Month Number Row 25 / Month Number 25",
+   "role": "text",
+   "bounds": [
+    930.9,
+    652.5,
+    15,
+    15
+   ],
+   "selector": "cal-month-number-25",
+   "check": "xyh",
+   "text": {
+    "content": "25",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 26",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 26",
+   "role": "region",
+   "bounds": [
+    1092.6,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-26",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 26",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 26 / Month Number Row 26 / Month Number 26",
+   "role": "text",
+   "bounds": [
+    1104.6,
+    652.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-26",
+   "check": "xyh",
+   "text": {
+    "content": "26",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 27",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 27",
+   "role": "region",
+   "bounds": [
+    1266.3,
+    643,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-27",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 27",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 27 / Month Number Row 27 / Month Number 27",
+   "role": "text",
+   "bounds": [
+    1278.3,
+    652.5,
+    15,
+    15
+   ],
+   "selector": "cal-month-number-27",
+   "check": "xyh",
+   "text": {
+    "content": "27",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 28",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 28",
+   "role": "region",
+   "bounds": [
+    224,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-28",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 28",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 28 / Month Number Row 28 / Month Number 28",
+   "role": "text",
+   "bounds": [
+    236,
+    784.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-28",
+   "check": "xyh",
+   "text": {
+    "content": "28",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 29",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 29",
+   "role": "region",
+   "bounds": [
+    397.7,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-29",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 29",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 29 / Month Number Row 29 / Month Number 29",
+   "role": "text",
+   "bounds": [
+    409.7,
+    784.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-29",
+   "check": "xyh",
+   "text": {
+    "content": "29",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 30",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 30",
+   "role": "region",
+   "bounds": [
+    571.4,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-30",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 30",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 30 / Month Number Row 30 / Month Number 30",
+   "role": "text",
+   "bounds": [
+    583.4,
+    784.5,
+    16,
+    15
+   ],
+   "selector": "cal-month-number-30",
+   "check": "xyh",
+   "text": {
+    "content": "30",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 31",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 31",
+   "role": "region",
+   "bounds": [
+    745.1,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-31",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 31",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 31 / Month Number Row 31 / Month Number 31",
+   "role": "text",
+   "bounds": [
+    757.1,
+    784.5,
+    13,
+    15
+   ],
+   "selector": "cal-month-number-31",
+   "check": "xyh",
+   "text": {
+    "content": "31",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 32",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 32",
+   "role": "region",
+   "bounds": [
+    918.9,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-32",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 32",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 32 / Month Number Row 32 / Month Number 32",
+   "role": "text",
+   "bounds": [
+    930.9,
+    784.5,
+    30,
+    15
+   ],
+   "selector": "cal-month-number-32",
+   "check": "xyh",
+   "text": {
+    "content": "1 Jan",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 33",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 33",
+   "role": "region",
+   "bounds": [
+    1092.6,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-33",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 33",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 33 / Month Number Row 33 / Month Number 33",
+   "role": "text",
+   "bounds": [
+    1104.6,
+    784.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-33",
+   "check": "xyh",
+   "text": {
+    "content": "2",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month Day 34",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 34",
+   "role": "region",
+   "bounds": [
+    1266.3,
+    775,
+    173.7,
+    132
+   ],
+   "selector": "cal-month-cell-34",
+   "check": "xywh"
+  },
+  {
+   "name": "Month Number 34",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 34 / Month Number Row 34 / Month Number 34",
+   "role": "text",
+   "bounds": [
+    1278.3,
+    784.5,
+    8,
+    15
+   ],
+   "selector": "cal-month-number-34",
+   "check": "xyh",
+   "text": {
+    "content": "3",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Month Row 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Standup Month Row 0",
+   "role": "region",
+   "bounds": [
+    230,
+    277,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-35-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Standup Month Title 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Standup Month Row 0 / Standup Month Title 0",
+   "role": "text",
+   "bounds": [
+    275,
+    280.5,
+    48,
+    15
+   ],
+   "selector": "cal-month-event-35-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Standup",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Month Time 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Standup Month Row 0 / Standup Month Time 0",
+   "role": "text",
+   "bounds": [
+    245,
+    281.5,
+    24,
+    13
+   ],
+   "selector": "cal-month-event-35-0-time",
+   "check": "xyh",
+   "text": {
+    "content": "9:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Budget call Month Row 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Budget call Month Row 0",
+   "role": "region",
+   "bounds": [
+    230,
+    301,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-35-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Budget call Month Title 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Budget call Month Row 0 / Budget call Month Title 0",
+   "role": "text",
+   "bounds": [
+    275,
+    304.5,
+    65,
+    15
+   ],
+   "selector": "cal-month-event-35-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Budget call",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Budget call Month Time 0",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 0 / Budget call Month Row 0 / Budget call Month Time 0",
+   "role": "text",
+   "bounds": [
+    245,
+    305.5,
+    24,
+    13
+   ],
+   "selector": "cal-month-event-35-1-time",
+   "check": "xyh",
+   "text": {
+    "content": "2:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Northwind kickoff Month Row 3",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 3 / Northwind kickoff Month Row 3",
+   "role": "region",
+   "bounds": [
+    751.1,
+    301,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-38-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Northwind kickoff Month Title 3",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 3 / Northwind kickoff Month Row 3 / Northwind kickoff Month Title 3",
+   "role": "text",
+   "bounds": [
+    798.1,
+    304.5,
+    103,
+    15
+   ],
+   "selector": "cal-month-event-38-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Northwind kickoff",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Northwind kickoff Month Time 3",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 3 / Northwind kickoff Month Row 3 / Northwind kickoff Month Time 3",
+   "role": "text",
+   "bounds": [
+    766.1,
+    305.5,
+    26,
+    13
+   ],
+   "selector": "cal-month-event-38-1-time",
+   "check": "xyh",
+   "text": {
+    "content": "11:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Mia's birthday Month Row 12",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 12 / Mia's birthday Month Row 12",
+   "role": "region",
+   "bounds": [
+    1098.6,
+    409,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-47-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Mia's birthday Month Title 12",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 12 / Mia's birthday Month Row 12 / Mia's birthday Month Title 12",
+   "role": "text",
+   "bounds": [
+    1106.6,
+    412.5,
+    82,
+    15
+   ],
+   "selector": "cal-month-event-47-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Mia's birthday",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Gym with Ana Month Row 21",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 21 / Gym with Ana Month Row 21",
+   "role": "region",
+   "bounds": [
+    230,
+    721,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-56-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Gym with Ana Month Title 21",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 21 / Gym with Ana Month Row 21 / Gym with Ana Month Title 21",
+   "role": "text",
+   "bounds": [
+    275,
+    724.5,
+    80,
+    15
+   ],
+   "selector": "cal-month-event-56-2-title",
+   "check": "xyh",
+   "text": {
+    "content": "Gym with Ana",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Gym with Ana Month Time 21",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 21 / Gym with Ana Month Row 21 / Gym with Ana Month Time 21",
+   "role": "text",
+   "bounds": [
+    245,
+    725.5,
+    24,
+    13
+   ],
+   "selector": "cal-month-event-56-2-time",
+   "check": "xyh",
+   "text": {
+    "content": "5:30",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Month Row 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Standup Month Row 22",
+   "role": "region",
+   "bounds": [
+    403.7,
+    697,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-57-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Standup Month Title 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Standup Month Row 22 / Standup Month Title 22",
+   "role": "text",
+   "bounds": [
+    448.7,
+    700.5,
+    48,
+    15
+   ],
+   "selector": "cal-month-event-57-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Standup",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Standup Month Time 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Standup Month Row 22 / Standup Month Time 22",
+   "role": "text",
+   "bounds": [
+    418.7,
+    701.5,
+    24,
+    13
+   ],
+   "selector": "cal-month-event-57-1-time",
+   "check": "xyh",
+   "text": {
+    "content": "9:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Design review Month Row 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Design review Month Row 22",
+   "role": "region",
+   "bounds": [
+    403.7,
+    721,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-57-2",
+   "check": "xywh"
+  },
+  {
+   "name": "Design review Month Title 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Design review Month Row 22 / Design review Month Title 22",
+   "role": "text",
+   "bounds": [
+    453.7,
+    724.5,
+    81,
+    15
+   ],
+   "selector": "cal-month-event-57-2-title",
+   "check": "xyh",
+   "text": {
+    "content": "Design review",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Design review Month Time 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Design review Month Row 22 / Design review Month Time 22",
+   "role": "text",
+   "bounds": [
+    418.7,
+    725.5,
+    29,
+    13
+   ],
+   "selector": "cal-month-event-57-2-time",
+   "check": "xyh",
+   "text": {
+    "content": "10:30",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Team dinner Month Row 24",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 24 / Team dinner Month Row 24",
+   "role": "region",
+   "bounds": [
+    751.1,
+    697,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-59-1",
+   "check": "xywh"
+  },
+  {
+   "name": "Team dinner Month Title 24",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 24 / Team dinner Month Row 24 / Team dinner Month Title 24",
+   "role": "text",
+   "bounds": [
+    786.1,
+    700.5,
+    72,
+    15
+   ],
+   "selector": "cal-month-event-59-1-title",
+   "check": "xyh",
+   "text": {
+    "content": "Team dinner",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Team dinner Month Time 24",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 24 / Team dinner Month Row 24 / Team dinner Month Time 24",
+   "role": "text",
+   "bounds": [
+    757.1,
+    701.5,
+    23,
+    13
+   ],
+   "selector": "cal-month-event-59-1-time",
+   "check": "xyh",
+   "text": {
+    "content": "7:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Year-end numbers Month Row 30",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 30 / Year-end numbers Month Row 30",
+   "role": "region",
+   "bounds": [
+    577.4,
+    805,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-65-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Year-end numbers Month Title 30",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 30 / Year-end numbers Month Row 30 / Year-end numbers Month Title 30",
+   "role": "text",
+   "bounds": [
+    627.4,
+    808.5,
+    107,
+    15
+   ],
+   "selector": "cal-month-event-65-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Year-end numbers",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Year-end numbers Month Time 30",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 30 / Year-end numbers Month Row 30 / Year-end numbers Month Time 30",
+   "role": "text",
+   "bounds": [
+    592.4,
+    809.5,
+    29,
+    13
+   ],
+   "selector": "cal-month-event-65-0-time",
+   "check": "xyh",
+   "text": {
+    "content": "10:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "New Year's Day Month Row 32",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 32 / New Year's Day Month Row 32",
+   "role": "region",
+   "bounds": [
+    924.9,
+    805,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-67-0",
+   "check": "xywh"
+  },
+  {
+   "name": "New Year's Day Month Title 32",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 32 / New Year's Day Month Row 32 / New Year's Day Month Title 32",
+   "role": "text",
+   "bounds": [
+    932.9,
+    808.5,
+    91,
+    15
+   ],
+   "selector": "cal-month-event-67-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "New Year's Day",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Beach, Ana Month Row 34",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 34 / Beach, Ana Month Row 34",
+   "role": "region",
+   "bounds": [
+    1272.3,
+    805,
+    161.7,
+    22
+   ],
+   "selector": "cal-month-event-69-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Beach, Ana Month Title 34",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 34 / Beach, Ana Month Row 34 / Beach, Ana Month Title 34",
+   "role": "text",
+   "bounds": [
+    1319.3,
+    808.5,
+    66,
+    15
+   ],
+   "selector": "cal-month-event-69-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Beach, Ana",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Beach, Ana Month Time 34",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 34 / Beach, Ana Month Row 34 / Beach, Ana Month Time 34",
+   "role": "text",
+   "bounds": [
+    1287.3,
+    809.5,
+    26,
+    13
+   ],
+   "selector": "cal-month-event-69-0-time",
+   "check": "xyh",
+   "text": {
+    "content": "11:00",
+    "size": 11,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Month More Label 22",
+   "path": "Calendar — Month — Light / Body / Reading Pane / Calendar Body / Month Grid / Month Day 22 / Month More 22 / Month More Label 22",
+   "role": "text",
+   "bounds": [
+    409.7,
+    748.5,
+    52,
+    15
+   ],
+   "selector": "cal-month-more-label-22",
+   "check": "xyh",
+   "text": {
+    "content": "+ 4 more",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "accent-text",
+    "colour": "#1F5FD6"
+   },
+   "check_text": "size,weight,colour"
+  }
+ ]
+}

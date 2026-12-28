@@ -2,7 +2,7 @@
 //! States") and its rows in the sidebar.
 
 mod detail;
-mod month;
+pub mod month;
 mod week;
 
 use crate::calendar::answers::{self, Ask};
@@ -300,8 +300,8 @@ impl Draw<'_> {
                 .rounded(px(6.))
                 .bg(self.c("bg.row.hover"))
                 .cursor_pointer()
-                .child(crate::icons::icon("arrow-left", 13., self.c("text.secondary")))
-                .child(text(to.name(), 13., 500., self.c("text.primary")).probe("cal-back-to-label"))
+                .child(crate::icons::icon("arrow-left", 14., self.c("text.secondary")))
+                .child(text(to.name(), 12., 500., self.c("text.primary")).probe("cal-back-to-label"))
                 .on_click(on(cx, |a, _| { a.back(); }))
         });
         let title = div()
@@ -543,7 +543,8 @@ impl Draw<'_> {
                     _ => (date.strftime("%a %-d %b").to_string(), String::new()),
                 };
                 let row = div().id(("cal-day", n)).role(Role::Heading).aria_label(date.strftime("%A %-d %B").to_string()).h_full().px(px(28.)).pt(px(12.)).flex().items_start().gap(px(8.));
-                row.child(text(name, 12., 600., self.c("text.primary")).probe(id("title"))).child(text(sub, 12., 400., faint).probe(id("sub"))).into_any_element()
+                let tone = if d < p.today { faint } else { self.c("text.primary") };
+                row.child(text(name, 12., 600., tone).probe(id("title"))).child(text(sub, 12., 400., faint).probe(id("sub"))).into_any_element()
             }
             Line::Now => {
                 let red = self.c("critical.text");
