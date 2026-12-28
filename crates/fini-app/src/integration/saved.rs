@@ -116,7 +116,8 @@ impl Hub {
         for (changes, id, unsaved) in changed {
             // A removed account has no store here: its state is not written back.
             let Some(s) = saved.get_mut(&id) else { continue };
-            match s.write(&id, changes) {
+            // A panic in one account's store is a write that failed, and no more.
+            match super::guard::caught_now(|| s.write(&id, changes)).unwrap_or_else(|place| Err(format!("panicked at {place}"))) {
                 Ok(()) => s.failing = false,
                 Err(why) => {
                     s.failed(&id, "write", &why);

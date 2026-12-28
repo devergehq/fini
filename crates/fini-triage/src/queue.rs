@@ -210,19 +210,24 @@ impl OpQueue {
         self.ops.get(&op).map(|o| Progress { op, applied: o.threads_done, total: o.threads_total })
     }
 
-    /// Send what is due, in order. Stops at the first batch that must wait
-    /// (offline, or retrying), so changes to one message never reorder.
+    /// Send what is due, in order. An account's changes stop at its first batch
+    /// that must wait, so changes to one message never reorder; the other
+    /// accounts' go on. Offline stops them all.
     pub fn drain(&mut self, now_ms: i64, sink: &mut dyn LabelSink, max_calls: usize) -> DrainReport {
         let mut r = DrainReport::default();
+        let mut waiting: BTreeSet<AccountId> = BTreeSet::new();
+        let mut at = 0;
         while r.calls < max_calls {
-            let Some(b) = self.batches.front_mut() else { break };
-            if b.not_before_ms > now_ms {
-                break;
+            let Some(b) = self.batches.get_mut(at) else { break };
+            if b.not_before_ms > now_ms || waiting.contains(&b.account) {
+                waiting.insert(b.account.clone());
+                at += 1;
+                continue;
             }
             r.calls += 1;
             match sink.batch_modify(&b.account, &b.ids, &b.add, &b.remove) {
                 Ok(()) => {
-                    let b = self.batches.pop_front().unwrap();
+                    let b = self.batches.remove(at).unwrap();
                     r.applied_batches += 1;
                     self.batch_done(&b);
                 }
@@ -234,17 +239,15 @@ impl OpQueue {
                     b.attempts += 1;
                     b.not_before_ms = now_ms + backoff_ms(b.attempts);
                     r.retried += 1;
-                    break;
                 }
                 Err(ProviderError::RateLimited { retry_after_ms }) => {
                     b.attempts += 1;
                     b.not_before_ms = now_ms + retry_after_ms.max(backoff_ms(b.attempts));
                     r.retried += 1;
                     r.rate_limited += 1;
-                    break;
                 }
                 Err(ProviderError::Rejected { status, message }) => {
-                    let b = self.batches.pop_front().unwrap();
+                    let b = self.batches.remove(at).unwrap();
                     r.rejections.push(self.reject(&b, status, message));
                 }
             }
@@ -277,7 +280,9 @@ impl OpQueue {
 
     /// The time the next batch may be sent, if any is waiting.
     pub fn next_due_ms(&self) -> Option<i64> {
-        self.batches.front().map(|b| b.not_before_ms)
+        // Of each account, the first: the others wait behind it.
+        let mut seen = BTreeSet::new();
+        self.batches.iter().filter(|b| seen.insert(&b.account)).map(|b| b.not_before_ms).min()
     }
 
     fn batch_done(&mut self, b: &Batch) {

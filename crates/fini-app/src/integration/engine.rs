@@ -10,6 +10,7 @@
 //!   is only ever held for in-memory work, never across an await.
 
 use futures::StreamExt as _;
+use super::guard::{caught, caught_now, Mutex};
 use super::item::{labels_of, mail_item_verified, NoDns};
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::label::Label;
@@ -20,11 +21,12 @@ use fini_provider::model::{LabelOp, MessageMeta};
 use fini_provider::{Provider, ProviderError};
 use fini_sync::auth::{AccountAuth, Clock};
 use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, RejectedOp, SharedTxtSource, SyncState, SyncStore};
+use fini_sync::status::stopped_text;
 use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
@@ -492,6 +494,8 @@ pub struct Linked {
     /// Messages whose late source is worked in: their marks go once the classes are out
     /// of triage's queue (REQ-PRV-42).
     late_written: Vec<String>,
+    /// `sync` is at work. A panic then leaves triage as it was.
+    syncing: bool,
 }
 
 impl Linked {
@@ -574,6 +578,8 @@ pub const RAW_FETCH_CONCURRENCY: usize = 8;
 /// `AccountSync::take_rejections`; a refusal reverts the change (REQ-TRI-24).
 pub struct OutboxSink<'a> {
     pub accounts: &'a mut BTreeMap<AccountId, Linked>,
+    /// The accounts that panicked taking a change, and where.
+    pub stopped: &'a mut BTreeMap<AccountId, String>,
 }
 
 impl LabelSink for OutboxSink<'_> {
@@ -584,10 +590,17 @@ impl LabelSink for OutboxSink<'_> {
         if ids.is_empty() {
             return Ok(());
         }
-        l.queue_change(ids, add, remove);
-        let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).collect();
-        l.refresh_seen(&ids);
-        Ok(())
+        // Caught here, so that triage's queue stays whole: it keeps the change and
+        // hands it over again later. Handing one over twice changes nothing.
+        let handed = caught_now(|| {
+            l.queue_change(ids, add, remove);
+            let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).collect();
+            l.refresh_seen(&ids);
+        });
+        handed.map_err(|place| {
+            self.stopped.insert(account.clone(), place);
+            QueueError::Transient("Fini stopped".into())
+        })
     }
 }
 
@@ -598,6 +611,7 @@ pub fn health_of(s: &SyncState) -> AccountHealth {
         SyncState::BlockedByAdmin { .. } => AccountHealth::Error("blocked by admin".into()),
         SyncState::ClientInvalid { .. } => AccountHealth::Error("OAuth client invalid".into()),
         SyncState::Error { reason } => AccountHealth::Error(reason.clone()),
+        SyncState::Stopped { address } => AccountHealth::Error(stopped_text(address)),
         _ => AccountHealth::Healthy,
     }
 }
@@ -687,11 +701,32 @@ pub struct Integration {
     /// The poll interval every account syncs at (REQ-SET-21); `None` keeps
     /// fini-sync's default.
     poll_ms: Option<u64>,
+    /// Accounts whose part of a pass panicked, until they have worked for a while.
+    failures: BTreeMap<AccountId, Failure>,
+    /// Accounts that panicked outside their own part of the pass, and where:
+    /// each is put right when its part comes.
+    stopped: BTreeMap<AccountId, String>,
+}
+
+/// An account whose part of a pass panicked.
+struct Failure {
+    in_a_row: u32,
+    /// It is left alone until then.
+    until_ms: i64,
+}
+
+/// An account that has worked for this long after its last panic starts from
+/// the shortest wait again.
+const WORKS_AGAIN_MS: i64 = 5 * 60_000;
+
+/// The wait after `n` panics in a row: 1 s, 2 s, 4 s and so on, 5 minutes at most.
+pub fn wait_ms(n: u32) -> i64 {
+    fini_triage::queue::backoff_ms(n)
 }
 
 impl Integration {
     pub fn new(triage: Triage) -> Self {
-        Integration { hub: Hub::new(triage), accounts: BTreeMap::new(), dns: Arc::new(NoDns), notifier: Box::new(RecordingNotifier::default()), poll_ms: None }
+        Integration { hub: Hub::new(triage), accounts: BTreeMap::new(), dns: Arc::new(NoDns), notifier: Box::new(RecordingNotifier::default()), poll_ms: None, failures: BTreeMap::new(), stopped: BTreeMap::new() }
     }
 
     /// The TXT source sync verifies DKIM/DMARC with, at sync time
@@ -740,13 +775,17 @@ impl Integration {
         self.hub.restore_triage(&id, store.clone());
         self.hub.providers.lock().unwrap().insert(id.clone(), provider.clone());
         self.hub.aliases.lock().unwrap().remove(&id);
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![] });
+        self.failures.remove(&id);
+        self.stopped.remove(&id);
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], syncing: false });
         self.hub.bump();
     }
 
     /// Remove an account: its sync engine, status and mail leave the model.
     pub fn remove_account(&mut self, id: &AccountId) {
         self.accounts.remove(id);
+        self.failures.remove(id);
+        self.stopped.remove(id);
         self.hub.saved.lock().unwrap().remove(id);
         self.hub.providers.lock().unwrap().remove(id);
         self.hub.removed.lock().unwrap().insert(id.clone());
@@ -786,39 +825,125 @@ impl Integration {
         self.take_account_changes();
         let cmds = std::mem::take(&mut *self.hub.cmds.lock().unwrap());
         for c in cmds {
-            match c {
-                Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
-                Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
-                Cmd::PollAccount(a) => {
-                    if let Some(l) = self.accounts.get_mut(&a) {
-                        l.sync.poll_now();
+            // What the user asks for does not sit out the wait after a panic.
+            match &c {
+                Cmd::PollNow => self.failures.values_mut().for_each(|f| f.until_ms = 0),
+                Cmd::PollAccount(a) | Cmd::Reauth(a) | Cmd::FullResync(a) => {
+                    if let Some(f) = self.failures.get_mut(a) {
+                        f.until_ms = 0;
                     }
                 }
-                Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
-                Cmd::FullResync(a) => self.full_resync(&a),
-                Cmd::RefreshSendAs(a) => {
-                    if let Some(l) = self.accounts.get_mut(&a) {
-                        let _ = l.sync.refresh_send_as().await;
-                    }
+                _ => {}
+            }
+            let of = match &c {
+                Cmd::Reauth(a) | Cmd::PollAccount(a) | Cmd::FullResync(a) | Cmd::RefreshSendAs(a) => Some(a.clone()),
+                _ => None,
+            };
+            if let Err(place) = caught(self.run(c, now_ms)).await {
+                match of {
+                    Some(a) => self.put_right(&a, place, now_ms).await,
+                    None => tracing::error!(%place, "sync: a request stopped with a panic"),
                 }
-                Cmd::FetchBodies(list) => self.fetch_bodies(list).await,
             }
         }
         self.flush(now_ms);
         let ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
         for id in ids {
-            self.hand_over(&id, now_ms);
-            if !self.keep_local(&id) {
+            if let Some(place) = self.stopped.remove(&id) {
+                self.put_right(&id, place, now_ms).await;
+            }
+            if self.failures.get(&id).is_some_and(|f| now_ms < f.until_ms) {
                 continue;
             }
-            let l = self.accounts.get_mut(&id).unwrap();
-            let written = std::mem::take(&mut l.late_written);
-            l.sync.late_done(&written);
-            l.sync.tick().await;
-            with_priority(Priority::Sync, self.after_sync(&id, now_ms)).await;
-            self.hub.save_triage();
+            match caught(self.pass(&id, now_ms)).await {
+                Ok(()) if self.failures.get(&id).is_some_and(|f| now_ms >= f.until_ms + WORKS_AGAIN_MS) => {
+                    self.failures.remove(&id);
+                }
+                Ok(()) => {}
+                Err(place) => self.put_right(&id, place, now_ms).await,
+            }
         }
-        self.hub.update_badge();
+        if let Err(place) = caught_now(|| self.hub.update_badge()) {
+            tracing::error!(%place, "badge: stopped with a panic");
+        }
+    }
+
+    async fn run(&mut self, c: Cmd, now_ms: i64) {
+        match c {
+            Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
+            Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
+            Cmd::PollAccount(a) => {
+                if let Some(l) = self.accounts.get_mut(&a) {
+                    l.sync.poll_now();
+                }
+            }
+            Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
+            Cmd::FullResync(a) => self.full_resync(&a),
+            Cmd::RefreshSendAs(a) => {
+                if let Some(l) = self.accounts.get_mut(&a) {
+                    let _ = l.sync.refresh_send_as().await;
+                }
+            }
+            Cmd::FetchBodies(list) => self.fetch_bodies(list).await,
+        }
+    }
+
+    /// One account's part of a pass.
+    async fn pass(&mut self, id: &AccountId, now_ms: i64) {
+        self.hand_over(id, now_ms);
+        if !self.keep_local(id) {
+            return;
+        }
+        let l = self.accounts.get_mut(id).unwrap();
+        l.syncing = true;
+        let written = std::mem::take(&mut l.late_written);
+        l.sync.late_done(&written);
+        l.sync.tick().await;
+        l.syncing = false;
+        with_priority(Priority::Sync, self.after_sync(id, now_ms)).await;
+        self.hub.save_triage();
+    }
+
+    /// The account's part of a pass panicked at `place`. What it holds in memory may be
+    /// changed half way: its sync starts again from the store, and so does its mail in
+    /// triage, unless only sync was at work. What the user decided, the changes that
+    /// wait and which mail is new are kept. Then it waits, longer each time.
+    async fn put_right(&mut self, id: &AccountId, place: String, now_ms: i64) {
+        let Some(l) = self.accounts.get_mut(id) else { return };
+        let f = self.failures.entry(id.clone()).or_insert(Failure { in_a_row: 0, until_ms: 0 });
+        f.in_a_row += 1;
+        let wait = wait_ms(f.in_a_row);
+        f.until_ms = now_ms + wait;
+        // The place only: the message can hold mail.
+        tracing::error!(account = %id.as_str(), %place, in_a_row = f.in_a_row, next_in_s = wait / 1000, "sync: stopped with a panic");
+        let only_sync = std::mem::take(&mut l.syncing);
+        let again = caught(async {
+            let address = self.hub.triage.lock().unwrap().inbox.account(id).map(|a| a.account.email.clone()).unwrap_or_default();
+            self.accounts.get_mut(id).unwrap().sync.start_over(address);
+            if !only_sync {
+                self.hub.triage.lock().unwrap().unload_mail(id);
+                self.accounts.get_mut(id).unwrap().seen.clear();
+                with_priority(Priority::Sync, self.after_sync(id, now_ms)).await;
+                self.hub.save_triage();
+            }
+        });
+        if let Err(place) = again.await {
+            tracing::error!(account = %id.as_str(), %place, "sync: loading the account again stopped with a panic");
+        }
+        let l = &self.accounts[id];
+        let mut status = l.sync.status().clone();
+        status.next_due_ms = Some((now_ms + wait) as u64);
+        if let Some(a) = self.hub.triage.lock().unwrap().inbox.account_mut(id) {
+            a.health = health_of(&status.state);
+        }
+        self.hub.status.lock().unwrap().insert(id.clone(), status);
+        self.hub.bump();
+    }
+
+    /// A whole pass panicked at `place`, outside any one account's part: every
+    /// account is put right in the next.
+    pub fn pass_stopped(&mut self, place: &str) {
+        self.stopped.extend(self.accounts.keys().map(|id| (id.clone(), place.to_string())));
     }
 
     /// See [`fetch_opened`].
@@ -829,7 +954,7 @@ impl Integration {
     /// Drain triage's provider queue into sync's outboxes.
     pub fn flush(&mut self, now_ms: i64) {
         let mut t = self.hub.triage.lock().unwrap();
-        let mut sink = OutboxSink { accounts: &mut self.accounts };
+        let mut sink = OutboxSink { accounts: &mut self.accounts, stopped: &mut self.stopped };
         let r = t.sync_queue(now_ms, &mut sink, usize::MAX);
         if !r.rejections.is_empty() {
             drop(t);
@@ -1022,11 +1147,13 @@ impl Integration {
         fresh.sort_by(|a, b| b.internal_date_ms.cmp(&a.internal_date_ms).then_with(|| a.provider_message_id.cmp(&b.provider_message_id)));
         // Only mail history.list delivered is new: it is screened and may notify. Mail a
         // first sync or a backfill loaded, and mail already held at launch, is not.
-        let mut new_mail = std::mem::take(&mut l.held_new);
-        new_mail.extend(l.sync.take_new_mail());
+        // Both lists stay with the account until the mail is in, so that a pass that
+        // stops half way does not make it old mail.
+        l.held_new.extend(l.sync.take_new_mail());
+        let new_mail = l.held_new.clone();
         // What sync fetched this session; mail already held at launch is not in it.
-        let mut arrived = std::mem::take(&mut l.held_arrived);
-        arrived.extend(l.sync.take_arrivals());
+        l.held_arrived.extend(l.sync.take_arrivals());
+        let arrived = l.held_arrived.clone();
         // The provider was too busy for these: they come in with their source.
         let mut held: Vec<String> = fresh.iter().map(|m| m.provider_message_id.clone()).filter(|id| l.sync.owes_source(id)).collect();
         fresh.retain(|m| !l.sync.owes_source(&m.provider_message_id));
