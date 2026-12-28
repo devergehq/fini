@@ -127,7 +127,7 @@ impl GoogleCredentials {
     /// A valid access token, refreshing if needed.
     pub async fn access_token(
         &self,
-        http: &reqwest::Client,
+        http: &crate::Http,
         endpoints: &GoogleEndpoints,
     ) -> Result<String, TokenError> {
         let mut cached = self.cached.lock().await;

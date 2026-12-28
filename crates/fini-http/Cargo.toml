@@ -1,0 +1,20 @@
+[package]
+name = "fini-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "How long Fini waits for a server: one limit on silence for every request to a mail or calendar provider."
+
+[dependencies]
+bytes = "1"
+http-body = "1"
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }

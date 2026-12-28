@@ -42,7 +42,7 @@ pub const QUERY_INBOX: &str = "in:inbox";
 pub const STATE_LABEL_NAME: &str = fini_core::label::STATE_LABEL;
 
 pub struct GmailProvider {
-    http: reqwest::Client,
+    http: crate::Http,
     endpoints: GoogleEndpoints,
     creds: Arc<GoogleCredentials>,
     /// The account's primary address (for building the state record).
@@ -60,7 +60,8 @@ pub struct GmailProvider {
 /// The server closed or reset the connection instead of answering: a connection
 /// kept from an earlier request may be closed by the time the next one uses it.
 /// Not a timeout, and not a connection that never came about.
-fn closed_before_answer(e: &reqwest::Error) -> bool {
+fn closed_before_answer(e: &fini_http::Error) -> bool {
+    let fini_http::Error::Http(e) = e else { return false };
     use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
     if e.is_timeout() || e.is_connect() {
         return false;
@@ -94,7 +95,7 @@ impl GmailProvider {
         Ok(())
     }
 
-    pub fn new(http: reqwest::Client, endpoints: GoogleEndpoints, creds: Arc<GoogleCredentials>, address: impl Into<String>) -> Self {
+    pub fn new(http: crate::Http, endpoints: GoogleEndpoints, creds: Arc<GoogleCredentials>, address: impl Into<String>) -> Self {
         let pacer = Arc::new(Pacer::new(endpoints.units_per_min));
         Self {
             http,
@@ -154,7 +155,7 @@ impl GmailProvider {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = match req.send().await {
+            let resp = match self.http.send(req).await {
                 Ok(r) => r,
                 Err(e) if method == Method::GET && !resent && closed_before_answer(&e) => {
                     resent = true;
@@ -369,7 +370,7 @@ fn refused(ticket: crate::pace::Ticket<'_>, path: &str, retry_after_ms: Option<u
     held(crate::pace::Held(wait_ms))
 }
 
-pub(crate) fn retry_after_ms(r: &reqwest::Response) -> Option<u64> {
+pub(crate) fn retry_after_ms(r: &fini_http::Reply) -> Option<u64> {
     let v = r.headers().get(reqwest::header::RETRY_AFTER)?;
     v.to_str().ok()?.trim().parse::<u64>().ok().map(|s| s.saturating_mul(1000))
 }
@@ -1043,7 +1044,7 @@ impl Provider for GmailProvider {
         let ticket = self.pacer.acquire(crate::pace::units_for("GET", &path, None)).await.map_err(|h| E::Interrupted(held(h).to_string()))?;
         let token = self.token().await.map_err(|e| E::Failed(e.to_string()))?;
         let url = self.url(&path);
-        let mut resp = self.http.get(url).bearer_auth(token).send().await.map_err(|e| E::Interrupted(e.to_string()))?;
+        let mut resp = self.http.send(self.http.request(Method::GET, url).bearer_auth(token)).await.map_err(|e| E::Interrupted(e.to_string()))?;
         let status = resp.status();
         if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN) {
             let retry_after = retry_after_ms(&resp);

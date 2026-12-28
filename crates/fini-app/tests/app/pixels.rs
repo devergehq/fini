@@ -725,6 +725,7 @@ fn shots_toast() {
                                 draft_gone: false,
                                 send_anyway: false,
                                 seen: Default::default(),
+                                unsure_since_ms: None,
                             };
                             fini_app::compose::engine(&v.model.shared).borrow_mut().sends.push(held);
                             v.model.toast = Some(Toast::sending(8, "k"));
@@ -778,6 +779,7 @@ fn shots_draft_gone() {
                 draft_gone: true,
                 send_anyway: false,
                 seen: Default::default(),
+                unsure_since_ms: None,
             });
             let handle: gpui::AnyWindowHandle = cx.open_window(size(px(w), px(700.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
             cx.run_until_parked();

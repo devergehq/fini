@@ -72,7 +72,7 @@ impl ScheduledQueue for StoreQueue {
 pub struct GoogleTokens {
     secrets: Arc<dyn SecretStore>,
     endpoints: fini_gmail::GoogleEndpoints,
-    http: reqwest::Client,
+    http: fini_gmail::Http,
     creds: tokio::sync::Mutex<HashMap<AccountId, Arc<fini_gmail::GoogleCredentials>>>,
 }
 

@@ -860,7 +860,7 @@ async fn a_write_whose_connection_closes_is_sent_exactly_once() {
 async fn other_failures_of_a_read_are_offline_at_once() {
     let mock = MockGmail::start().await;
     mock.register_client(CLIENT_ID, SECRET);
-    let quick = reqwest::Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+    let quick = fini_gmail::Http::new(fini_http::Limits { silence: Duration::from_millis(300), ..Default::default() });
     let broken = b"HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{\"id\"";
     let long = Duration::from_secs(60);
     for (what, scheme, http, server) in [

@@ -104,6 +104,11 @@ pub async fn run<Q: ScheduledQueue>(
                     failed.push(item.id.clone());
                     ScheduledOutcome::Failed(why)
                 }
+                // It cannot look in Sent, so it never tries this one again by itself.
+                Err(e @ SendError::Unconfirmed(_)) => {
+                    failed.push(item.id.clone());
+                    ScheduledOutcome::Failed(e.to_string())
+                }
                 Err(SendError::DraftGone) => {
                     failed.push(item.id.clone());
                     ScheduledOutcome::DraftGone
