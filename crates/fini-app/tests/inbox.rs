@@ -2795,6 +2795,172 @@ fn tri_47_block_allow_and_always_for_this_sender_survive_a_relaunch() {
     integration::runtime::uninstall();
 }
 
+/// The labels the saved row of message `id` holds, as they are written there.
+fn saved_row(world: &World, id: &str) -> Vec<String> {
+    use fini_sync::SyncStore;
+    world.accts[0].store.message(&AccountId::new("me"), id).unwrap().mailboxes.iter().map(|l| l.to_string()).collect()
+}
+
+/// More syncs than a change made here is laid over what Gmail reports.
+fn past_the_echo(world: &mut World) {
+    for _ in 0..=integration::engine::STALE_ECHO_SYNCS + 1 {
+        world.tick();
+    }
+}
+
+/// The first block on an account creates Gmail's label. A relaunch, Allow, the end of
+/// the time for stale echoes and another relaunch: the mail stays in the inbox.
+#[test]
+fn tri_48_allow_after_the_first_block_ever_holds() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    assert!(!world.gmail("me").s.lock().unwrap().labels.values().any(|n| n == "Fini/Screened Out"), "no such label yet");
+    decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+    past_the_echo(&mut world);
+    assert_eq!(listed_in(&world.hub(), "th-b1"), vec![View::ScreenedOut]);
+    world.relaunch();
+    world.tick();
+
+    let hub = world.hub();
+    on_selected(&hub, View::ScreenedOut, &["th-b1"], "fini.screener.allow");
+    let inbox = vec![View::Inbox, View::Important];
+    assert_eq!(listed_in(&hub, "th-b1"), inbox, "at once");
+    past_the_echo(&mut world);
+    assert_eq!(listed_in(&world.hub(), "th-b1"), inbox, "after the echo time");
+    world.relaunch();
+    world.tick();
+    assert_eq!(listed_in(&world.hub(), "th-b1"), inbox, "after a relaunch");
+    integration::runtime::uninstall();
+}
+
+/// Allow on a mail that came through a list, from the window: the address on that mail
+/// is unblocked with it, and another blocked address on the list is not.
+#[test]
+fn tri_48_allow_on_list_mail_unblocks_the_address_on_it_and_no_other() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    let via_list = |world: &mut World, id: &str, who: &str| {
+        world.next_date += 1000;
+        let d = world.next_date;
+        world.gmail("me").deliver(id, ("Someone", who), &format!("Hello {id}"), "List-Id: Studio <news.studio.example>\r\n", None, d);
+        world.tick();
+        world.tick();
+    };
+    for (id, who) in [("a", "ann@x.example"), ("b", "bob@x.example")] {
+        arrive(&mut world, id, who);
+        decide(&world.hub(), &format!("th-{id}"), &["fini.screener.block"]);
+        via_list(&mut world, &format!("{id}l"), who);
+        assert_eq!(listed_in(&world.hub(), &format!("th-{id}l")), vec![View::ScreenedOut]);
+    }
+    let hub = world.hub();
+    on_selected(&hub, View::ScreenedOut, &["th-al"], "fini.screener.allow");
+    via_list(&mut world, "al2", "ann@x.example");
+    via_list(&mut world, "bl2", "bob@x.example");
+    let hub = world.hub();
+    let blocked = |id: &str| listed_in(&hub, &format!("th-{id}")) == vec![View::ScreenedOut];
+    assert_eq!(["a", "al", "al2", "b", "bl", "bl2"].map(blocked), [false, false, false, true, true, true]);
+    integration::runtime::uninstall();
+}
+
+/// Once Gmail gave the label its id, the row has the id and not the name. Rows an
+/// earlier version saved with the name are put right at the first launch, and only then:
+/// it reads every row.
+#[test]
+fn tri_48_rows_hold_the_labels_id_once_gmail_gave_one() {
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+    world.tick();
+    let me = AccountId::new("me");
+    let name = "Fini/Screened Out".to_string();
+    let id = world.accts[0].store.label_names(&me).into_iter().find(|(_, n)| *n == name).unwrap().0;
+    let has = |world: &World| (saved_row(world, "b1").contains(&id), saved_row(world, "b1").contains(&name));
+    assert_eq!(has(&world), (true, false));
+
+    let store = world.accts[0].store.clone();
+    let mark = "rows/names-checked";
+    let by_name = || {
+        let mut row = store.message(&me, "b1").unwrap();
+        row.mailboxes.remove(&id);
+        row.mailboxes.insert(name.clone()).unwrap();
+        store.put_message(&me, row);
+    };
+    // A store of 0.1.36: the row by name, and no mark.
+    by_name();
+    store.save_states(&me, vec![(mark.into(), None)]).unwrap();
+    assert_eq!(has(&world), (false, true));
+    world.relaunch();
+    world.tick();
+    assert_eq!(has(&world), (true, false));
+    assert!(store.saved_state(&me, mark).unwrap().is_some());
+    // With the mark the rows are not read again.
+    by_name();
+    world.relaunch();
+    world.tick();
+    assert_eq!(has(&world), (false, true));
+    assert_eq!(listed_in(&world.hub(), "th-b1"), vec![View::ScreenedOut], "still blocked");
+    integration::runtime::uninstall();
+}
+
+/// `Fini/Screened Out` taken off in Gmail or on another Mac: the mail leaves Blocked
+/// here too, now and after a relaunch, and goes where its class label puts it. Also
+/// where the row still has the label by its name.
+#[test]
+fn tri_48_a_block_label_taken_off_elsewhere_leaves_blocked_here() {
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    for by_name in [false, true] {
+        let mut world = screened_world(|_| {});
+        // Never let in: classed Notification. Let in first, blocked later: Important.
+        arrive(&mut world, "n1", "blocked@x.example");
+        decide(&world.hub(), "th-n1", &["fini.screener.block"]);
+        arrive(&mut world, "i1", "once.allowed@x.example");
+        decide(&world.hub(), "th-i1", &["fini.screener.allow"]);
+        world.tick();
+        on_selected(&world.hub(), View::Inbox, &["th-i1"], "fini.screener.block");
+        past_the_echo(&mut world);
+        let me = AccountId::new("me");
+        let out = "Fini/Screened Out".to_string();
+        let store = world.accts[0].store.clone();
+        let name_of = |l: &String| store.label_names(&me).get(l).cloned().unwrap_or_else(|| l.clone());
+        for (id, class) in [("n1", "Fini/Notification"), ("i1", "Fini/Important")] {
+            assert_eq!(listed_in(&world.hub(), &format!("th-{id}")), vec![View::ScreenedOut]);
+            let classes: Vec<_> = saved_row(&world, id).iter().map(name_of).filter(|n| ["Fini/Critical", "Fini/Important", "Fini/Notification", "Fini/Marketing"].contains(&n.as_str())).collect();
+            assert_eq!(classes, [class], "{id}");
+            if by_name {
+                let lid = store.label_names(&me).into_iter().find(|(_, n)| *n == out).unwrap().0;
+                let mut row = store.message(&me, id).unwrap();
+                assert!(row.mailboxes.remove(&lid));
+                row.mailboxes.insert(out.clone()).unwrap();
+                store.put_message(&me, row);
+            }
+            {
+                let g = world.gmail("me");
+                let mut s = g.s.lock().unwrap();
+                s.hid += 1;
+                let h = s.hid;
+                s.messages.get_mut(id).unwrap().labels.insert("INBOX".into());
+                s.history.push((h, Change::LabelsAdded { provider_message_id: id.into(), mailbox_ids: vec!["INBOX".into()] }));
+            }
+            echo_label_removed(world.gmail("me"), id, &out);
+        }
+        world.tick();
+        for relaunched in [false, true] {
+            if relaunched {
+                world.relaunch();
+                world.tick();
+            }
+            let hub = world.hub();
+            assert_eq!(listed_in(&hub, "th-n1"), vec![View::Other, View::Notifications], "by name {by_name}, relaunched {relaunched}");
+            assert_eq!(listed_in(&hub, "th-i1"), vec![View::Inbox, View::Important], "by name {by_name}, relaunched {relaunched}");
+        }
+        integration::runtime::uninstall();
+    }
+}
+
 /// The bytes saved for "me" under `key`.
 fn saved_bytes(world: &World, key: &str) -> Option<Vec<u8>> {
     use fini_sync::SyncStore;

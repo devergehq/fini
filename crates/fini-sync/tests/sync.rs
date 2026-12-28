@@ -1149,3 +1149,125 @@ async fn prv_28_refused_label_creation_sets_change_aside_and_sync_continues() {
     assert_eq!(r[0].status, 400);
     assert!(r[0].message.contains("Invalid label name"), "{}", r[0].message);
 }
+
+// ---------------- labels held by name in a cached row (REQ-TRI-48) ----------------
+
+const MARK: &str = "rows/names-checked";
+const MUTED: &str = "Fini/Muted";
+
+impl H {
+    fn marked(&self) -> bool {
+        self.store.saved_state(&self.account(), MARK).unwrap().is_some()
+    }
+
+    /// (by id, by name): how the row of `id` holds `Fini/Muted`.
+    fn muted(&self, id: &str) -> (bool, bool) {
+        let (names, row) = (self.store.label_names(&self.account()), self.cached_labels(id));
+        (row.iter().any(|l| names.get(l).is_some_and(|n| n == MUTED)), row.iter().any(|l| l == MUTED))
+    }
+}
+
+fn mute(id: &str) -> LabelOp {
+    LabelOp { message_ids: vec![id.into()], add: vec![MUTED.into()], remove: vec![] }
+}
+
+/// A change waits offline over a relaunch with the label's name in the row. However it
+/// ends, the row has the id once there is one, whether the rows were marked as checked
+/// before the change or not; and nothing is marked while the name is left.
+#[tokio::test]
+async fn tri_48_a_name_in_a_row_becomes_the_id_however_its_change_ends() {
+    for marked in [true, false] {
+        for end in ["accepted", "label refused", "change refused"] {
+            let at = format!("{end}, marked before: {marked}");
+            let mut h = harness().await;
+            h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+            let ids: Vec<String> = h.sync.inbox().into_iter().map(|m| m.provider_message_id).collect();
+            assert!(h.marked(), "no row holds a name");
+            if !marked {
+                h.store.save_state(&h.account(), MARK, None).unwrap();
+            }
+            h.mock.go_offline();
+            h.sync.apply_local(vec![mute(&ids[0])]);
+            h.relaunched();
+            h.run(61).await;
+            assert_eq!((h.muted(&ids[0]), h.marked()), ((false, true), marked), "{at}: still waiting");
+
+            match end {
+                "label refused" => h.mock.script(Some("POST"), "/labels", 400, r#"{"error":{"code":400,"message":"no"}}"#, None, 1000),
+                "change refused" => h.mock.script(Some("POST"), "/messages/batchModify", 400, r#"{"error":{"code":400,"message":"no"}}"#, None, 1000),
+                _ => {}
+            }
+            h.mock.go_online().await;
+            h.run(121).await;
+            assert_eq!(h.sync.status().pending, 0, "{at}");
+            assert_eq!(h.sync.take_rejections().len(), usize::from(end != "accepted"), "{at}");
+            if end == "label refused" {
+                assert_eq!((h.muted(&ids[0]), h.marked()), ((false, true), false), "{at}: no id yet, and not marked");
+                // Later the label can be made, for other mail.
+                h.mock.with(|s| s.clear_scripts());
+                h.sync.apply_local(vec![mute(&ids[1])]);
+                h.run(61).await;
+                h.relaunched();
+                h.run(61).await;
+            }
+            assert_eq!(h.muted(&ids[0]), (true, false), "{at}");
+            h.relaunched();
+            h.run(31).await;
+            assert!(h.marked(), "{at}: done");
+        }
+    }
+}
+
+/// Taking a change back out of what waits can leave the name it was written with.
+#[tokio::test]
+async fn tri_48_a_name_left_by_a_dropped_change_becomes_the_id() {
+    let mut h = harness().await;
+    h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+    let id = h.sync.inbox()[0].provider_message_id.clone();
+    h.sync.apply_local(vec![mute(&id)]);
+    h.run(31).await;
+    assert_eq!((h.muted(&id), h.marked()), ((true, false), true));
+    h.mock.go_offline();
+    h.sync.apply_local(vec![LabelOp { message_ids: vec![id.clone()], add: vec![], remove: vec![MUTED.into()] }]);
+    h.sync.drop_waiting(fini_core::label::is_fini_name).unwrap();
+    assert_eq!((h.muted(&id), h.marked()), ((false, true), false));
+    h.relaunched();
+    h.run(61).await;
+    assert_eq!((h.muted(&id), h.marked()), ((true, false), true));
+}
+
+/// Of two accounts, the one whose label ids are not known is looked through again at the
+/// next launch, and the other is not.
+#[tokio::test]
+async fn tri_48_rows_are_marked_as_checked_per_account_and_only_with_the_ids_known() {
+    let mut h = harness().await;
+    h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+    let (pat, other) = (h.account(), AccountId::new("other"));
+    let mut row = h.store.messages(&pat)[0].clone();
+    let id = row.provider_message_id.clone();
+    row.mailboxes.insert(MUTED).unwrap();
+    for a in [&pat, &other] {
+        h.store.put_message(a, row.clone());
+        h.store.save_state(a, MARK, None).unwrap();
+    }
+    let mut names = h.store.label_names(&pat);
+    names.insert("Label_77".into(), MUTED.into());
+    h.store.set_label_names(&pat, names.clone());
+    h.mock.go_offline();
+    let state = |h: &H, a: &AccountId| {
+        let m = h.store.message(a, &id).unwrap().mailboxes;
+        (m.contains("Label_77"), m.contains(MUTED), h.store.saved_state(a, MARK).unwrap().is_some())
+    };
+    for known in [false, true] {
+        if known {
+            h.store.set_label_names(&other, names.clone());
+        }
+        for a in [&pat, &other] {
+            h.sync.account = a.clone();
+            h.relaunched();
+            h.run(61).await;
+        }
+        assert_eq!(state(&h, &pat), (true, false, true), "{known}");
+        assert_eq!(state(&h, &other), (known, !known, known));
+    }
+}
