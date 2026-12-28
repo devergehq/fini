@@ -94,6 +94,8 @@ struct Late {
 const LISTED: &str = "resync/listed/";
 /// Saved state: the ids to ask for, because the resync did not list them.
 const UNLISTED: &str = "resync/unlisted";
+/// Saved state: the rows of earlier versions were looked through for labels held by name.
+const NAMES_CHECKED: &str = "rows/names-checked";
 
 /// A page of a full sync that is being fetched. Only in memory: after a restart the page
 /// is listed again.
@@ -171,6 +173,8 @@ pub struct AccountSync {
     unlisted: VecDeque<String>,
     /// Asking waits for the next sync that works: an answer failed.
     look_up_paused: bool,
+    /// `NAMES_CHECKED` is saved, or this launch has done it.
+    names_checked: bool,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
     /// Local DKIM/DMARC re-verification at sync (REQ-SEC-14); `None` turns it off.
@@ -181,14 +185,30 @@ pub struct AccountSync {
     poll_ms: u64,
 }
 
-/// Takes label `id` off a message's row, also where the row has it by name: Fini writes
-/// the name while Gmail has not given the label an id yet, and a name left behind would
-/// put the label back.
-fn take_label(m: &mut MessageMeta, id: &str, names: &HashMap<String, String>) {
-    m.mailboxes.remove(id);
-    if let Some(name) = names.get(id) {
+/// Takes a label off a message's row, given by id or by name, under both: Fini writes the
+/// name while Gmail has not given the label an id yet, and what is left behind would put
+/// the label back.
+fn take_label(m: &mut MessageMeta, label: &str, names: &HashMap<String, String>) {
+    m.mailboxes.remove(label);
+    if let Some(name) = names.get(label) {
         m.mailboxes.remove(name);
+    } else if let Some((id, _)) = names.iter().find(|(_, n)| *n == label) {
+        m.mailboxes.remove(id);
     }
+}
+
+/// Fini's labels a row holds by name although `names` has their id: the row gets the id.
+/// Not the Screener's: its name in the row is what keeps mail waiting there when Gmail
+/// drops the label (REQ-TRI-16). Returns whether the row changed.
+fn names_to_ids(m: &mut MessageMeta, names: &HashMap<String, String>) -> bool {
+    let mut changed = false;
+    for (id, name) in names.iter().filter(|(id, n)| id != n && fini_core::label::is_fini_name(n)) {
+        if fini_core::Label::parse(name) != fini_core::Label::Screener && m.mailboxes.remove(name) {
+            let _ = m.mailboxes.insert(id.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 impl AccountSync {
@@ -227,6 +247,7 @@ impl AccountSync {
             progressed: false,
             unlisted: VecDeque::new(),
             look_up_paused: true,
+            names_checked: false,
             next_poll_ms: 0,
             local_auth: None,
             rejected: Vec::new(),
@@ -234,6 +255,7 @@ impl AccountSync {
         };
         s.refresh_pending();
         s.unlisted = s.store.saved_state(&s.account, UNLISTED).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        s.names_checked = matches!(s.store.saved_state(&s.account, NAMES_CHECKED), Ok(Some(_)));
         match s.store.saved_states(&s.account, LATE) {
             Ok(marks) => {
                 let read = |(k, v): (String, Vec<u8>)| Some((k.strip_prefix(LATE)?.to_string(), serde_json::from_slice(&v).ok()?));
@@ -576,6 +598,7 @@ impl AccountSync {
         if matches!(self.status.state, SyncState::Offline | SyncState::Error { .. }) {
             self.status.state = SyncState::Syncing;
         }
+        self.check_names();
         with_priority(Priority::Interactive, self.flush_outbox()).await?;
         self.fetch_owed().await?;
         let budget = self.fetch_per_cycle.saturating_mul(WITH_SOURCE);
@@ -969,7 +992,30 @@ impl AccountSync {
         (answered, metas, None)
     }
 
-    /// Replace label names with Gmail ids, creating labels that do not exist yet.
+    /// Rows an earlier version saved with a label's name, whose id is known by now, get the
+    /// id. Once per store, as it reads every row: since then a row gets the id when the
+    /// change that wrote the name is sent (`resolve_label_names`).
+    fn check_names(&mut self) {
+        if std::mem::replace(&mut self.names_checked, true) {
+            return;
+        }
+        let names = self.store.label_names(&self.account);
+        if names.is_empty() {
+            return;
+        }
+        for mut m in self.store.messages(&self.account) {
+            if names_to_ids(&mut m, &names) {
+                self.store.put_message(&self.account, m);
+            }
+        }
+        // Saved last: cut off or refused, the next launch looks again.
+        if let Err(e) = self.store.save_states(&self.account, vec![(NAMES_CHECKED.into(), Some(vec![1]))]) {
+            tracing::warn!(account = %self.account.as_str(), error = %e, "sync: the mark that the rows were checked could not be saved");
+        }
+    }
+
+    /// Replace label names with Gmail ids, creating labels that do not exist yet, in the
+    /// operations and in the rows of their messages.
     /// On failure, names the label that failed.
     async fn resolve_label_names(&mut self, ops: &mut [LabelOp]) -> Result<(), (String, ProviderError)> {
         let names = self.store.label_names(&self.account);
@@ -991,6 +1037,13 @@ impl AccountSync {
         if !created.is_empty() {
             let mut names = names;
             names.extend(created.into_iter().map(|(n, id)| (id, n)));
+            for id in ops.iter().flat_map(|op| &op.message_ids) {
+                if let Some(mut m) = self.store.message(&self.account, id) {
+                    if names_to_ids(&mut m, &names) {
+                        self.store.put_message(&self.account, m);
+                    }
+                }
+            }
             self.store.set_label_names(&self.account, names);
         }
         Ok(())
@@ -1294,13 +1347,13 @@ impl AccountSync {
                 Change::LabelsRemoved { provider_message_id, mailbox_ids } => {
                     if let Some(mut m) = self.store.message(&self.account, &provider_message_id) {
                         for l in &mailbox_ids {
-                            // Other labels of Fini's own keep their name here: mail in the
+                            // The Screener's label keeps its name here: mail in the
                             // Screener stays there when Gmail drops the label (REQ-TRI-16).
                             match names.get(l).map(|n| fini_core::Label::parse(n)) {
-                                Some(fini_core::Label::Class(_)) => take_label(&mut m, l, &names),
-                                _ => {
+                                Some(fini_core::Label::Screener) => {
                                     m.mailboxes.remove(l);
                                 }
+                                _ => take_label(&mut m, l, &names),
                             }
                         }
                         self.store.put_message(&self.account, m);
