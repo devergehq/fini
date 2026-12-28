@@ -11,7 +11,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 const MONTHS: &str = "calendar:month|";
@@ -141,6 +141,12 @@ impl Months {
         self.refused.contains_key(&(month, calendar.to_string()))
     }
 
+    /// Whether all of a time was read. A month read in another time zone has
+    /// other edges: until it is read again, the days there were not.
+    pub fn covers(&self, calendar: &str, from_ms: i64, to_ms: i64) -> bool {
+        self.have.iter().any(|(k, m)| k.1 == calendar && m.from_ms <= from_ms && to_ms <= m.to_ms)
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.have.values().any(|m| m.events.iter().any(|b| b.id == id))
     }
@@ -172,7 +178,7 @@ impl Months {
 
     /// Take in a month that came. The row to store, and whether what is shown
     /// changes.
-    pub(super) fn take(&mut self, came: Came) -> (Option<Row>, bool) {
+    pub(crate) fn take(&mut self, came: Came) -> (Option<Row>, bool) {
         let Came { key, month, at } = came;
         let Some(mut month) = month else {
             return (None, self.refused.insert(key, at).is_none());
@@ -255,12 +261,12 @@ impl Months {
     pub fn events(&self, calendar: &str, from_ms: i64, to_ms: i64, zone: &TimeZone) -> Vec<Brief> {
         let mut months: Vec<&Month> = self.have.iter().filter(|(k, _)| k.1 == calendar).map(|(_, m)| m).collect();
         months.sort_by_key(|m| std::cmp::Reverse(m.read_ms));
-        let mut out: Vec<Brief> = vec![];
+        let (mut out, mut there): (Vec<Brief>, HashSet<&str>) = (vec![], HashSet::new());
         for (i, m) in months.iter().enumerate() {
             for b in m.events.iter() {
                 let Some(at) = span(&b.when, zone) else { continue };
                 let newer = months[..i].iter().any(|n| n.read_ms > m.read_ms && n.touches(at));
-                if at.0 < to_ms && at.1 > from_ms && !newer && !out.iter().any(|o| o.id == b.id) {
+                if at.0 < to_ms && at.1 > from_ms && !newer && there.insert(&b.id) {
                     out.push(b.clone());
                 }
             }

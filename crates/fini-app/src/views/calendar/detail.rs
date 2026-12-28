@@ -20,8 +20,8 @@ const GUESTS: usize = 100;
 impl Draw<'_> {
     pub(super) fn detail(&self, w: f32, cx: &mut Context<MainView>) -> AnyElement {
         let (p, b) = (self.p, &self.p.book);
-        let at = p.selected.expect("an open event is selected");
-        let e = p.entry(at);
+        let open = p.detail.as_ref().expect("an open event has its detail");
+        let e = &open.entry;
         let copy = e.copy(p.shown);
         let ev = copy.event();
         let (first, faint) = (self.c("text.primary"), self.c("text.tertiary"));
@@ -83,7 +83,8 @@ impl Draw<'_> {
             row("user-round", "organiser", line)
         });
         let own = copy.answer();
-        let guests = (!ev.guests.is_empty()).then(|| {
+        // Of an event of a month only the user's own answer is known.
+        let guests = (!ev.guests.is_empty() && !copy.brief).then(|| {
             let rows = ev.guests.iter().take(GUESTS).enumerate().map(|(n, g)| {
                 let id = move |part: &str| format!("cal-guest-{n}{part}");
                 let (name, letters) = if g.me { ("You".to_string(), "ME".into()) } else { (say::name(&g.person).to_string(), say::initials(&g.person)) };
@@ -113,7 +114,7 @@ impl Draw<'_> {
             let list = div().debug_selector(|| "cal-guests".into()).w_full().pt(px(6.)).flex().flex_col().gap(px(6.)).children(rows.collect::<Vec<_>>()).children(more);
             row("users", "guests", div().flex().flex_col().gap(px(3.)).child(tx(say::guest_line(ev, own), 13., 16., 500., first, false).probe("cal-detail-guest-line")).child(list))
         });
-        let answerable: Vec<_> = e.copies.iter().enumerate().filter(|(_, c)| c.answer().is_some()).collect();
+        let answerable: Vec<_> = e.copies.iter().enumerate().filter(|(_, c)| c.answer().is_some() && !open.gone).collect();
         let several = answerable.len() > 1;
         let own_rows = answerable.into_iter().enumerate().map(|(n, (_, c))| row("message-square-reply", &format!("answer-{n}"), self.answer(n, e, c, several, cx))).collect::<Vec<_>>();
         let about = Some(ev.description.trim()).filter(|d| !d.is_empty()).map(|d| row("file-text", "about", div().child(self.about(d))));
@@ -138,6 +139,7 @@ impl Draw<'_> {
                     .children(self.narrow.then(|| self.back(cx)))
                     .child(chips)
                     .child(tx(e.title.clone(), 20., 24., 600., first, false).probe("cal-detail-title"))
+                    .children(open.note.map(|n| tx(n, 13., 18., 400., self.c("text.secondary"), false).probe("cal-detail-missing")))
                     .child(row("clock-3", "time", time))
                     .children(join)
                     .children(place)

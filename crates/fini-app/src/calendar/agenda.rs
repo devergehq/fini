@@ -20,7 +20,7 @@ const DAY: i64 = 24 * 60 * 60_000;
 /// How often the list of calendars and the later days are read again.
 const HOURLY: i64 = 60 * 60_000;
 /// Today and the next 7 days.
-const NEAR_DAYS: i64 = 8;
+pub(super) const NEAR_DAYS: i64 = 8;
 /// Today and the next 30 days.
 const ALL_DAYS: i64 = 31;
 
@@ -80,7 +80,7 @@ pub struct Agenda {
     old: Option<Vec<Upcoming>>,
     said: Said,
     /// The days Week and Month show around these.
-    pub(super) months: Months,
+    pub(crate) months: Months,
 }
 
 /// One range of one calendar, read.
@@ -212,6 +212,8 @@ pub enum Came {
     Month(months::Came),
     /// No more months come; why, when it stopped early.
     MonthsEnded(Option<CalendarError>),
+    /// An event that was opened; `None` when Google has it no more.
+    Event(super::live::Opened, Result<Option<Event>, CalendarError>),
 }
 
 /// Answers given in Fini that a read may not show yet.

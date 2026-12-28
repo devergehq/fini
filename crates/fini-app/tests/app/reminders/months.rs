@@ -157,9 +157,10 @@ fn win_33_months_neither_remind_nor_count(cx: &mut TestAppContext) {
     // Not in the days Agenda has read: they come with the months alone.
     put(&r.cal, "primary", vec![invite("last month", "2026-11-10T10:00:00+11:00"), invite("in two months", "2027-02-10T10:00:00+11:00"), invite("today", "2026-12-22T10:10:00+11:00")]);
     background(&r.cal);
-    live::show_months(vec![NOV, DEC, FEB]);
+    let window = live::window();
+    window.borrow_mut().months = vec![NOV, DEC, FEB];
     r.tick(cx, now + 60_000);
-    live::show_months(vec![]);
+    drop(window);
     assert_eq!(background(&r.cal), ["month primary"; 3]);
     let stored = kept("client", "calendar:month|");
     assert_eq!(stored, ["calendar:month|2026-11-01|primary", "calendar:month|2026-12-01|primary", "calendar:month|2027-02-01|primary"]);
@@ -298,9 +299,10 @@ fn win_33_old_months_go_without_google(cx: &mut TestAppContext) {
     r.shared.borrow_mut().settings = settings();
     let last = at("2026-12-31T23:50:00+11:00");
     r.tick(cx, last);
-    live::show_months(vec![NOV, DEC]);
+    let window = live::window();
+    window.borrow_mut().months = vec![NOV, DEC];
     r.tick(cx, last);
-    live::show_months(vec![]);
+    drop(window);
     store().put_state(&client(), "calendar:month|2026-10-01|primary", b"not json").unwrap();
     assert_eq!(kept("client", "calendar:month|").len(), 3);
     *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));

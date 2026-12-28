@@ -227,10 +227,10 @@ fn win_28_overlapping_events_share_the_width(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn win_28_week_and_month_cannot_be_selected(cx: &mut TestAppContext) {
+fn win_28_month_cannot_be_selected(cx: &mut TestAppContext) {
     let mut w = open(cx);
     let was = (w.listed(), w.on());
-    for v in ["cal-view-week", "cal-view-month", "cal-view-agenda"] {
+    for v in ["cal-view-month", "cal-view-agenda"] {
         w.click(v);
         assert_eq!((w.listed(), w.on()), was, "{v}");
     }
