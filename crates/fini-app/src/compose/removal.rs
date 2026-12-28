@@ -66,6 +66,9 @@ impl ComposeEngine {
         self.left.insert(account.clone());
 
         let gone: Vec<String> = self.sends.iter().filter(|s| self.stoppable(s, account)).map(|s| s.key.clone()).collect();
+        if self.sends.iter().any(|s| s.unsure_since_ms.is_some() && gone.contains(&s.key)) {
+            self.notices.push(NOT_CONFIRMED.into());
+        }
         self.sends.retain(|s| !gone.contains(&s.key));
         for k in &gone {
             self.aside.remove(k);
@@ -128,7 +131,7 @@ impl ComposeEngine {
             SendState::Queued { error } => error == UNREACHED,
             _ => false,
         };
-        self.sends.iter().any(|s| s.account == account.as_str() && sending(&s.state))
+        self.sends.iter().any(|s| s.account == account.as_str() && (s.unsure_since_ms.is_some() || sending(&s.state)))
     }
 
     /// At a start, for an account whose removal was cut off: what was on its
@@ -142,7 +145,7 @@ impl ComposeEngine {
     /// new. A message that was on its way and did not arrive goes too.
     pub(super) fn after_removal(&mut self, done: Done) -> Option<Done> {
         match done {
-            Done::Sent { key, result: Err(e) } if self.doomed.remove(&key) => {
+            Done::Sent { key, result: Err(e) } | Done::NotChecked { key, error: e } if self.doomed.remove(&key) => {
                 let retried = self.sends.iter().any(|s| s.key == key && s.attempts > 1);
                 let sure = never_sent(&e, retried);
                 tracing::warn!(key = %key, sure, "send: failed after its account was removed; deleted");
@@ -175,7 +178,7 @@ fn never_sent(e: &SendError, retried: bool) -> bool {
         SendError::Rejected(_) | SendError::DraftGone => true,
         SendError::AuthExpired => !retried,
         // Its answer may have been lost on the way back.
-        SendError::Transient(_) => false,
+        SendError::Transient(_) | SendError::Unconfirmed(_) => false,
     }
 }
 

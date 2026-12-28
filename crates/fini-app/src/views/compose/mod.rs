@@ -1224,7 +1224,7 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
         // Waiting for the network is not failing: only a refusal or an overdue send is red.
         let attention = match &s.state {
             SendState::Overdue => true,
-            SendState::Queued { .. } => !status.starts_with("Offline") && !status.ends_with(crate::compose::engine::UNREACHED),
+            SendState::Queued { .. } => !status.starts_with("Offline") && !status.ends_with(crate::compose::engine::UNREACHED) && status != crate::compose::engine::UNSURE,
             _ => false,
         };
         let mut row = div()

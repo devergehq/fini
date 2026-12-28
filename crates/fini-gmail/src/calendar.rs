@@ -16,7 +16,7 @@ use std::sync::Arc;
 const IMPORTED: &str = "finiImported";
 
 pub struct GoogleCalendar {
-    pub http: reqwest::Client,
+    pub http: crate::Http,
     pub endpoints: GoogleEndpoints,
     pub creds: Arc<GoogleCredentials>,
     pub opener: Arc<dyn BrowserOpener>,
@@ -221,7 +221,7 @@ impl GoogleCalendar {
     /// With the status of a refusal.
     async fn ask(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, (Option<StatusCode>, CalendarError)> {
         let none = |e| (None, e);
-        let offline = |e: reqwest::Error| (None, CalendarError::Offline(e.without_url().to_string()));
+        let offline = |e: fini_http::Error| (None, CalendarError::Offline(e.to_string()));
         let mut url = self.endpoints.calendar.clone();
         url.path_segments_mut().expect("https url").pop_if_empty().extend(["calendar", "v3"]).extend(path);
         for retried in [false, true] {
@@ -237,7 +237,7 @@ impl GoogleCalendar {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(offline)?;
+            let resp = self.http.send(req).await.map_err(offline)?;
             let status = resp.status();
             let retry_after_ms = crate::provider::retry_after_ms(&resp);
             let text = resp.text().await.map_err(offline)?;

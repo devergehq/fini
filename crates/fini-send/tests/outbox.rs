@@ -129,3 +129,44 @@ async fn a_reply_is_sent_once_when_its_conversation_is_gone() {
         assert!(gmail.sent()[0].body.get("threadId").is_none());
     }
 }
+
+/// Whether the message may have gone: only a connection that never came about,
+/// or a clear refusal, says that it has not (REQ-CMP-31).
+#[tokio::test]
+async fn cmp_31_a_send_cut_off_is_unconfirmed_and_one_that_never_left_is_not() {
+    let human = HumanCaller::for_tests();
+    let ms = std::time::Duration::from_millis;
+    let limits = fini_http::Limits { connect: ms(2_000), silence: ms(300), answer: ms(300) };
+    let gmail = MockGmail::start();
+    let to = |url: String| GmailSendProvider::with_base_url(url, Arc::new(StaticTokens("ya29.fake"))).with_limits(limits);
+    let p = to(gmail.url.clone());
+    for how in [&gmail.drop_reply, &gmail.stall_reply] {
+        *how.lock().unwrap() = true;
+        let r = fini_core::send(&human, &p, msg("x")).await;
+        assert!(matches!(r, Err(SendError::Unconfirmed(_))), "{r:?}");
+        *how.lock().unwrap() = false;
+    }
+    for (status, unconfirmed) in [(500, true), (502, true), (504, true), (503, false), (429, false)] {
+        *gmail.fail_status.lock().unwrap() = Some(status);
+        let r = fini_core::send(&human, &p, msg("x")).await;
+        assert!(if unconfirmed { matches!(r, Err(SendError::Unconfirmed(_))) } else { matches!(r, Err(SendError::Transient(_))) }, "{status}: {r:?}");
+    }
+    let r = fini_core::send(&human, &to(offline_url()), msg("x")).await;
+    assert!(matches!(&r, Err(SendError::Transient(m)) if m == "network: no connection"), "{r:?}");
+}
+
+/// This queue cannot look in Sent.
+#[tokio::test]
+async fn cmp_31_the_plain_queue_never_repeats_an_unconfirmed_send() {
+    let human = HumanCaller::for_tests();
+    let gmail = MockGmail::start();
+    let p = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    *gmail.drop_reply.lock().unwrap() = true;
+    let mut outbox = Outbox::default();
+    let id = outbox.enqueue(&human, msg("one"), 0);
+    assert_eq!(outbox.flush(&human, &p, 1).await.failed, [id]);
+    *gmail.drop_reply.lock().unwrap() = false;
+    outbox.flush(&human, &p, 2).await;
+    assert_eq!(gmail.sent().len(), 1);
+    assert_eq!(outbox.items()[0].state, OutboxState::Failed("not sure it was sent: the connection failed".into()));
+}

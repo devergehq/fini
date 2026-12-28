@@ -27,6 +27,8 @@ pub struct MockGmail {
     pub gone_threads: Arc<Mutex<Vec<(String, u16)>>>,
     /// Accept the message, then break the connection instead of answering.
     pub drop_reply: Arc<Mutex<bool>>,
+    /// Accept the message, then keep the connection open and say nothing.
+    pub stall_reply: Arc<Mutex<bool>>,
     server: Arc<tiny_http::Server>,
     thread: Option<JoinHandle<()>>,
 }
@@ -38,9 +40,12 @@ impl MockGmail {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let fail_status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
         let drop_reply = Arc::new(Mutex::new(false));
+        let stall_reply = Arc::new(Mutex::new(false));
+        let stalling = stall_reply.clone();
         let gone_threads: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
         let (s, rec, fail, dropping, gone) = (server.clone(), sent.clone(), fail_status.clone(), drop_reply.clone(), gone_threads.clone());
         let thread = std::thread::spawn(move || {
+            let mut unanswered = vec![];
             for mut req in s.incoming_requests() {
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
@@ -73,6 +78,10 @@ impl MockGmail {
                     v.push(RecordedSend { path, authorization: auth, body: json.clone() });
                     v.len()
                 };
+                if *stalling.lock().unwrap() {
+                    unanswered.push(req);
+                    continue;
+                }
                 if *dropping.lock().unwrap() {
                     // Bytes that are no HTTP answer: the client's request
                     // fails at once, as when the connection breaks.
@@ -90,7 +99,7 @@ impl MockGmail {
                 );
             }
         });
-        MockGmail { url, sent, fail_status, gone_threads, drop_reply, server, thread: Some(thread) }
+        MockGmail { url, sent, fail_status, gone_threads, drop_reply, stall_reply, server, thread: Some(thread) }
     }
 
     /// Messages in the mock account's Sent, in order.

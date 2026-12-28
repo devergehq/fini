@@ -82,11 +82,17 @@ struct Scripted {
     remaining: usize,
     /// Close the connection instead of answering.
     hang_up: bool,
+    /// Keep the connection open and never answer.
+    stall: bool,
 }
 
 /// Marks a response the mock does not send: it closes the connection.
 #[derive(Clone)]
 struct HangUp;
+
+/// Marks a request the mock never answers.
+#[derive(Clone)]
+struct Stall;
 
 #[derive(Clone, Debug)]
 struct AuthCode {
@@ -335,6 +341,9 @@ impl MockGmail {
                                 return Err(std::io::Error::other("the mock is offline"));
                             }
                             let r = handle(state, req).await;
+                            if r.extensions().get::<Stall>().is_some() {
+                                std::future::pending::<()>().await;
+                            }
                             match r.extensions().get::<HangUp>() {
                                 Some(_) => Err(std::io::Error::other("the mock hangs up")),
                                 None => Ok(r),
@@ -425,6 +434,14 @@ impl MockGmail {
         })
     }
 
+    /// The same with the calendar granted too.
+    pub fn issue_calendar_token(&self, client_id: &str) -> String {
+        let rt = self.issue_refresh_token(client_id);
+        let scope = [&crate::oauth::BASE_SCOPES[..], &crate::oauth::CALENDAR_SCOPES[..]].concat().join(" ");
+        self.with(|s| s.token_scopes.insert(rt.clone(), scope));
+        rt
+    }
+
     /// Whether `client_id` still has a live grant: Fini's entry on the Google account's
     /// third-party access page.
     pub fn has_grant(&self, client_id: &str) -> bool {
@@ -451,6 +468,7 @@ impl MockGmail {
                 retry_after_secs,
                 remaining: times,
                 hang_up: false,
+                stall: false,
             })
         });
     }
@@ -460,6 +478,13 @@ impl MockGmail {
     pub fn hang_up(&self, method: Option<&str>, path_contains: &str, times: usize) {
         self.script(method, path_contains, 200, "", None, times);
         self.with(|s| s.scripted.back_mut().expect("just scripted").hang_up = true);
+    }
+
+    /// Takes the next `times` requests whose path contains `path_contains` and
+    /// never answers them. The requests are logged.
+    pub fn stall(&self, method: Option<&str>, path_contains: &str, times: usize) {
+        self.script(method, path_contains, 200, "", None, times);
+        self.with(|s| s.scripted.back_mut().expect("just scripted").stall = true);
     }
 
     /// Delete a message for good, as from Trash on another device.
@@ -633,6 +658,9 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         let mut r = json(sc.status, sc.body);
         if sc.hang_up {
             r.extensions_mut().insert(HangUp);
+        }
+        if sc.stall {
+            r.extensions_mut().insert(Stall);
         }
         if let Some(ra) = sc.retry_after_secs {
             r.headers_mut().insert("retry-after", ra.to_string().parse().expect("hv"));
