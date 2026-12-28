@@ -540,7 +540,7 @@ async fn prv_20_a_label_taken_off_leaves_no_name_behind() {
         assert!(row(&h).contains(&lid));
         match in_gmail {
             true => h.mock.external_modify(&id, &[], &[&lid]),
-            false => h.sync.apply_local(vec![label(&[], &[&lid])]),
+            false => drop(h.sync.apply_local(vec![label(&[], &[&lid])])),
         }
         poll(&mut h).await;
         assert!(!row(&h).contains(&lid) && !row(&h).contains("Fini/Important"), "in Gmail: {in_gmail}, {:?}", row(&h));

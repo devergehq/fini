@@ -476,7 +476,7 @@ async fn tri_47_labels_taken_out_of_the_outbox_are_never_sent() {
         sync.apply_local(vec![op(&id, &["Fini/Muted"], &["INBOX"]), op(&id, &["Fini/Important"], &[]), op(&id, &["INBOX"], &["Fini/Muted"]), op(&id, &["STARRED"], &[])]);
         assert_eq!(sync.waiting_with(fini_core::label::is_fini_name).len(), 3);
         sync.drop_waiting(fini_core::label::is_fini_name).unwrap();
-        let left: Vec<LabelOp> = SyncStore::outbox(&*store, &a).into_iter().map(|e| e.op).collect();
+        let left: Vec<LabelOp> = SyncStore::outbox(&*store, &a).into_iter().map(|e| e.queued.op).collect();
         assert_eq!(left, [op(&id, &[], &["INBOX"]), op(&id, &["INBOX"], &[]), op(&id, &["STARRED"], &[])]);
         assert_eq!(sync.status().pending, 3);
         let cached = SyncStore::message(&*store, &a, &id).unwrap().mailboxes;
@@ -489,4 +489,56 @@ async fn tri_47_labels_taken_out_of_the_outbox_are_never_sent() {
     let at_gmail = mock.labels_of(&id);
     assert!(at_gmail.contains("INBOX") && at_gmail.contains("STARRED"), "{at_gmail:?}");
     assert!(!mock.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/labels")), "no Fini label is made at Gmail");
+}
+
+/// An outbox saved before 0.1.41 loads and is sent, and a refused change in it is undone
+/// as a real one (REQ-TRI-24, D216). What a mail had already is saved since, over a
+/// relaunch, and so is a refusal the user has not been told of.
+#[tokio::test]
+async fn tri_24_an_outbox_of_an_older_fini_is_sent_and_a_refusal_survives_a_relaunch() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let a = AccountId::new("pat");
+    let row = |store: &Store, id: &str, change: &dyn Fn(&mut fini_provider::model::Memberships)| {
+        let mut m = SyncStore::message(store, &a, id).unwrap();
+        change(&mut m.mailboxes);
+        SyncStore::put_message(store, &a, m);
+    };
+    let ids: Vec<String>;
+    {
+        let (store, mut sync) = launch(&e, &mock, &clock, None);
+        sync.tick().await;
+        ids = sync.inbox().iter().take(3).map(|m| m.provider_message_id.clone()).collect();
+        // The third has the star at Gmail before Fini sets it.
+        mock.external_modify(&ids[2], &["STARRED"], &[]);
+        run(&mut sync, &clock, 31).await;
+        // As 0.1.40 saved them, with the cache changed at once.
+        store.outbox_push(&a, format!(r#"{{"message_ids":["{}"],"add":["STARRED"],"remove":[]}}"#, ids[0]).as_bytes(), 0).unwrap();
+        row(&store, &ids[0], &|m| drop(m.insert("STARRED")));
+        sync.apply_local(vec![LabelOp { message_ids: vec![ids[2].clone()], add: vec!["STARRED".into()], remove: vec![] }]);
+        store.outbox_push(&a, format!(r#"{{"message_ids":["{}"],"add":[],"remove":["INBOX"]}}"#, ids[1]).as_bytes(), 0).unwrap();
+        row(&store, &ids[1], &|m| drop(m.remove("INBOX")));
+    }
+    let has = |store: &Store, id: &str, l: &str| (SyncStore::message(store, &a, id).unwrap().mailboxes.contains(l), mock.labels_of(id).contains(l));
+    {
+        let (store, mut sync) = launch(&e, &mock, &clock, None);
+        assert_eq!(sync.status().pending, 3, "none lost");
+        // All together, then each star alone.
+        mock.script(Some("POST"), "batchModify", 400, r#"{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}"#, None, 3);
+        run(&mut sync, &clock, 1).await;
+        assert_eq!(sync.status().pending, 0);
+        assert_eq!(has(&store, &ids[0], "STARRED"), (false, false), "undone");
+        assert_eq!(has(&store, &ids[2], "STARRED"), (true, true), "it had the star before");
+        assert_eq!(has(&store, &ids[1], "INBOX"), (false, false), "sent");
+    } // quit before the user is told
+    {
+        let (_store, mut sync) = launch(&e, &mock, &clock, None);
+        run(&mut sync, &clock, 31).await;
+        assert_eq!(sync.status().pending, 0, "a refused change does not wait");
+        let told: Vec<_> = sync.take_rejections().into_iter().map(|r| (r.op.message_ids, r.status)).collect();
+        assert_eq!(told, [(vec![ids[0].clone()], 400), (vec![ids[2].clone()], 400)]);
+    }
+    let (_store, sync) = launch(&e, &mock, &clock, None);
+    assert!(sync.rejections().is_empty(), "said once");
 }

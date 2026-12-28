@@ -20,7 +20,7 @@ use fini_platform::badge::{BadgeController, MailClass as BadgeClass, UnreadCount
 use fini_provider::model::{LabelOp, MessageMeta};
 use fini_provider::{Provider, ProviderError};
 use fini_sync::auth::{AccountAuth, Clock};
-use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, RejectedOp, SharedTxtSource, SyncState, SyncStore};
+use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, SharedTxtSource, SyncState, SyncStore};
 use fini_sync::status::stopped_text;
 use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
@@ -455,8 +455,8 @@ pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
     (classes, counts)
 }
 
-/// One local change sent to the outbox. It is kept while the outbox holds it,
-/// so a refusal can be reverted, and for [`STALE_ECHO_SYNCS`] syncs after the
+/// One local change sent to the outbox. It is kept while the outbox holds it
+/// and for [`STALE_ECHO_SYNCS`] syncs after the
 /// provider accepted it, laid over what sync reports, so a sync that still
 /// carries the old labels (Gmail's history lagging a `batchModify`) cannot
 /// undo it: a message opened and marked read must not turn unread again a
@@ -464,6 +464,8 @@ pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
 /// took the change optimistically.
 #[derive(Clone, Debug)]
 struct Pending {
+    /// The outbox entry it went in.
+    seq: u64,
     message: MessageId,
     add: BTreeSet<Label>,
     remove: BTreeSet<Label>,
@@ -533,9 +535,9 @@ impl Linked {
             remove = ?remove.iter().map(Label::name).collect::<Vec<_>>(),
             "triage: change queued"
         );
-        self.sync.apply_local(vec![op]);
+        let seq = self.sync.apply_local(vec![op])[0];
         for m in ids {
-            self.pending.push(Pending { message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
+            self.pending.push(Pending { seq, message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
         }
     }
 
@@ -575,7 +577,7 @@ pub const RAW_FETCH_CONCURRENCY: usize = 8;
 /// fini-triage's queue drains into this: every batch becomes one label
 /// operation in fini-sync's durable outbox (REQ-PLT-16), applied to the
 /// local cache at once. The provider's answer comes back later through
-/// `AccountSync::take_rejections`; a refusal reverts the change (REQ-TRI-24).
+/// `AccountSync::rejections`; a refusal reverts the change (REQ-TRI-24).
 pub struct OutboxSink<'a> {
     pub accounts: &'a mut BTreeMap<AccountId, Linked>,
     /// The accounts that panicked taking a change, and where.
@@ -757,7 +759,7 @@ impl Integration {
 
     /// Add an account. Its sync verifies DKIM/DMARC at sync time with the
     /// integration's TXT source (REQ-SEC-14) and reports refused label
-    /// changes through `take_rejections` (REQ-TRI-24).
+    /// changes through `rejections` (REQ-TRI-24).
     pub fn add_account(&mut self, info: AccountInfo, provider: Arc<dyn Provider>, store: Arc<dyn SyncStore>, auth: Arc<dyn AccountAuth>, clock: Arc<dyn Clock>) {
         let id = info.account.id.clone();
         let own = vec![info.account.email.clone()];
@@ -777,7 +779,14 @@ impl Integration {
         self.hub.aliases.lock().unwrap().remove(&id);
         self.failures.remove(&id);
         self.stopped.remove(&id);
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], syncing: false });
+        // What still waits from before the last quit.
+        let names = store.label_names(&id);
+        let mut pending = vec![];
+        for e in sync.waiting() {
+            let (add, remove) = labels_in(&e.queued.op, &names);
+            pending.extend(e.queued.op.message_ids.into_iter().map(|m| Pending { seq: e.seq, message: MessageId::new(m), add: add.clone(), remove: remove.clone(), since_accepted: 0 }));
+        }
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], syncing: false });
         self.hub.bump();
     }
 
@@ -1047,9 +1056,8 @@ impl Integration {
             return false;
         }
         // The same out of what is laid over the account's own labels.
-        let label = |x: &String| Label::parse(names.get(x).unwrap_or(x));
         for op in waiting.iter().rev() {
-            let (add, remove): (BTreeSet<Label>, BTreeSet<Label>) = (op.add.iter().map(label).collect(), op.remove.iter().map(label).collect());
+            let (add, remove) = labels_in(op, &names);
             for m in &op.message_ids {
                 if let Some(p) = l.pending.iter_mut().rev().find(|p| p.message.as_str() == m && add.is_subset(&p.add) && remove.is_subset(&p.remove)) {
                     p.add.retain(|l| !add.contains(l));
@@ -1097,11 +1105,8 @@ impl Integration {
             };
             read.iter().for_each(|k| self.notifier.withdraw(k));
         }
-        // 1. Refused changes: revert locally and in the cache, raise a banner.
-        let refused: Vec<RejectedOp> = l.sync.take_rejections();
-        if !refused.is_empty() {
-            Self::revert(&self.hub, l, refused);
-        }
+        // 1. Refused changes: raise a banner.
+        Self::tell_refused(&self.hub, l);
         if l.sync.status().pending == 0 {
             l.age_pending();
         }
@@ -1168,7 +1173,11 @@ impl Integration {
         }
         {
             let mut t = self.hub.triage.lock().unwrap();
-            for (message, add, remove) in changed {
+            for (message, mut add, mut remove) in changed {
+                // What the user changed since the pass began shows, and is sent next.
+                let newer = t.queue.waiting_labels(id, &message);
+                add.retain(|l: &Label| !newer.contains(l));
+                remove.retain(|l: &Label| !newer.contains(l));
                 t.inbox.apply_delta(id, &LabelDelta { message, add, remove });
             }
         }
@@ -1352,46 +1361,32 @@ impl Integration {
         l.late_written.extend(late.into_iter().map(|(id, _)| id));
     }
 
-    fn revert(hub: &Hub, l: &mut Linked, refused: Vec<RejectedOp>) {
+    /// Says which changes the provider refused, and lays them over its labels no longer.
+    /// Sync has undone them in the cache; the window follows with whatever else changed
+    /// there, and mail that is not loaded yet loads without them (REQ-TRI-24).
+    fn tell_refused(hub: &Hub, l: &mut Linked) {
+        let refused = l.sync.rejections();
+        if refused.is_empty() {
+            return;
+        }
         let account = l.sync.account.clone();
-        let mut t = hub.triage.lock().unwrap();
+        let names = l.names();
+        let mut banners = vec![];
         for r in refused {
-            let mut threads: BTreeSet<ThreadKey> = BTreeSet::new();
-            let mut revert = vec![];
-            let mut what = "the change";
-            for id in &r.op.message_ids {
-                let mid = MessageId::new(id.clone());
-                let Some(pos) = l.pending.iter().rposition(|p| p.message == mid) else { continue };
-                let p = l.pending.remove(pos);
-                what = change_name(&p.add, &p.remove);
-                let inverse = LabelDelta { message: mid.clone(), add: p.remove.clone(), remove: p.add.clone() };
-                t.inbox.apply_delta(&account, &inverse);
-                if let Some(m) = t.inbox.message(&fini_triage::MessageKey { account: account.clone(), message: mid.clone() }) {
-                    threads.insert(ThreadKey { account: account.clone(), thread: m.thread_id.clone() });
-                }
-                // The cache took the change optimistically; put it back.
-                if let Some(mut cached) = l.store.message(&account, id) {
-                    for x in &p.add {
-                        cached.mailboxes.remove(&x.name());
-                        if let Some(lid) = id_for(&l.store.label_names(&account), x) {
-                            cached.mailboxes.remove(&lid);
-                        }
-                    }
-                    for x in &p.remove {
-                        let lid = id_for(&l.store.label_names(&account), x).unwrap_or_else(|| x.name());
-                        let _ = cached.mailboxes.insert(lid);
-                    }
-                    l.store.put_message(&account, cached);
-                }
-                revert.push((account.clone(), inverse));
-            }
-            l.refresh_seen(&r.op.message_ids);
+            l.pending.retain(|p| p.seq != r.seq);
+            // Mail deleted meanwhile is not said to be refused.
+            let threads: BTreeSet<ThreadKey> = r.op.message_ids.iter()
+                .filter_map(|id| l.store.message(&account, id))
+                .map(|m| ThreadKey { account: account.clone(), thread: ThreadId::new(m.provider_thread_id) })
+                .collect();
             if !threads.is_empty() {
-                let rej = Rejection { op: 0, label: what.into(), status: r.status, message: r.message.clone(), threads: threads.into_iter().collect(), revert };
-                t.banners.push(rej.banner());
+                let (add, remove) = labels_in(&r.op, &names);
+                let rej = Rejection { op: r.seq, label: change_name(&add, &remove).into(), status: r.status, message: r.message, threads: threads.into_iter().collect(), revert: vec![] };
+                banners.push(rej.banner());
             }
         }
-        drop(t);
+        hub.triage.lock().unwrap().banners.extend(banners);
+        l.sync.take_rejections();
         hub.bump();
     }
 
@@ -1403,7 +1398,7 @@ impl Integration {
 
     /// Outbox entries still waiting for the provider.
     pub fn outbox_len(&self, account: &AccountId) -> usize {
-        self.accounts.get(account).map(|l| l.store.outbox(account).len()).unwrap_or(0)
+        self.accounts.get(account).map(|l| l.sync.waiting().len()).unwrap_or(0)
     }
 }
 
@@ -1426,9 +1421,10 @@ fn change_name(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> &'static str 
     }
 }
 
-fn id_for(names: &HashMap<String, String>, l: &Label) -> Option<String> {
-    let n = l.name();
-    names.iter().find(|(_, v)| **v == n).map(|(k, _)| k.clone())
+/// The labels a queued operation adds and removes, by name.
+fn labels_in(op: &LabelOp, names: &HashMap<String, String>) -> (BTreeSet<Label>, BTreeSet<Label>) {
+    let label = |x: &String| Label::parse(names.get(x).unwrap_or(x));
+    (op.add.iter().map(label).collect(), op.remove.iter().map(label).collect())
 }
 
 /// The thread key for a shell thread id, if triage knows it.

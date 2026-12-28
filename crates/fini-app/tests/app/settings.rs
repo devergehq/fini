@@ -819,7 +819,7 @@ const NOT_READ: &[(&str, &str)] = &[
 
 /// Live rows without a key: the pane edits them, or they only tell something.
 const LIVE_ROWS: &[&str] = &[
-    "Default mail app", "Description", "Short label", "Colour", "Ownership", "Send-as addresses", "Name", "Screen first-time senders", "OAuth client", "Status",
+    "Default mail app", "Description", "Colour", "Ownership", "Send-as addresses", "Name", "Screen first-time senders", "OAuth client", "Status",
     "Re-authenticate…", "Full Resync…", "Revoke Access and Remove…", "Screener", "Possibly-critical keywords", "Shortcuts", "Conflicts", "Restore Preset Shortcuts",
     "Signatures", "Allow notifications", "Per-account", "Remote content exceptions", "Encrypt local mail cache", "Usage analytics", "Data folder", "Settings file",
     "Time zone", "Accounts", "Calendar permission",

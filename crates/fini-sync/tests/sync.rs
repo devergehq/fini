@@ -1172,8 +1172,8 @@ fn mute(id: &str) -> LabelOp {
 }
 
 /// A change waits offline over a relaunch with the label's name in the row. However it
-/// ends, the row has the id once there is one, whether the rows were marked as checked
-/// before the change or not; and nothing is marked while the name is left.
+/// ends, no name is left: the row has the id once Gmail took the change, and neither when
+/// it refused it (D216), whether the rows were marked as checked before the change or not.
 #[tokio::test]
 async fn tri_48_a_name_in_a_row_becomes_the_id_however_its_change_ends() {
     for marked in [true, false] {
@@ -1202,15 +1202,16 @@ async fn tri_48_a_name_in_a_row_becomes_the_id_however_its_change_ends() {
             assert_eq!(h.sync.status().pending, 0, "{at}");
             assert_eq!(h.sync.take_rejections().len(), usize::from(end != "accepted"), "{at}");
             if end == "label refused" {
-                assert_eq!((h.muted(&ids[0]), h.marked()), ((false, true), false), "{at}: no id yet, and not marked");
+                assert_eq!((h.muted(&ids[0]), h.marked()), ((false, false), true), "{at}: undone, so no name is left");
                 // Later the label can be made, for other mail.
                 h.mock.with(|s| s.clear_scripts());
                 h.sync.apply_local(vec![mute(&ids[1])]);
                 h.run(61).await;
                 h.relaunched();
                 h.run(61).await;
+                assert_eq!(h.muted(&ids[1]), (true, false), "{at}: the other mail");
             }
-            assert_eq!(h.muted(&ids[0]), (true, false), "{at}");
+            assert_eq!(h.muted(&ids[0]), (end == "accepted", false), "{at}");
             h.relaunched();
             h.run(31).await;
             assert!(h.marked(), "{at}: done");

@@ -182,6 +182,12 @@ impl OpQueue {
         self.batches.len()
     }
 
+    /// The labels of one message that waiting batches change.
+    pub fn waiting_labels(&self, account: &AccountId, message: &MessageId) -> BTreeSet<Label> {
+        let of = self.batches.iter().filter(|b| b.account == *account && b.ids.contains(message));
+        of.flat_map(|b| b.add.iter().chain(&b.remove)).cloned().collect()
+    }
+
     /// Thread changes not yet confirmed by the provider ("5 changes
     /// waiting").
     pub fn waiting_changes(&self) -> usize {
