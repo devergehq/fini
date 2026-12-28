@@ -59,6 +59,8 @@ struct Live {
     book: Arc<Book>,
     status: Vec<Status>,
     ask: Option<i64>,
+    /// The months on screen, by their first days; the loop reads them.
+    months: Vec<Date>,
     /// The person clicked Retry since the loop's last pass.
     retry: bool,
     /// The sidebar asks on every frame: worked out once a minute.
@@ -118,6 +120,15 @@ pub fn retry() {
 
 pub fn take_retry() -> bool {
     LIVE.with_borrow_mut(|l| std::mem::take(&mut l.retry))
+}
+
+/// The months a window shows days of outside Agenda's; none when it closes.
+pub fn show_months(months: Vec<Date>) {
+    LIVE.with_borrow_mut(|l| l.months = months);
+}
+
+pub fn shown_months() -> Vec<Date> {
+    LIVE.with_borrow(|l| l.months.clone())
 }
 
 pub fn take_ask() -> Option<i64> {

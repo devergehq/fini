@@ -764,7 +764,15 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             ("GET", "") => {
                 let Some(held) = (if calendar == "primary" { Some(&s.events) } else { s.other_events.get(&calendar) }) else { return json(404, fixtures::ERROR_404) };
                 let items: Vec<_> = held.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str()) && in_range(e, &q)).map(calendar_view).collect();
-                ok(&calendar_page(items, s.calendar_page, &q))
+                let page = calendar_page(items, s.calendar_page, &q);
+                ok(&q.get("fields").map_or(page.clone(), |f| partial(&page, &mut f.chars().peekable())))
+            }
+            ("GET", id) => {
+                let held = if calendar == "primary" { Some(&s.events) } else { s.other_events.get(&calendar) };
+                match held.into_iter().flatten().find(|e| e["id"] == id.trim_start_matches('/')) {
+                    Some(e) => ok(&calendar_view(e)),
+                    None => json(404, fixtures::ERROR_404),
+                }
             }
             _ if calendar != "primary" => json(403, fixtures::ERROR_404),
             ("POST", "/import") => {
@@ -1022,6 +1030,35 @@ fn calendar_view(e: &serde_json::Value) -> serde_json::Value {
         }
     }
     e
+}
+
+/// The parts of `v` that a `fields` parameter names: `a,b(c,d)`.
+fn partial(v: &serde_json::Value, mask: &mut std::iter::Peekable<std::str::Chars>) -> serde_json::Value {
+    let mut out = serde_json::json!({});
+    loop {
+        let mut name = String::new();
+        while let Some(c) = mask.next_if(|c| !",()".contains(*c)) {
+            name.push(c);
+        }
+        let got = match (mask.next_if_eq(&'('), &v[&name]) {
+            (None, got) => got.clone(),
+            (Some(_), serde_json::Value::Array(all)) => {
+                let inner = mask.clone();
+                partial(&serde_json::Value::Null, mask);
+                all.iter().map(|x| partial(x, &mut inner.clone())).collect()
+            }
+            (Some(_), one) => match partial(one, mask) {
+                _ if one.is_null() => one.clone(),
+                got => got,
+            },
+        };
+        if !got.is_null() {
+            out[&name] = got;
+        }
+        if mask.next() != Some(',') {
+            return out;
+        }
+    }
 }
 
 /// Whether an event overlaps `timeMin..timeMax`; a day counts in UTC.
