@@ -585,12 +585,12 @@
   },
   {
    "name": "Personal Label",
-   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Label",
    "role": "text",
    "bounds": [
     38,
     513,
-    148,
+    54,
     16
    ],
    "selector": "sidebar-label-personal",
@@ -619,12 +619,12 @@
   },
   {
    "name": "Deverge Label",
-   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Label",
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name / Deverge Label",
    "role": "text",
    "bounds": [
     38,
     545,
-    144,
+    52,
     16
    ],
    "selector": "sidebar-label-deverge",
@@ -653,12 +653,12 @@
   },
   {
    "name": "Client Label",
-   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Label",
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Name / Client Label",
    "role": "text",
    "bounds": [
     38,
     577,
-    148,
+    36,
     16
    ],
    "selector": "sidebar-label-client",

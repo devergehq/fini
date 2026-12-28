@@ -998,19 +998,40 @@
    "fill": "$acct-personal"
   },
   {
-   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
-   "name": "Personal Label",
-   "type": "text",
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Name",
+   "name": "Personal Name",
+   "type": "frame",
    "depth": 5,
    "x": 38,
    "y": 513,
    "w": 148,
+   "h": 16
+  },
+  {
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Label",
+   "name": "Personal Label",
+   "type": "text",
+   "depth": 6,
+   "x": 38,
+   "y": 513,
+   "w": 54,
    "h": 16,
    "fontSize": 13,
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
    "content": "Personal"
+  },
+  {
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Folders Chevron",
+   "name": "Personal Folders Chevron",
+   "type": "icon",
+   "depth": 6,
+   "x": 97,
+   "y": 515,
+   "w": 12,
+   "h": 12,
+   "fill": "$faint"
   },
   {
    "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Count",
@@ -1049,19 +1070,40 @@
    "fill": "$acct-work"
   },
   {
-   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Label",
-   "name": "Deverge Label",
-   "type": "text",
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name",
+   "name": "Deverge Name",
+   "type": "frame",
    "depth": 5,
    "x": 38,
    "y": 545,
    "w": 144,
+   "h": 16
+  },
+  {
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name / Deverge Label",
+   "name": "Deverge Label",
+   "type": "text",
+   "depth": 6,
+   "x": 38,
+   "y": 545,
+   "w": 52,
    "h": 16,
    "fontSize": 13,
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
    "content": "Deverge"
+  },
+  {
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name / Deverge Folders Chevron",
+   "name": "Deverge Folders Chevron",
+   "type": "icon",
+   "depth": 6,
+   "x": 95,
+   "y": 547,
+   "w": 12,
+   "h": 12,
+   "fill": "$faint"
   },
   {
    "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Count",
@@ -1100,19 +1142,40 @@
    "fill": "$acct-client"
   },
   {
-   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Label",
-   "name": "Client Label",
-   "type": "text",
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Name",
+   "name": "Client Name",
+   "type": "frame",
    "depth": 5,
    "x": 38,
    "y": 577,
    "w": 148,
+   "h": 16
+  },
+  {
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Name / Client Label",
+   "name": "Client Label",
+   "type": "text",
+   "depth": 6,
+   "x": 38,
+   "y": 577,
+   "w": 36,
    "h": 16,
    "fontSize": 13,
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
    "content": "Client"
+  },
+  {
+   "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Name / Client Folders Chevron",
+   "name": "Client Folders Chevron",
+   "type": "icon",
+   "depth": 6,
+   "x": 79,
+   "y": 579,
+   "w": 12,
+   "h": 12,
+   "fill": "$faint"
   },
   {
    "path": "Window — Unified Inbox — Dark / Body / Sidebar / Accounts Section / Client Item / Client Count",
@@ -1691,7 +1754,7 @@
    "type": "rectangle",
    "depth": 5,
    "x": 233,
-   "y": 226,
+   "y": 176,
    "w": 3,
    "h": 61,
    "fill": "$acct-client"
@@ -1833,7 +1896,7 @@
    "type": "rectangle",
    "depth": 5,
    "x": 233,
-   "y": 305,
+   "y": 255,
    "w": 3,
    "h": 61,
    "fill": "$acct-personal"
@@ -1975,7 +2038,7 @@
    "type": "rectangle",
    "depth": 5,
    "x": 233,
-   "y": 384,
+   "y": 334,
    "w": 3,
    "h": 61,
    "fill": "$acct-work"
@@ -2117,7 +2180,7 @@
    "type": "rectangle",
    "depth": 5,
    "x": 233,
-   "y": 463,
+   "y": 413,
    "w": 3,
    "h": 61,
    "fill": "$acct-client"
@@ -2259,7 +2322,7 @@
    "type": "rectangle",
    "depth": 5,
    "x": 233,
-   "y": 542,
+   "y": 492,
    "w": 3,
    "h": 61,
    "fill": "$acct-work"

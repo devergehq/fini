@@ -229,12 +229,12 @@
   },
   {
    "name": "Personal Label",
-   "path": "Window — Thread Reading — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
+   "path": "Window — Thread Reading — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Label",
    "role": "text",
    "bounds": [
     38,
     513,
-    148,
+    54,
     16
    ],
    "selector": "sidebar-label-personal",

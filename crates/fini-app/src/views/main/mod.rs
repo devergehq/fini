@@ -19,7 +19,7 @@ use gpui::{
 };
 use crate::keymap::keystroke::Stroke;
 use crate::views::question;
-use model::{Dialog, Overlay, Pane, Placement, WindowModel};
+use model::{Dialog, Overlay, Pane, Placement, WindowModel, AUTH_MARK};
 
 pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<crate::compose::engine::QuitState>);
 
@@ -838,8 +838,8 @@ impl MainView {
         }
         let mut accounts_started = false;
         for (i, (label_text, view)) in entries.into_iter().enumerate() {
-            let selected = self.model.sidebar_lit(view.as_ref());
             let account_id = if view.is_none() { self.model.sidebar_account(i) } else { None };
+            let selected = account_id.as_ref().map_or_else(|| self.model.sidebar_lit(view.as_ref()), |a| self.model.filter.contains(a));
             let account = account_id.is_some();
             let heading_row = view.is_none() && !account;
             let count = counts.get(i).cloned().flatten();
@@ -937,21 +937,33 @@ impl MainView {
                 let color = self.model.shared.borrow().mailbox.account(a).map(|e| e.color).unwrap_or(0);
                 row = row.child(div().size(px(8.)).rounded_full().flex_none().bg(crate::theme::to_hsla(t.account_color(color))));
                 if !rail {
-                    row = row.child(
-                        div()
-                            .id(("sidebar-disclosure", i))
-                            .debug_selector(move || format!("sidebar-disclosure-{i}"))
-                            .role(Role::DisclosureTriangle)
-                            .aria_label(format!("Show folders of {label_text}"))
-                            .aria_expanded(open)
-                            .flex_1()
-                            .child(text(label_text.clone(), fg, 13.0, 400.0).probe(format!("sidebar-label-{item}")))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.model.click_disclosure(i);
-                                this.after_change(window, cx);
-                            })),
-                    );
+                    // The triangle follows the name and is as high as the row; the
+                    // rest of the row, the name too, is the account filter's.
+                    let triangle = div()
+                        .id(("sidebar-disclosure", i))
+                        .debug_selector(move || format!("sidebar-disclosure-{i}"))
+                        .role(Role::DisclosureTriangle)
+                        .aria_label(format!("Show folders of {label_text}"))
+                        .aria_expanded(open)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(22.))
+                        .h(px(30.))
+                        .my(px(-7.))
+                        .child(crate::icons::icon(if open { "chevron-down" } else { "chevron-right" }, 12.0, h(t, "text.tertiary")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.model.click_disclosure(i);
+                            this.after_change(window, cx);
+                        }));
+                    // A long name gives way; what follows it never does.
+                    let (name, auth) = label_text.strip_suffix(AUTH_MARK).map_or((label_text.as_str(), None), |n| (n, Some(AUTH_MARK.trim_start())));
+                    let word = |s: &str| text(s.to_string(), fg, 13.0, if selected { 600.0 } else { 400.0 }).whitespace_nowrap();
+                    let auth = auth.map(|a| word(a).flex_none().pl(px(4.)).debug_selector(move || format!("sidebar-auth-{i}")));
+                    let name = word(name).min_w_0().overflow_hidden().text_ellipsis().probe(format!("sidebar-label-{item}"));
+                    row = row.child(div().flex_1().min_w_0().flex().items_center().child(name).children(auth).child(triangle));
                 }
             } else {
                 if let Some(name) = icon {
