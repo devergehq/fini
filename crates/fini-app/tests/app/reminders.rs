@@ -407,6 +407,45 @@ fn set_28_reminders_come_from_the_synced_events(cx: &mut TestAppContext) {
     assert_eq!(*r.cal.calls.lock().unwrap(), ["upcoming", "upcoming"], "read every five minutes, not every tick");
 }
 
+/// Google takes every calendar request and never answers. The read ends by itself as
+/// one that failed, so Retry reads again at once, with no restart.
+#[gpui::test]
+fn prv_44_the_calendar_is_read_again_after_a_silent_server(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    for a in &mut r.shared.borrow_mut().settings.accounts {
+        a.calendar_access = a.id == "client";
+    }
+    let (mock, account) = fini_app::integration::runtime::runtime().block_on(async {
+        let mock = fini_sync::test_support::MockGmail::start_empty().await;
+        let limits = fini_http::Limits { silence: Duration::from_millis(300), ..Default::default() };
+        let account = fini_sync::test_support::google_account_with(&mock, "client", "patrick@client.example", limits);
+        (mock, account)
+    });
+    mock.with(|s| s.events.push(serde_json::json!({"id": "m", "iCalUID": "m", "summary": "Design review: onboarding", "status": "confirmed",
+        "start": {"dateTime": "2026-12-22T10:30:00+11:00"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}})));
+    fini_app::integration::hub().unwrap().calendars.lock().unwrap().insert(AccountId::new("client"), account.calendar.clone());
+    let asked = |m: &fini_sync::test_support::MockGmail| m.requests().iter().filter(|r| r.path.contains("/calendar/")).count();
+    mock.stall(Some("GET"), "/calendar/", 100);
+    let until = |r: &mut Rig, cx: &mut TestAppContext, hm: &str, done: &dyn Fn(&Rig) -> bool| {
+        for _ in 0..200 {
+            r.tick(cx, clock(hm));
+            if done(r) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(until(&mut r, cx, "09:00", &|_| asked(&mock) >= 1), "{:?}", mock.requests());
+    // Well past the limit.
+    std::thread::sleep(Duration::from_millis(500));
+    r.tick(cx, clock("09:00"));
+    let before = asked(&mock);
+    mock.with(|s| s.clear_scripts());
+    fini_app::calendar::live::retry();
+    assert!(until(&mut r, cx, "09:01", &|_| asked(&mock) > before), "Retry asked again");
+    assert!(until(&mut r, cx, "10:15", &|r| !r.posted().is_empty()), "the meeting came");
+}
+
 impl Rig {
     /// A banner for the invite, clicked on `action`.
     fn answer(&mut self, cx: &mut TestAppContext, action: &str) -> String {

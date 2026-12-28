@@ -4292,6 +4292,7 @@ fn undo_after_relaunch(cx: &mut TestAppContext, click: bool) {
         draft_gone: false,
         send_anyway: false,
         seen: Default::default(),
+        unsure_since_ms: None,
     };
     let mut s = Stage::relaunched(cx, MemoryStore(Rc::new(RefCell::new(vec![left]))));
     assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the countdown goes on");

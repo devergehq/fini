@@ -89,7 +89,7 @@ pub enum AccessTokenError {
 /// Fresh access tokens for one Google account, refreshed from its stored refresh token.
 pub struct GoogleAccessTokens {
     creds: Arc<GoogleCredentials>,
-    http: reqwest::Client,
+    http: fini_gmail::Http,
     endpoints: GoogleEndpoints,
 }
 
@@ -110,9 +110,12 @@ impl GoogleAccessTokens {
 
 /// [`google_account`], also returning the account's access-token handle.
 pub fn google_account_parts(spec: GoogleAccountSpec) -> Result<GoogleAccount, GoogleAccountError> {
+    parts_over(spec, fini_gmail::http_client())
+}
+
+pub(crate) fn parts_over(spec: GoogleAccountSpec, http: fini_gmail::Http) -> Result<GoogleAccount, GoogleAccountError> {
     let client = GoogleOAuthClient::new(&spec.client_id, &spec.client_secret).map_err(|e| GoogleAccountError(e.to_string()))?;
     let endpoints = spec.origin.endpoints();
-    let http = fini_gmail::http_client();
     let creds = Arc::new(GoogleCredentials::new(client, spec.secrets, fini_gmail::onboarding::refresh_token_key(&spec.account)));
     creds.set_calendar_granted(spec.calendar_granted);
     let provider: Arc<dyn Provider> = Arc::new(GmailProvider::new(http.clone(), endpoints.clone(), creds.clone(), spec.address.clone()));

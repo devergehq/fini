@@ -67,9 +67,22 @@ pub struct StoredSend {
     /// after the send (REQ-CMP-10).
     #[serde(default)]
     pub seen: super::elsewhere::Seen,
+    /// The last try ended at this time without an answer that says what became
+    /// of it. Until Fini has looked in Sent, the message may have gone.
+    #[serde(default)]
+    pub unsure_since_ms: Option<i64>,
 }
 
+/// The provider may still be working on a request it was cut off from, so a
+/// look in Sent proves nothing before this long after it.
+pub const UNSURE_WAIT_MS: i64 = 60_000;
+
 impl StoredSend {
+    /// Whether another try may start, as far as an unconfirmed one goes.
+    pub fn may_try(&self, now: i64) -> bool {
+        self.unsure_since_ms.is_none_or(|t| now - t >= UNSURE_WAIT_MS)
+    }
+
     /// Waiting for an answer to "its draft is no longer in Gmail".
     pub fn asks_about_draft(&self) -> bool {
         self.state == SendState::Overdue && self.draft_gone

@@ -16,7 +16,7 @@ use std::sync::Arc;
 const IMPORTED: &str = "finiImported";
 
 pub struct GoogleCalendar {
-    pub http: reqwest::Client,
+    pub http: crate::Http,
     pub endpoints: GoogleEndpoints,
     pub creds: Arc<GoogleCredentials>,
     pub opener: Arc<dyn BrowserOpener>,
@@ -191,10 +191,10 @@ impl GoogleCalendar {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
+            let resp = self.http.send(req).await.map_err(|e| CalendarError::Offline(e.to_string()))?;
             let status = resp.status();
             let retry_after_ms = crate::provider::retry_after_ms(&resp);
-            let text = resp.text().await.map_err(|e| CalendarError::Offline(e.without_url().to_string()))?;
+            let text = resp.text().await.map_err(|e| CalendarError::Offline(e.to_string()))?;
             if status.is_success() {
                 return serde_json::from_str(&text).map_err(|e| CalendarError::Other(e.to_string()));
             }

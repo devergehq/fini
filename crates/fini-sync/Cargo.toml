@@ -9,6 +9,7 @@ license.workspace = true
 test-support = ["fini-gmail/test-support"]
 
 [dependencies]
+fini-http = { path = "../fini-http" }
 fini-core = { path = "../fini-core" }
 fini-provider = { path = "../fini-provider" }
 fini-store = { path = "../fini-store" }

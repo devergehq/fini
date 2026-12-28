@@ -36,6 +36,12 @@ const OFFLINE: &str = "Offline — will send";
 const WILL_RETRY: &str = " — will retry";
 /// A try that did not get through, while nothing says the Mac is offline.
 pub const UNREACHED: &str = "Could not reach Gmail — will retry";
+/// The provider may have the message or not (REQ-CMP-31).
+pub const UNSURE: &str = "Not sure this was sent. Fini will check Sent before trying again.";
+const SIGN_IN: &str = "Sign in again to send";
+/// On the composer *Edit* opens for such a message, and after its *Discard*.
+pub const MAYBE_SENT: &str = "This message may already have been sent. Check Sent before you send it again.";
+const MAYBE_SENT_DISCARDED: &str = "Discarded here, but the message may already have been sent. Check Sent.";
 /// The Outbox's words for a message whose draft Gmail no longer has.
 const DRAFT_GONE: &str = "Not sent: its draft is no longer in Gmail. It may have been sent from another device";
 /// A draft that could not be fetched is not opened at all.
@@ -148,6 +154,8 @@ pub enum OpenDraft {
 pub enum Done {
     DraftSaved { composer: ComposerId, account: AccountId, rev: u64, result: Result<ProviderDraft, ProviderError> },
     Sent { key: String, result: Result<SendReceipt, SendError> },
+    /// Another try had to begin with a look in Sent, and that failed: nothing was sent.
+    NotChecked { key: String, error: SendError },
     SendAs { account: AccountId, result: Result<Vec<SendAsAlias>, ProviderError> },
     Drafts { account: AccountId, since: u64, result: Result<Vec<(ProviderDraft, Option<Vec<u8>>)>, ProviderError> },
     /// The save found a message in its draft that Fini has not seen.
@@ -1071,6 +1079,7 @@ impl ComposeEngine {
             draft_gone: c.draft_gone,
             send_anyway: false,
             seen: self.seen(&c),
+            unsure_since_ms: None,
         };
         tracing::info!(account = %entry.account, key = %key, release_in_ms = release - now, "send: held");
         // A draft's key comes back when it is cancelled and sent again.
@@ -1148,6 +1157,8 @@ impl ComposeEngine {
         let mut changed = false;
         for i in 0..self.sends.len() {
             let s = &mut self.sends[i];
+            // The clock was set back: the wait starts again, and is never longer.
+            s.unsure_since_ms = s.unsure_since_ms.map(|t| t.min(now));
             if !all && s.state == SendState::Held && now - s.release_at_ms > OVERDUE_MS {
                 tracing::warn!(account = %s.account, key = %s.key, late_ms = now - s.release_at_ms, "send: overdue");
                 s.state = SendState::Overdue;
@@ -1158,7 +1169,7 @@ impl ComposeEngine {
             let s = &self.sends[i];
             let due = match &s.state {
                 SendState::Held => all || s.release_at_ms <= now,
-                SendState::Queued { .. } => self.online && s.next_try_ms <= now,
+                SendState::Queued { .. } => self.online && s.next_try_ms <= now && s.may_try(now),
                 _ => false,
             };
             // At launch the engine can look before the account is connected.
@@ -1192,7 +1203,7 @@ impl ComposeEngine {
                     Some(d) => DraftCheck::Look(d.clone()),
                     None => DraftCheck::Skip,
                 };
-                self.jobs.push(Job::Send { key: s.key.clone(), account: msg.account.clone(), msg, again: s.attempts > 1, draft });
+                self.jobs.push(Job::Send { key: s.key.clone(), account: msg.account.clone(), msg, again: s.attempts > 1 || s.unsure_since_ms.is_some(), draft });
             }
         }
         if changed || self.sends.iter().any(|s| s.state == SendState::Sending) {
@@ -1214,8 +1225,9 @@ impl ComposeEngine {
                 // On its way when the app ended: its hold was over, so it goes
                 // on like any other waiting send, after a look in Sent.
                 SendState::Sending => {
-                    s.state = SendState::Queued { error: UNREACHED.into() };
-                    s.next_try_ms = now;
+                    s.state = SendState::Queued { error: UNSURE.into() };
+                    s.unsure_since_ms = Some(now);
+                    s.next_try_ms = now + super::store::UNSURE_WAIT_MS;
                 }
                 SendState::Held => {
                     if s.release_at_ms > now {
@@ -1267,6 +1279,13 @@ impl ComposeEngine {
             "send_now" => {
                 let now = self.now();
                 let s = &mut self.sends[pos];
+                if s.unsure_since_ms.is_some() {
+                    // As soon as a look in Sent can tell, and not before.
+                    s.next_try_ms = now;
+                    self.persist();
+                    self.release_due(false);
+                    return None;
+                }
                 // Released as a hold due now: it skips the backoff and is
                 // never judged overdue. Offline by choice still holds it.
                 s.send_anyway |= s.asks_about_draft();
@@ -1283,6 +1302,10 @@ impl ComposeEngine {
                 self.persist();
                 let mut c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
                 let id = c.id;
+                if s.unsure_since_ms.is_some() {
+                    c.warnings.retain(|w| w != MAYBE_SENT);
+                    c.warnings.push(MAYBE_SENT.into());
+                }
                 if s.asks_about_draft() {
                     // The person knows: from here it is a new message.
                     c.draft_gone = false;
@@ -1300,6 +1323,9 @@ impl ComposeEngine {
                 let s = self.sends.remove(pos);
                 tracing::info!(account = %s.account, key = %s.key, "send: discarded");
                 self.held.remove(key);
+                if s.unsure_since_ms.is_some() {
+                    self.notices.push(MAYBE_SENT_DISCARDED.into());
+                }
                 self.persist();
                 None
             }
@@ -1323,9 +1349,13 @@ impl ComposeEngine {
 
     /// One send's line in the Outbox (D168).
     pub fn outbox_status(&self, s: &StoredSend) -> String {
+        let unsure = s.unsure_since_ms.is_some();
+        let not_sent = if unsure { "Not sure this was sent" } else { "Not sent" };
         match &s.state {
-            _ if s.state != SendState::Sending && self.strangers.contains(&s.key) => "Not sent: its From address is not one of this account. Edit or Discard".into(),
-            _ if self.cannot_go(s) => "Not sent: its account was removed. Edit or Discard".into(),
+            _ if s.state != SendState::Sending && self.strangers.contains(&s.key) => format!("{not_sent}: its From address is not one of this account. Edit or Discard"),
+            _ if self.cannot_go(s) => format!("{not_sent}: its account was removed. Edit or Discard"),
+            SendState::Queued { error } if unsure && error == SIGN_IN => "Not sure this was sent. Sign in again so Fini can check Sent.".into(),
+            SendState::Queued { .. } if unsure => UNSURE.into(),
             SendState::Held => {
                 let secs = ((s.release_at_ms - self.now()).max(0) + 999) / 1000;
                 format!("Sending in {secs} s")
@@ -1355,6 +1385,7 @@ impl ComposeEngine {
         let more = self.sends.len() - 1;
         let what = match &s.state {
             SendState::Overdue => "was not sent and is waiting in the Outbox",
+            SendState::Queued { .. } if s.unsure_since_ms.is_some() => "may already have been sent and is waiting in the Outbox",
             SendState::Queued { .. } => "has not been sent and is waiting in the Outbox",
             _ => "is waiting to send",
         };
@@ -1427,6 +1458,33 @@ impl ComposeEngine {
     pub(super) fn not_opened(&mut self, token: u64, why: &str) {
         self.opening.retain(|(t, _)| *t != token);
         self.opened.push((token, self.now(), Err(why.into())));
+    }
+
+    /// A try failed: the message waits in the Outbox with the reason.
+    fn wait_after(&mut self, pos: usize, e: &SendError) {
+        let now = self.now();
+        let s = &mut self.sends[pos];
+        // The class only: a provider's text may quote an address.
+        let class = match e {
+            SendError::Transient(_) => "transient",
+            SendError::Unconfirmed(_) => "unconfirmed",
+            SendError::AuthExpired => "auth_expired",
+            SendError::Rejected(_) => "rejected",
+            SendError::DraftGone => "draft_gone",
+        };
+        tracing::warn!(account = %s.account, key = %s.key, attempt = s.attempts, error = class, "send: failed");
+        let error = match e {
+            SendError::Transient(m) if m.starts_with("network") || m.starts_with("offline") => UNREACHED.to_string(),
+            SendError::Transient(m) => format!("{m}{WILL_RETRY}"),
+            SendError::Unconfirmed(_) => UNSURE.to_string(),
+            SendError::AuthExpired => SIGN_IN.to_string(),
+            SendError::Rejected(m) => m.clone(),
+            SendError::DraftGone => DRAFT_GONE.to_string(),
+        };
+        s.state = SendState::Queued { error };
+        // Backoff: 30 s doubling, at most 15 minutes (REQ-CMP-31).
+        let delay = (30_000i64 << s.attempts.min(5)).min(15 * 60 * 1000);
+        s.next_try_ms = now + delay;
     }
 
     /// Apply a finished provider call.
@@ -1539,6 +1597,8 @@ impl ComposeEngine {
                         let s = &mut self.sends[pos];
                         tracing::warn!(account = %s.account, key = %s.key, "send: its draft is gone; asking");
                         s.state = SendState::Overdue;
+                        // A look in Sent came first.
+                        s.unsure_since_ms = None;
                         if !s.draft_gone {
                             // Forget the dead draft: an id kept from here on is
                             // one saved since, for a send or an Edit to use up.
@@ -1556,28 +1616,19 @@ impl ComposeEngine {
                         s.attempts = s.attempts.saturating_sub(1);
                     }
                     Err(e) => {
-                        let s = &mut self.sends[pos];
-                        // The class only: a provider's text may quote an address.
-                        let class = match &e {
-                            SendError::Transient(_) => "transient",
-                            SendError::AuthExpired => "auth_expired",
-                            SendError::Rejected(_) => "rejected",
-                            SendError::DraftGone => "draft_gone",
-                        };
-                        tracing::warn!(account = %s.account, key = %s.key, attempt = s.attempts, error = class, "send: failed");
-                        let error = match &e {
-                            SendError::Transient(m) if m.starts_with("network") || m.starts_with("offline") => UNREACHED.to_string(),
-                            SendError::Transient(m) => format!("{m}{WILL_RETRY}"),
-                            SendError::AuthExpired => "Sign in again to send".to_string(),
-                            SendError::Rejected(m) => m.clone(),
-                            SendError::DraftGone => DRAFT_GONE.to_string(),
-                        };
-                        s.state = SendState::Queued { error };
-                        // Backoff: 30 s doubling, at most 15 minutes (REQ-CMP-31).
-                        let delay = (30_000i64 << s.attempts.min(5)).min(15 * 60 * 1000);
-                        s.next_try_ms = now + delay;
+                        // Every try after an unconfirmed one begins with a look in
+                        // Sent, so only what this one says counts now.
+                        self.sends[pos].unsure_since_ms = matches!(e, SendError::Unconfirmed(_)).then_some(now);
+                        self.wait_after(pos, &e);
                     }
                 }
+                self.persist();
+                self.quit_if_sent();
+            }
+            // Nothing was tried: what was known of the message still holds.
+            Done::NotChecked { key, error } => {
+                let Some(pos) = self.sends.iter().position(|s| s.key == key) else { return };
+                self.wait_after(pos, &error);
                 self.persist();
                 self.quit_if_sent();
             }
@@ -1890,7 +1941,7 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
                         Ok(()) => fini_core::send(h, b.send.as_ref(), msg).await,
                         Err(e) => Err(e),
                     },
-                    Err(e) => Err(e),
+                    Err(error) => return Some(Done::NotChecked { key, error }),
                 },
                 (None, _) => Err(SendError::Rejected("this account cannot send".into())),
                 (_, None) => Err(SendError::Transient("waiting for the app to start".into())),
