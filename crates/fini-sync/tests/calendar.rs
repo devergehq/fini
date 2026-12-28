@@ -241,6 +241,28 @@ async fn the_calendars_read_are_my_own_and_the_ticked_shared_ones() {
     );
 }
 
+/// What a read brings takes the place of what is stored, so one that stops
+/// before the last page must not count as done.
+#[tokio::test]
+async fn a_read_that_does_not_reach_its_last_page_fails() {
+    let (mock, a) = account().await;
+    a.calendar.request_access().await;
+    let ev = |n: usize| json!({"id": format!("e{n}"), "start": {"dateTime": "2026-12-22T10:30:00+11:00"}, "end": {"dateTime": "2026-12-22T11:30:00+11:00"}});
+    let from = 1_797_890_400_000;
+    let day = (from, from + 4 * 3_600_000);
+    mock.with(|s| (s.calendar_page, s.events) = (Some(1), (0..20).map(ev).collect()));
+    mock.clear_requests();
+    assert_eq!(a.calendar.events("primary", day.0, day.1).await.unwrap().len(), 20, "as many pages as are read");
+    assert!(mock.requests().iter().all(|r| r.query.contains("maxResults=2500")), "few and large pages");
+    mock.with(|s| s.events.push(ev(20)));
+    mock.clear_requests();
+    assert!(matches!(a.calendar.events("primary", day.0, day.1).await, Err(CalendarError::Other(_))), "one event more is not left out in silence");
+    assert_eq!(mock.requests().len(), 20, "and it does end");
+    let one = |n: usize| json!({"id": format!("c{n}"), "accessRole": "owner"});
+    mock.with(|s| s.calendar_list = Some((0..21).map(one).collect()));
+    assert!(matches!(a.calendar.calendars().await, Err(CalendarError::Other(_))), "a calendar left out would lose its stored events");
+}
+
 #[tokio::test]
 async fn events_are_read_whole_and_by_the_range_asked_for() {
     let (mock, a) = account().await;

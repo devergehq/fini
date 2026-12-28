@@ -192,7 +192,8 @@ impl GoogleCalendar {
         self.send(method, &[&["calendars", "primary"], path].concat(), query, body).await
     }
 
-    /// Every page's items.
+    /// Every page's items, or an error: never the first pages alone, for what
+    /// is read takes the place of what is stored.
     async fn all(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Vec<Value>, CalendarError> {
         let (mut out, mut page) = (vec![], String::new());
         // A bound, so a server that never ends its pages cannot hold the loop.
@@ -207,10 +208,10 @@ impl GoogleCalendar {
             }
             match v["nextPageToken"].as_str() {
                 Some(n) => page = n.to_string(),
-                None => break,
+                None => return Ok(out),
             }
         }
-        Ok(out)
+        Err(CalendarError::Other("Google Calendar sent more pages than Fini reads".into()))
     }
 
     async fn send(&self, method: Method, path: &[&str], query: &[(&str, &str)], body: Option<Value>) -> Result<Value, CalendarError> {
@@ -326,7 +327,8 @@ impl CalendarApi for GoogleCalendar {
 
     async fn events(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, CalendarError> {
         let (from, to) = (rfc3339(from_ms), rfc3339(to_ms));
-        let q = [("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
+        // The most Google puts on a page; it may still send several.
+        let q = [("maxResults", "2500"), ("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
         Ok(self.all(&["calendars", calendar, "events"], &q).await?.iter().filter_map(agenda_event).collect())
     }
 
