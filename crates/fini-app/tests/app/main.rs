@@ -10,6 +10,7 @@ mod activity;
 mod attachments;
 mod calendar_detail;
 mod calendar_view;
+mod calendar_week;
 mod compose;
 mod compose_ui;
 mod dialog_keys;

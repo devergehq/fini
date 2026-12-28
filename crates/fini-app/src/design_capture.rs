@@ -931,6 +931,20 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
     if scene == "calendar-detail" {
         open_event(&mut model);
     }
+    if matches!(scene, "calendar-week" | "calendar-from-week" | "calendar-past-day") {
+        use crate::calendar::area::{CalendarArea, Mode};
+        crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| {
+            a.turn(w, Mode::Week);
+            let past = jiff::civil::date(2026, 12, 17);
+            let day = a.page(w).and_then(|p| p.book.days.iter().position(|d| d.date == past));
+            if let Some(day) = day.filter(|_| scene == "calendar-past-day") {
+                a.open_day(w, day);
+            }
+        });
+    }
+    if scene == "calendar-from-week" {
+        open_event(&mut model);
+    }
     if scene == "search" {
         search_results(&mut model);
     }
@@ -1112,14 +1126,22 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
         link: None,
     };
     let calendar = |id: &str, primary: bool| CalendarInfo { id: id.into(), name: id.into(), primary, owned: primary, shown: true };
-    let agenda = |own: &[Row], team: &[Row]| {
+    // The days before today are of a month, as Week and Month read them.
+    let agenda = |own: &[Row], team: &[Row], past: &[Row]| {
         let part = |id: &str, rows: &[Row]| Part::new(Range::Near, id, Read { read_ms: CALENDAR_NOW - 7 * 60_000, to_ms: i64::MAX, events: std::sync::Arc::new(rows.iter().map(|r| event(*r)).map(|mut e| { if e.title.starts_with("Design review") { design_review(&mut e) } e }).collect()) }, None);
         let mut a = Agenda::default();
         a.take(Outcome { calendars: Some(vec![calendar("primary", true), calendar("team", false)]), reads: vec![part("primary", own), part("team", team)], failed: None }, CALENDAR_NOW);
+        for (id, rows) in [("primary", past), ("team", &[])] {
+            use crate::calendar::months::{Came, Month};
+            let edge = |s: &str| s.parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+            let events = std::sync::Arc::new(rows.iter().map(|r| fini_provider::calendar::Brief::of(&event(*r))).collect());
+            let month = Month { read_ms: CALENDAR_NOW, from_ms: edge("2026-12-01T00:00:00+11:00"), to_ms: edge("2027-01-01T00:00:00+11:00"), events };
+            a.months.take(Came { key: (jiff::civil::date(2026, 12, 1), id.into()), month: Some(month), at: CALENDAR_NOW });
+        }
         a
     };
     vec![
-        ("personal", agenda(&[("Lunch with Mia", "22T13:00", "22T14:00", "Brunswick St", "", None, 0), ("Dentist", "22T16:30", "22T17:00", "Carlton Dental", "", None, 0)], &[])),
+        ("personal", agenda(&[("Lunch with Mia", "22T13:00", "22T14:00", "Brunswick St", "", None, 0), ("Dentist", "22T16:30", "22T17:00", "Carlton Dental", "", None, 0)], &[], &[("Gym with Ana", "21T17:30", "21T18:30", "", "", None, 0)])),
         (
             "deverge",
             agenda(
@@ -1130,6 +1152,12 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
                     ("Team dinner", "24T19:00", "24T21:30", "Lygon St", "", Some(("Theo Marsh", NeedsAction)), 0),
                 ],
                 &[("Sam Ortiz — annual leave", "22", "23", "", "", None, 0), ("Office closed", "24", "25", "", "", None, 0)],
+                &[
+                    ("Standup", "17T09:00", "17T09:30", "", "Google Meet", None, 6),
+                    ("Team lunch", "17T12:30", "17T13:30", "Lygon St", "", None, 0),
+                    ("Standup", "21T09:00", "21T09:30", "", "Google Meet", None, 6),
+                    ("Sprint planning", "21T10:00", "21T11:00", "", "", None, 0),
+                ],
             ),
         ),
         (
@@ -1140,6 +1168,7 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
                     ("Quarterly numbers review", "22T15:00", "22T15:30", "", "Teams meeting", Some(("Ava Lindqvist", NeedsAction)), 0),
                     ("Contract walkthrough", "23T14:00", "23T15:00", "", "Zoom", Some(("Lena Okoye", Tentative)), 0),
                 ],
+                &[],
                 &[],
             ),
         ),
@@ -1188,7 +1217,9 @@ pub fn show_calendar(shared: &SharedRef, agendas: Vec<(&'static str, crate::cale
     crate::reader::invite::desk().borrow_mut().set_zone(melbourne());
     let of = |a: &fini_core::AccountId| agendas.iter().find(|(id, _)| *id == a.as_str()).map(|(_, x)| x.clone());
     let with = live::accounts(&s.settings).into_iter().map(|a| (a.clone(), of(&a.id).unwrap_or_default())).collect();
-    live::publish(std::sync::Arc::new(book::Book::new(with, melbourne(), book::date(CALENDAR_NOW, &melbourne()), s.settings.calendar.show_declined)));
+    let (with, today, declined): (Vec<_>, _, _) = (with, book::date(CALENDAR_NOW, &melbourne()), s.settings.calendar.show_declined);
+    live::publish_wide(Some(std::sync::Arc::new(book::Book::wide(with.clone(), melbourne(), today, declined, live::week_start(&s.settings)))));
+    live::publish(std::sync::Arc::new(book::Book::new(with, melbourne(), today, declined)));
     live::set_status(live::states(&s.settings, |a| of(a)?.read_at(), |_| 0, |_| None, |_| Default::default()));
 }
 

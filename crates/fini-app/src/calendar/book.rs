@@ -4,11 +4,12 @@
 //! A [`Book`] is made beside the window whenever the events change; the view
 //! only picks from it ([`Shown`], [`grid`]). Nothing here reads a clock.
 
-use super::agenda::{Agenda, Range};
+use super::agenda::{Agenda, Range, NEAR_DAYS};
+use super::months;
 use fini_core::ids::AccountId;
 use fini_provider::calendar::{Event, Response, When};
 use gpui::SharedString;
-use jiff::civil::Date;
+use jiff::civil::{Date, Weekday};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, Zoned};
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,8 @@ pub struct Copy {
     at: usize,
     /// Answered in Fini since the read.
     said: Option<Response>,
+    /// Of a month: Google has more of it than Fini keeps ([`fini_provider::calendar::Brief`]).
+    pub brief: bool,
 }
 
 impl Copy {
@@ -70,7 +73,40 @@ pub struct Entry {
     accounts: u64,
 }
 
+/// When it is, whether it has a start on the clock, and whether it is in the
+/// all-day band. `None` for dates that are none.
+fn time(e: &Event, zone: &TimeZone) -> Option<(i64, i64, bool, bool)> {
+    let (start_ms, end_ms, timed) = match &e.when {
+        When::At { start_ms, end_ms, .. } => (*start_ms, *end_ms.max(start_ms), true),
+        When::Days { from, to } => {
+            let (from, to) = (from.parse::<Date>().ok()?, to.parse::<Date>().ok()?);
+            // The last day is not included; one day at least.
+            let to = to.max(from.checked_add(1.day()).unwrap_or(from));
+            (midnight(from, zone), midnight(to, zone), false)
+        }
+    };
+    Some((start_ms, end_ms, timed, !timed || end_ms - start_ms >= 24 * HOUR))
+}
+
+fn title(e: &Event) -> SharedString {
+    let title = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() { "(No title)".into() } else { title.into() }
+}
+
 impl Entry {
+    /// The same meeting as Google says it is now, for one of its copies. The
+    /// answer stays the one the days show: it may be newer.
+    pub fn told(&self, copy: usize, e: Event, answer: Option<Response>, zone: &TimeZone) -> Entry {
+        let mut out = self.clone();
+        if let Some((start_ms, end_ms, timed, band)) = time(&e, zone) {
+            (out.start_ms, out.end_ms, out.timed, out.band) = (start_ms, end_ms, timed, band);
+        }
+        out.title = title(&e);
+        let c = &mut out.copies[copy];
+        (c.said, c.brief, c.at, c.events) = (answer, false, 0, Arc::new(vec![e]));
+        out
+    }
+
     /// The copy that gives the colour while only the accounts in `shown` are.
     pub fn copy(&self, shown: Accounts) -> &Copy {
         self.copies.iter().find(|c| shown.has(c.account)).unwrap_or(&self.copies[0])
@@ -124,6 +160,17 @@ pub struct Day {
     pub end_ms: i64,
     /// All-day ones first, then by start.
     pub items: Vec<Item>,
+    /// Before last month or after the third month ahead: never read.
+    pub outside: bool,
+    /// The accounts of which a calendar has not been read for this day.
+    unread: u64,
+}
+
+impl Day {
+    /// It may have events that Fini does not know: it must not look free.
+    pub fn is_unread(&self, shown: Accounts) -> bool {
+        self.unread & shown.0 != 0
+    }
 }
 
 /// An invite without an answer.
@@ -231,11 +278,37 @@ fn of_calendar<'a>(a: &'a Agenda, id: &str, zone: &TimeZone) -> Vec<(&'a Arc<Vec
     out
 }
 
+/// The time that the near and the later days of a calendar cover together.
+fn covered(a: &Agenda, id: &str, zone: &TimeZone, today: Date) -> Option<(i64, i64)> {
+    let near = a.read(Range::Near, id)?;
+    // The near days may have been read before midnight: then they have yesterday.
+    let first = Timestamp::from_millisecond(near.to_ms).ok().and_then(|t| t.to_zoned(zone.clone()).date().checked_sub(NEAR_DAYS.days()).ok());
+    let from = first.map_or(today, |d| d.min(today));
+    Some((midnight(from, zone), a.read(Range::Later, id).map_or(near.to_ms, |r| r.to_ms.max(near.to_ms))))
+}
+
 impl Book {
-    /// Put the accounts' events together. This takes time: not on the
-    /// window's thread. `declined`: with the events the user declined.
+    /// Agenda's days: today and the next 30.
     pub fn new(accounts: Vec<(Account, Agenda)>, zone: TimeZone, today: Date, declined: bool) -> Book {
         let dates: Vec<Date> = (0..=DAYS as i64).filter_map(|n| today.checked_add(n.days()).ok()).collect();
+        Book::over(accounts, zone, today, &dates, declined, false)
+    }
+
+    /// The days of Week and Month: whole weeks around the months they reach.
+    pub fn wide(accounts: Vec<(Account, Agenda)>, zone: TimeZone, today: Date, declined: bool, first: Weekday) -> Book {
+        let (from, end) = months::range(today);
+        let from = week_of(from, first);
+        let end = week_of(end.yesterday().unwrap_or(end), first).saturating_add(7.days());
+        let dates: Vec<Date> = (0..).map_while(|n: i64| from.checked_add(n.days()).ok()).take_while(|d| *d <= end).collect();
+        Book::over(accounts, zone, today, &dates, declined, true)
+    }
+
+    /// Put the accounts' events together, for the days from the first of
+    /// `dates` up to the last, which is not one of them. This takes time: not
+    /// on the window's thread. `declined`: with the events the user declined.
+    /// `months`: with what Fini has of whole months; Agenda goes without.
+    fn over(accounts: Vec<(Account, Agenda)>, zone: TimeZone, today: Date, dates: &[Date], declined: bool, months: bool) -> Book {
+        let range = months::range(today);
         let starts: Vec<i64> = dates.iter().map(|d| midnight(*d, &zone)).collect();
         let (first, end) = (starts[0], *starts.last().expect("a day"));
 
@@ -244,21 +317,25 @@ impl Book {
         for (n, (_, agenda)) in accounts.iter().enumerate() {
             for c in agenda.calendars().iter().filter(|c| c.shown) {
                 let calendar: Arc<str> = c.id.as_str().into();
-                for (events, at, read_ms) in of_calendar(agenda, &c.id, &zone) {
+                let near = of_calendar(agenda, &c.id, &zone);
+                // Where Agenda's days have been read they decide: they are read
+                // more often, and a meeting that left them is not in both.
+                let known: HashSet<&str> = near.iter().map(|(v, i, _)| v[*i].id.as_str()).collect();
+                let apart = |e: &Event| {
+                    let touches = |(from, to)| time(e, &zone).is_some_and(|(start, end, ..)| start < to && end.max(start + 1) > from);
+                    !known.contains(e.id.as_str()) && !covered(agenda, &c.id, &zone, today).is_some_and(touches)
+                };
+                let far = if months { agenda.months().events(&c.id, first, end, &zone) } else { vec![] };
+                let far = Arc::new(far.iter().map(fini_provider::calendar::Brief::event).filter(apart).collect::<Vec<_>>());
+                // The months know the answers given since.
+                let far = (0..far.len()).map(|i| (&far, i, i64::MAX));
+                for (events, at, read_ms) in near.iter().copied().chain(far) {
                     let e = &events[at];
-                    let (start_ms, end_ms, timed) = match &e.when {
-                        When::At { start_ms, end_ms, .. } => (*start_ms, *end_ms.max(start_ms), true),
-                        When::Days { from, to } => {
-                            let (Ok(from), Ok(to)) = (from.parse::<Date>(), to.parse::<Date>()) else { continue };
-                            // The last day is not included; one day at least.
-                            let to = to.max(from.checked_add(1.day()).unwrap_or(from));
-                            (midnight(from, &zone), midnight(to, &zone), false)
-                        }
-                    };
+                    let Some((start_ms, end_ms, timed, band)) = time(e, &zone) else { continue };
                     if start_ms >= end || end_ms.max(start_ms + 1) <= first {
                         continue;
                     }
-                    let copy = Copy { account: n, calendar: calendar.clone(), primary: c.primary, owned: c.owned, events: events.clone(), at, said: agenda.said(e, read_ms) };
+                    let copy = Copy { account: n, calendar: calendar.clone(), primary: c.primary, owned: c.owned, events: events.clone(), at, said: agenda.said(e, read_ms), brief: read_ms == i64::MAX };
                     // The same date of the same meeting on another calendar.
                     let key = (e.ical_uid.clone(), if timed { start_ms.to_string() } else { format!("{:?}", e.when) });
                     let same = met.get(&key).filter(|i| !e.ical_uid.is_empty() && !entries[**i].copies.iter().any(|c| c.account == n && c.calendar == calendar));
@@ -268,9 +345,7 @@ impl Book {
                         continue;
                     }
                     met.insert(key, entries.len());
-                    let title = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let title = if title.is_empty() { "(No title)".into() } else { title.into() };
-                    entries.push(Entry { copies: vec![copy], title, start_ms, end_ms, band: !timed || end_ms - start_ms >= 24 * HOUR, timed, accounts: bit(n) });
+                    entries.push(Entry { copies: vec![copy], title: title(e), start_ms, end_ms, band, timed, accounts: bit(n) });
                 }
             }
         }
@@ -286,7 +361,24 @@ impl Book {
         }
         entries.sort_by(|a, b| (a.start_ms, a.end_ms, &a.title).cmp(&(b.start_ms, b.end_ms, &b.title)));
 
-        let mut days: Vec<Day> = dates.iter().zip(starts.windows(2)).map(|(d, s)| Day { date: *d, start_ms: s[0], end_ms: s[1], items: vec![] }).collect();
+        // What was read of each shown calendar. One that Google refuses for
+        // today too is passed over, as in Agenda.
+        let mut read = vec![];
+        for (n, (_, agenda)) in accounts.iter().enumerate() {
+            let any = agenda.read_at().is_some();
+            let all = agenda.calendars().iter().filter(|c| c.shown).map(|c| (c.id.as_str(), covered(agenda, &c.id, &zone, today)));
+            read.push((n, agenda, all.filter(|(_, near)| near.is_some() || !any).collect::<Vec<_>>()));
+        }
+        let unread = |from: i64, to: i64| {
+            let known = |agenda: &Agenda, id: &str, near: &Option<(i64, i64)>| near.is_some_and(|n| n.0 <= from && to <= n.1) || months && agenda.months().covers(id, from, to);
+            let of = read.iter().filter(|(_, agenda, all)| agenda.calendars().is_empty() || !all.iter().all(|(id, near)| known(agenda, id, near)));
+            of.fold(0, |m, (n, ..)| m | bit(*n))
+        };
+        let day = |(d, s): (&Date, &[i64])| {
+            let outside = !(range.0..range.1).contains(d);
+            Day { date: *d, start_ms: s[0], end_ms: s[1], items: vec![], outside, unread: if outside { 0 } else { unread(s[0], s[1]) } }
+        };
+        let mut days: Vec<Day> = dates.iter().zip(starts.windows(2)).map(day).collect();
         for (n, e) in entries.iter().enumerate() {
             // One that ends at midnight is not on the day that begins there.
             let from = starts.partition_point(|s| *s <= e.start_ms).saturating_sub(1);
@@ -308,7 +400,7 @@ impl Book {
         let mut groups: HashMap<(usize, &str), usize> = HashMap::new();
         let mut asks = vec![];
         for (entry, e) in entries.iter().enumerate() {
-            for (copy, c) in e.copies.iter().enumerate().filter(|(_, c)| c.answer() == Some(Response::NeedsAction)) {
+            for (copy, c) in e.copies.iter().enumerate().filter(|(_, c)| !c.brief && c.answer() == Some(Response::NeedsAction)) {
                 let (next, ev) = (groups.len(), c.event());
                 let group = *groups.entry((c.account, ev.series.as_deref().unwrap_or(&ev.id))).or_insert(next);
                 asks.push(Ask { entry, copy, group });
@@ -341,6 +433,62 @@ impl Book {
     /// Today, or `None` before the first read and in a book of yesterday's.
     pub fn day_of(&self, ms: i64) -> Option<usize> {
         self.days.iter().position(|d| (d.start_ms..d.end_ms).contains(&ms))
+    }
+}
+
+/// The first day of the week that `d` is in.
+pub fn week_of(d: Date, first: Weekday) -> Date {
+    d.saturating_sub(i64::from(d.weekday().since(first)).days())
+}
+
+/// An event of the week's all-day band, from one column to another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Band {
+    /// (day, item) in the first of its days that the week has.
+    pub at: (usize, usize),
+    pub from: usize,
+    /// The last column, included.
+    pub to: usize,
+    pub lane: usize,
+}
+
+/// A week, laid out.
+#[derive(Clone, Debug, Default)]
+pub struct Week {
+    pub bands: Vec<Band>,
+    /// Each day's timed events.
+    pub blocks: Vec<Vec<Block>>,
+    /// Each event once, on its first day here: in this order by the arrow keys.
+    pub order: Vec<(usize, usize)>,
+}
+
+impl Week {
+    pub fn new(b: &Book, days: std::ops::Range<usize>, shown: Accounts) -> Week {
+        let mut out = Week { blocks: days.clone().map(|d| grid(b, d, shown)).collect(), ..Week::default() };
+        let mut met = HashSet::new();
+        // Until which column each lane is taken.
+        let mut lanes: Vec<usize> = vec![];
+        for (column, day) in days.clone().enumerate() {
+            for (n, i) in b.days[day].items.iter().enumerate().filter(|(_, i)| b.is_shown(i, shown)) {
+                if !met.insert(i.entry) {
+                    continue;
+                }
+                out.order.push((day, n));
+                let e = &b.entries[i.entry];
+                if e.band {
+                    let to = column + b.days[day + 1..days.end].iter().take_while(|d| d.start_ms < e.end_ms).count();
+                    let lane = lanes.iter().position(|t| *t <= column).unwrap_or(lanes.len());
+                    lanes.resize(lanes.len().max(lane + 1), 0);
+                    lanes[lane] = to + 1;
+                    out.bands.push(Band { at: (day, n), from: column, to, lane });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.bands.iter().map(|b| b.lane + 1).max().unwrap_or(0)
     }
 }
 
@@ -383,12 +531,17 @@ pub struct Shown {
 impl Shown {
     /// The list of `days`. A day without events is left out, but not today.
     pub fn new(b: &Book, days: std::ops::Range<usize>, shown: Accounts, now: i64) -> Shown {
+        Shown::with(b, days, None, shown, now)
+    }
+
+    /// The same, with the day `keep` in it also when it has no events.
+    pub fn with(b: &Book, days: impl IntoIterator<Item = usize>, keep: Option<usize>, shown: Accounts, now: i64) -> Shown {
         let mut out = Shown::default();
         for n in days {
             let Some(day) = b.days.get(n) else { break };
             let today = (day.start_ms..day.end_ms).contains(&now);
             let items: Vec<usize> = (0..day.items.len()).filter(|i| b.is_shown(&day.items[*i], shown)).collect();
-            if items.is_empty() && !today {
+            if items.is_empty() && !today && keep != Some(n) {
                 continue;
             }
             out.lines.push(Line::Day(n));
@@ -477,6 +630,23 @@ pub fn hours(d: &Day, zone: &TimeZone) -> Vec<(i64, String)> {
 /// How far down the grid a time is, with `hour` points for an hour.
 pub fn offset(d: &Day, ms: i64, hour: f32) -> f32 {
     (ms - d.start_ms) as f32 / HOUR as f32 * hour
+}
+
+/// How far down a week's grid a time of the day is. Its days share one scale,
+/// so where the clocks change the time on the clock counts, not the hours since
+/// midnight.
+pub fn by_clock(d: &Day, ms: i64, zone: &TimeZone, hour: f32) -> f32 {
+    if ms >= d.end_ms {
+        return 24. * hour;
+    }
+    let t = zoned(ms, zone);
+    (f32::from(t.hour()) + f32::from(t.minute()) / 60.) * hour
+}
+
+/// Where an event of a day begins in a week's grid, and how high it is.
+pub fn in_week(d: &Day, i: &Item, zone: &TimeZone, hour: f32) -> (f32, f32) {
+    let (from, to) = (by_clock(d, i.start_ms, zone, hour), by_clock(d, i.end_ms, zone, hour));
+    (from, (to - from).max(SHORTEST as f32 / HOUR as f32 * hour))
 }
 
 /// `in 25 min`, `in 2 h`, and by its day when it is not today's.
@@ -766,5 +936,104 @@ mod tests {
         assert_eq!(said("22T00:05:00"), "12:05 am");
         assert_eq!(said("21T23:58:00"), "yesterday, 11:58 pm");
         assert_eq!(said("19T09:58:00"), "Sat 19 Dec, 9:58 am");
+    }
+
+    fn wide(a: Agenda, today: &str, first: Weekday) -> Book {
+        Book::wide(vec![(Account { id: AccountId::new("a0"), name: "A0".into(), color: 1 }, a)], melbourne(), today.parse().unwrap(), false, first)
+    }
+
+    /// The month of `first` in `zone`, read with `events`.
+    fn month(a: &mut Agenda, first: &str, zone: &str, events: &[Event]) {
+        use months::{Came, Month};
+        let (first, zone): (Date, _) = (first.parse().unwrap(), TimeZone::get(zone).unwrap());
+        let (from_ms, to_ms) = (midnight(first, &zone), midnight(first.checked_add(1.month()).unwrap(), &zone));
+        let events = Arc::new(events.iter().map(fini_provider::calendar::Brief::of).collect());
+        a.months.take(Came { key: (first, "primary".into()), month: Some(Month { read_ms: 1, from_ms, to_ms, events }), at: 1 });
+    }
+
+    fn day(b: &Book, d: &str) -> usize {
+        b.days.iter().position(|x| x.date.to_string() == d).unwrap()
+    }
+
+    /// Near days read up to 30 December.
+    fn short(events: Vec<Event>) -> Agenda {
+        agenda(vec![calendar("primary", true)], vec![(Range::Near, "primary", 1, ms("2026-12-30T00:00:00+11:00"), events)])
+    }
+
+    #[test]
+    fn win_34_the_weeks_reach_whole_around_the_range() {
+        for (first, from, to) in [(Weekday::Monday, "2026-10-26", "2027-04-04"), (Weekday::Sunday, "2026-11-01", "2027-04-03"), (Weekday::Saturday, "2026-10-31", "2027-04-02")] {
+            let b = wide(own(vec![]), "2026-12-22", first);
+            assert_eq!((b.days[0].date.to_string(), b.days.last().unwrap().date.to_string()), (from.into(), to.into()), "{first:?}");
+            assert_eq!(b.days.len() % 7, 0);
+            assert!(b.days.iter().step_by(7).all(|d| d.date.weekday() == first));
+            let inside: Vec<_> = b.days.iter().filter(|d| !d.outside).map(|d| d.date.to_string()).collect();
+            assert_eq!((inside[0].as_str(), inside.last().unwrap().as_str(), inside.len()), ("2026-11-01", "2027-03-31", 151));
+        }
+    }
+
+    /// A day is free only when it was read: not in a month that was not, and
+    /// not at the edge of one that was read in another time zone.
+    #[test]
+    fn win_33_a_day_that_was_not_read_is_not_empty() {
+        let mut a = short(vec![]);
+        let unread = |a: &Agenda, d: &str| {
+            let b = wide(a.clone(), "2026-12-22", Weekday::Monday);
+            b.days[day(&b, d)].is_unread(Accounts::ALL)
+        };
+        assert!(!unread(&a, "2026-12-22") && !unread(&a, "2026-12-29"), "Agenda's days");
+        assert!(unread(&a, "2026-12-30") && unread(&a, "2026-12-21") && unread(&a, "2027-02-10"));
+        assert!(!unread(&a, "2026-10-31"), "outside the range is something else");
+        month(&mut a, "2027-02-01", "Australia/Melbourne", &[]);
+        assert!(!unread(&a, "2027-02-01") && !unread(&a, "2027-02-28") && unread(&a, "2027-03-01"));
+        month(&mut a, "2027-02-01", "Asia/Tokyo", &[]);
+        assert!(unread(&a, "2027-02-01") && !unread(&a, "2027-02-02"), "its first two hours were not read");
+        assert!(!wide(a, "2026-12-22", Weekday::Monday).days[60].is_unread(Accounts::of([])), "of an account that is hidden");
+    }
+
+    /// Where Agenda's days were read they alone decide.
+    #[test]
+    fn win_33_months_add_only_what_agenda_does_not_know() {
+        let moved = event("moved", "2026-12-23T10:00:00+11:00", "2026-12-23T11:00:00+11:00");
+        let mut a = short(vec![moved]);
+        month(&mut a, "2026-12-01", "Australia/Melbourne", &[
+            event("moved", "2026-12-10T10:00:00+11:00", "2026-12-10T11:00:00+11:00"),
+            event("cancelled", "2026-12-24T10:00:00+11:00", "2026-12-24T11:00:00+11:00"),
+            event("past", "2026-12-11T10:00:00+11:00", "2026-12-11T11:00:00+11:00"),
+            asked(event("later", "2026-12-31T10:00:00+11:00", "2026-12-31T11:00:00+11:00"), Response::NeedsAction),
+        ]);
+        let b = wide(a.clone(), "2026-12-22", Weekday::Monday);
+        let all: Vec<_> = lines(&b).into_iter().map(|(d, l)| format!("{} {l}", b.days[d].date.day())).collect();
+        assert_eq!(all, ["11 past 10:00 – 11:00", "23 moved 10:00 – 11:00", "31 later 10:00 – 11:00"]);
+        assert_eq!(b.entries.iter().map(|e| e.copies[0].brief).collect::<Vec<_>>(), [true, false, true]);
+        // It is an invite without an answer, but only Agenda's days count.
+        let later = &b.entries[2];
+        assert_eq!(later.answer(Accounts::ALL), Some(Response::NeedsAction));
+        assert!(b.asks(ms("2026-12-22T10:00:00+11:00"), Accounts::ALL).is_empty());
+        assert!(lines(&Book::new(vec![(Account { id: AccountId::new("a0"), name: "A0".into(), color: 1 }, a)], melbourne(), "2026-12-22".parse().unwrap(), false)).iter().all(|(_, l)| l.starts_with("moved")), "and Agenda has none of them");
+    }
+
+    #[test]
+    fn win_34_all_day_events_lie_across_their_days_without_covering_another() {
+        let b = wide(own(vec![event("trip", "2026-12-19", "2026-12-24"), event("fair", "2026-12-23", "2026-12-25"), event("off", "2026-12-24", "2026-12-25"), event("long", "2026-12-27", "2027-01-02")]), "2026-12-14", Weekday::Monday);
+        let from = day(&b, "2026-12-21");
+        let w = Week::new(&b, from..from + 7, Accounts::ALL);
+        let bands: Vec<_> = w.bands.iter().map(|x| (b.entries[b.days[x.at.0].items[x.at.1].entry].title.to_string(), x.from, x.to, x.lane)).collect();
+        assert_eq!(bands, [("trip".to_string(), 0, 2, 0), ("fair".into(), 2, 3, 1), ("off".into(), 3, 3, 0), ("long".into(), 6, 6, 0)]);
+        assert_eq!((w.lanes(), w.order.len()), (2, 4), "each once for the arrow keys");
+    }
+
+    /// The days of a week share one scale: on the day the clocks change an
+    /// event stands at its time on the clock, as on the other days.
+    #[test]
+    fn win_34_events_stand_by_the_clock_when_the_clocks_change() {
+        for (d, today, hours, offset) in [("2026-10-04", "2026-10-01", 23, "+11:00"), ("2027-04-04", "2027-04-01", 25, "+10:00")] {
+            let at = |t: &str| format!("{d}T{t}:00{offset}");
+            let b = wide(own(vec![event("e", &at("10:00"), &at("11:30"))]), today, Weekday::Monday);
+            let day = &b.days[day(&b, d)];
+            assert_eq!((day.end_ms - day.start_ms) / HOUR, hours);
+            assert_eq!(in_week(day, &day.items[0], &b.zone, 48.), (480., 72.));
+            assert_eq!(by_clock(day, day.end_ms, &b.zone, 48.), 24. * 48.);
+        }
     }
 }

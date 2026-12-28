@@ -308,7 +308,15 @@ pub struct CalendarLoop {
     /// Failed accounts whose Retry has not ended, and when it did.
     retrying: std::collections::BTreeSet<fini_core::AccountId>,
     tried: std::collections::BTreeMap<fini_core::AccountId, i64>,
+    /// Agenda's days, and those of Week and Month.
     days: Days,
+    wide: Days,
+    /// The minute the windows were last drawn for: the now line moves, and
+    /// "in 25 min" changes.
+    minute: i64,
+    /// Accounts whose months stopped for want of a connection, and when their
+    /// mail had last come through by then.
+    months_off: std::collections::BTreeMap<fini_core::AccountId, Option<u64>>,
     /// The mails of opened events, as they are found.
     mails: Mails,
 }
@@ -325,20 +333,56 @@ struct Days {
     /// Ones a window may still hold. The last to let go frees them, and that
     /// takes time too.
     old: Vec<Arc<crate::calendar::book::Book>>,
-    /// The minute the windows were last drawn for: the now line moves, and
-    /// "in 25 min" changes.
-    minute: i64,
+}
+
+impl Days {
+    /// The days, if they are ready.
+    fn take(&mut self) -> Option<Arc<crate::calendar::book::Book>> {
+        let b = self.made.lock().unwrap().take()?;
+        self.making = false;
+        Some(Arc::new(b))
+    }
+
+    /// Those that no window holds any more are freed, beside the window.
+    fn free(&mut self) {
+        let (free, held) = std::mem::take(&mut self.old).into_iter().partition::<Vec<_>, _>(|b| Arc::strong_count(b) == 1);
+        self.old = held;
+        if !free.is_empty() {
+            spawn(async move { drop(tokio::task::spawn_blocking(move || drop(free)).await) });
+        }
+    }
+
+    /// Make them again when what they are made of has changed.
+    fn make(&mut self, of: crate::calendar::live::Made, center: &crate::calendar::Center) {
+        use crate::calendar::book::Book;
+        if self.making || self.of.as_ref() == Some(&of) {
+            return;
+        }
+        let with: Vec<_> = of.accounts.iter().map(|a| (a.clone(), center.agenda(&a.id).cloned().unwrap_or_default())).collect();
+        let slot = self.made.clone();
+        (self.making, self.of) = (true, Some(of.clone()));
+        spawn(async move {
+            let b = tokio::task::spawn_blocking(move || match of.wide {
+                Some((_, first)) => Book::wide(with, of.zone, of.today, of.declined, first),
+                None => Book::new(with, of.zone, of.today, of.declined),
+            })
+            .await;
+            // One that cannot be made shows nothing, and the next change tries again.
+            *slot.lock().unwrap() = Some(b.unwrap_or_default());
+        });
+    }
 }
 
 impl CalendarLoop {
     pub fn new(hub: &Hub, platform: Arc<dyn fini_platform::PlatformServices>) -> CalendarLoop {
         hub.wants_invites.store(true, std::sync::atomic::Ordering::SeqCst);
-        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), mail_was: Default::default(), retrying: Default::default(), tried: Default::default(), days: Default::default(), mails: Default::default() }
+        CalendarLoop { center: Default::default(), platform, loaded: Default::default(), answering: vec![], show: None, badges_read: Default::default(), reading: Default::default(), failed: Default::default(), mail_was: Default::default(), retrying: Default::default(), tried: Default::default(), days: Default::default(), wide: Default::default(), minute: 0, months_off: Default::default(), mails: Default::default() }
     }
 
     pub fn tick(&mut self, hub: &Hub, shared: &SharedRef, now: i64, cx: &mut gpui::App) {
         use crate::calendar::agenda::{self, Agenda, Came};
         use crate::calendar::{answers, not_sent, Click, Post};
+        use crate::calendar::live::Told;
         use fini_provider::calendar::CalendarError;
         // First, so that a read ending now finds no place for a calendar that is off.
         self.put_away(hub, shared);
@@ -356,11 +400,30 @@ impl CalendarLoop {
                 }
                 Came::MonthsEnded(failed) => {
                     self.center.months_ended(&account, failed.is_some(), now);
+                    if matches!(failed, Some(CalendarError::Offline(_))) {
+                        let ok = hub.status.lock().unwrap().get(&account).and_then(|s| s.last_ok_ms);
+                        self.months_off.insert(account.clone(), ok);
+                    }
                     match failed {
                         None => {}
                         Some(CalendarError::NotGranted) => self.permission_gone(hub, shared, account, cx),
                         Some(CalendarError::Busy { retry_after_ms }) => self.center.refused(&account, now, retry_after_ms),
                         Some(e) => tracing::warn!(account = %account.as_str(), error = %e, "calendar: months not read"),
+                    }
+                    continue;
+                }
+                Came::Event(of, said) => {
+                    let told = match said {
+                        Ok(e) => {
+                            self.center.opened(&account, &of.calendar, &of.id, e.as_ref(), of.asked(), &zone);
+                            e.map_or(Told::Gone, |e| Told::Is(Box::new(e)))
+                        }
+                        Err(e) => Told::Failed(e),
+                    };
+                    crate::calendar::live::told(&of, &told);
+                    cx.refresh_windows();
+                    if told == Told::Failed(CalendarError::NotGranted) {
+                        self.permission_gone(hub, shared, account, cx);
                     }
                     continue;
                 }
@@ -382,7 +445,12 @@ impl CalendarLoop {
                     self.mail_was.insert(account.clone(), ok);
                     answers::unreached(&account);
                 }
-                false => answers::reached(&account),
+                false => {
+                    answers::reached(&account);
+                    if self.months_off.remove(&account).is_some() {
+                        self.center.resume_months(&account);
+                    }
+                }
             }
             let retried = self.retrying.remove(&account);
             if !self.failed.contains_key(&account) {
@@ -409,7 +477,8 @@ impl CalendarLoop {
                 crate::views::main::model::notice(shared, crate::calendar::withdrawn(&settings, &a));
             }
         }
-        if crate::calendar::live::take_retry() {
+        let retried = crate::calendar::live::take_retry();
+        if retried {
             self.retrying.extend(self.failed.keys().cloned());
             self.center.retry_months();
         }
@@ -421,6 +490,10 @@ impl CalendarLoop {
             let back = matches!(self.failed.get(a), Some(CalendarError::Offline(_))) && self.mail_was.get(a).is_some_and(|was| *was != s.last_ok_ms);
             if back {
                 self.center.read_again(now, 0, |x| x != a || self.reading.contains_key(x));
+            }
+            if self.months_off.get(a).is_some_and(|was| *was != s.last_ok_ms) {
+                self.months_off.remove(a);
+                self.center.resume_months(a);
             }
         }
         answers::load(crate::calendar::live::accounts(&settings).into_iter().map(|a| a.id));
@@ -474,6 +547,17 @@ impl CalendarLoop {
                     None => Some(CalendarError::Other("the account is not ready".into())),
                 };
                 put(Came::MonthsEnded(failed));
+            });
+        }
+        for of in crate::calendar::live::events_due(now, retried) {
+            let api = hub.calendars.lock().unwrap().get(&of.account).cloned();
+            let slot = self.loaded.clone();
+            spawn(async move {
+                let said = match api {
+                    Some(api) => api.event(&of.calendar, &of.id).await,
+                    None => Err(CalendarError::Other("the account is not ready".into())),
+                };
+                slot.lock().unwrap().push((of.account.clone(), Came::Event(of, said)));
             });
         }
         self.find_mails(&zone, cx);
@@ -545,31 +629,33 @@ impl CalendarLoop {
             |a| live::Attempt { trying: reading.contains_key(a), tried: tried.get(a).copied(), next: center.waits_until(a, now) },
         );
         let mut redraw = live::set_status(states);
-        let d = &mut self.days;
-        let came = d.made.lock().unwrap().take();
-        if let Some(b) = came {
-            d.making = false;
-            d.old.push(live::publish(Arc::new(b)));
+        if let Some(b) = self.days.take() {
+            self.days.old.push(live::publish(b));
             redraw = true;
         }
-        let (free, held) = std::mem::take(&mut d.old).into_iter().partition::<Vec<_>, _>(|b| Arc::strong_count(b) == 1);
-        d.old = held;
-        if !free.is_empty() {
-            spawn(async move { drop(tokio::task::spawn_blocking(move || drop(free)).await) });
+        // Only while a window has the view open.
+        let open = live::is_open();
+        let came = self.wide.take();
+        if open {
+            if came.is_some() {
+                self.wide.old.extend(live::publish_wide(came));
+                redraw = true;
+            }
+        } else {
+            self.wide.old.extend(came.into_iter().chain(live::publish_wide(None)));
+            if !self.wide.making {
+                self.wide.of = None;
+            }
         }
-        let of = live::Made { changes: self.center.changes, accounts: live::accounts(settings), zone: zone.clone(), today: book::date(now, zone), declined: settings.calendar.show_declined };
-        if !d.making && d.of.as_ref() != Some(&of) {
-            let with: Vec<_> = of.accounts.iter().map(|a| (a.clone(), self.center.agenda(&a.id).cloned().unwrap_or_default())).collect();
-            let (slot, zone, today, declined) = (d.made.clone(), of.zone.clone(), of.today, of.declined);
-            (d.making, d.of) = (true, Some(of));
-            spawn(async move {
-                let b = tokio::task::spawn_blocking(move || book::Book::new(with, zone, today, declined)).await;
-                // One that cannot be made shows nothing, and the next change tries again.
-                *slot.lock().unwrap() = Some(b.unwrap_or_default());
-            });
+        let of = live::Made { changes: self.center.changes, accounts: live::accounts(settings), zone: zone.clone(), today: book::date(now, zone), declined: settings.calendar.show_declined, wide: None };
+        if open {
+            self.wide.make(live::Made { wide: Some((self.center.month_changes, live::week_start(settings))), ..of.clone() }, &self.center);
         }
+        self.days.make(of, &self.center);
+        self.days.free();
+        self.wide.free();
         let minute = now.div_euclid(60_000);
-        redraw |= std::mem::replace(&mut d.minute, minute) != minute && live::offered(settings);
+        redraw |= std::mem::replace(&mut self.minute, minute) != minute && live::offered(settings);
         if redraw {
             cx.refresh_windows();
         }

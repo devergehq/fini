@@ -450,6 +450,11 @@ impl Center {
         self.stopped.contains_key(account)
     }
 
+    /// Google can be reached again: the months on screen need not wait.
+    pub fn resume_months(&mut self, account: &AccountId) {
+        self.stopped.remove(account);
+    }
+
     /// The person's Retry, for the months too.
     pub fn retry_months(&mut self) {
         self.stopped.clear();

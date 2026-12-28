@@ -6,10 +6,11 @@ use super::book::{Account, Accounts, Book};
 use super::{answers, calendar_on};
 use crate::settings::Settings;
 use fini_core::ids::AccountId;
-use fini_provider::calendar::CalendarError;
-use jiff::civil::Date;
+use fini_provider::calendar::{CalendarError, Event};
+use jiff::civil::{Date, Weekday};
 use jiff::tz::TimeZone;
 use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 /// How an account's calendar stands.
@@ -54,13 +55,59 @@ impl Status {
     }
 }
 
+/// What a window's Calendar view needs from the calendar loop. A window that
+/// closes lets go of its own.
+#[derive(Debug, Default)]
+pub struct Wants {
+    /// The view is on screen: the days of Week and Month are kept made.
+    pub open: bool,
+    /// The months it shows days of outside Agenda's, by their first days.
+    pub months: Vec<Date>,
+    /// The event of a month whose detail is open.
+    pub event: Option<Opened>,
+}
+
+/// What Google says of an opened event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Told {
+    Is(Box<Event>),
+    Gone,
+    Failed(CalendarError),
+}
+
+/// An event of a month, opened. Fini keeps only its short form, so Google is
+/// asked for the rest, and that is held only here, while its detail is open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub account: AccountId,
+    pub calendar: String,
+    pub id: String,
+    /// When Google was asked last.
+    asked: Option<i64>,
+    pub told: Option<Told>,
+}
+
+impl Opened {
+    pub fn asked(&self) -> i64 {
+        self.asked.unwrap_or_default()
+    }
+
+    pub fn new(account: AccountId, calendar: &str, id: &str) -> Opened {
+        Opened { account, calendar: calendar.into(), id: id.into(), asked: None, told: None }
+    }
+}
+
+/// One that could not be read is asked for again after this, or on Retry.
+const ASK_AGAIN: i64 = 60_000;
+
 #[derive(Default)]
 struct Live {
     book: Arc<Book>,
+    /// The days of Week and Month, while a window has the view open.
+    wide: Option<Arc<Book>>,
+    windows: Vec<Weak<RefCell<Wants>>>,
     status: Vec<Status>,
     ask: Option<i64>,
-    /// The months on screen, by their first days; the loop reads them.
-    months: Vec<Date>,
     /// The person clicked Retry since the loop's last pass.
     retry: bool,
     /// The sidebar asks on every frame: worked out once a minute.
@@ -93,6 +140,14 @@ pub fn publish(book: Arc<Book>) -> Arc<Book> {
     })
 }
 
+pub fn wide() -> Option<Arc<Book>> {
+    LIVE.with_borrow(|l| l.wide.clone())
+}
+
+pub fn publish_wide(book: Option<Arc<Book>>) -> Option<Arc<Book>> {
+    LIVE.with_borrow_mut(|l| std::mem::replace(&mut l.wide, book))
+}
+
 pub fn status() -> Vec<Status> {
     LIVE.with_borrow(|l| l.status.clone())
 }
@@ -122,13 +177,68 @@ pub fn take_retry() -> bool {
     LIVE.with_borrow_mut(|l| std::mem::take(&mut l.retry))
 }
 
-/// The months a window shows days of outside Agenda's; none when it closes.
-pub fn show_months(months: Vec<Date>) {
-    LIVE.with_borrow_mut(|l| l.months = months);
+/// A window's place to say what it needs.
+pub fn window() -> Rc<RefCell<Wants>> {
+    let w = Rc::default();
+    LIVE.with_borrow_mut(|l| l.windows.push(Rc::downgrade(&w)));
+    w
 }
 
+fn windows() -> Vec<Rc<RefCell<Wants>>> {
+    LIVE.with_borrow_mut(|l| {
+        l.windows.retain(|w| w.strong_count() > 0);
+        l.windows.iter().filter_map(Weak::upgrade).collect()
+    })
+}
+
+/// Whether a window has the view on screen.
+pub fn is_open() -> bool {
+    windows().iter().any(|w| w.borrow().open)
+}
+
+/// The months on screen, each once.
 pub fn shown_months() -> Vec<Date> {
-    LIVE.with_borrow(|l| l.months.clone())
+    let mut all: Vec<Date> = vec![];
+    for m in windows().iter().flat_map(|w| w.borrow().months.clone()) {
+        if !all.contains(&m) {
+            all.push(m);
+        }
+    }
+    all
+}
+
+/// How many windows hold what Google said of an event.
+pub fn held() -> usize {
+    windows().iter().filter(|w| w.borrow().event.as_ref().is_some_and(|o| o.told.is_some())).count()
+}
+
+/// The opened events to ask Google for now, and marked as asked.
+pub fn events_due(now: i64, retried: bool) -> Vec<Opened> {
+    let mut out: Vec<Opened> = vec![];
+    for w in windows() {
+        let mut w = w.borrow_mut();
+        let Some(o) = &mut w.event else { continue };
+        let again = matches!(o.told, Some(Told::Failed(_))) && (retried || !o.asked.is_some_and(|t| (0..ASK_AGAIN).contains(&(now - t))));
+        if o.asked.is_none() || again {
+            o.asked = Some(now);
+            // What failed is said until the next try ends.
+            if !out.iter().any(|x| (&x.account, &x.calendar, &x.id) == (&o.account, &o.calendar, &o.id)) {
+                out.push(o.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Google said so of an event, asked for at `asked`. Closed meanwhile, nobody
+/// keeps it.
+pub fn told(of: &Opened, told: &Told) {
+    for w in windows() {
+        let mut w = w.borrow_mut();
+        if let Some(o) = w.event.as_mut().filter(|o| (&o.account, &o.calendar, &o.id, o.asked) == (&of.account, &of.calendar, &of.id, of.asked)) {
+            o.told = Some(told.clone());
+        }
+    }
 }
 
 pub fn take_ask() -> Option<i64> {
@@ -156,6 +266,15 @@ pub fn summary(now: i64) -> Summary {
             }
         }
     })
+}
+
+/// The day a week starts on (Settings › Calendar).
+pub fn week_start(s: &Settings) -> Weekday {
+    match s.calendar.week_start.as_str() {
+        "sunday" => Weekday::Sunday,
+        "saturday" => Weekday::Saturday,
+        _ => Weekday::Monday,
+    }
 }
 
 /// Whether the sidebar has its CALENDAR section, the only way to the view.
@@ -235,4 +354,7 @@ pub struct Made {
     pub zone: TimeZone,
     pub today: Date,
     pub declined: bool,
+    /// Of the days of Week and Month: [`super::Center::month_changes`], and
+    /// where the weeks begin.
+    pub wide: Option<(u64, Weekday)>,
 }

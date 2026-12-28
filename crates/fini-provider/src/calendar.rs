@@ -188,6 +188,27 @@ impl Brief {
             link: e.link.clone(),
         }
     }
+
+    /// As the views draw it, with nothing in the places Fini knows nothing of.
+    /// The answer is that of a guest without an address.
+    pub fn event(&self) -> Event {
+        let me = |answer| Guest { person: Person::default(), answer, organizer: false, optional: false, me: true };
+        Event {
+            id: self.id.clone(),
+            ical_uid: self.ical_uid.clone(),
+            series: self.series.clone(),
+            when: self.when.clone(),
+            title: self.title.clone(),
+            location: self.location.clone(),
+            description: String::new(),
+            organizer: Person::default(),
+            mine: self.mine,
+            guests: self.answer.map(me).into_iter().collect(),
+            guests_omitted: false,
+            join: None,
+            link: self.link.clone(),
+        }
+    }
 }
 
 /// A start or end in the shape the API takes.
