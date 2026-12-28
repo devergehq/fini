@@ -352,3 +352,63 @@ fn win_35_a_click_on_empty_space_does_nothing(cx: &mut TestAppContext) {
         assert_eq!((w.on(), state(&w), w.page().day, w.page().card), (before.0.clone(), before.1.clone(), before.2, None), "{n}");
     }
 }
+
+/// A click outside the menu closes it and does no more; one on its button does
+/// not open it again.
+#[gpui::test]
+fn win_31_narrow_a_click_outside_the_menu_closes_it(cx: &mut TestAppContext) {
+    let mut w = december(cx);
+    resize(&mut w, 760., 944.);
+    let n = cell(&w, "12-10");
+    let day = format!("cal-dots-day-{n}");
+    let before = (state(&w), w.page().day, w.listed());
+    for outside in [day.as_str(), "cal-view-menu", "cal-today", "cal-title"] {
+        w.click("cal-view-menu");
+        assert!(w.has("cal-views-list"), "{outside}");
+        w.click(outside);
+        assert!(!w.has("cal-views-list"), "{outside}");
+        assert_eq!((state(&w), w.page().day, w.listed()), before, "{outside}");
+    }
+    // Closed, a click works again; and the menu's own rows always do.
+    w.click(&day);
+    assert_eq!(w.listed().len(), 3);
+    w.click("cal-view-menu");
+    w.click("cal-view-month");
+    assert!(!w.has("cal-views-list") && w.page().mode == Mode::Month);
+    // Outside the calendar too: on the window's title bar.
+    w.click("cal-view-menu");
+    assert!(w.has("cal-views-list"));
+    w.vcx.simulate_click(gpui::point(px(300.), px(22.)), gpui::Modifiers::none());
+    w.draw();
+    assert!(!w.has("cal-views-list"));
+}
+
+/// What a change of width takes off the screen is closed: Escape is not spent
+/// on it, and it is not there when the width returns.
+#[gpui::test]
+fn win_31_the_menu_and_the_card_close_with_the_width_that_has_them(cx: &mut TestAppContext) {
+    let mut w = december(cx);
+    let from_agenda = |w: &mut Win| {
+        w.click("cal-month-day-9");
+        assert_eq!(w.page().mode, Mode::Agenda);
+    };
+    // The menu, open in Agenda with the month to go back to.
+    from_agenda(&mut w);
+    resize(&mut w, 760., 944.);
+    w.click("cal-view-menu");
+    assert!(w.has("cal-views-list"));
+    resize(&mut w, 1440., 944.);
+    w.keys("escape");
+    assert_eq!(w.page().mode, Mode::Month, "the first Escape goes back");
+    resize(&mut w, 760., 944.);
+    assert!(!w.has("cal-views-list"));
+    resize(&mut w, 1440., 944.);
+    // The card.
+    let more = format!("cal-month-more-{}", cell(&w, "12-22"));
+    w.click(&more);
+    assert!(w.has("cal-card"));
+    resize(&mut w, 760., 944.);
+    assert!(!w.has("cal-card"));
+    resize(&mut w, 1440., 944.);
+    assert!(!w.has("cal-card") && w.page().card.is_none());
+}

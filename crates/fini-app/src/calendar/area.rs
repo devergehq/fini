@@ -96,9 +96,9 @@ pub struct CalendarArea {
     /// another month in its weeks. Else it is that day's month.
     month: Option<Date>,
     /// The day whose card is open in Month.
-    card: Option<Date>,
+    card: Cell<Option<Date>>,
     /// The menu of views in a narrow window.
-    pub menu: bool,
+    menu: Cell<bool>,
     narrow: Cell<bool>,
     /// So many events a day of the month had room for when it was last drawn.
     lines: Cell<usize>,
@@ -352,7 +352,7 @@ impl CalendarArea {
         });
         let back = self.back.map(|b| b.mode).filter(|_| self.mode == Mode::Agenda);
         let narrow = self.narrow.get();
-        let card = self.card.and_then(at).filter(|d| self.mode == Mode::Month && !narrow && week.contains(d));
+        let card = self.card.get().and_then(at).filter(|d| self.mode == Mode::Month && !narrow && week.contains(d));
         let mut page = Page { now, shown, today, day, drawn, selected: None, open: false, detail: None, mode: self.mode, back, far, month, card, narrow, week, panel: None, book: b };
         let picked = self.picked(&page).filter(|(d, _)| page.mode == Mode::Agenda || page.week.contains(d));
         page.detail = if self.open { self.opened(&page, picked) } else { None };
@@ -418,7 +418,7 @@ impl CalendarArea {
         // Also a day of the next month, in this one's last week.
         self.month = p.month.map(|m| p.book.days[m].date);
         if p.mode == Mode::Month && p.card != Some(at.0) {
-            self.card = (!p.narrow && self.is_behind(&p, at)).then_some(day);
+            self.card.set((!p.narrow && self.is_behind(&p, at)).then_some(day));
         }
         self.pick = Some(Pick { day, uid: uid(e.copy(p.shown).event()).into(), start_ms: e.start_ms });
         self.look_at(&p, at.0);
@@ -486,7 +486,7 @@ impl CalendarArea {
             return false;
         }
         self.back = Some(Place { mode: self.mode, day: self.day, far: self.far, month: self.month });
-        self.card = None;
+        self.card.set(None);
         self.mode = Mode::Agenda;
         true
     }
@@ -495,7 +495,9 @@ impl CalendarArea {
     pub fn turn(&mut self, w: &WindowModel, to: Mode) {
         let day = self.page(w).map(|p| p.book.days[p.day].date);
         self.shut();
-        (self.back, self.month, self.card, self.menu) = (None, None, None, false);
+        (self.back, self.month) = (None, None);
+        self.card.set(None);
+        self.menu.set(false);
         self.mode = to;
         self.placed_week.set(None);
         if let (Mode::Agenda, Some(day)) = (to, day) {
@@ -529,19 +531,34 @@ impl CalendarArea {
 
     /// "+ N more" in a day of the month was clicked.
     pub fn open_card(&mut self, w: &WindowModel, day: usize) {
-        self.card = self.page(w).and_then(|p| Some(p.book.days.get(day)?.date));
+        self.card.set(self.page(w).and_then(|p| Some(p.book.days.get(day)?.date)));
     }
 
     pub fn close_card(&mut self) -> bool {
         self.card.take().is_some()
     }
 
-    /// What this window has room for: under [`NARROW`], and so many events in
-    /// a day of the month.
+    /// Whether the window is under [`NARROW`]. Only then there is the menu of
+    /// views, and only else a day's card: the one that is no longer drawn is
+    /// closed, for Escape and for the day the width returns.
     pub fn set_narrow(&self, narrow: bool) {
         self.narrow.set(narrow);
+        if narrow {
+            self.card.set(None);
+        } else {
+            self.menu.set(false);
+        }
     }
 
+    pub fn menu_is_open(&self) -> bool {
+        self.menu.get()
+    }
+
+    pub fn set_menu(&mut self, open: bool) {
+        self.menu.set(open);
+    }
+
+    /// So many events a day of the month has room for.
     pub fn set_lines(&self, lines: usize) {
         self.lines.set(lines);
     }
@@ -554,7 +571,8 @@ impl CalendarArea {
     fn want(&mut self, w: &WindowModel) {
         let open = w.view == View::Calendar;
         if !open {
-            (self.card, self.menu) = (None, false);
+            self.card.set(None);
+            self.menu.set(false);
         }
         let page = if open { self.page(w) } else { None };
         let mut months: Vec<Date> = vec![];
@@ -598,7 +616,8 @@ impl CalendarArea {
     pub fn show(&mut self, w: &WindowModel, entry: usize) {
         // It is Agenda's: also when a week is on screen.
         self.shut();
-        (self.mode, self.back, self.day, self.far, self.card) = (Mode::Agenda, None, None, false, None);
+        (self.mode, self.back, self.day, self.far) = (Mode::Agenda, None, None, false);
+        self.card.set(None);
         let Some(p) = self.page(w) else { return };
         let at = p.book.days.iter().enumerate().find_map(|(d, x)| x.items.iter().position(|i| i.entry == entry).map(|i| (d, i)));
         if let Some(at) = at {
@@ -625,7 +644,8 @@ impl CalendarArea {
             let to = p.book.days.iter().position(|d| d.date == date).unwrap_or(first);
             // This month is looked at as today is.
             let day = if (to..=p.month_end(to)).contains(&p.today) { p.today } else { to };
-            (self.pick, self.month, self.card) = (None, None, None);
+            (self.pick, self.month) = (None, None);
+            self.card.set(None);
             return self.look_at(&p, day);
         }
         let start = p.week.start.saturating_add_signed(by * 7);
@@ -645,7 +665,8 @@ impl CalendarArea {
 
     /// The same by its date, whichever days the page has.
     fn show_day(&mut self, w: &WindowModel, date: Date) {
-        (self.pick, self.month, self.card) = (None, None, None);
+        (self.pick, self.month) = (None, None);
+        self.card.set(None);
         self.shut();
         let near = live::book();
         let today = book::date(w.shared.borrow().clock_ms(), &near.zone);
@@ -835,7 +856,7 @@ impl Area for CalendarArea {
                     self.open(w, at);
                 }
             }
-            "fini.back" => return std::mem::take(&mut self.menu) || self.close_card() || self.leave() || self.back(),
+            "fini.back" => return self.menu.take() || self.close_card() || self.leave() || self.back(),
             "fini.calendar.yes" => self.key(w, Response::Accepted),
             "fini.calendar.maybe" => self.key(w, Response::Tentative),
             "fini.calendar.no" => self.key(w, Response::Declined),

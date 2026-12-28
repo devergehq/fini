@@ -97,7 +97,10 @@ pub fn pane(v: &MainView, t: &Theme, w: f32, cx: &mut Context<MainView>) -> AnyE
         let (list, side) = if narrow { (w, w) } else { (LIST, w - LIST) };
         body.when(!narrow || !p.open, |b| b.child(d.list(list, m.height, cx))).when(p.open, |b| b.child(d.detail(side, cx))).when(!narrow && !p.open, |b| b.child(d.grid(side, cx)))
     };
-    base.child(if narrow { d.narrow_header(cx) } else { d.header(m, cx) }).children(d.strip(cx)).child(body).into_any_element()
+    // What lies under the menu of views takes no click while it is open: neither
+    // a day, nor the menu's own button, which would open it again.
+    let under = a.menu_is_open().then(|| gpui::deferred(div().id("cal-views-under").absolute().top_0().left_0().size_full().occlude()));
+    base.relative().child(if narrow { d.narrow_header(cx) } else { d.header(m, cx) }).children(d.strip(cx)).child(body).children(under).into_any_element()
 }
 
 /// `Today`, `Tomorrow`, or `None` for the other days.
@@ -346,7 +349,7 @@ impl Draw<'_> {
                 .hover(|d| d.bg(self.c("border.subtle")))
                 .child(div().size(px(12.)).flex_none().when(on_it, |d| d.child(crate::icons::icon("check", 12., self.c("text.primary")))))
                 .child(text(to.name(), 12., 400., self.c("text.primary")))
-                .on_click(on(cx, move |a, w| if on_it { a.menu = false } else { a.turn(w, to) }))
+                .on_click(on(cx, move |a, w| if on_it { a.set_menu(false) } else { a.turn(w, to) }))
         });
         let list = div()
             .id("cal-views-list")
@@ -367,6 +370,10 @@ impl Draw<'_> {
             .flex()
             .flex_col()
             .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| {
+                crate::areas::with_area(&mut v.model, |a: &mut CalendarArea, _| a.set_menu(false));
+                v.after_change(window, cx);
+            }))
             .children(rows);
         gpui::deferred(list).with_priority(1).into_any_element()
     }
@@ -376,7 +383,7 @@ impl Draw<'_> {
         let menu = button("cal-view-menu", format!("View: {}", self.p.mode.name()))
             .relative()
             .cursor_pointer()
-            .on_click(on(cx, |a, _| a.menu = !a.menu))
+            .on_click(on(cx, |a, _| a.set_menu(!a.menu_is_open())))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -386,7 +393,7 @@ impl Draw<'_> {
             .bg(self.c("bg.row.hover"))
             .child(text(self.p.mode.name(), 12., 500., self.c("text.primary")).probe("cal-view-agenda-label"))
             .child(crate::icons::icon("chevron-down", 12., self.c("text.secondary")))
-            .children(self.a.menu.then(|| self.view_menu(cx)));
+            .children(self.a.menu_is_open().then(|| self.view_menu(cx)));
         div()
             .debug_selector(|| "cal-header".into())
             .flex_none()

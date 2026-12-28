@@ -2,6 +2,8 @@
 
 Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = slug, pen node id in brackets.
 
+The Week, Month, event-from-week and past-day frames are exported at 2x, without the 1 px outline Pencil draws around a frame, and halved: at 1x that outline moves the picture by half a pixel.
+
 - `window-unified-inbox-dark.png`: Window — Unified Inbox — Dark [KgU6L]
 - `window-unified-inbox-light.png`: Window — Unified Inbox — Light [vojRS]
 - `window-thread-reading-dark.png`: Window — Thread Reading — Dark [H8FuH]
