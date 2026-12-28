@@ -10,12 +10,12 @@ use crate::auth::{AccountAuth, Clock, ReauthError};
 use crate::backoff::Backoff;
 use crate::status::{banner_for, likely_testing_expiry, state_for_auth_failure, AccountStatus, Banner, SyncState};
 use crate::raw::RawCache;
-use crate::store::{FullSyncPhase, FullSyncProgress, FullSyncReason, SyncStore};
+use crate::store::{FullSyncPhase, FullSyncProgress, FullSyncReason, OutboxEntry, QueuedOp, SyncStore};
 use fini_gmail::pace::{with_priority, Priority};
 use fini_provider::model::{Change, LabelOp, MailboxShape, Memberships, MessageMeta, MessageRef, Page, SendAsAlias};
 use fini_provider::{AccountId, Provider, ProviderError};
 use fini_mime::localauth::TxtSource;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use futures::StreamExt as _;
 use std::sync::Arc;
 
@@ -26,6 +26,8 @@ pub type SharedTxtSource = Arc<dyn TxtSource + Send + Sync>;
 /// It will never succeed on retry, so it is acknowledged and reported for triage to revert.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedOp {
+    /// Its number in the outbox: what [`AccountSync::apply_local`] answered.
+    pub seq: u64,
     pub op: LabelOp,
     pub status: u16,
     pub message: String,
@@ -180,7 +182,6 @@ pub struct AccountSync {
     next_poll_ms: u64,
     /// Local DKIM/DMARC re-verification at sync (REQ-SEC-14); `None` turns it off.
     local_auth: Option<SharedTxtSource>,
-    rejected: Vec<RejectedOp>,
     /// The user's chosen polling interval (REQ-SET-21): used whenever the window is not
     /// focused (hidden, closed, or in the background).
     poll_ms: u64,
@@ -196,6 +197,12 @@ fn take_label(m: &mut MessageMeta, label: &str, names: &HashMap<String, String>)
     } else if let Some((id, _)) = names.iter().find(|(_, n)| *n == label) {
         m.mailboxes.remove(id);
     }
+}
+
+/// Whether a message's row has a label, given by id or by name, under either.
+fn has_label(m: &MessageMeta, label: &str, names: &HashMap<String, String>) -> bool {
+    let by_id = names.get(label).is_some_and(|name| m.mailboxes.contains(name));
+    m.mailboxes.contains(label) || by_id || names.iter().any(|(id, n)| n == label && m.mailboxes.contains(id))
 }
 
 /// Fini's labels a row holds by name although `names` has their id: the row gets the id.
@@ -257,7 +264,6 @@ impl AccountSync {
             names_checked: false,
             next_poll_ms: 0,
             local_auth: None,
-            rejected: Vec::new(),
             poll_ms: UNFOCUSED_POLL_MS,
         };
         s.refresh_pending();
@@ -289,7 +295,6 @@ impl AccountSync {
         s.new_mail = std::mem::take(&mut self.new_mail);
         s.arrived = std::mem::take(&mut self.arrived);
         s.removed = std::mem::take(&mut self.removed);
-        s.rejected = std::mem::take(&mut self.rejected);
         (s.status.last_ok_ms, s.status.set_aside) = (self.status.last_ok_ms, self.status.set_aside);
         s.status.state = SyncState::Stopped { address };
         *self = s;
@@ -403,10 +408,27 @@ impl AccountSync {
         self
     }
 
-    /// Operations the provider refused since the last call (oldest first). They have been
-    /// removed from the outbox; the caller reverts them locally and tells the user.
+    /// Operations the provider refused and the user has not been told of (oldest first).
+    /// They are undone in the cache already.
+    pub fn rejections(&self) -> Vec<RejectedOp> {
+        let of = |e: OutboxEntry| e.queued.refused.map(|(status, message)| RejectedOp { seq: e.seq, op: e.queued.op, status, message });
+        self.store.outbox(&self.account).into_iter().filter_map(of).collect()
+    }
+
+    /// [`AccountSync::rejections`], once the user has been told: they leave the outbox.
     pub fn take_rejections(&mut self) -> Vec<RejectedOp> {
-        std::mem::take(&mut self.rejected)
+        let told = self.rejections();
+        if !told.is_empty() {
+            if let Err(why) = self.store.rewrite_outbox(&self.account, told.iter().map(|r| (r.seq, None)).collect()) {
+                tracing::warn!(account = %self.account.as_str(), %why, "sync: refused changes could not be taken out of the outbox");
+            }
+        }
+        told
+    }
+
+    /// What waits for the provider, oldest first.
+    pub fn waiting(&self) -> Vec<OutboxEntry> {
+        self.store.outbox(&self.account).into_iter().filter(|e| e.queued.refused.is_none()).collect()
     }
 
     pub fn status(&self) -> &AccountStatus {
@@ -465,20 +487,27 @@ impl AccountSync {
     }
 
     fn refresh_pending(&mut self) {
-        self.status.pending = self.store.outbox(&self.account).len();
+        self.status.pending = self.waiting().len();
     }
 
     // ---------------- local triage ----------------
 
     /// Applies label operations to the local cache at once and queues them for the
     /// provider (REQ-PLT-16). Works offline and in every auth state; nothing is dropped.
-    pub fn apply_local(&mut self, ops: Vec<LabelOp>) {
+    /// Answers each operation's number in the outbox.
+    pub fn apply_local(&mut self, ops: Vec<LabelOp>) -> Vec<u64> {
         let shape = self.provider.mailbox_shape();
         let names = self.store.label_names(&self.account);
+        let mut seqs = Vec::with_capacity(ops.len());
         for op in ops {
+            let mut unchanged = vec![];
+            for m in op.message_ids.iter().filter_map(|id| self.store.message(&self.account, id)) {
+                let same = op.add.iter().filter(|l| has_label(&m, l, &names)).chain(op.remove.iter().filter(|l| !has_label(&m, l, &names)));
+                unchanged.extend(same.map(|l| (m.provider_message_id.clone(), l.clone())));
+            }
             // Queued first: a quit in between leaves a change that is sent, not
             // a cache that says it was.
-            self.store.enqueue(&self.account, op.clone());
+            seqs.push(self.store.enqueue(&self.account, QueuedOp { op: op.clone(), unchanged, refused: None }));
             for id in &op.message_ids {
                 if let Some(mut m) = self.store.message(&self.account, id) {
                     for l in &op.remove {
@@ -495,6 +524,7 @@ impl AccountSync {
             }
         }
         self.refresh_pending();
+        seqs
     }
 
     /// What waits for the provider of the labels `these` names, oldest first: each
@@ -503,7 +533,7 @@ impl AccountSync {
         let names = self.store.label_names(&self.account);
         let is = |l: &String| these(names.get(l).unwrap_or(l));
         let part = |v: &[String]| v.iter().filter(|l| is(l)).cloned().collect::<Vec<_>>();
-        let parts = self.store.outbox(&self.account).into_iter().map(|e| LabelOp { add: part(&e.op.add), remove: part(&e.op.remove), message_ids: e.op.message_ids });
+        let parts = self.waiting().into_iter().map(|e| e.queued.op).map(|op| LabelOp { add: part(&op.add), remove: part(&op.remove), message_ids: op.message_ids });
         parts.filter(|op| !op.add.is_empty() || !op.remove.is_empty()).collect()
     }
 
@@ -524,12 +554,12 @@ impl AccountSync {
         }
         let keep = |l: &String| !these(names.get(l).unwrap_or(l));
         let mut changes = vec![];
-        for e in self.store.outbox(&self.account) {
-            let mut op = e.op.clone();
+        for e in self.waiting() {
+            let mut op = e.queued.op.clone();
             op.add.retain(keep);
             op.remove.retain(keep);
-            if op != e.op {
-                changes.push((e.seq, (!op.add.is_empty() || !op.remove.is_empty()).then_some(op)));
+            if op != e.queued.op {
+                changes.push((e.seq, (!op.add.is_empty() || !op.remove.is_empty()).then_some(QueuedOp { op, ..e.queued })));
             }
         }
         self.names_may_be_left();
@@ -724,66 +754,72 @@ impl AccountSync {
     }
 
     /// Replays the outbox in order. Consecutive identical operations go out as one bulk
-    /// call (Gmail: `batchModify`, 1,000 ids each). Entries are removed only after the
-    /// provider accepted them; label operations are idempotent, so a partial failure is
-    /// replayed safely.
+    /// call (Gmail: `batchModify`, 1,000 ids each). An entry the provider has answered is
+    /// settled at once, also when the ones after it have to wait; the others stay. Label
+    /// operations are idempotent, so asking again after a quit in between is safe.
     async fn flush_outbox(&mut self) -> Result<(), ProviderError> {
-        let entries = self.store.outbox(&self.account);
-        let Some(last) = entries.last().map(|e| e.seq) else { return Ok(()) };
-        let all: Vec<LabelOp> = entries.into_iter().map(|e| e.op).collect();
+        let entries = self.waiting();
+        let (mut accepted, mut refused) = (HashSet::new(), BTreeMap::new());
+        let asked = self.ask(&entries, &mut accepted, &mut refused).await;
+        self.settle(&entries, &accepted, &refused)?;
+        self.refresh_pending();
+        asked
+    }
+
+    /// Asks the provider for each of `entries`, and notes by number what it answered. An
+    /// error leaves the rest unanswered.
+    async fn ask(&mut self, entries: &[OutboxEntry], accepted: &mut HashSet<u64>, refused: &mut BTreeMap<u64, (u16, String)>) -> Result<(), ProviderError> {
         // Resolve label names one operation at a time: a label Gmail refuses to create
         // (a permanent 4xx) sets that operation aside, like any other rejection. It must
         // not fail the cycle, or the same refusal repeats every cycle and no mail ever
         // syncs again (Patrick's 0.1.2: "Gmail returned an error (400)" forever).
-        let mut originals = Vec::with_capacity(all.len());
-        let mut ops = Vec::with_capacity(all.len());
+        let mut originals = Vec::with_capacity(entries.len());
+        let mut ops = Vec::with_capacity(entries.len());
         // A label Gmail refused once in this cycle is not asked for again: every change
         // that needs it is set aside at once. Patrick's 0.1.4 queue paid a label list and
         // a refused create per change, ~1.5 s each, before any mail was fetched.
-        let mut refused: HashMap<String, (u16, String)> = HashMap::new();
-        let total = all.len();
-        for original in all {
-            if let Some((status, message)) = original.add.iter().chain(original.remove.iter()).find_map(|l| refused.get(l)) {
-                self.set_aside(original, *status, message.clone());
+        let mut labels: HashMap<String, (u16, String)> = HashMap::new();
+        for e in entries {
+            let original = &e.queued.op;
+            if let Some(why) = original.add.iter().chain(original.remove.iter()).find_map(|l| labels.get(l)) {
+                refused.insert(e.seq, why.clone());
                 continue;
             }
             let mut op = vec![original.clone()];
             match self.resolve_label_names(&mut op).await {
                 Ok(()) => {
-                    originals.push(original);
+                    originals.push(e);
                     ops.extend(op);
                 }
-                Err((label, e)) => match is_rejection(&e) {
+                Err((label, e2)) => match is_rejection(&e2) {
                     Some((status, message)) => {
                         tracing::warn!(account = %self.account.as_str(), %label, status, %message, "sync: label refused, changes needing it set aside");
-                        refused.insert(label, (status, message.clone()));
-                        self.set_aside(original, status, message);
+                        labels.insert(label, (status, message.clone()));
+                        refused.insert(e.seq, (status, message));
                     }
-                    None => return Err(e),
+                    None => return Err(e2),
                 },
             }
         }
-        if !refused.is_empty() {
-            let set_aside = total - ops.len();
-            tracing::warn!(account = %self.account.as_str(), set_aside, of = total, labels = ?refused.keys().collect::<Vec<_>>(), "sync: outbox flushed with refusals");
+        if !labels.is_empty() {
+            tracing::warn!(account = %self.account.as_str(), set_aside = refused.len(), of = entries.len(), labels = ?labels.keys().collect::<Vec<_>>(), "sync: outbox flushed with refusals");
         }
         if ops.is_empty() {
-            self.store.ack(&self.account, last);
-            self.refresh_pending();
             return Ok(());
         }
-        let mut accepted: Vec<LabelOp> = Vec::new();
         match self.provider.apply_label_ops(&ops).await {
-            Ok(()) => accepted = originals,
+            Ok(()) => accepted.extend(originals.iter().map(|e| e.seq)),
             Err(e) if is_rejection(&e).is_some() => {
                 // Something in the batch was refused: replay one at a time, in order, to find
-                // which. A transient error part-way returns with nothing acknowledged; the
-                // operations are idempotent, so the next replay is safe.
-                for (op, original) in ops.iter().zip(originals) {
+                // which.
+                for (op, e) in ops.iter().zip(originals) {
                     match self.provider.apply_label_ops(std::slice::from_ref(op)).await {
-                        Ok(()) => accepted.push(original),
-                        Err(e) => match is_rejection(&e) {
+                        Ok(()) => {
+                            accepted.insert(e.seq);
+                        }
+                        Err(why) => match is_rejection(&why) {
                             Some((status, message)) => {
+                                let original = &e.queued.op;
                                 tracing::warn!(
                                     account = %self.account.as_str(),
                                     status,
@@ -793,23 +829,104 @@ impl AccountSync {
                                     remove = ?original.remove,
                                     "sync: change refused, set aside"
                                 );
-                                self.set_aside(original, status, message);
+                                refused.insert(e.seq, (status, message));
                             }
-                            None => return Err(e),
+                            None => return Err(why),
                         },
                     }
                 }
             }
             Err(e) => return Err(e),
         }
+        Ok(())
+    }
+
+    /// Accepted entries leave the outbox. A refused one is undone in the cache and marked;
+    /// it leaves when the user has been told (REQ-TRI-24). The cache comes first: a quit in
+    /// between asks again, and what the messages had before is still known. All this is
+    /// before the history is read, so that a change made elsewhere holds.
+    fn settle(&mut self, entries: &[OutboxEntry], accepted: &HashSet<u64>, refused: &BTreeMap<u64, (u16, String)>) -> Result<(), ProviderError> {
         // One line per change the provider took, the other half of fini-app's
         // "triage: change queued": a change queued and never accepted shows in the log.
-        for op in &accepted {
+        for op in entries.iter().filter(|e| accepted.contains(&e.seq)).map(|e| &e.queued.op) {
             tracing::info!(account = %self.account.as_str(), messages = op.message_ids.len(), add = ?op.add, remove = ?op.remove, "sync: change accepted");
         }
-        self.store.ack(&self.account, last);
-        self.refresh_pending();
+        let mut changes: Vec<(u64, Option<QueuedOp>)> = accepted.iter().map(|seq| (*seq, None)).collect();
+        if !refused.is_empty() {
+            changes.extend(self.undo_refused(entries, accepted, refused));
+            self.names_may_be_left();
+        }
+        if !changes.is_empty() {
+            self.store.rewrite_outbox(&self.account, changes).map_err(|why| ProviderError::Protocol(format!("could not save the outbox: {why}")))?;
+        }
+        self.status.set_aside += refused.len();
         Ok(())
+    }
+
+    /// Gives the cached messages of refused entries, for each label in them, what the last
+    /// other change in `entries` made of it, or else what the message had before the first.
+    /// Answers the refused entries, marked, and those still waiting whose
+    /// [`QueuedOp::unchanged`] is different without the refused ones.
+    fn undo_refused(&self, entries: &[OutboxEntry], accepted: &HashSet<u64>, refused: &BTreeMap<u64, (u16, String)>) -> Vec<(u64, Option<QueuedOp>)> {
+        struct Now<'a> {
+            label: &'a str,
+            has: bool,
+            refused: bool,
+        }
+        let names = self.store.label_names(&self.account);
+        let ids: HashSet<&String> = entries.iter().filter(|e| refused.contains_key(&e.seq)).flat_map(|e| &e.queued.op.message_ids).collect();
+        // By message and label name.
+        let mut now: HashMap<(&str, &str), Now> = HashMap::new();
+        let mut changes = vec![];
+        for e in entries {
+            let QueuedOp { op, unchanged, .. } = &e.queued;
+            let why = refused.get(&e.seq);
+            let was: HashSet<&(String, String)> = unchanged.iter().collect();
+            let mut is = vec![];
+            for id in op.message_ids.iter().filter(|id| ids.contains(id)) {
+                for (l, adds) in op.remove.iter().map(|l| (l, false)).chain(op.add.iter().map(|l| (l, true))) {
+                    let pair = (id.clone(), l.clone());
+                    let before = adds == was.contains(&pair);
+                    let n = now.entry((id, names.get(l).unwrap_or(l))).or_insert(Now { label: l, has: before, refused: false });
+                    if why.is_some() {
+                        n.refused = true;
+                        continue;
+                    }
+                    if n.has == adds {
+                        is.push(pair);
+                    }
+                    n.has = adds;
+                }
+            }
+            if why.is_some() {
+                changes.push((e.seq, Some(QueuedOp { refused: why.cloned(), ..e.queued.clone() })));
+            } else if !accepted.contains(&e.seq) {
+                is.extend(unchanged.iter().filter(|(id, _)| !ids.contains(id)).cloned());
+                if is.iter().collect::<HashSet<_>>() != was {
+                    changes.push((e.seq, Some(QueuedOp { unchanged: is, ..e.queued.clone() })));
+                }
+            }
+        }
+        let mut rows: BTreeMap<&str, Vec<Now>> = BTreeMap::new();
+        for ((id, _), n) in now {
+            if n.refused {
+                rows.entry(id).or_default().push(n);
+            }
+        }
+        for (id, labels) in rows {
+            let Some(mut m) = self.store.message(&self.account, id) else { continue };
+            for n in labels {
+                match (n.has, has_label(&m, n.label, &names)) {
+                    (true, false) => {
+                        let _ = m.mailboxes.insert(n.label.to_string());
+                    }
+                    (false, true) => take_label(&mut m, n.label, &names),
+                    _ => {}
+                }
+            }
+            self.store.put_message(&self.account, m);
+        }
+        changes
     }
 
     /// REQ-SEC-14 and REQ-PRV-40: fetch the source of each inbox message just synced,
@@ -1049,12 +1166,6 @@ impl AccountSync {
         if let Err(e) = self.store.save_states(&self.account, vec![(NAMES_CHECKED.into(), mark)]) {
             tracing::warn!(account = %self.account.as_str(), error = %e, "sync: whether the rows were checked could not be saved");
         }
-    }
-
-    fn set_aside(&mut self, op: LabelOp, status: u16, message: String) {
-        self.rejected.push(RejectedOp { op, status, message });
-        self.status.set_aside += 1;
-        self.names_may_be_left();
     }
 
     /// Replace label names with Gmail ids, creating labels that do not exist yet, in the

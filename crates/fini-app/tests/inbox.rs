@@ -22,6 +22,7 @@ use fini_core::account::{Account, Ownership, ProviderKind};
 use fini_core::class::MailClass;
 use fini_core::ids::{AccountId, MessageId};
 use fini_core::label::Label;
+use fini_core::{LabelDelta, TriageAction};
 use fini_mime::localauth::TxtSource;
 use fini_platform::badge::BadgeController;
 use fini_provider::model::{
@@ -34,7 +35,7 @@ use fini_sync::auth::{AccountAuth, ReauthError};
 use fini_sync::{ManualClock, MemorySyncStore, SyncState};
 use fini_triage::{AccountInfo, BadgeSource, Triage};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -105,6 +106,19 @@ struct FakeGmail {
     panics: AtomicBool,
     /// When changes were asked for.
     asked: AtomicUsize,
+    /// While not empty, a batch of several operations is refused as a whole, and each
+    /// operation sent alone gets the next of these.
+    answers: Mutex<VecDeque<Answer>>,
+    /// Done once, while Gmail is at work on the next operations.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    /// The connection drops.
+    Drop,
 }
 
 impl FakeGmail {
@@ -267,6 +281,19 @@ impl Provider for FakeGmail {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         self.check()?;
+        if let Some(f) = self.meanwhile.lock().unwrap().take() {
+            f();
+        }
+        let refused = || Err(ProviderError::Http { status: 403, message: "insufficientPermissions".into() });
+        let next = {
+            let mut a = self.answers.lock().unwrap();
+            if ops.len() == 1 { a.pop_front() } else { a.front().map(|_| Answer::No) }
+        };
+        match next {
+            Some(Answer::No) => return refused(),
+            Some(Answer::Drop) => return Err(ProviderError::Offline("no network".into())),
+            Some(Answer::Yes) | None => {}
+        }
         let mut s = self.s.lock().unwrap();
         for op in ops {
             let names: Vec<String> = op.add.iter().chain(&op.remove).map(|l| s.labels.get(l).cloned().unwrap_or_else(|| l.clone())).collect();
@@ -2105,7 +2132,7 @@ fn rdr_29_opened_message_stays_read_through_a_stale_sync_and_is_sent_once(cx: &m
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.op.message_ids.iter().any(|m| m == "a") && e.op.remove.iter().any(|l| l == "UNREAD")).count()
+        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.remove.iter().any(|l| l == "UNREAD")).count()
     };
     assert_eq!(queued, 1, "exactly one modify queued for the opened message");
     world.tick();
@@ -2334,7 +2361,7 @@ fn tri_trash_reaches_gmail_and_a_stale_sync_does_not_resurrect_it() {
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.op.message_ids.iter().any(|m| m == "a") && e.op.add.iter().any(|l| l == "TRASH")).count()
+        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.add.iter().any(|l| l == "TRASH")).count()
     };
     assert_eq!(queued, 1, "one trash queued for Gmail");
     world.tick();
@@ -5990,4 +6017,451 @@ fn win_22_an_account_named_searches_is_not_the_heading() {
     let rows = w.sidebar();
     let named: Vec<Option<AccountId>> = (0..rows.len()).filter(|&i| rows[i].0 == "Searches").map(|i| w.sidebar_account(i)).collect();
     assert_eq!(named, [None, Some(AccountId::new("one"))]);
+}
+
+// ───────────────────────── changes Gmail refuses (REQ-TRI-24, D216) ─────────────────────────
+
+impl World {
+    /// One account, "me", with its first sync finished and nothing waiting.
+    fn quiet(ids: &[&str]) -> World {
+        let mut world = World::new(&[("me", "ME")]);
+        ids.iter().for_each(|id| world.deliver("me", id, MailClass::Important));
+        world.tick_until_synced();
+        world.tick();
+        assert_eq!(world.waits(), 0, "set-up: nothing waits");
+        world
+    }
+    fn waits(&self) -> usize {
+        self.integ.outbox_len(&AccountId::new("me"))
+    }
+    fn refuse(&self, label: &str) {
+        self.gmail("me").s.lock().unwrap().refuse.insert(label.into());
+    }
+    /// The user acts on the thread of `id`, and the change goes into the outbox.
+    fn act(&mut self, id: &str, action: TriageAction) {
+        act(&self.hub(), id, action);
+        self.integ.flush(self.clock_ms());
+    }
+    /// One change of one label goes into the outbox, also when the mail is so already.
+    fn change(&mut self, ids: &[&str], label: Label, on: bool) {
+        {
+            let hub = self.hub();
+            let mut t = hub.triage.lock().unwrap();
+            let me = AccountId::new("me");
+            let set = |yes: bool| if yes { BTreeSet::from([label.clone()]) } else { BTreeSet::new() };
+            let of = |id: &&str| (me.clone(), LabelDelta { message: fini_core::ids::MessageId::new(*id), add: set(on), remove: set(!on) });
+            let deltas: Vec<_> = ids.iter().map(of).collect();
+            deltas.iter().for_each(|(a, d)| t.inbox.apply_delta(a, d));
+            t.queue.enqueue("Test", deltas.clone(), deltas, HashMap::new());
+        }
+        self.integ.flush(self.clock_ms());
+    }
+    /// Whether a label is on a mail: in the window's model, in the cache, at Gmail. `None`:
+    /// the mail is not in the window.
+    fn has(&self, id: &str, label: Label) -> (Option<bool>, bool, bool) {
+        let me = AccountId::new("me");
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let shown = t.inbox.message(&fini_triage::MessageKey { account: me.clone(), message: fini_core::ids::MessageId::new(id) }).map(|m| m.labels.contains(&label));
+        (shown, self.integ.cached_labels(&me, id).contains(&label), self.gmail("me").label_names(id).contains(&label.name()))
+    }
+    fn said(&self) -> Vec<String> {
+        self.hub().triage.lock().unwrap().banners.clone()
+    }
+}
+
+fn act(hub: &Hub, id: &str, action: TriageAction) {
+    let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    hub.triage.lock().unwrap().act(action, &[k], 0);
+}
+
+const ON: (Option<bool>, bool, bool) = (Some(true), true, true);
+const OFF: (Option<bool>, bool, bool) = (Some(false), false, false);
+
+/// A change that waited over a quit and is refused at the launch is undone and said, and
+/// the mail is there; one that Gmail takes stays.
+#[test]
+fn tri_24_a_change_refused_after_a_relaunch_is_undone_and_said() {
+    let _shared = timing_shared();
+    for refused in [true, false] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        assert_eq!(world.waits(), 1, "set-up: the star waits");
+        if refused {
+            world.refuse("STARRED");
+        }
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.waits(), 0, "set-up: Gmail answered");
+        let w = viewer(&world.hub());
+        let th = fini_core::ids::ThreadId::new("th-a");
+        assert!(w.shared.borrow().mailbox.in_inbox(&th), "refused {refused}: the mail is in the window");
+        assert_eq!(w.shared.borrow().mailbox.is_starred(&th), !refused);
+        let said: Vec<String> = w.banners().into_iter().map(|b| b.text).filter(|b| b.contains("refused")).collect();
+        let want = ["Couldn't apply Star to 1 thread: the server refused it (403)".to_string()];
+        assert_eq!(said, want[..usize::from(refused)]);
+        for _ in 0..5 {
+            assert_eq!(world.has("a", Label::Starred), if refused { OFF } else { ON }, "refused {refused}");
+            world.tick();
+        }
+        assert_eq!(world.said().len(), usize::from(refused), "said once");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Of two changes to one mail the refused one is undone, not the newest.
+#[test]
+fn tri_24_the_refused_change_is_undone_not_the_newest() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::ToggleStar);
+    world.act("a", TriageAction::Done);
+    assert_eq!(world.waits(), 2, "set-up: both wait");
+    world.refuse("STARRED");
+    world.tick();
+    assert_eq!((world.has("a", Label::Starred), world.has("a", Label::Inbox)), (OFF, OFF));
+    assert_eq!(world.said(), ["Couldn't apply Star to 1 thread: the server refused it (403)"]);
+    integration::runtime::uninstall();
+}
+
+/// Every order of three changes to one label, on mail that has it and mail that does not,
+/// with every answer Gmail can give, also when the connection drops part of the way, with
+/// and without a relaunch before: at once Fini shows what Gmail has with the changes that
+/// still wait, and in the end what Gmail has. Each refusal is said once.
+#[test]
+fn tri_24_after_any_refusal_fini_shows_what_gmail_has_and_what_waits() {
+    let _shared = timing_shared();
+    use Answer::{Drop, No, Yes};
+    let mut answers: Vec<Vec<Answer>> = vec![vec![]];
+    let mut open = answers.clone();
+    for _ in 0..3 {
+        open = open.iter().flat_map(|a| [Yes, No].map(|x| [a.clone(), vec![x]].concat())).collect();
+        answers.extend(open.iter().cloned());
+    }
+    let mut wrong = vec![];
+    for had in [false, true] {
+        for order in 0..8u8 {
+            let changes: Vec<bool> = (0..3).map(|i| order >> i & 1 == 1).collect();
+            for relaunch in [false, true] {
+                for (got, later) in answers.iter().flat_map(|a| [(a, Yes), (a, No)]).filter(|(a, later)| a.contains(&No) && (*later == Yes || a.len() < 3)) {
+                    let mut world = World::quiet(&["a"]);
+                    if had {
+                        world.elsewhere("a", &["STARRED"], &[]);
+                        world.tick();
+                    }
+                    changes.iter().for_each(|on| world.change(&["a"], Label::Starred, *on));
+                    if relaunch {
+                        world.relaunch();
+                    }
+                    let mut script: VecDeque<Answer> = got.iter().copied().collect();
+                    if got.len() < 3 {
+                        script.push_back(Drop);
+                    }
+                    *world.gmail("me").answers.lock().unwrap() = script;
+                    world.tick();
+                    let at_gmail = got.iter().zip(&changes).filter(|(a, _)| **a == Yes).map(|(_, on)| *on).last().unwrap_or(had);
+                    let now = changes[got.len()..].last().copied().unwrap_or(at_gmail);
+                    let refused = got.iter().filter(|a| **a == No).count();
+                    let first = (world.has("a", Label::Starred), world.waits(), world.said().len());
+                    if later == No {
+                        world.refuse("STARRED");
+                    }
+                    for _ in 0..6 {
+                        world.tick();
+                    }
+                    let last = (world.has("a", Label::Starred), world.waits(), world.said().len());
+                    let (end, all) = if later == Yes { (now, refused) } else { (at_gmail, refused + 3 - got.len()) };
+                    let want = (((Some(now), now, at_gmail), 3 - got.len(), refused), ((Some(end), end, end), 0, all));
+                    if (first, last) != want {
+                        wrong.push(format!("had {had}, {changes:?}, relaunch {relaunch}, {got:?}, then {later:?}: {:?}, not {want:?}", (first, last)));
+                    }
+                }
+            }
+        }
+    }
+    integration::runtime::uninstall();
+    assert!(wrong.is_empty(), "{} wrong, such as {:#?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+}
+
+/// A change Gmail took some syncs ago does not come back with a refusal of the same one.
+#[test]
+fn tri_24_an_older_equal_change_is_not_mistaken_for_the_refused_one() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    for _ in 0..2 {
+        world.act("a", TriageAction::ToggleStar);
+        world.tick();
+    }
+    world.refuse("STARRED");
+    world.act("a", TriageAction::ToggleStar);
+    for _ in 0..6 {
+        world.tick();
+        assert_eq!(world.has("a", Label::Starred), OFF);
+    }
+    assert_eq!(world.said().len(), 1);
+    integration::runtime::uninstall();
+}
+
+/// The same star, set on the phone before Gmail refuses Fini's, stays.
+#[test]
+fn tri_24_a_change_made_elsewhere_survives_the_undo() {
+    let _shared = timing_shared();
+    for relaunch in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        world.elsewhere("a", &["STARRED"], &[]);
+        world.refuse("STARRED");
+        if relaunch {
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!(world.has("a", Label::Starred), ON, "relaunch {relaunch}");
+        assert_eq!(world.said().len(), 1);
+    }
+    integration::runtime::uninstall();
+}
+
+/// A change that waited over a relaunch and is accepted holds against a late report of the
+/// labels before it, as one made since the launch does.
+#[test]
+fn tri_24_a_late_report_does_not_undo_a_change_that_waited_over_a_relaunch() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::ToggleStar);
+    world.relaunch();
+    world.tick();
+    {
+        let mut s = world.gmail("me").s.lock().unwrap();
+        s.hid += 1;
+        let h = s.hid;
+        s.history.push((h, Change::LabelsRemoved { provider_message_id: "a".into(), mailbox_ids: vec!["STARRED".into()] }));
+    }
+    world.tick();
+    assert_eq!(world.has("a", Label::Starred).0, Some(true));
+    integration::runtime::uninstall();
+}
+
+/// While one mail's change keeps waiting, the refusal of another's is undone and said, once.
+#[test]
+fn tri_24_a_refusal_does_not_wait_for_other_mail() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a", "b", "c"]);
+    world.act("a", TriageAction::ToggleStar);
+    world.act("b", TriageAction::Done);
+    world.act("c", TriageAction::Done);
+    let answers = |world: &World, a: &[Answer]| *world.gmail("me").answers.lock().unwrap() = a.iter().copied().collect();
+    answers(&world, &[Answer::No, Answer::Yes, Answer::Drop]);
+    world.tick();
+    for pass in 0..3 {
+        assert_eq!((world.has("a", Label::Starred), world.has("b", Label::Inbox), world.waits()), (OFF, OFF, 1), "pass {pass}");
+        assert_eq!(world.has("c", Label::Inbox), (Some(false), false, true), "pass {pass}: still waits, and shows");
+        assert_eq!(world.said().len(), 1, "pass {pass}: said once");
+        answers(&world, &[Answer::Drop; 9]);
+        world.tick();
+        world.tick();
+    }
+    integration::runtime::uninstall();
+}
+
+/// Fini is gone between Gmail's answer and the end of the undo, or before it is said. The
+/// next launch does both, once, and what Gmail took of the same mail holds.
+#[test]
+fn tri_24_a_crash_around_a_refusal_loses_nothing() {
+    let _shared = timing_shared();
+    for (at, reading) in [("the answer is not saved", false), ("the user is not told", true)] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::Done);
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::ToggleStar);
+        *world.gmail("me").answers.lock().unwrap() = [Answer::No, Answer::Yes, Answer::No, Answer::No].into();
+        match reading {
+            true => world.gmail("me").panics.store(true, Ordering::SeqCst),
+            false => world.accts[0].store.panic_in(Some("rewrite_outbox")),
+        }
+        world.tick();
+        world.gmail("me").panics.store(false, Ordering::SeqCst);
+        world.accts[0].store.panic_in(None);
+        if !reading {
+            // Asked again after the launch, and answered the same.
+            *world.gmail("me").answers.lock().unwrap() = [Answer::No, Answer::Yes, Answer::No, Answer::No].into();
+        }
+        assert_eq!(world.said().len(), 0, "set-up: {at}");
+        world.relaunch();
+        for _ in 0..6 {
+            world.tick();
+            assert_eq!((world.has("a", Label::Starred), world.has("a", Label::Inbox)), (OFF, OFF), "{at}");
+            assert_eq!((world.said().len(), world.waits()), (3, 0), "{at}: each said once");
+        }
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.said().len(), 0, "{at}: not again at the next launch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// The user was told, but the refused changes cannot be taken out of the outbox for some
+/// passes: each is said once, also when the account is connected again meanwhile, and they
+/// go as soon as it can be saved.
+#[test]
+fn tri_24_a_refusal_is_said_once_while_the_outbox_cannot_be_saved() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    for (panics, again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let at = format!("panics {panics}, connected again {again}");
+        let mut world = World::quiet(&["a", "b"]);
+        world.refuse("STARRED");
+        world.act("a", TriageAction::ToggleStar);
+        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).len();
+        // The answer is saved; what comes after is not.
+        world.accts[0].store.fail_outbox_saves(Some(1), panics);
+        for pass in 0..5 {
+            world.tick();
+            assert_eq!((world.said().len(), saved(&world)), (1, 1), "{at}, pass {pass}: said, and still saved");
+            if again && pass == 2 {
+                let a = &world.accts[0];
+                world.integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+            }
+        }
+        world.accts[0].store.fail_outbox_saves(None, false);
+        // After five panics in a row the account waits a while.
+        for _ in 0..4 {
+            world.tick();
+        }
+        assert_eq!((world.said().len(), saved(&world)), (1, 0), "{at}: taken out, and not said again");
+        assert_eq!(world.has("a", Label::Starred), OFF, "{at}");
+        // The next refusal is said as usual.
+        world.act("b", TriageAction::ToggleStar);
+        world.tick();
+        assert_eq!((world.said().len(), saved(&world)), (2, 0), "{at}: the next one");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Gmail's answers cannot be saved for some passes: nothing is said and nothing is lost,
+/// what the user changes meanwhile included. Once they can be, each refusal is said once.
+#[test]
+fn tri_24_answers_that_cannot_be_saved_are_asked_for_again() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    for panics in [false, true] {
+        let mut world = World::quiet(&["a", "b"]);
+        world.refuse("STARRED");
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::Done);
+        world.act("b", TriageAction::ToggleStar);
+        world.accts[0].store.fail_outbox_saves(Some(0), panics);
+        for pass in 0..4 {
+            world.tick();
+            if pass == 1 {
+                world.act("b", TriageAction::Done);
+            }
+            let seen = (world.has("a", Label::Starred).0, world.has("a", Label::Inbox).0, world.has("b", Label::Starred).0);
+            println!("panics {panics}, pass {pass}: a starred, a in the inbox, b starred {seen:?}, {:?}", world.state("me"));
+            assert_eq!((world.said().len(), world.waits()), (0, if pass == 0 { 3 } else { 4 }), "panics {panics}, pass {pass}: all wait");
+        }
+        world.accts[0].store.fail_outbox_saves(None, false);
+        for _ in 0..12 {
+            world.tick();
+        }
+        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).len()), (2, 0), "panics {panics}: each said once");
+        for id in ["a", "b"] {
+            assert_eq!((world.has(id, Label::Starred), world.has(id, Label::Inbox)), (OFF, OFF), "panics {panics}: {id}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// What the user changes while Gmail refuses an older change stays in the window, and
+/// reaches Gmail.
+#[test]
+fn tri_24_a_newer_change_made_during_the_undo_holds() {
+    let _shared = timing_shared();
+    for relaunch in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        if relaunch {
+            // Loaded before Gmail is asked: offline at first.
+            world.gmail("me").offline.store(true, Ordering::SeqCst);
+            world.relaunch();
+            world.tick();
+            world.gmail("me").offline.store(false, Ordering::SeqCst);
+        }
+        *world.gmail("me").answers.lock().unwrap() = [Answer::No, Answer::No].into();
+        let hub = world.hub();
+        *world.gmail("me").meanwhile.lock().unwrap() = Some(Box::new(move || {
+            act(&hub, "a", TriageAction::ToggleStar);
+            act(&hub, "a", TriageAction::ToggleStar);
+        }));
+        world.tick();
+        assert!(world.gmail("me").meanwhile.lock().unwrap().is_none(), "set-up: the user was busy meanwhile");
+        assert_eq!(world.has("a", Label::Starred).0, Some(true), "relaunch {relaunch}: the newer star shows");
+        assert_eq!(world.said().len(), 1, "relaunch {relaunch}");
+        for _ in 0..6 {
+            world.tick();
+            assert_eq!(world.has("a", Label::Starred), ON, "relaunch {relaunch}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// One refused change of several mails, one of them deleted at Gmail meanwhile: the others
+/// are undone and counted, also at a launch, before any is loaded.
+#[test]
+fn tri_24_a_refused_change_of_several_mails_leaves_a_deleted_one_out() {
+    let _shared = timing_shared();
+    for relaunch in [false, true] {
+        let mut world = World::quiet(&["a", "b", "c"]);
+        world.elsewhere("c", &["STARRED"], &[]);
+        world.tick();
+        world.change(&["a", "b", "c"], Label::Starred, true);
+        world.gmail("me").erase("b");
+        if relaunch {
+            world.relaunch();
+        }
+        world.tick();
+        world.tick();
+        assert_eq!(world.has("a", Label::Starred), OFF, "relaunch {relaunch}");
+        assert_eq!(world.has("b", Label::Starred), (None, false, false), "relaunch {relaunch}");
+        assert_eq!(world.has("c", Label::Starred), ON, "relaunch {relaunch}: it had the star before");
+        assert_eq!(world.said(), ["Couldn't apply Star to 2 threads: the server refused it (404)"], "relaunch {relaunch}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// An account made Local only with changes waiting, over a relaunch: Fini's own labels are
+/// kept here and not sent, and a refusal of the rest is undone.
+#[test]
+fn tri_24_a_refusal_after_the_switch_to_local_only_keeps_finis_labels() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    let asked = world.fini_asked();
+    world.act("l1", TriageAction::Reclassify(MailClass::Marketing));
+    world.act("l1", TriageAction::ToggleStar);
+    assert_eq!(world.waits(), 2, "set-up: a class and a star wait");
+    world.refuse("STARRED");
+    world.own_and_die(Ownership::Client);
+    for launch in 0..2 {
+        assert_eq!(world.lists("l1"), MARKETING, "launch {launch}");
+        assert_eq!(world.has("l1", Label::Starred), OFF, "launch {launch}");
+        assert_eq!(world.said().len(), 1 - launch, "launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_asked(), asked, "no Fini label is sent");
+    integration::runtime::uninstall();
+}
+
+/// The notice of a refused class does not say that the class was undone.
+#[test]
+fn tri_24_the_notice_of_a_refused_class_says_what_is_true() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.refuse("Fini/Marketing");
+    world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+    world.tick();
+    assert_eq!(world.said(), ["Couldn't apply the change to 1 thread: the server refused it (403)"]);
+    integration::runtime::uninstall();
 }

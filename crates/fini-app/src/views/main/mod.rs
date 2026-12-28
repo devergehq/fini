@@ -1777,7 +1777,7 @@ impl MainView {
             .hover(|d| d.bg(h(t, "bg.row.hover")))
             // The account colour is a 3 pt stripe at the row's left edge (D170),
             // drawn only when more than one account is in view. Its hover
-            // target is wider than the stripe and carries the short name and
+            // target is wider than the stripe and carries the name and
             // address as a tooltip (REQ-TRI-02).
             .when(stripe, |d| {
                 d.child(

@@ -3,7 +3,7 @@
 //! a quit mid-cycle and a relaunch (REQ-PLT-16, REQ-PRV-13).
 //!
 //! Layout, all per account:
-//! - outbox: the store's `outbox` table, one JSON `LabelOp` per row, `seq` its rowid;
+//! - outbox: the store's `outbox` table, one JSON `QueuedOp` per row, `seq` its rowid;
 //! - sync state: `account_state` keys under `sync.` (JSON values);
 //! - each synced message: its full `MessageMeta` under `sync.msg:<id>`, **and** the core
 //!   `messages` row (via `upsert_synced_message`), which the views read and which carries the
@@ -13,9 +13,9 @@
 //! empty: sync then re-fetches, and label operations are idempotent, so nothing is lost
 //! that a later cycle does not restore.
 
-use crate::store::{FullSyncProgress, OutboxEntry, SyncStore};
+use crate::store::{FullSyncProgress, OutboxEntry, QueuedOp, SyncStore};
 use fini_mime::localauth::LocalAuthResult;
-use fini_provider::model::{to_core_message, LabelOp, MessageMeta, SendAsAlias, SyncCursor};
+use fini_provider::model::{to_core_message, MessageMeta, SendAsAlias, SyncCursor};
 use fini_provider::AccountId;
 use fini_store::{Store, StoreError};
 use serde::de::DeserializeOwned;
@@ -122,7 +122,7 @@ impl SyncStore for Store {
         put(self, a, FULL_SYNC, p.as_ref())
     }
 
-    fn enqueue(&self, a: &AccountId, op: LabelOp) -> u64 {
+    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> u64 {
         let payload = serde_json::to_vec(&op).expect("serialisable");
         // A failed write must not be mistaken for a queued one: retry once, then report it.
         match self.outbox_push(a, &payload, now_ms()).or_else(|_| self.outbox_push(a, &payload, now_ms())) {
@@ -138,7 +138,7 @@ impl SyncStore for Store {
         match Store::outbox(self, a) {
             Ok(rows) => rows
                 .into_iter()
-                .filter_map(|(seq, p)| serde_json::from_slice::<LabelOp>(&p).ok().map(|op| OutboxEntry { seq, op }))
+                .filter_map(|(seq, p)| serde_json::from_slice::<QueuedOp>(&p).ok().map(|queued| OutboxEntry { seq, queued }))
                 .collect(),
             Err(e) => {
                 log("outbox read", e);
@@ -147,14 +147,8 @@ impl SyncStore for Store {
         }
     }
 
-    fn ack(&self, a: &AccountId, seq: u64) {
-        if let Err(e) = self.outbox_ack(a, seq) {
-            log("outbox ack", e);
-        }
-    }
-
-    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<LabelOp>)>) -> Result<(), String> {
-        let bytes = |op: LabelOp| serde_json::to_vec(&op).expect("serialisable");
+    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<QueuedOp>)>) -> Result<(), String> {
+        let bytes = |op: QueuedOp| serde_json::to_vec(&op).expect("serialisable");
         self.outbox_rewrite(a, changes.into_iter().map(|(seq, op)| (seq, op.map(bytes))).collect()).map_err(|e| e.to_string())
     }
 

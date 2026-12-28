@@ -90,7 +90,23 @@ pub struct FullSyncProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub seq: u64,
+    pub queued: QueuedOp,
+}
+
+/// What is saved of a queued operation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueuedOp {
+    #[serde(flatten)]
     pub op: LabelOp,
+    /// Message and label, as in `op`, where the operation changed nothing: the message
+    /// had the label it adds, or lacked the one it removes. If the provider refuses the
+    /// operation, these stay as they are. Entries saved before 0.1.41 have none (D216).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged: Vec<(String, String)>,
+    /// The provider refused the operation, with this status and message. It is undone and
+    /// never sent again; it stays until the user has been told, over a relaunch too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<(u16, String)>,
 }
 
 pub trait SyncStore: Send + Sync {
@@ -106,14 +122,12 @@ pub trait SyncStore: Send + Sync {
     fn set_full_sync(&self, account: &AccountId, p: Option<FullSyncProgress>);
 
     /// Appends to the outbox and returns the entry's sequence number.
-    fn enqueue(&self, account: &AccountId, op: LabelOp) -> u64;
+    fn enqueue(&self, account: &AccountId, op: QueuedOp) -> u64;
     /// The outbox, oldest first.
     fn outbox(&self, account: &AccountId) -> Vec<OutboxEntry>;
-    /// Removes entries up to and including `seq`.
-    fn ack(&self, account: &AccountId, seq: u64);
     /// Gives entries another operation, in their place, or takes them out
     /// (`None`). All of them or none, and on disk when this returns.
-    fn rewrite_outbox(&self, account: &AccountId, changes: Vec<(u64, Option<LabelOp>)>) -> Result<(), String>;
+    fn rewrite_outbox(&self, account: &AccountId, changes: Vec<(u64, Option<QueuedOp>)>) -> Result<(), String>;
 
     fn send_as(&self, account: &AccountId) -> (Vec<SendAsAlias>, Option<u64>);
     fn set_send_as(&self, account: &AccountId, aliases: Vec<SendAsAlias>, refreshed_at_ms: u64);
@@ -165,6 +179,8 @@ pub struct MemorySyncStore {
     data: Mutex<HashMap<AccountId, AccountData>>,
     state_reads_fail: AtomicBool,
     panics: Mutex<Option<&'static str>>,
+    /// How many more times the outbox can be saved, and whether it panics after that.
+    outbox_saves: Mutex<Option<(usize, bool)>>,
 }
 
 impl MemorySyncStore {
@@ -184,9 +200,15 @@ impl MemorySyncStore {
     }
 
     /// Makes every call of one method panic, for tests of what goes on after it:
-    /// `enqueue`, `save_states` or `saved_state`; `None` ends it.
+    /// `enqueue`, `rewrite_outbox`, `save_states` or `saved_state`; `None` ends it.
     pub fn panic_in(&self, method: Option<&'static str>) {
         *self.panics.lock().unwrap() = method;
+    }
+
+    /// Lets the outbox be saved `after` more times; then each save fails with an error, or
+    /// panics. `None` ends it.
+    pub fn fail_outbox_saves(&self, after: Option<usize>, panics: bool) {
+        *self.outbox_saves.lock().unwrap() = after.map(|n| (n, panics));
     }
 
     fn trip(&self, method: &str) {
@@ -235,26 +257,37 @@ impl SyncStore for MemorySyncStore {
     fn set_full_sync(&self, a: &AccountId, p: Option<FullSyncProgress>) {
         self.with(a, |d| d.full_sync = p)
     }
-    fn enqueue(&self, a: &AccountId, op: LabelOp) -> u64 {
+    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> u64 {
         self.trip("enqueue");
         self.with(a, |d| {
             d.next_seq += 1;
             let seq = d.next_seq;
-            d.outbox.push_back(OutboxEntry { seq, op });
+            d.outbox.push_back(OutboxEntry { seq, queued: op });
             seq
         })
     }
     fn outbox(&self, a: &AccountId) -> Vec<OutboxEntry> {
         self.with(a, |d| d.outbox.iter().cloned().collect())
     }
-    fn ack(&self, a: &AccountId, seq: u64) {
-        self.with(a, |d| d.outbox.retain(|e| e.seq > seq))
-    }
-    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<LabelOp>)>) -> Result<(), String> {
+    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<QueuedOp>)>) -> Result<(), String> {
+        self.trip("rewrite_outbox");
+        let fails = match &mut *self.outbox_saves.lock().unwrap() {
+            Some((0, panics)) => Some(*panics),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        };
+        match fails {
+            Some(true) => panic!("the outbox could not be saved"),
+            Some(false) => return Err("database or disk is full".into()),
+            None => {}
+        }
         self.with(a, |d| {
             for (seq, op) in changes {
                 match op {
-                    Some(op) => d.outbox.iter_mut().filter(|e| e.seq == seq).for_each(|e| e.op = op.clone()),
+                    Some(op) => d.outbox.iter_mut().filter(|e| e.seq == seq).for_each(|e| e.queued = op.clone()),
                     None => d.outbox.retain(|e| e.seq != seq),
                 }
             }
