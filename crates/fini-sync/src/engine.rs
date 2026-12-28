@@ -94,7 +94,8 @@ struct Late {
 const LISTED: &str = "resync/listed/";
 /// Saved state: the ids to ask for, because the resync did not list them.
 const UNLISTED: &str = "resync/unlisted";
-/// Saved state: the rows of earlier versions were looked through for labels held by name.
+/// Saved state: no row holds one of Fini's labels by name, and only a change that waits
+/// can put a name in one.
 const NAMES_CHECKED: &str = "rows/names-checked";
 
 /// A page of a full sync that is being fetched. Only in memory: after a restart the page
@@ -173,7 +174,7 @@ pub struct AccountSync {
     unlisted: VecDeque<String>,
     /// Asking waits for the next sync that works: an answer failed.
     look_up_paused: bool,
-    /// `NAMES_CHECKED` is saved, or this launch has done it.
+    /// `NAMES_CHECKED` is saved, or this launch has looked.
     names_checked: bool,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
@@ -209,6 +210,12 @@ fn names_to_ids(m: &mut MessageMeta, names: &HashMap<String, String>) -> bool {
         }
     }
     changed
+}
+
+/// Whether a row still holds one of Fini's labels by a name that has no id in `names`.
+fn name_left(m: &MessageMeta, names: &HashMap<String, String>) -> bool {
+    let by_name = |l: &&String| fini_core::label::is_fini_name(l) && fini_core::Label::parse(l) != fini_core::Label::Screener;
+    m.mailboxes.iter().filter(by_name).any(|l| !names.contains_key(l))
 }
 
 impl AccountSync {
@@ -507,6 +514,7 @@ impl AccountSync {
                 changes.push((e.seq, (!op.add.is_empty() || !op.remove.is_empty()).then_some(op)));
             }
         }
+        self.names_may_be_left();
         self.store.rewrite_outbox(&self.account, changes)?;
         self.refresh_pending();
         Ok(())
@@ -718,8 +726,7 @@ impl AccountSync {
         let total = all.len();
         for original in all {
             if let Some((status, message)) = original.add.iter().chain(original.remove.iter()).find_map(|l| refused.get(l)) {
-                self.rejected.push(RejectedOp { op: original, status: *status, message: message.clone() });
-                self.status.set_aside += 1;
+                self.set_aside(original, *status, message.clone());
                 continue;
             }
             let mut op = vec![original.clone()];
@@ -732,8 +739,7 @@ impl AccountSync {
                     Some((status, message)) => {
                         tracing::warn!(account = %self.account.as_str(), %label, status, %message, "sync: label refused, changes needing it set aside");
                         refused.insert(label, (status, message.clone()));
-                        self.rejected.push(RejectedOp { op: original, status, message });
-                        self.status.set_aside += 1;
+                        self.set_aside(original, status, message);
                     }
                     None => return Err(e),
                 },
@@ -769,8 +775,7 @@ impl AccountSync {
                                     remove = ?original.remove,
                                     "sync: change refused, set aside"
                                 );
-                                self.rejected.push(RejectedOp { op: original, status, message });
-                                self.status.set_aside += 1;
+                                self.set_aside(original, status, message);
                             }
                             None => return Err(e),
                         },
@@ -992,26 +997,46 @@ impl AccountSync {
         (answered, metas, None)
     }
 
-    /// Rows an earlier version saved with a label's name, whose id is known by now, get the
-    /// id. Once per store, as it reads every row: since then a row gets the id when the
-    /// change that wrote the name is sent (`resolve_label_names`).
+    /// Rows that hold a label's name, whose id is known by now, get the id: rows of
+    /// earlier versions, and those a refused or dropped change left. It reads every row,
+    /// so it is marked as done, but not while a row holds a name whose id is not known.
+    /// From then on a change that writes a name gives the row the id when it is sent
+    /// (`resolve_label_names`), or ends in `names_may_be_left`.
     fn check_names(&mut self) {
         if std::mem::replace(&mut self.names_checked, true) {
             return;
         }
         let names = self.store.label_names(&self.account);
-        if names.is_empty() {
-            return;
-        }
+        let mut left = false;
         for mut m in self.store.messages(&self.account) {
             if names_to_ids(&mut m, &names) {
-                self.store.put_message(&self.account, m);
+                self.store.put_message(&self.account, m.clone());
             }
+            left |= name_left(&m, &names);
         }
-        // Saved last: cut off or refused, the next launch looks again.
-        if let Err(e) = self.store.save_states(&self.account, vec![(NAMES_CHECKED.into(), Some(vec![1]))]) {
-            tracing::warn!(account = %self.account.as_str(), error = %e, "sync: the mark that the rows were checked could not be saved");
+        if !left {
+            self.mark_names_checked(Some(vec![1]));
         }
+    }
+
+    /// A change was refused or dropped, so its name may stay in a row: the next pass looks
+    /// through the rows again, or the next launch.
+    fn names_may_be_left(&mut self) {
+        if std::mem::take(&mut self.names_checked) {
+            self.mark_names_checked(None);
+        }
+    }
+
+    fn mark_names_checked(&self, mark: Option<Vec<u8>>) {
+        if let Err(e) = self.store.save_states(&self.account, vec![(NAMES_CHECKED.into(), mark)]) {
+            tracing::warn!(account = %self.account.as_str(), error = %e, "sync: whether the rows were checked could not be saved");
+        }
+    }
+
+    fn set_aside(&mut self, op: LabelOp, status: u16, message: String) {
+        self.rejected.push(RejectedOp { op, status, message });
+        self.status.set_aside += 1;
+        self.names_may_be_left();
     }
 
     /// Replace label names with Gmail ids, creating labels that do not exist yet, in the
