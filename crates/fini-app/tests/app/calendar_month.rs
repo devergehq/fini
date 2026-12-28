@@ -61,6 +61,7 @@ fn win_35_month_shows_whole_weeks_and_the_arrows_stop_at_the_ends(cx: &mut TestA
     assert_eq!(w.on().0, "Design review: onboarding");
     w.click("cal-next");
     assert_eq!((heading(&w), w.page().month_days().len()), ("January 2027".into(), 31));
+    assert_eq!(w.on().0, "Beach, Ana", "not one of December in its first week");
     w.keys("right right right right");
     assert_eq!((heading(&w), w.page().leads(1)), ("March 2027".into(), false));
     w.keys("left left left");
