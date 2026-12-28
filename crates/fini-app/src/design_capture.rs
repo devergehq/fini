@@ -925,7 +925,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         ask_consent(&mut model, step);
     }
     if scene.starts_with("calendar") {
-        show_calendar(&model.shared, calendar_agendas());
+        show_calendar(&model.shared, if scene.starts_with("calendar-month") { calendar_month() } else { calendar_agendas() });
         model.view = crate::state::mailbox::View::Calendar;
     }
     if scene == "calendar-detail" {
@@ -944,6 +944,15 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
     }
     if scene == "calendar-from-week" {
         open_event(&mut model);
+    }
+    if scene.starts_with("calendar-month") {
+        use crate::calendar::area::{CalendarArea, Mode};
+        crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| {
+            a.turn(w, Mode::Month);
+            if let Some(p) = a.page(w).filter(|_| scene == "calendar-month-card") {
+                a.open_card(w, p.today);
+            }
+        });
     }
     if scene == "search" {
         search_results(&mut model);
@@ -1097,10 +1106,25 @@ pub const CALENDAR_NOW: i64 = 1_797_894_300_000;
 
 /// The events the calendar frames draw, by account.
 pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
+    agendas(false)
+}
+
+/// The same with all of the frame "Calendar — Month": the frames of Agenda have
+/// no more days than theirs.
+pub fn calendar_month() -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
+    agendas(true)
+}
+
+fn agendas(whole: bool) -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
     use crate::calendar::agenda::{Agenda, Outcome, Part, Range, Read};
     use fini_provider::calendar::{CalendarInfo, Event, Guest, Person, Response, When};
     use Response::*;
-    let at = |s: &str| format!("2026-12-{s}:00+11:00").parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+    // `22`, or `01-03` in another month than December.
+    let full = |s: &str| match s.split_once('-') {
+        Some((month, day)) => format!("{}-{month}-{day}", if month == "01" { 2027 } else { 2026 }),
+        None => format!("2026-12-{s}"),
+    };
+    let at = |s: &str| format!("{}:00+11:00", full(s)).parse::<jiff::Timestamp>().expect("a time").as_millisecond();
     let guest = |name: &str, answer, organizer, me| Guest { person: Person { name: name.into(), address: format!("{}@example.test", name.to_lowercase().replace(' ', ".")) }, answer, organizer, optional: false, me };
     // (title, from, to, place, join, organiser and the user's answer, guests)
     type Row<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<(&'a str, Response)>, usize);
@@ -1108,9 +1132,9 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
         id: format!("{title} {from}"),
         ical_uid: format!("{title}@example.test"),
         series: None,
-        when: match from.len() {
-            2 => When::Days { from: format!("2026-12-{from}"), to: format!("2026-12-{to}") },
-            _ => When::At { start_ms: at(from), end_ms: at(to), zone: None },
+        when: match from.contains('T') {
+            false => When::Days { from: full(from), to: full(to) },
+            true => When::At { start_ms: at(from), end_ms: at(to), zone: None },
         },
         title: title.into(),
         location: place.into(),
@@ -1127,21 +1151,35 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
     };
     let calendar = |id: &str, primary: bool| CalendarInfo { id: id.into(), name: id.into(), primary, owned: primary, shown: true };
     // The days before today are of a month, as Week and Month read them.
-    let agenda = |own: &[Row], team: &[Row], past: &[Row]| {
+    // `more`: what only the frame of the month has, `ahead` within Agenda's days.
+    let agenda = |own: &[Row], team: &[Row], past: &[Row], more: &[Row], ahead: &[Row]| {
+        let (more, ahead) = if whole { (more, ahead) } else { (&[][..], &[][..]) };
+        let (own, past) = ([own, ahead].concat(), [past, more].concat());
         let part = |id: &str, rows: &[Row]| Part::new(Range::Near, id, Read { read_ms: CALENDAR_NOW - 7 * 60_000, to_ms: i64::MAX, events: std::sync::Arc::new(rows.iter().map(|r| event(*r)).map(|mut e| { if e.title.starts_with("Design review") { design_review(&mut e) } e }).collect()) }, None);
         let mut a = Agenda::default();
-        a.take(Outcome { calendars: Some(vec![calendar("primary", true), calendar("team", false)]), reads: vec![part("primary", own), part("team", team)], failed: None }, CALENDAR_NOW);
-        for (id, rows) in [("primary", past), ("team", &[])] {
+        a.take(Outcome { calendars: Some(vec![calendar("primary", true), calendar("team", false)]), reads: vec![part("primary", &own), part("team", team)], failed: None }, CALENDAR_NOW);
+        let months = [(12, "2026-12-01", "2027-01-01"), (11, "2026-11-01", "2026-12-01")];
+        for ((nr, from, to), id) in months.into_iter().take(if whole { 2 } else { 1 }).flat_map(|m| [(m, "primary"), (m, "team")]) {
             use crate::calendar::months::{Came, Month};
             let edge = |s: &str| s.parse::<jiff::Timestamp>().expect("a time").as_millisecond();
-            let events = std::sync::Arc::new(rows.iter().map(|r| fini_provider::calendar::Brief::of(&event(*r))).collect());
-            let month = Month { read_ms: CALENDAR_NOW, from_ms: edge("2026-12-01T00:00:00+11:00"), to_ms: edge("2027-01-01T00:00:00+11:00"), events };
-            a.months.take(Came { key: (jiff::civil::date(2026, 12, 1), id.into()), month: Some(month), at: CALENDAR_NOW });
+            let events = std::sync::Arc::new(past.iter().filter(|r| id == "primary" && r.1.starts_with("11-") == (nr == 11)).map(|r| fini_provider::calendar::Brief::of(&event(*r))).collect());
+            let month = Month { read_ms: CALENDAR_NOW, from_ms: edge(&format!("{from}T00:00:00+11:00")), to_ms: edge(&format!("{to}T00:00:00+11:00")), events };
+            a.months.take(Came { key: (jiff::civil::date(2026, nr, 1), id.into()), month: Some(month), at: CALENDAR_NOW });
         }
         a
     };
     vec![
-        ("personal", agenda(&[("Lunch with Mia", "22T13:00", "22T14:00", "Brunswick St", "", None, 0), ("Dentist", "22T16:30", "22T17:00", "Carlton Dental", "", None, 0)], &[], &[("Gym with Ana", "21T17:30", "21T18:30", "", "", None, 0)])),
+        ("personal", agenda(&[("Lunch with Mia", "22T13:00", "22T14:00", "Brunswick St", "", None, 0), ("Dentist", "22T16:30", "22T17:00", "Carlton Dental", "", None, 0)], &[], &[("Gym with Ana", "21T17:30", "21T18:30", "", "", None, 0)], &[
+                ("Book club", "01T18:00", "01T19:00", "", "", None, 0),
+                ("Lunch with Mia", "03T13:00", "03T14:00", "", "", None, 0),
+                ("Brunch, Ana", "06T10:30", "06T11:30", "", "", None, 0),
+                ("Physio", "09T17:00", "09T17:30", "", "", None, 0),
+                ("Mia's birthday", "12", "13", "", "", None, 0),
+            ], &[
+                ("New Year's Eve", "31T20:00", "31T23:00", "", "", None, 0),
+                ("New Year's Day", "01-01", "01-02", "", "", None, 0),
+                ("Beach, Ana", "01-03T11:00", "01-03T13:00", "", "", None, 0),
+            ])),
         (
             "deverge",
             agenda(
@@ -1158,6 +1196,24 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
                     ("Standup", "21T09:00", "21T09:30", "", "Google Meet", None, 6),
                     ("Sprint planning", "21T10:00", "21T11:00", "", "", None, 0),
                 ],
+                &[
+                    ("Standup", "11-30T09:00", "11-30T09:30", "", "", None, 0),
+                    ("Standup", "01T09:00", "01T09:30", "", "", None, 0),
+                    ("Standup", "02T09:00", "02T09:30", "", "", None, 0),
+                    ("Standup", "03T09:00", "03T09:30", "", "", None, 0),
+                    ("Demo", "04T15:00", "04T16:00", "", "", None, 0),
+                    ("Standup", "07T09:00", "07T09:30", "", "", None, 0),
+                    ("Sprint planning", "07T10:00", "07T11:00", "", "", None, 0),
+                    ("Standup", "08T09:00", "08T09:30", "", "", None, 0),
+                    ("Standup", "09T09:00", "09T09:30", "", "", None, 0),
+                    ("Standup", "10T09:00", "10T09:30", "", "", None, 0),
+                    ("Hiring sync", "10T14:00", "10T14:30", "", "", None, 0),
+                    ("Standup", "14T09:00", "14T09:30", "", "", None, 0),
+                    ("Retro", "14T10:00", "14T11:00", "", "", None, 0),
+                    ("Standup", "15T09:00", "15T09:30", "", "", None, 0),
+                    ("Standup", "16T09:00", "16T09:30", "", "", None, 0),
+                ],
+                &[("Year-end numbers", "30T10:00", "30T11:00", "", "", None, 0)],
             ),
         ),
         (
@@ -1169,6 +1225,15 @@ pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)
                     ("Contract walkthrough", "23T14:00", "23T15:00", "", "Zoom", Some(("Lena Okoye", Tentative)), 0),
                 ],
                 &[],
+                &[],
+                &[
+                    ("Budget call", "11-30T14:00", "11-30T14:30", "", "", None, 0),
+                    ("Northwind kickoff", "03T11:00", "03T12:00", "", "", None, 0),
+                    ("Northwind weekly", "08T11:00", "08T11:45", "", "", None, 0),
+                    ("Contract terms", "10T16:00", "10T17:00", "", "", None, 0),
+                    ("Northwind weekly", "15T11:00", "15T11:45", "", "", None, 0),
+                    ("Quarter close", "18T10:00", "18T11:00", "", "", None, 0),
+                ],
                 &[],
             ),
         ),

@@ -492,6 +492,42 @@ impl Week {
     }
 }
 
+/// A month in whole weeks, laid out.
+#[derive(Clone, Debug, Default)]
+pub struct Month {
+    /// The days on screen, whole weeks.
+    pub days: std::ops::Range<usize>,
+    /// Each day's items, as the list has them.
+    pub cells: Vec<Vec<usize>>,
+    /// Each event once, on its first day here: in this order by the arrow keys.
+    pub order: Vec<(usize, usize)>,
+}
+
+/// The weeks of the month that `day` is in. The book begins with a week's first day.
+pub fn weeks_of_month(b: &Book, day: usize) -> std::ops::Range<usize> {
+    let date = b.days[day].date;
+    let first = day.saturating_sub(date.day() as usize - 1);
+    let last = day + (date.days_in_month() - date.day()) as usize;
+    first / 7 * 7..((last / 7 + 1) * 7).min(b.days.len())
+}
+
+impl Month {
+    pub fn new(b: &Book, days: std::ops::Range<usize>, shown: Accounts) -> Month {
+        let cells: Vec<Vec<usize>> = days.clone().map(|d| b.days[d].items.iter().enumerate().filter(|(_, i)| b.is_shown(i, shown)).map(|(n, _)| n).collect()).collect();
+        let mut met = HashSet::new();
+        let all = days.clone().zip(&cells).flat_map(|(d, items)| items.iter().map(move |n| (d, *n)));
+        let order = all.filter(|(d, n)| met.insert(b.days[*d].items[*n].entry)).collect();
+        Month { days, cells, order }
+    }
+}
+
+/// Of a day's `items` as many as `lines` have room for, and how many are left
+/// for "+ N more", which takes a line itself.
+pub fn in_cell(items: &[usize], lines: usize) -> (&[usize], usize) {
+    let seen = if items.len() <= lines { items.len() } else { lines.saturating_sub(1) };
+    (&items[..seen], items.len() - seen)
+}
+
 /// A line of the agenda list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
@@ -1025,6 +1061,46 @@ mod tests {
 
     /// The days of a week share one scale: on the day the clocks change an
     /// event stands at its time on the clock, as on the other days.
+    #[test]
+    fn win_35_a_month_is_shown_in_whole_weeks() {
+        let weeks = |first, d: &str| {
+            let b = wide(short(vec![]), "2026-12-22", first);
+            let r = weeks_of_month(&b, day(&b, d));
+            assert_eq!(r.len() % 7, 0);
+            (b.days[r.start].date.to_string(), b.days[r.end - 1].date.to_string())
+        };
+        let said = |a: &str, z: &str| (a.to_string(), z.to_string());
+        for d in ["2026-12-01", "2026-12-22", "2026-12-31"] {
+            assert_eq!(weeks(Weekday::Monday, d), said("2026-11-30", "2027-01-03"), "{d}");
+        }
+        assert_eq!(weeks(Weekday::Sunday, "2026-12-22"), said("2026-11-29", "2027-01-02"));
+        // The first and the last month of the range, one of just four weeks.
+        assert_eq!(weeks(Weekday::Monday, "2026-11-30"), said("2026-10-26", "2026-12-06"));
+        assert_eq!(weeks(Weekday::Monday, "2027-02-10"), said("2027-02-01", "2027-02-28"));
+        assert_eq!(weeks(Weekday::Monday, "2027-03-31"), said("2027-03-01", "2027-04-04"));
+    }
+
+    #[test]
+    fn win_35_a_full_day_says_how_many_more_there_are() {
+        let all = [0, 1, 2, 3, 4];
+        assert_eq!(in_cell(&all[..4], 4), (&all[..4], 0), "they just fit: no line is lost");
+        assert_eq!(in_cell(&all, 4), (&all[..3], 2));
+        assert_eq!(in_cell(&all, 1), (&all[..0], 5));
+        assert_eq!(in_cell(&all, 0), (&all[..0], 5), "none may vanish without a word");
+        assert_eq!(in_cell(&[], 4), (&all[..0], 0));
+    }
+
+    #[test]
+    fn win_35_an_event_over_days_is_in_each_but_once_by_the_keys() {
+        let b = wide(short(vec![event("leave", "2026-12-23", "2026-12-26"), event("sync", "2026-12-24T00:00:00Z", "2026-12-24T01:00:00Z")]), "2026-12-22", Weekday::Monday);
+        let m = Month::new(&b, weeks_of_month(&b, day(&b, "2026-12-22")), Accounts::ALL);
+        let name = |(d, n): &(usize, usize)| (b.days[*d].date.day(), b.entries[b.days[*d].items[*n].entry].title.to_string());
+        let cells: Vec<_> = m.days.clone().zip(&m.cells).flat_map(|(d, c)| c.iter().map(move |n| (d, *n))).map(|at| name(&at)).collect();
+        assert_eq!(cells, [(23, "leave".to_string()), (24, "leave".into()), (24, "sync".into()), (25, "leave".into())]);
+        assert_eq!(m.order.iter().map(name).collect::<Vec<_>>(), [(23, "leave".to_string()), (24, "sync".into())]);
+        assert!(Month::new(&b, m.days.clone(), Accounts::of([])).order.is_empty(), "hidden accounts");
+    }
+
     #[test]
     fn win_34_events_stand_by_the_clock_when_the_clocks_change() {
         for (d, today, hours, offset) in [("2026-10-04", "2026-10-01", 23, "+11:00"), ("2027-04-04", "2027-04-01", 25, "+10:00")] {

@@ -2,7 +2,7 @@
 //! the day looked at, the event chosen, the accounts hidden. Drawing is in
 //! `views/calendar`; the days come ready-made from [`super::live`].
 
-use super::book::{self, Accounts, Block, Book, Entry, Line, Shown, Week};
+use super::book::{self, Accounts, Block, Book, Entry, Line, Month, Shown, Week};
 use super::answers::{self, Ask};
 use super::live::{self, Attempt, Opened, State, Told, Wants};
 use crate::areas::Area;
@@ -37,13 +37,17 @@ pub enum Mode {
     #[default]
     Agenda,
     Week,
+    Month,
 }
 
 impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Agenda, Mode::Week, Mode::Month];
+
     pub fn name(self) -> &'static str {
         match self {
             Mode::Agenda => "Agenda",
             Mode::Week => "Week",
+            Mode::Month => "Month",
         }
     }
 }
@@ -59,24 +63,45 @@ struct Pick {
 /// Of one book, kept until the book, the minute or what is shown changes.
 #[derive(Debug, Default)]
 pub struct Drawn {
+    /// Agenda's, or in the others the day looked at: a narrow window has it
+    /// under the days.
     pub list: Shown,
     /// The day's grid.
     pub blocks: Vec<Block>,
     /// In Week, the days on screen.
     pub week: Week,
+    pub month: Month,
     /// (entry, copy)
     pub asks: Vec<(usize, usize)>,
     /// Position in [`Book::entries`] of the next meeting.
     pub next: Option<usize>,
 }
 
-type Of = (Accounts, usize, i64, Mode, bool);
+type Of = (Accounts, usize, i64, Mode, bool, usize);
+
+/// Where the person came to Agenda from.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    mode: Mode,
+    day: Option<Date>,
+    far: bool,
+    month: Option<Date>,
+}
 
 #[derive(Default)]
 pub struct CalendarArea {
     mode: Mode,
-    /// Where the person came to Agenda from, and the day looked at there.
-    back: Option<(Mode, Option<Date>, bool)>,
+    back: Option<Place>,
+    /// The first day of the month on screen, when the day looked at is one of
+    /// another month in its weeks. Else it is that day's month.
+    month: Option<Date>,
+    /// The day whose card is open in Month.
+    card: Option<Date>,
+    /// The menu of views in a narrow window.
+    pub menu: bool,
+    narrow: Cell<bool>,
+    /// So many events a day of the month had room for when it was last drawn.
+    lines: Cell<usize>,
     /// The day looked at; `None` is today, whichever day that is.
     day: Option<Date>,
     /// It was none of Agenda's own days when it was chosen. Without this a day
@@ -140,7 +165,13 @@ pub struct Page {
     pub back: Option<Mode>,
     /// `day` is not one of Agenda's own.
     pub far: bool,
-    /// The days on screen in Week.
+    /// The first day of the month on screen.
+    pub month: Option<usize>,
+    /// The day whose card is open.
+    pub card: Option<usize>,
+    /// The day grid is hidden, and Week and Month are dots above a list.
+    pub narrow: bool,
+    /// The days on screen in Week and Month.
     pub week: std::ops::Range<usize>,
     pub panel: Option<Panel>,
 }
@@ -156,10 +187,31 @@ impl Page {
         let none = match self.mode {
             Mode::Agenda => !self.drawn.list.lines.iter().any(|l| l.item().is_some()),
             // An empty week is drawn as one, unless nothing was read yet.
-            Mode::Week => self.unread() && self.drawn.week.order.is_empty(),
+            Mode::Week | Mode::Month => self.unread() && self.order().is_empty(),
         };
         // An open event stays, also one that has left the days.
         self.panel.is_some() && none && !self.open
+    }
+
+    /// The events on screen in Week and Month, each once, by the arrow keys.
+    pub fn order(&self) -> &[(usize, usize)] {
+        if self.mode == Mode::Month { &self.drawn.month.order } else { &self.drawn.week.order }
+    }
+
+    /// The days of the month on screen, without those of others in its weeks.
+    pub fn month_days(&self) -> std::ops::Range<usize> {
+        self.month.map_or(0..0, |m| m..(self.month_end(m) + 1).min(self.book.days.len()))
+    }
+
+    /// How many events are on `days`, each counted once.
+    pub fn count(&self, days: &std::ops::Range<usize>) -> usize {
+        let on = self.book.days[days.clone()].iter().flat_map(|d| &d.items).filter(|i| self.book.is_shown(i, self.shown));
+        on.map(|i| i.entry).collect::<BTreeSet<_>>().len()
+    }
+
+    /// The last day of the month that `first` begins.
+    fn month_end(&self, first: usize) -> usize {
+        first + self.book.days[first].date.days_in_month() as usize - 1
     }
 
     /// Nothing has been read yet: Fini cannot say that there are no events.
@@ -170,7 +222,7 @@ impl Page {
     /// The first and the last day that can be looked at from here.
     fn reach(&self) -> (usize, usize) {
         let days = &self.book.days;
-        match self.far || self.mode == Mode::Week {
+        match self.far || self.mode != Mode::Agenda {
             true => (days.iter().position(|d| !d.outside).unwrap_or(0), days.iter().rposition(|d| !d.outside).unwrap_or(0)),
             false => (self.today, (self.today + book::DAYS - 1).min(days.len() - 1)),
         }
@@ -184,6 +236,8 @@ impl Page {
             (Mode::Agenda, false) => self.day < last,
             (Mode::Week, true) => self.week.start > first,
             (Mode::Week, false) => self.week.end <= last,
+            (Mode::Month, true) => self.month.is_some_and(|m| m > first),
+            (Mode::Month, false) => self.month.is_some_and(|m| self.month_end(m) < last),
         }
     }
 }
@@ -261,17 +315,21 @@ impl CalendarArea {
         // The day one of Agenda's own again when time has made it that.
         let known = |d| near.days.iter().any(|x| x.date == d && !x.is_unread(Accounts::ALL));
         let far = self.day.is_some_and(|d| self.far && !known(d));
-        let b = if far || self.mode == Mode::Week { live::wide().filter(|b| !b.days.is_empty())? } else { near };
+        let b = if far || self.mode != Mode::Agenda { live::wide().filter(|b| !b.days.is_empty())? } else { near };
         let shown = Accounts::of(b.accounts.iter().enumerate().filter(|(_, a)| self.is_shown(w, &a.id)).map(|(n, _)| n));
         let today = b.day_of(now).unwrap_or(0);
-        let own = |d: &usize| far || self.mode == Mode::Week || *d >= today;
+        let own = |d: &usize| far || self.mode != Mode::Agenda || *d >= today;
         let day = self.day.and_then(|d| b.days.iter().position(|x| x.date == d)).filter(own).unwrap_or(today);
+        let at = |d: Date| b.days.iter().position(|x| x.date == d && !x.outside);
+        let kept = self.month.and_then(at).filter(|m| book::weeks_of_month(&b, *m).contains(&day));
+        let month = (self.mode == Mode::Month).then(|| kept.or_else(|| at(b.days[day].date.first_of_month())).unwrap_or(day));
         let week = match self.mode {
             Mode::Agenda => 0..0,
+            Mode::Month => book::weeks_of_month(&b, month.unwrap_or(day)),
             // The book begins with a week's first day.
             Mode::Week => day / 7 * 7..(day / 7 * 7 + 7).min(b.days.len()),
         };
-        let of: Of = (shown, day, now.div_euclid(60_000), self.mode, far);
+        let of: Of = (shown, day, now.div_euclid(60_000), self.mode, far, week.start);
         let kept = self.drawn.borrow().as_ref().filter(|(k, o, _)| *o == of && std::ptr::eq(k.as_ptr(), Arc::as_ptr(&b))).map(|(.., d)| d.clone());
         let drawn = kept.unwrap_or_else(|| {
             let next = b.next(now, shown).and_then(|e| b.entries.iter().position(|x| std::ptr::eq(x, e)));
@@ -283,13 +341,19 @@ impl CalendarArea {
             match self.mode {
                 Mode::Agenda => (d.list, d.blocks) = (Shown::with(&b, days, extra, shown, now), book::grid(&b, day, shown)),
                 Mode::Week => d.week = Week::new(&b, week.clone(), shown),
+                Mode::Month => d.month = Month::new(&b, week.clone(), shown),
+            }
+            if self.mode != Mode::Agenda {
+                d.list = Shown::with(&b, [day], Some(day), shown, now);
             }
             let d = Rc::new(d);
             *self.drawn.borrow_mut() = Some((Arc::downgrade(&b), of, d.clone()));
             d
         });
-        let back = self.back.map(|b| b.0).filter(|_| self.mode == Mode::Agenda);
-        let mut page = Page { now, shown, today, day, drawn, selected: None, open: false, detail: None, mode: self.mode, back, far, week, panel: None, book: b };
+        let back = self.back.map(|b| b.mode).filter(|_| self.mode == Mode::Agenda);
+        let narrow = self.narrow.get();
+        let card = self.card.and_then(at).filter(|d| self.mode == Mode::Month && !narrow && week.contains(d));
+        let mut page = Page { now, shown, today, day, drawn, selected: None, open: false, detail: None, mode: self.mode, back, far, month, card, narrow, week, panel: None, book: b };
         let picked = self.picked(&page).filter(|(d, _)| page.mode == Mode::Agenda || page.week.contains(d));
         page.detail = if self.open { self.opened(&page, picked) } else { None };
         // One that was cancelled or hidden meanwhile closes.
@@ -351,6 +415,11 @@ impl CalendarArea {
         let Some(p) = self.page(w) else { return };
         let Some(i) = p.book.days.get(at.0).and_then(|d| d.items.get(at.1)) else { return };
         let (e, day) = (&p.book.entries[i.entry], p.book.days[at.0].date);
+        // Also a day of the next month, in this one's last week.
+        self.month = p.month.map(|m| p.book.days[m].date);
+        if p.mode == Mode::Month && p.card != Some(at.0) {
+            self.card = (!p.narrow && self.is_behind(&p, at)).then_some(day);
+        }
         self.pick = Some(Pick { day, uid: uid(e.copy(p.shown).event()).into(), start_ms: e.start_ms });
         self.look_at(&p, at.0);
         // Agenda's own days do not have it.
@@ -358,7 +427,14 @@ impl CalendarArea {
         self.bring_into_sight(w, at.0 != p.day);
     }
 
-    /// Open an event: a click on it, or Return. From Week it opens in Agenda.
+    /// Whether an event of the month stands behind "+ N more".
+    fn is_behind(&self, p: &Page, at: (usize, usize)) -> bool {
+        let Some(items) = at.0.checked_sub(p.week.start).and_then(|n| p.drawn.month.cells.get(n)) else { return false };
+        // 0: not drawn yet.
+        self.lines.get() > 0 && !book::in_cell(items, self.lines.get()).0.contains(&at.1)
+    }
+
+    /// Open an event: a click on it, or Return. From Week and Month it opens in Agenda.
     pub fn open(&mut self, w: &WindowModel, at: (usize, usize)) {
         self.shut();
         // Chosen where it was clicked: Agenda has other days, so there its
@@ -387,6 +463,16 @@ impl CalendarArea {
         was
     }
 
+    /// Back from an open event. In a narrow window it had the whole pane: what
+    /// was there before it comes again, also a week or month.
+    pub fn leave(&mut self) -> bool {
+        let was = self.close();
+        if was && self.narrow.get() {
+            self.back();
+        }
+        was
+    }
+
     /// What Google said of the open event is held no longer.
     fn shut(&mut self) {
         self.kept = None;
@@ -394,12 +480,13 @@ impl CalendarArea {
         self.wants.0.borrow_mut().event = None;
     }
 
-    /// Something of Week opens in Agenda, and Back returns.
+    /// Something of Week or Month opens in Agenda, and Back returns.
     fn leave_for_agenda(&mut self) -> bool {
         if self.mode == Mode::Agenda {
             return false;
         }
-        self.back = Some((self.mode, self.day, self.far));
+        self.back = Some(Place { mode: self.mode, day: self.day, far: self.far, month: self.month });
+        self.card = None;
         self.mode = Mode::Agenda;
         true
     }
@@ -408,7 +495,7 @@ impl CalendarArea {
     pub fn turn(&mut self, w: &WindowModel, to: Mode) {
         let day = self.page(w).map(|p| p.book.days[p.day].date);
         self.shut();
-        self.back = None;
+        (self.back, self.month, self.card, self.menu) = (None, None, None, false);
         self.mode = to;
         self.placed_week.set(None);
         if let (Mode::Agenda, Some(day)) = (to, day) {
@@ -416,19 +503,47 @@ impl CalendarArea {
         }
     }
 
-    /// Back to the week the person came from.
+    /// Back to the week or month the person came from.
     pub fn back(&mut self) -> bool {
-        let Some((mode, day, far)) = self.back.take() else { return false };
+        let Some(b) = self.back.take() else { return false };
         self.shut();
-        (self.mode, self.day, self.far) = (mode, day, far);
+        (self.mode, self.day, self.far, self.month) = (b.mode, b.day, b.far, b.month);
         true
     }
 
-    /// A day's heading in Week was clicked.
+    /// A day's heading in Week, or its number in Month, was clicked.
     pub fn open_day(&mut self, w: &WindowModel, day: usize) {
         let Some(date) = self.page(w).and_then(|p| Some(p.book.days.get(day)?.date)) else { return };
         self.leave_for_agenda();
         self.show_day(w, date);
+    }
+
+    /// A click on a day in a narrow window: its events are listed below.
+    pub fn list_day(&mut self, w: &WindowModel, day: usize) {
+        let Some(p) = self.page(w).filter(|p| p.week.contains(&day) && !p.book.days[day].outside) else { return };
+        self.month = p.month.map(|m| p.book.days[m].date);
+        self.pick = None;
+        self.look_at(&p, day);
+        self.list.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// "+ N more" in a day of the month was clicked.
+    pub fn open_card(&mut self, w: &WindowModel, day: usize) {
+        self.card = self.page(w).and_then(|p| Some(p.book.days.get(day)?.date));
+    }
+
+    pub fn close_card(&mut self) -> bool {
+        self.card.take().is_some()
+    }
+
+    /// What this window has room for: under [`NARROW`], and so many events in
+    /// a day of the month.
+    pub fn set_narrow(&self, narrow: bool) {
+        self.narrow.set(narrow);
+    }
+
+    pub fn set_lines(&self, lines: usize) {
+        self.lines.set(lines);
     }
 
     pub fn mode(&self) -> Mode {
@@ -438,10 +553,13 @@ impl CalendarArea {
     /// Tell the loop what this window has on screen.
     fn want(&mut self, w: &WindowModel) {
         let open = w.view == View::Calendar;
+        if !open {
+            (self.card, self.menu) = (None, false);
+        }
         let page = if open { self.page(w) } else { None };
         let mut months: Vec<Date> = vec![];
         if let Some(p) = &page {
-            let days = if p.mode == Mode::Week { p.week.clone() } else if p.far { p.day..p.day + 1 } else { 0..0 };
+            let days = if p.mode != Mode::Agenda { p.week.clone() } else if p.far { p.day..p.day + 1 } else { 0..0 };
             // Agenda's own days are read anyway.
             for d in days.filter(|d| !(p.today..p.today + book::DAYS).contains(d) && !p.book.days[*d].outside) {
                 let first = p.book.days[d].date.first_of_month();
@@ -480,7 +598,7 @@ impl CalendarArea {
     pub fn show(&mut self, w: &WindowModel, entry: usize) {
         // It is Agenda's: also when a week is on screen.
         self.shut();
-        (self.mode, self.back, self.day, self.far) = (Mode::Agenda, None, None, false);
+        (self.mode, self.back, self.day, self.far, self.card) = (Mode::Agenda, None, None, false, None);
         let Some(p) = self.page(w) else { return };
         let at = p.book.days.iter().enumerate().find_map(|(d, x)| x.items.iter().position(|i| i.entry == entry).map(|i| (d, i)));
         if let Some(at) = at {
@@ -493,13 +611,23 @@ impl CalendarArea {
         self.far = !(p.today..p.today + book::DAYS).contains(&day);
     }
 
-    /// The previous or the next day, or week.
+    /// The previous or the next day, week or month.
     fn turn_page(&mut self, w: &WindowModel, by: isize) {
         let Some(p) = self.page(w).filter(|p| p.leads(by)) else { return };
         if p.mode == Mode::Agenda {
             return self.go(w, |p| p.day.saturating_add_signed(by));
         }
         let (first, last) = p.reach();
+        if let Some(m) = p.month {
+            // One day before the month, or after it.
+            let into = if by < 0 { m.saturating_sub(1) } else { p.month_end(m) + 1 };
+            let date = p.book.days[into.clamp(first, last)].date.first_of_month();
+            let to = p.book.days.iter().position(|d| d.date == date).unwrap_or(first);
+            // This month is looked at as today is.
+            let day = if (to..=p.month_end(to)).contains(&p.today) { p.today } else { to };
+            (self.pick, self.month, self.card) = (None, None, None);
+            return self.look_at(&p, day);
+        }
         let start = p.week.start.saturating_add_signed(by * 7);
         // This week is looked at as today is.
         let day = if (start..start + 7).contains(&p.today) { p.today } else { start.clamp(first, last) };
@@ -517,7 +645,7 @@ impl CalendarArea {
 
     /// The same by its date, whichever days the page has.
     fn show_day(&mut self, w: &WindowModel, date: Date) {
-        self.pick = None;
+        (self.pick, self.month, self.card) = (None, None, None);
         self.shut();
         let near = live::book();
         let today = book::date(w.shared.borrow().clock_ms(), &near.zone);
@@ -556,7 +684,7 @@ impl CalendarArea {
         let Some(p) = self.page(w) else { return };
         let all: Vec<_> = match p.mode {
             Mode::Agenda => p.drawn.list.lines.iter().filter_map(|l| l.item()).collect(),
-            Mode::Week => p.drawn.week.order.clone(),
+            Mode::Week | Mode::Month => p.order().to_vec(),
         };
         let to = match p.selected.and_then(|s| all.iter().position(|a| *a == s)) {
             Some(n) => n.saturating_add_signed(by).min(all.len() - 1),
@@ -573,7 +701,10 @@ impl CalendarArea {
     fn bring_into_sight(&self, w: &WindowModel, new_day: bool) {
         let Some(p) = self.page(w) else { return };
         let Some(at) = p.selected else { return };
-        if p.mode == Mode::Week {
+        if p.mode == Mode::Month && !p.narrow {
+            return;
+        }
+        if p.mode == Mode::Week && !p.narrow {
             self.place_week(&p);
             let (d, i) = (&p.book.days[at.0], &p.book.days[at.0].items[at.1]);
             if !p.book.entries[i.entry].band {
@@ -585,6 +716,9 @@ impl CalendarArea {
         let list = &p.drawn.list;
         if let Some((from, to)) = row(list, at) {
             reveal(&self.list, 0., from, to);
+        }
+        if p.mode != Mode::Agenda {
+            return;
         }
         self.place(&p);
         let (d, i) = (&p.book.days[at.0], &p.book.days[at.0].items[at.1]);
@@ -659,12 +793,14 @@ fn reveal(s: &ScrollHandle, less: f32, from: f32, to: f32) {
 /// The event marked while none is chosen: today the one that is on or comes
 /// next, on another day its first.
 fn by_itself(p: &Page) -> Option<(usize, usize)> {
-    if p.mode == Mode::Week {
+    if p.mode != Mode::Agenda && !p.narrow {
         let item = |at: &&(usize, usize)| &p.book.days[at.0].items[at.1];
         let timed = |at: &&(usize, usize)| !p.entry(**at).band;
-        let all = &p.drawn.week.order;
+        let all = p.order();
+        // Not one of the month before, in this one's first week.
+        let from = p.month.unwrap_or(0);
         let ahead = all.iter().filter(timed).find(|at| p.week.contains(&p.today) && item(at).end_ms > p.now);
-        return ahead.or_else(|| all.iter().find(timed)).or(all.first()).copied();
+        return ahead.or_else(|| all.iter().filter(timed).find(|at| at.0 >= from)).or_else(|| all.iter().find(|at| at.0 >= from)).or(all.first()).copied();
     }
     let d = &p.book.days[p.day];
     let mut all = d.items.iter().enumerate().filter(|(_, i)| p.book.is_shown(i, p.shown));
@@ -699,7 +835,7 @@ impl Area for CalendarArea {
                     self.open(w, at);
                 }
             }
-            "fini.back" => return self.close() || self.back(),
+            "fini.back" => return std::mem::take(&mut self.menu) || self.close_card() || self.leave() || self.back(),
             "fini.calendar.yes" => self.key(w, Response::Accepted),
             "fini.calendar.maybe" => self.key(w, Response::Tentative),
             "fini.calendar.no" => self.key(w, Response::Declined),

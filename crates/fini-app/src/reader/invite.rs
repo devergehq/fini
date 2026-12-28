@@ -269,7 +269,6 @@ fn response(a: Answer) -> Response {
     }
 }
 
-/// Do one job. The writes need the app's `HumanCaller` (REQ-ATT-23).
 /// The address an answer is given with. Of an event of Week or Month Fini has
 /// none, for guests' addresses are not kept there: then Google is asked.
 async fn guest(api: &dyn CalendarApi, id: &str, me: String) -> Result<String, CalendarError> {
@@ -281,6 +280,7 @@ async fn guest(api: &dyn CalendarApi, id: &str, me: String) -> Result<String, Ca
     address.ok_or_else(|| CalendarError::Other("Google Calendar doesn't list you as a guest of this event any more.".into()))
 }
 
+/// Do one job. The writes need the app's `HumanCaller` (REQ-ATT-23).
 pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) -> Done {
     let not_ready = || CalendarError::Other("Fini is still starting. Try again in a moment.".into());
     let gone = || CalendarError::Other("This account has no calendar in Fini.".into());

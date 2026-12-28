@@ -105,7 +105,7 @@ impl Draw<'_> {
     }
 
     /// Whether it is the chosen event: on each of its days.
-    fn chosen(&self, at: (usize, usize)) -> bool {
+    pub(super) fn chosen(&self, at: (usize, usize)) -> bool {
         let item = |(d, i): (usize, usize)| self.p.book.days[d].items[i].entry;
         self.p.selected.is_some_and(|s| item(s) == item(at))
     }

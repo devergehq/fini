@@ -350,7 +350,7 @@ impl MainView {
         self.after_change(window, cx);
     }
 
-    fn theme(&self) -> Theme {
+    pub(crate) fn theme(&self) -> Theme {
         self.model.shared.borrow().theme()
     }
 }

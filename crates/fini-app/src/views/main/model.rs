@@ -888,11 +888,13 @@ impl WindowModel {
                 // context in the chain ("a" in Mail before ⇧⌘R in Global).
                 let b = s.keymap.bindings_for(c).into_iter().filter_map(|b| chain.iter().position(|x| x == &b.context).map(|i| (i, b))).min_by_key(|(i, _)| *i)?.1;
                 // On the Allowed tab Y is a move, not an allow (D171).
-                let week = || crate::areas::area_ref::<crate::calendar::area::CalendarArea>(self).is_some_and(|a| a.mode() == crate::calendar::area::Mode::Week);
+                let mode = || crate::areas::area_ref::<crate::calendar::area::CalendarArea>(self).map(|a| a.mode());
                 let label = match *c {
                     "fini.screener.allow" if self.view == View::Allowed => "To Inbox".to_string(),
-                    "fini.calendar.previous_day" if week() => "Previous week".into(),
-                    "fini.calendar.next_day" if week() => "Next week".into(),
+                    "fini.calendar.previous_day" if mode() == Some(crate::calendar::area::Mode::Week) => "Previous week".into(),
+                    "fini.calendar.previous_day" if mode() == Some(crate::calendar::area::Mode::Month) => "Previous month".into(),
+                    "fini.calendar.next_day" if mode() == Some(crate::calendar::area::Mode::Week) => "Next week".into(),
+                    "fini.calendar.next_day" if mode() == Some(crate::calendar::area::Mode::Month) => "Next month".into(),
                     c => hint_label(c),
                 };
                 Some((b.keys.display(s.keymap.platform), label))

@@ -154,7 +154,7 @@ impl Draw<'_> {
 
     fn back(&self, cx: &mut Context<MainView>) -> Stateful<Div> {
         let link = self.accent(AccentRole::Link);
-        button("cal-back", "Back").flex().items_center().gap(px(2.)).cursor_pointer().child(crate::icons::icon("chevron-left", 14., link)).child(text("Back", 13., 500., link)).on_click(on(cx, |a, _| { a.close(); }))
+        button("cal-back", "Back").flex().items_center().gap(px(2.)).cursor_pointer().child(crate::icons::icon("chevron-left", 14., link)).child(text("Back", 13., 500., link)).on_click(on(cx, |a, _| { a.leave(); }))
     }
 
     /// Yes, Maybe and No on one calendar, for this date only.
