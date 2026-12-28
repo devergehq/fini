@@ -11,10 +11,9 @@ use fini_provider::model::SendAsAlias;
 #[derive(Clone, Debug)]
 pub struct AccountIdentity {
     pub account: AccountId,
-    /// Short label (`DEV`) and the account colour index (REQ-APP-08).
-    pub label: String,
-    /// The account's name in full ("Deverge", D158), as the frames name it.
+    /// The name the account is shown by ("Deverge", D215).
     pub name: String,
+    /// The account colour index (REQ-APP-08).
     pub colour: usize,
     pub primary: String,
     pub display_name: String,

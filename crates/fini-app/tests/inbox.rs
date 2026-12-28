@@ -594,7 +594,7 @@ fn integration_tri_02_usr_02_mock_gmail_through_sync_rules_triage_into_the_inbox
 
     // A fresh launch opens to one list (the unified inbox) with mail from all three accounts.
     let (rows, ws) = view.update(vcx, |v, _| (lines(&v.model), v.model.clone_rows_and_accounts()));
-    let shown: BTreeSet<String> = rows.iter().filter_map(|l| if let Line::Row(r) = l { Some(r.account_short.clone()) } else { None }).collect();
+    let shown: BTreeSet<String> = rows.iter().filter_map(|l| if let Line::Row(r) = l { Some(r.account_name.clone()) } else { None }).collect();
     assert_eq!(shown, ["ACME", "DEV", "ME"].into_iter().map(String::from).collect(), "{rows:?}");
     // Every row: a colour marker and the short name matching Settings › Accounts.
     for l in &rows {
@@ -606,7 +606,7 @@ fn integration_tri_02_usr_02_mock_gmail_through_sync_rules_triage_into_the_inbox
                 continue;
             }
             let reg = ws.iter().find(|(id, _, _)| *id == r.account).expect("account in registry");
-            assert_eq!(r.account_short, reg.1, "short name");
+            assert_eq!(r.account_name, reg.1, "short name");
             assert_eq!(r.account_color, reg.2, "colour");
             let i = r.index;
             assert!(vcx.debug_bounds(Box::leak(format!("account-marker-{i}").into_boxed_str())).is_some(), "marker drawn for row {i}");
@@ -1212,9 +1212,9 @@ fn tri_02_every_row_shows_its_account_marker_and_short_name() {
     assert_eq!(rows.len(), 6);
     for r in rows {
         let reg = s.mailbox.registry.get(&r.account).expect("in Settings › Accounts");
-        assert_eq!(r.account_short, reg.display_name);
+        assert_eq!(r.account_name, reg.display_name);
         assert_eq!(r.account_color, (reg.colour.number() - 1) as usize);
-        assert!(r.aria().contains(&r.account_short), "AccessKit label names the account");
+        assert!(r.aria().contains(&r.account_name), "AccessKit label names the account");
     }
     drop(s);
     integration::runtime::uninstall();
@@ -3408,7 +3408,7 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
     kind("an allowed sender", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().screener.account_mut(&a).screened_in.insert(SenderKey::Address("new@a.example".into())); }) });
     kind("sender memory", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().pipeline.memory.remember(&a, SenderKey::Address("new@a.example".into()), MailClass::Marketing); }) });
     kind("an account's name", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().account.display_name = "Renamed".into()) });
-    kind("an account's label", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().short_name = "REN".into()) });
+    kind("an account's label", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().name = "REN".into()) });
     kind("an account that needs sign-in", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().health = AccountHealth::AuthNeeded) });
     kind("an account that has synced", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().last_sync_ms = None) });
     let status = |f: fn(&mut fini_sync::AccountStatus)| -> Change { let a = dev.clone(); Box::new(move |h| f(h.status.lock().unwrap().get_mut(&a).unwrap())) };
@@ -5941,4 +5941,53 @@ fn plt_18_the_loop_goes_on_after_a_pass_that_panics() {
     }
     assert!(!sync.is_finished());
     sync.abort();
+}
+
+// ---- One name per account (D215) -----------------------------------------
+
+/// Two accounts with one name: every place shows their addresses, and a click
+/// on the second row is the second account. A new name brings both names back.
+#[test]
+fn set_07_equal_names_reach_the_windows_as_addresses() {
+    let mut world = World::new(&[("one", "Personal"), ("two", "Personal")]);
+    world.tick();
+    for a in ["one", "two"] {
+        world.deliver(a, &format!("m-{a}"), MailClass::Important);
+    }
+    let mut settings = fini_app::settings::Settings::default();
+    for id in ["one", "two"] {
+        settings.add_account(id, ProviderKind::Gmail, &format!("{id}@fini.example"), "Personal", Ownership::Mine);
+    }
+    let hub = world.hub();
+    integration::runtime::apply_settings(&hub, &settings);
+    world.tick();
+    let mut w = viewer(&hub);
+    let second = (0..w.sidebar().len()).filter(|&i| w.sidebar_account(i).is_some()).nth(1).unwrap();
+    assert_eq!(w.sidebar()[second].0, "two@fini.example");
+    w.click_sidebar(second);
+    assert_eq!(w.filter, [AccountId::new("two")]);
+    assert_eq!(w.filter_tokens()[0].name, "two@fini.example");
+    let mut said: Vec<String> = world.notes.0.lock().unwrap().iter().map(|n| n.account.clone()).collect();
+    said.sort();
+    assert_eq!(said, ["one@fini.example", "two@fini.example"], "notifications");
+    // Search: by the name they share, and by the address.
+    let backend = integration::search::HubBackend::new(hub.clone());
+    let found = |v: &str| fini_app::search::live::Backend::accounts(&backend).iter().filter(|(a, _)| a.matches(v)).map(|(a, _)| a.id.to_string()).collect::<Vec<_>>();
+    assert_eq!((found("personal").len(), found("two@fini.example")), (2, vec!["two".to_string()]));
+
+    settings.account_mut("two").unwrap().name = "Second".into();
+    integration::runtime::apply_settings(&hub, &settings);
+    let names: Vec<String> = viewer(&hub).shared.borrow().mailbox.accounts.iter().map(|a| a.name()).collect();
+    assert_eq!(names, ["Personal", "Second"]);
+}
+
+/// The heading over the saved searches is not the account that has its name.
+#[test]
+fn win_22_an_account_named_searches_is_not_the_heading() {
+    let world = World::new(&[("one", "Searches")]);
+    let w = viewer(&world.hub());
+    w.shared.borrow_mut().mailbox.saved_searches.push("from:ana".into());
+    let rows = w.sidebar();
+    let named: Vec<Option<AccountId>> = (0..rows.len()).filter(|&i| rows[i].0 == "Searches").map(|i| w.sidebar_account(i)).collect();
+    assert_eq!(named, [None, Some(AccountId::new("one"))]);
 }

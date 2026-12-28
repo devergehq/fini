@@ -67,8 +67,10 @@ impl AccountHealth {
 #[derive(Clone, Debug)]
 pub struct AccountInfo {
     pub account: Account,
-    /// Short name shown on every row (REQ-TRI-02).
-    pub short_name: String,
+    /// The name the account is shown by (REQ-TRI-02, D215).
+    pub name: String,
+    /// What a search may call it besides (its short label from before D215).
+    pub search_word: String,
     /// Account colour marker, a colour token or hex value from Settings.
     pub color: String,
     pub last_sync_ms: Option<i64>,
@@ -76,8 +78,8 @@ pub struct AccountInfo {
 }
 
 impl AccountInfo {
-    pub fn new(account: Account, short_name: &str, color: &str) -> Self {
-        AccountInfo { account, short_name: short_name.into(), color: color.into(), last_sync_ms: None, health: AccountHealth::Healthy }
+    pub fn new(account: Account, name: &str, color: &str) -> Self {
+        AccountInfo { account, name: name.into(), search_word: String::new(), color: color.into(), last_sync_ms: None, health: AccountHealth::Healthy }
     }
 
     pub fn local_only(&self) -> bool {

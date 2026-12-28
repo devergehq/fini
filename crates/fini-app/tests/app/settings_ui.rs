@@ -840,7 +840,7 @@ fn p6_accounts_pane_is_full_width_rows_with_status_and_a_chooser_below(cx: &mut 
     let (_sh, mut vcx) = open(cx);
     pane(&mut vcx, Pane::Accounts);
     let keys = [
-        "description", "short-label", "colour", "ownership", "include-in-unified-views", "sync-this-account", "send-as-addresses",
+        "description", "colour", "ownership", "include-in-unified-views", "sync-this-account", "send-as-addresses",
         "screen-first-time-senders", "default-from-address", "oauth-client", "status", "re-authenticate-", "full-resync-", "revoke-access-and-remove-",
     ];
     let mut last_bottom = 0.0f32;

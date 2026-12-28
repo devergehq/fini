@@ -167,7 +167,7 @@ fn info(id: &str, screener: bool) -> AccountInfo {
     let mut a = Account::new(AccountId::new(id), format!("{id}@fini.example"), ProviderKind::Gmail, Ownership::Mine);
     a.display_name = format!("Name {id}");
     a.screener_on = screener;
-    AccountInfo::new(a, id, "account.1")
+    AccountInfo::new(a, &format!("Name {id}"), "account.1")
 }
 
 /// The labels VoiceOver reads in what the window drew last.

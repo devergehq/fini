@@ -16,8 +16,8 @@ pub struct RowView {
     pub index: usize,
     pub thread: ThreadId,
     pub account: AccountId,
-    /// The account's short name (REQ-TRI-02).
-    pub account_short: String,
+    /// The account's name (REQ-TRI-02).
+    pub account_name: String,
     /// Index into the eight account colours (REQ-APP-08).
     pub account_color: usize,
     pub account_email: String,
@@ -35,7 +35,7 @@ pub struct RowView {
 impl RowView {
     /// The AccessKit label: "<sender>, <subject>, <account>, <class>[, unread]".
     pub fn aria(&self) -> String {
-        let mut parts = vec![self.sender.clone(), self.subject.clone(), self.account_short.clone(), self.class.short_name().to_string()];
+        let mut parts = vec![self.sender.clone(), self.subject.clone(), self.account_name.clone(), self.class.short_name().to_string()];
         if self.unread {
             parts.push("unread".into());
         }
@@ -72,7 +72,7 @@ pub fn row_view(mb: &Mailbox, index: usize, thread: &ThreadId, account: &Account
         index,
         thread: thread.clone(),
         account: account.clone(),
-        account_short: acc.map(|a| a.short_label.clone()).unwrap_or_default(),
+        account_name: acc.map(|a| a.name()).unwrap_or_default(),
         account_color: acc.map(|a| a.color).unwrap_or(0),
         account_email: acc.map(|a| a.account.email.clone()).unwrap_or_default(),
         sender: msg.map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default(),

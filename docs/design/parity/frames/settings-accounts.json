@@ -6,7 +6,7 @@
  "window": "settings",
  "size": [
   900,
-  713
+  674
  ],
  "generated_by": "scripts/parity-manifest.py",
  "nodes": [
@@ -146,7 +146,7 @@
     0,
     85,
     900,
-    628
+    589
    ],
    "selector": "settings-body",
    "check": "xywh"
@@ -193,9 +193,9 @@
     40,
     136,
     820,
-    39
+    32
    ],
-   "selector": "set-row-short-label",
+   "selector": "set-row-colour",
    "check": "xyw"
   },
   {
@@ -204,41 +204,7 @@
    "role": "text",
    "bounds": [
     40,
-    147.5,
-    565,
-    16
-   ],
-   "selector": "set-label-short-label",
-   "check": "xyh",
-   "text": {
-    "content": "Short label",
-    "size": 13,
-    "weight": 400,
-    "colour_token": "text",
-    "colour": "#F2F2F4"
-   },
-   "check_text": "size,weight,colour"
-  },
-  {
-   "name": "Settings Body / Setting Row[2]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[2]",
-   "role": "region",
-   "bounds": [
-    40,
-    175,
-    820,
-    32
-   ],
-   "selector": "set-row-colour",
-   "check": "xyw"
-  },
-  {
-   "name": "Setting Row[2] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[2] / Setting Label",
-   "role": "text",
-   "bounds": [
-    40,
-    183,
+    144,
     634,
     16
    ],
@@ -254,12 +220,12 @@
    "check_text": "size,weight,colour"
   },
   {
-   "name": "Settings Body / Setting Row[3]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[3]",
+   "name": "Settings Body / Setting Row[2]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[2]",
    "role": "region",
    "bounds": [
     40,
-    207,
+    168,
     820,
     39
    ],
@@ -267,12 +233,12 @@
    "check": "xyw"
   },
   {
-   "name": "Setting Row[3] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[3] / Setting Label",
+   "name": "Setting Row[2] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[2] / Setting Label",
    "role": "text",
    "bounds": [
     40,
-    218.5,
+    179.5,
     530,
     16
    ],
@@ -288,12 +254,12 @@
    "check_text": "size,weight,colour"
   },
   {
-   "name": "Settings Body / Setting Row[4]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[4]",
+   "name": "Settings Body / Setting Row[3]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[3]",
    "role": "region",
    "bounds": [
     40,
-    246,
+    207,
     820,
     36
    ],
@@ -301,12 +267,12 @@
    "check": "xyw"
   },
   {
-   "name": "Setting Row[4] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[4] / Setting Label",
+   "name": "Setting Row[3] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[3] / Setting Label",
    "role": "text",
    "bounds": [
     40,
-    256,
+    217,
     770,
     16
    ],
@@ -322,12 +288,12 @@
    "check_text": "size,weight,colour"
   },
   {
-   "name": "Settings Body / Setting Row[5]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[5]",
+   "name": "Settings Body / Setting Row[4]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[4]",
    "role": "region",
    "bounds": [
     40,
-    282,
+    243,
     820,
     36
    ],
@@ -335,12 +301,12 @@
    "check": "xyw"
   },
   {
-   "name": "Setting Row[5] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[5] / Setting Label",
+   "name": "Setting Row[4] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[4] / Setting Label",
    "role": "text",
    "bounds": [
     40,
-    292,
+    253,
     770,
     16
    ],
@@ -356,12 +322,12 @@
    "check_text": "size,weight,colour"
   },
   {
-   "name": "Settings Body / Setting Row[6]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[6]",
+   "name": "Settings Body / Setting Row[5]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[5]",
    "role": "region",
    "bounds": [
     40,
-    318,
+    279,
     820,
     46
    ],
@@ -369,12 +335,12 @@
    "check": "xyw"
   },
   {
-   "name": "Setting Row[6] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[6] / Setting Label",
+   "name": "Setting Row[5] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[5] / Setting Label",
    "role": "text",
    "bounds": [
     40,
-    333,
+    294,
     484,
     16
    ],
@@ -390,12 +356,12 @@
    "check_text": "size,weight,colour"
   },
   {
-   "name": "Settings Body / Setting Row[7]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[7]",
+   "name": "Settings Body / Setting Row[6]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[6]",
    "role": "region",
    "bounds": [
     40,
-    364,
+    325,
     820,
     66
    ],
@@ -403,12 +369,12 @@
    "check": "xyw"
   },
   {
-   "name": "Setting Row[7] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[7] / Setting Label",
+   "name": "Setting Row[6] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[6] / Setting Label",
    "role": "text",
    "bounds": [
     40,
-    389,
+    350,
     496,
     16
    ],
@@ -425,11 +391,11 @@
   },
   {
    "name": "Name Line[0] / Control Box",
-   "path": "Settings — Accounts / Settings Body / Setting Row[7] / Send-as Names / Name Line[0] / Control Box",
+   "path": "Settings — Accounts / Settings Body / Setting Row[6] / Send-as Names / Name Line[0] / Control Box",
    "role": "region",
    "bounds": [
     700,
-    372,
+    333,
     160,
     23
    ],
@@ -438,11 +404,11 @@
   },
   {
    "name": "Name Line[1] / Control Box",
-   "path": "Settings — Accounts / Settings Body / Setting Row[7] / Send-as Names / Name Line[1] / Control Box",
+   "path": "Settings — Accounts / Settings Body / Setting Row[6] / Send-as Names / Name Line[1] / Control Box",
    "role": "region",
    "bounds": [
     700,
-    399,
+    360,
     160,
     23
    ],
@@ -451,11 +417,11 @@
   },
   {
    "name": "Name Line[0] / Name Address",
-   "path": "Settings — Accounts / Settings Body / Setting Row[7] / Send-as Names / Name Line[0] / Name Address",
+   "path": "Settings — Accounts / Settings Body / Setting Row[6] / Send-as Names / Name Line[0] / Name Address",
    "role": "text",
    "bounds": [
     586,
-    376,
+    337,
     106,
     15
    ],
@@ -472,11 +438,11 @@
   },
   {
    "name": "Name Line[1] / Name Address",
-   "path": "Settings — Accounts / Settings Body / Setting Row[7] / Send-as Names / Name Line[1] / Name Address",
+   "path": "Settings — Accounts / Settings Body / Setting Row[6] / Send-as Names / Name Line[1] / Name Address",
    "role": "text",
    "bounds": [
     552,
-    403,
+    364,
     140,
     15
    ],
@@ -492,16 +458,50 @@
    "check_text": "size,weight,colour"
   },
   {
+   "name": "Settings Body / Setting Row[7]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[7]",
+   "role": "region",
+   "bounds": [
+    40,
+    391,
+    820,
+    36
+   ],
+   "selector": "set-row-screen-first-time-senders",
+   "check": "xyw"
+  },
+  {
+   "name": "Setting Row[7] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[7] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    401,
+    770,
+    16
+   ],
+   "selector": "set-label-screen-first-time-senders",
+   "check": "xyh",
+   "text": {
+    "content": "Screen first-time senders",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
    "name": "Settings Body / Setting Row[8]",
    "path": "Settings — Accounts / Settings Body / Setting Row[8]",
    "role": "region",
    "bounds": [
     40,
-    430,
+    427,
     820,
-    36
+    39
    ],
-   "selector": "set-row-screen-first-time-senders",
+   "selector": "set-row-default-from-address",
    "check": "xyw"
   },
   {
@@ -510,14 +510,14 @@
    "role": "text",
    "bounds": [
     40,
-    440,
-    770,
+    438.5,
+    651,
     16
    ],
-   "selector": "set-label-screen-first-time-senders",
+   "selector": "set-label-default-from-address",
    "check": "xyh",
    "text": {
-    "content": "Screen first-time senders",
+    "content": "Default From address",
     "size": 13,
     "weight": 400,
     "colour_token": "text",
@@ -535,7 +535,7 @@
     820,
     39
    ],
-   "selector": "set-row-default-from-address",
+   "selector": "set-row-oauth-client",
    "check": "xyw"
   },
   {
@@ -545,40 +545,6 @@
    "bounds": [
     40,
     477.5,
-    651,
-    16
-   ],
-   "selector": "set-label-default-from-address",
-   "check": "xyh",
-   "text": {
-    "content": "Default From address",
-    "size": 13,
-    "weight": 400,
-    "colour_token": "text",
-    "colour": "#F2F2F4"
-   },
-   "check_text": "size,weight,colour"
-  },
-  {
-   "name": "Settings Body / Setting Row[10]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[10]",
-   "role": "region",
-   "bounds": [
-    40,
-    505,
-    820,
-    39
-   ],
-   "selector": "set-row-oauth-client",
-   "check": "xyw"
-  },
-  {
-   "name": "Setting Row[10] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[10] / Setting Label",
-   "role": "text",
-   "bounds": [
-    40,
-    516.5,
     625,
     16
    ],
@@ -594,16 +560,50 @@
    "check_text": "size,weight,colour"
   },
   {
+   "name": "Settings Body / Setting Row[10]",
+   "path": "Settings — Accounts / Settings Body / Setting Row[10]",
+   "role": "region",
+   "bounds": [
+    40,
+    505,
+    820,
+    32
+   ],
+   "selector": "set-row-status",
+   "check": "xyw"
+  },
+  {
+   "name": "Setting Row[10] / Setting Label",
+   "path": "Settings — Accounts / Settings Body / Setting Row[10] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    513,
+    484,
+    16
+   ],
+   "selector": "set-label-status",
+   "check": "xyh",
+   "text": {
+    "content": "Status",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
    "name": "Settings Body / Setting Row[11]",
    "path": "Settings — Accounts / Settings Body / Setting Row[11]",
    "role": "region",
    "bounds": [
     40,
-    544,
+    537,
     820,
-    32
+    39
    ],
-   "selector": "set-row-status",
+   "selector": "set-row-re-authenticate-",
    "check": "xyw"
   },
   {
@@ -612,14 +612,14 @@
    "role": "text",
    "bounds": [
     40,
-    552,
-    484,
+    548.5,
+    679,
     16
    ],
-   "selector": "set-label-status",
+   "selector": "set-label-re-authenticate-",
    "check": "xyh",
    "text": {
-    "content": "Status",
+    "content": "Re-authenticate…",
     "size": 13,
     "weight": 400,
     "colour_token": "text",
@@ -637,7 +637,7 @@
     820,
     39
    ],
-   "selector": "set-row-re-authenticate-",
+   "selector": "set-row-full-resync-",
    "check": "xyw"
   },
   {
@@ -647,13 +647,13 @@
    "bounds": [
     40,
     587.5,
-    679,
+    705,
     16
    ],
-   "selector": "set-label-re-authenticate-",
+   "selector": "set-label-full-resync-",
    "check": "xyh",
    "text": {
-    "content": "Re-authenticate…",
+    "content": "Full Resync…",
     "size": 13,
     "weight": 400,
     "colour_token": "text",
@@ -671,7 +671,7 @@
     820,
     39
    ],
-   "selector": "set-row-full-resync-",
+   "selector": "set-row-revoke-access-and-remove-",
    "check": "xyw"
   },
   {
@@ -681,40 +681,6 @@
    "bounds": [
     40,
     626.5,
-    705,
-    16
-   ],
-   "selector": "set-label-full-resync-",
-   "check": "xyh",
-   "text": {
-    "content": "Full Resync…",
-    "size": 13,
-    "weight": 400,
-    "colour_token": "text",
-    "colour": "#F2F2F4"
-   },
-   "check_text": "size,weight,colour"
-  },
-  {
-   "name": "Settings Body / Setting Row[14]",
-   "path": "Settings — Accounts / Settings Body / Setting Row[14]",
-   "role": "region",
-   "bounds": [
-    40,
-    654,
-    820,
-    39
-   ],
-   "selector": "set-row-revoke-access-and-remove-",
-   "check": "xyw"
-  },
-  {
-   "name": "Setting Row[14] / Setting Label",
-   "path": "Settings — Accounts / Settings Body / Setting Row[14] / Setting Label",
-   "role": "text",
-   "bounds": [
-    40,
-    665.5,
     609,
     16
    ],

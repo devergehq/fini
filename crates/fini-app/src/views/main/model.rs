@@ -396,6 +396,23 @@ pub fn notice(shared: &SharedRef, line: String) {
     shared.borrow_mut().mailbox.notices.push(line);
 }
 
+/// One account of the filter, as the tag beside the view title shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterToken {
+    pub name: String,
+    pub email: String,
+    pub color: usize,
+}
+
+/// "Deverge (address)"; the address alone where it stands in for the name (D215).
+pub fn account_and_address(name: &str, email: &str) -> String {
+    if name == fini_core::account::brief_name(email) {
+        email.to_string()
+    } else {
+        format!("{name} ({email})")
+    }
+}
+
 /// Ends the sidebar label of an account that must sign in again (10 "States").
 pub const AUTH_MARK: &str = " ⚠ auth";
 
@@ -766,7 +783,7 @@ impl WindowModel {
             match &a.health {
                 Health::AuthExpired => out.push(Banner {
                     account: Some(a.id().clone()),
-                    text: format!("{}: sign-in expired. Press ⏎ to sign in again.", a.short_label),
+                    text: format!("{}: sign-in expired. Press ⏎ to sign in again.", a.brief()),
                     critical: true,
                 }),
                 Health::ProviderError { status, retry_in, detail } => out.push(Banner {
@@ -811,7 +828,7 @@ impl WindowModel {
         }
         let mut t = self.view.title();
         if !self.filter.is_empty() {
-            let labels: Vec<String> = self.filter.iter().filter_map(|a| s.mailbox.account(a)).map(|a| a.short_label.clone()).collect();
+            let labels: Vec<String> = self.filter.iter().filter_map(|a| s.mailbox.account(a)).map(|a| a.brief()).collect();
             t = format!("{t} · {}", labels.join(", "));
         }
         format!("{t} — Fini")
@@ -957,7 +974,7 @@ impl WindowModel {
         }
         for a in &s.mailbox.accounts {
             if let Health::FirstSync { done, total } = a.health {
-                parts.push(format!("{}: syncing {done} of {total}", a.short_label));
+                parts.push(format!("{}: syncing {done} of {total}", a.brief()));
             }
         }
         if s.mailbox.agents_paused {
@@ -980,7 +997,7 @@ impl WindowModel {
         for a in s.mailbox.accounts.iter().filter(|a| self.filter.is_empty() || self.filter.contains(a.id())) {
             match a.unhealthy_line() {
                 Some(l) => lines.push(l),
-                None => lines.push(format!("{} synced {}", a.short_label, a.last_sync.clone().unwrap_or_else(|| "never".into()))),
+                None => lines.push(format!("{} synced {}", a.brief(), a.last_sync.clone().unwrap_or_else(|| "never".into()))),
             }
         }
         if self.view.is_inbox_view() {
@@ -1002,8 +1019,13 @@ impl WindowModel {
 
     /// Sidebar rows in order (REQ-WIN-22): (label, view or None for headings).
     pub fn sidebar(&self) -> Vec<(String, Option<View>)> {
+        self.sidebar_rows().into_iter().map(|(label, view, _)| (label, view)).collect()
+    }
+
+    /// [`sidebar`](Self::sidebar), with the account an account's own row is for.
+    fn sidebar_rows(&self) -> Vec<(String, Option<View>, Option<AccountId>)> {
         let s = self.shared.borrow();
-        let mut out: Vec<(String, Option<View>)> = Vec::new();
+        let mut out: Vec<(String, Option<View>, Option<AccountId>)> = Vec::new();
         for v in View::SIDEBAR {
             if v == View::Snoozed && UNSHIPPED.contains(&"fini.go_to.snoozed") {
                 continue;
@@ -1014,34 +1036,34 @@ impl WindowModel {
                 View::AgentDrafts => "Agent drafts".into(),
                 _ => v.title(),
             };
-            out.push((label, Some(v)));
+            out.push((label, Some(v), None));
         }
         // The Outbox, while anything waits to send: compose's holds, sends on
         // their way, queued and overdue (REQ-CMP-31, D168).
         if self.outbox_len() > 0 {
-            out.push((View::Outbox.title(), Some(View::Outbox)));
+            out.push((View::Outbox.title(), Some(View::Outbox), None));
         }
         // Searches appears only once a search is saved (D136).
         if !s.mailbox.saved_searches.is_empty() {
-            out.push(("Searches".into(), None));
+            out.push(("Searches".into(), None, None));
         }
         for q in &s.mailbox.saved_searches {
-            out.push((q.clone(), Some(View::Search(q.clone()))));
+            out.push((q.clone(), Some(View::Search(q.clone())), None));
         }
         // While an account's calendar is on (REQ-WIN-27). Its heading is drawn
         // with the row: no entry here, for an account may be named Calendar.
         if crate::calendar::live::offered(&s.settings) {
-            out.push((View::Calendar.title(), Some(View::Calendar)));
+            out.push((View::Calendar.title(), Some(View::Calendar), None));
         }
         // Account rows carry the account's name, as the sidebar frame does
         // ("Personal", "Deverge", "Client"; D158).
         for a in &s.mailbox.accounts {
             let auth = if a.needs_reauth() { AUTH_MARK } else { "" };
             let name = a.name();
-            out.push((format!("{name}{auth}"), None));
+            out.push((format!("{name}{auth}"), None, Some(a.id().clone())));
             if self.expanded_accounts.contains(a.id()) {
                 for f in ["Drafts", "Sent", "All Mail", "Spam", "Trash"].iter().map(|s| s.to_string()).chain(a.labels.iter().cloned()) {
-                    out.push((format!("{name} › {f}"), Some(View::Folder { account: a.id().clone(), folder: f })));
+                    out.push((format!("{name} › {f}"), Some(View::Folder { account: a.id().clone(), folder: f }), None));
                 }
             }
         }
@@ -1049,9 +1071,9 @@ impl WindowModel {
     }
 
     /// The account filter tokens beside the view title (REQ-WIN-24).
-    pub fn filter_tokens(&self) -> Vec<(String, usize)> {
+    pub fn filter_tokens(&self) -> Vec<FilterToken> {
         let s = self.shared.borrow();
-        self.filter.iter().filter_map(|a| s.mailbox.account(a)).map(|a| (format!("● {} ×", a.short_label), a.color)).collect()
+        self.filter.iter().filter_map(|a| s.mailbox.account(a)).map(|a| FilterToken { name: a.name(), email: a.account.email.clone(), color: a.color }).collect()
     }
 
     /// The menu predicate state (REQ-MNU-03, REQ-PLT-04).
@@ -1158,7 +1180,7 @@ impl WindowModel {
                 .iter()
                 .map(|a| AccountMenuInfo {
                     id: a.id().to_string(),
-                    label: a.short_label.clone(),
+                    label: a.brief(),
                     email: a.account.email.clone(),
                     online_authorised: mb.online && a.health == Health::Ok,
                     trash: a.trash,
@@ -1913,7 +1935,7 @@ impl WindowModel {
                 let s = self.shared.borrow();
                 let a = arg.and_then(|a| s.mailbox.account(&AccountId::new(a))).or_else(|| s.mailbox.accounts.first());
                 if let Some(a) = a {
-                    let (account, label) = (a.id().clone(), a.short_label.clone());
+                    let (account, label) = (a.id().clone(), a.brief());
                     let d = if cmd == "fini.empty_trash" {
                         Dialog::EmptyTrash { account, label, count: a.trash }
                     } else {
@@ -2416,17 +2438,7 @@ impl WindowModel {
 
     /// The account a sidebar heading row names, if it is an account row.
     pub fn sidebar_account(&self, i: usize) -> Option<AccountId> {
-        let entries = self.sidebar();
-        let (label, view) = entries.get(i).cloned()?;
-        if view.is_some() {
-            return None;
-        }
-        let bare = |l: &str| l.trim_end_matches(AUTH_MARK).to_string();
-        let label = bare(&label);
-        // Two accounts may share a name (two "Personal" Gmail accounts): the
-        // n-th row with this name is the n-th account with it.
-        let nth = entries[..i].iter().filter(|(l, v)| v.is_none() && bare(l) == label).count();
-        self.shared.borrow().mailbox.accounts.iter().filter(|a| a.name() == label).nth(nth).map(|a| a.id().clone())
+        self.sidebar_rows().into_iter().nth(i)?.2
     }
 
     /// Clicking a view row opens it; clicking an account row's name applies
@@ -2603,7 +2615,7 @@ impl WindowModel {
             for l in &a.labels {
                 out.push(Entry {
                     kind: EntryKind::Label { account: a.id().to_string(), name: l.clone() },
-                    title: format!("{} › {l}", a.short_label),
+                    title: format!("{} › {l}", a.brief()),
                     aliases: vec![],
                     shortcut: None,
                     unavailable: None,
@@ -2613,7 +2625,7 @@ impl WindowModel {
             }
             out.push(Entry {
                 kind: EntryKind::Account(a.id().to_string()),
-                title: format!("{} ({})", a.short_label, a.account.email),
+                title: account_and_address(&a.brief(), &a.account.email),
                 aliases: vec![],
                 shortcut: None,
                 unavailable: None,
@@ -2933,9 +2945,8 @@ impl WindowModel {
         let in_view: Vec<_> = s.mailbox.accounts.iter().filter(|a| self.filter.is_empty() || self.filter.contains(a.id())).collect();
         let n = in_view.len();
         if let Some(a) = in_view.iter().find(|a| a.needs_reauth()) {
-            let (id, name, email, provider) = (a.id().to_string(), a.account.display_name.clone(), a.account.email.clone(), a.account.provider);
+            let (id, name, email, provider) = (a.id().to_string(), a.brief(), a.account.email.clone(), a.account.provider);
             drop(s);
-            let name = if name.is_empty() { email.clone() } else { name };
             return Some(EmptyCard {
                 kind: EmptyKind::AuthExpired,
                 eyebrow: "AUTH EXPIRED".into(),
@@ -2949,7 +2960,7 @@ impl WindowModel {
             });
         }
         if let Some((name, done, total)) = in_view.iter().find_map(|a| match a.health {
-            Health::FirstSync { done, total } => Some((a.account.display_name.clone(), done, total)),
+            Health::FirstSync { done, total } => Some((a.brief(), done, total)),
             _ => None,
         }) {
             return Some(EmptyCard {

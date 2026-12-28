@@ -293,8 +293,7 @@ impl SyncActivityView {
         let mut out = Vec::new();
         for a in &s.mailbox.accounts {
             if let Some((_, st)) = statuses.iter().find(|(id, _)| id == a.id()) {
-                let name = if a.account.display_name.is_empty() { a.account.email.clone() } else { a.account.display_name.clone() };
-                out.push(account_block(a.id(), &name, st, now, tz));
+                out.push(account_block(a.id(), &a.name(), st, now, tz));
             }
         }
         for (id, st) in &statuses {

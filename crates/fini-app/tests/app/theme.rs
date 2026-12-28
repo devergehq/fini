@@ -164,9 +164,6 @@ fn app_08_three_accounts_get_cyan_ochre_orchid_with_labels() {
     let mb = Builder::default().account("me", "ME", "me@x").account("dev", "DEV", "dev@deverge.example").account("acme", "ACME", "a@x").build();
     let names: Vec<&str> = mb.accounts.iter().map(|a| ACCOUNT_COLORS[a.color].name).collect();
     assert_eq!(names, ["Teal", "Orange", "Blue"]);
-    for a in &mb.accounts {
-        assert!((2..=4).contains(&a.short_label.chars().count()));
-    }
     let row = fini_app::views::main::a11y::row_label(&{
         let mut b = Builder::default().account("dev", "DEV", "dev@deverge.example");
         b = b.thread("dev", "t", "S", "s", fini_core::class::MailClass::Important, &[]);

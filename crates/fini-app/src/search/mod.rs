@@ -274,7 +274,7 @@ pub fn vocabulary(mb: &crate::state::mailbox::Mailbox) -> Vocabulary {
     let mut accounts = vec![];
     for a in &mb.accounts {
         labels.extend(a.labels.iter().cloned());
-        accounts.push(a.short_label.clone());
+        accounts.push(plan::spoken(&a.name));
         accounts.push(a.account.email.clone());
     }
     Vocabulary { addresses: addresses.into_iter().collect(), labels: labels.into_iter().collect(), accounts }

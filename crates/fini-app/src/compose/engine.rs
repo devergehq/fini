@@ -453,7 +453,6 @@ impl ComposeEngine {
             };
             out.push(AccountIdentity {
                 account: a.id().clone(),
-                label: a.short_label.clone(),
                 name: a.name(),
                 colour: a.color,
                 primary: a.account.email.clone(),
@@ -479,7 +478,7 @@ impl ComposeEngine {
     }
 
     fn label_of(&self, account: &AccountId) -> String {
-        self.identities.account(account).map(|a| a.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "an account".into())
+        self.identities.account(account).map(|a| fini_core::account::brief_name(&a.name)).filter(|l| !l.is_empty()).unwrap_or_else(|| "an account".into())
     }
 
     /// Compose stops reaching the account's provider.
@@ -715,10 +714,8 @@ impl ComposeEngine {
             let old_account = std::mem::replace(&mut c.account, acc.account.clone());
             if c.thread.take().is_some() {
                 c.warnings.retain(|w| !w.starts_with("Sending from"));
-                c.warnings.push(format!(
-                    "Sending from {} starts a new thread in {}'s mailbox. Recipients will still see it in the same conversation.",
-                    acc.label, acc.label
-                ));
+                let name = fini_core::account::brief_name(&acc.name);
+                c.warnings.push(format!("Sending from {name} starts a new thread in {name}'s mailbox. Recipients will still see it in the same conversation."));
             }
             let old = c.draft_id.clone();
             let seen = self.seen(&self.composers[&id]);

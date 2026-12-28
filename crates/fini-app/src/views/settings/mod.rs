@@ -42,7 +42,7 @@ use std::time::Duration;
 pub const WIDTH: f32 = 900.0;
 const TOOLBAR_H: f32 = 85.0;
 /// The settings-accounts frame's height, and the account chooser under it.
-const ACCOUNTS_H: f32 = 713.0 + 56.0;
+const ACCOUNTS_H: f32 = 674.0 + 56.0;
 const ROW_H: f32 = 37.0;
 const FOOTER_H: f32 = 44.0;
 /// A line of help under a row.
@@ -469,7 +469,6 @@ impl Render for DraggedAccount {
 pub enum EditTarget {
     Key(&'static str),
     AccountName(String),
-    AccountLabel(String),
     NewAlias(String),
     /// The name an address of the account is sent under (D183).
     FromName(String, String),
@@ -726,13 +725,6 @@ impl SettingsView {
             EditTarget::Key(k) => self.set(k, Value::from(buf), cx),
             EditTarget::AccountName(id) => self.edit(cx, move |s| {
                 s.account_mut(&id).ok_or("no account")?.name = buf;
-                Ok(())
-            }),
-            EditTarget::AccountLabel(id) => self.edit(cx, move |s| {
-                if !crate::settings::accounts::valid_label(&buf) {
-                    return Err("A short label has 2 to 4 characters".into());
-                }
-                s.account_mut(&id).ok_or("no account")?.label = buf;
                 Ok(())
             }),
             EditTarget::FromName(id, address) => {
@@ -1132,6 +1124,16 @@ fn highlighted(t: &Theme, label: &'static str, ranges: &[std::ops::Range<usize>]
         row = row.child(text(t, &label[at..], "text.primary", "font.ui"));
     }
     row
+}
+
+/// An account in a list that shows the address too: never the address twice.
+fn name_then_address(s: &crate::settings::Settings, a: &crate::settings::model::AccountSettings) -> String {
+    let name = s.shown_name_of(&a.id);
+    if name == a.address {
+        name
+    } else {
+        format!("{} {}", fini_core::account::brief_name(&name), a.address)
+    }
 }
 
 fn chip(t: &Theme, id: impl Into<SharedString>, label: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
@@ -1656,7 +1658,7 @@ impl SettingsView {
         }
         // One line naming the accounts it is on for; opens to the checklist.
         if self.open_popup.as_deref() != Some(prefix) {
-            let on: Vec<&str> = s.accounts.iter().filter(|a| get(s, &a.id)).map(|a| a.label.as_str()).collect();
+            let on: Vec<String> = s.accounts.iter().filter(|a| get(s, &a.id)).map(|a| fini_core::account::brief_name(&s.shown_name_of(&a.id))).collect();
             let what = if on.is_empty() {
                 "Off for every account".to_string()
             } else if on.len() == s.accounts.len() {
@@ -1671,7 +1673,7 @@ impl SettingsView {
         for a in &s.accounts {
             let on = get(s, &a.id);
             let id = a.id.clone();
-            col = col.child(chip(t, format!("{prefix}-{}", a.id), format!("{} {} {}", if on { "☑" } else { "☐" }, a.label, a.address), on).role(Role::CheckBox).on_click(cx.listener(
+            col = col.child(chip(t, format!("{prefix}-{}", a.id), format!("{} {}", if on { "☑" } else { "☐" }, name_then_address(s, a)), on).role(Role::CheckBox).on_click(cx.listener(
                 move |this, _, _, cx| {
                     let id = id.clone();
                     this.edit(cx, move |s| {
@@ -1714,7 +1716,7 @@ impl SettingsView {
         let mut col = div().id("exceptions").debug_selector(|| "exceptions".into()).role(Role::Table).aria_label("Remote content exceptions").flex().flex_col().items_end();
         for (i, e) in s.privacy.remote_content_exceptions.iter().enumerate() {
             let kind = if e.kind == "domain" { "Domain" } else { "Sender" };
-            let acct = s.account(&e.account).map(|a| a.label.clone()).unwrap_or_default();
+            let acct = fini_core::account::brief_name(&s.shown_name_of(&e.account));
             col = col.child(
                 div()
                     .flex()
@@ -1890,7 +1892,7 @@ impl SettingsView {
             let id = a.id.clone();
             let id2 = a.id.clone();
             let colour = t.account_color((a.color as usize).saturating_sub(1));
-            let drag = DraggedAccount { id: a.id.clone(), label: a.label.clone().into() };
+            let drag = DraggedAccount { id: a.id.clone(), label: fini_core::account::brief_name(&s.shown_name_of(&a.id)).into() };
             let rowsel = format!("account-row-{}", a.id);
             let marker = format!("account-marker-{}", a.id);
             list = list.child(
@@ -1898,7 +1900,7 @@ impl SettingsView {
                     .id(SharedString::from(rowsel.clone()))
                     .debug_selector(move || rowsel.clone())
                     .role(Role::ListItem)
-                    .aria_label(format!("{} {}", a.label, a.address))
+                    .aria_label(name_then_address(s, a))
                     .aria_selected(sel)
                     .h(px(23.))
                     .px(px(10.))
@@ -1912,7 +1914,7 @@ impl SettingsView {
                     .bg(if sel { t.accent_hsla(AccentRole::Selection) } else { t.hsla("bg.raised") })
                     .cursor_pointer()
                     .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).bg(crate::theme::to_hsla(colour)).debug_selector(move || marker.clone()))
-                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.hsla("text.primary")).child(a.label.clone()))
+                    .child(div().text_size(px(12.)).line_height(px(15.)).max_w(px(160.)).truncate().text_color(t.hsla("text.primary")).child(s.shown_name_of(&a.id)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_account = Some(id.clone());
                         this.removing = None;
@@ -1997,7 +1999,6 @@ impl SettingsView {
         };
         let mut col = div().flex().flex_col();
         col = col.child(line("Description", self.box_field(t, EditTarget::AccountName(id.clone()), &a.shown_name(), "Description", cx)));
-        col = col.child(line("Short label", self.box_field(t, EditTarget::AccountLabel(id.clone()), &a.label, "Short label", cx)));
         let mut sw = div().id("swatches").role(Role::RadioGroup).aria_label("Colour").flex().flex_row().gap(px(6.));
         for (n, ac) in ACCOUNT_COLORS.iter().enumerate() {
             let num = n as u8 + 1;

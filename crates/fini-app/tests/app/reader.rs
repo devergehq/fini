@@ -868,17 +868,16 @@ fn rdr_important_chip_follows_finis_class_not_gmails_marker() {
 }
 
 /// The reader's account chip names the account ("Deverge"), as the design
-/// draws it, with the address in its tooltip; an account whose Description
-/// onboarding filled with the address shows the default name, not the address.
+/// draws it, with the address in its tooltip.
 #[test]
 fn rdr_account_chip_shows_the_account_name_with_the_address_as_tooltip() {
     use fini_app::state::mailbox::ReaderChip;
     let mut mb = important_split();
     mb.accounts[0].account.email = "patrick.dorival@deverge.com.au".into();
-    mb.accounts[0].account.display_name = "patrick.dorival@deverge.com.au".into();
+    mb.accounts[0].name = "Deverge".into();
     let chips = mb.reader_chips(&ThreadId::new("imp"));
     assert_eq!(chips[0], ReaderChip::Account { name: "Deverge".into(), email: "patrick.dorival@deverge.com.au".into(), color: mb.accounts[0].color });
-    mb.accounts[0].account.display_name = "Client".into();
+    mb.accounts[0].name = "Client".into();
     assert!(matches!(&mb.reader_chips(&ThreadId::new("imp"))[0], ReaderChip::Account { name, .. } if name == "Client"), "a name set in Settings is used");
 }
 

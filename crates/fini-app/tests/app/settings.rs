@@ -264,12 +264,11 @@ fn set_07_send_as_orchid_and_imap_alias() {
     // IMAP: an alias added by hand is selectable in From.
     s.add_alias("i", "billing@imap.example", "Billing").unwrap();
     assert!(s.account("i").unwrap().from_addresses().contains(&"billing@imap.example".to_string()));
-    // Position, description, short label, ownership, unified, sync, Screener, default From.
+    // Position, description, ownership, unified, sync, Screener, default From.
     s.move_account("i", 1).unwrap();
     assert_eq!(s.accounts[0].id, "i");
     s.account_mut("i").unwrap().default_from = Some("billing@imap.example".into());
     assert_eq!(s.account("i").unwrap().default_from(), "billing@imap.example");
-    assert_eq!(s.account("g").unwrap().label, "EXA");
     s.set_screener("g", false);
     assert!(!s.screener_on("g"));
 }
@@ -709,11 +708,10 @@ fn agt_25_preview_lists_matching_cached_mail_and_changes_nothing() {
 }
 
 /// The account's name (Description) is the full label the design's sidebar
-/// shows ("Personal", "Deverge", "Client"); the 2–4 character short label stays
-/// for tight places (D158).
+/// shows ("Personal", "Deverge", "Client"; D158), and the only name it has (D215).
 #[test]
-fn set_07_account_name_defaults_and_shows_in_the_sidebar_short_label_stays_short() {
-    use fini_app::settings::accounts::{account_name, default_name, valid_label};
+fn set_07_account_name_defaults_and_shows_in_the_sidebar() {
+    use fini_app::settings::accounts::{account_name, default_name};
     assert_eq!(default_name("pat@gmail.com"), "Personal");
     assert_eq!(default_name("patrick.dorival@deverge.com.au"), "Deverge");
     assert_eq!(default_name("pat@acme.example"), "Acme");
@@ -729,9 +727,6 @@ fn set_07_account_name_defaults_and_shows_in_the_sidebar_short_label_stays_short
     assert_eq!(s.core_account("g").unwrap().display_name, "Personal", "triage and the window get the name");
     s.account_mut("g").unwrap().name = "Home".into();
     assert_eq!(s.core_account("g").unwrap().display_name, "Home", "a name typed in Settings wins");
-    // The short label keeps its 2–4 rule; the name has none.
-    assert!(valid_label("DEV") && !valid_label("Deverge"));
-    assert_eq!(s.account("g").unwrap().label, "ME");
 }
 
 // ───────────────────────── REQ-SET-26 (D167) ─────────────────────────
@@ -942,4 +937,43 @@ fn sec_29_an_account_added_again_starts_from_gmails_signature() {
     s.add_account("a9", ProviderKind::Gmail, "a@example.com", "A", Ownership::Mine);
     assert!(s.apply_send_as("a9", &[list]));
     assert_eq!(s.signature_for("a@example.com").unwrap(), "Ann, new in Gmail");
+}
+
+// ───────────────────────── One name per account (D215) ─────────────────────────
+
+/// Two accounts with the same name both show their address, until one of the
+/// names changes or its account goes.
+#[test]
+fn set_07_two_accounts_with_one_name_show_their_addresses() {
+    let mut s = Settings::default();
+    s.add_account("a", ProviderKind::Gmail, "jo@gmail.com", "Personal", Ownership::Mine);
+    s.add_account("b", ProviderKind::Gmail, "jo@work.example", "Work", Ownership::Mine);
+    let shown = |s: &Settings| s.shown_names().into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&s), ["Personal", "Work"]);
+    // No Description: the default name, and that is taken.
+    s.add_account("c", ProviderKind::Gmail, "jo.two@gmail.com", " ", Ownership::Mine);
+    assert_eq!(shown(&s), ["jo@gmail.com", "Work", "jo.two@gmail.com"]);
+    s.account_mut("c").unwrap().name = " personal ".into();
+    assert_eq!(shown(&s), ["jo@gmail.com", "Work", "jo.two@gmail.com"], "case and spaces make no other name");
+    assert_eq!(s.account("a").unwrap().shown_name(), "Personal", "its own name is kept");
+    s.account_mut("c").unwrap().name = "Second".into();
+    assert_eq!(shown(&s), ["Personal", "Work", "Second"]);
+    s.account_mut("c").unwrap().name = "Personal".into();
+    s.remove_account("c");
+    assert_eq!(shown(&s), ["Personal", "Work"]);
+}
+
+/// A settings file with a short label loads and keeps it; a new account gets
+/// none; it goes with its account.
+#[test]
+fn set_07_an_old_short_label_is_kept_and_goes_with_its_account() {
+    let mut s = Settings::parse(r#"{"accounts":[{"id":"a","address":"jo@work.example","name":"Work","label":"JOB"}]}"#).unwrap();
+    s.add_account("b", ProviderKind::Gmail, "jo@gmail.com", "Personal", Ownership::Mine);
+    let file = |s: &Settings| serde_json::to_value(s).unwrap()["accounts"].clone();
+    assert_eq!(file(&s)[0]["label"], "JOB");
+    assert!(file(&s)[1].get("label").is_none());
+    schema::restore_pane(&mut s, Pane::Accounts);
+    assert_eq!(file(&s)[0]["label"], "JOB", "Reset leaves it");
+    s.remove_account("a");
+    assert!(!serde_json::to_string(&s).unwrap().contains("JOB"));
 }

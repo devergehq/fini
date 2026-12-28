@@ -333,3 +333,14 @@ fn the_field_and_the_list_agree(cx: &mut TestAppContext) {
     press(cx, "escape");
     assert_eq!(view(&v, cx), View::Inbox, "Esc has no search left to leave");
 }
+
+/// A name with spaces and quote marks goes into the query as one value (D215).
+#[gpui::test]
+fn a_clicked_account_name_is_one_value(cx: &mut TestAppContext) {
+    let mb = Builder::default().account("a", "Jo \"Work\" Mail", "pat@a.example").thread("a", "t", "sender", "Hi", MailClass::Important, &[]).build();
+    let (v, cx) = open(cx, mb);
+    click(cx, "search");
+    type_in(cx, "account:jo");
+    click(cx, "search-suggestion-0");
+    assert_eq!(text(&v, cx), "account:\"Jo Work Mail\" ");
+}

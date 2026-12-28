@@ -922,6 +922,20 @@ pub fn default_integration() -> Integration {
         .with_notifier(Box::new(super::engine::PlatformNotifier(fini_platform::host())))
 }
 
+/// Give the connected accounts the names Settings shows them by. All at once:
+/// one account's name can change another's (D215).
+fn name_accounts(hub: &Hub, s: &crate::settings::Settings) {
+    // Those the next tick adds, too.
+    let mut adds = hub.adds.lock().unwrap();
+    let mut t = hub.triage.lock().unwrap();
+    for (id, name) in s.shown_names() {
+        let waiting = adds.iter_mut().map(|a| &mut a.info).find(|i| i.account.id == id);
+        for a in waiting.into_iter().chain(t.inbox.account_mut(&id)) {
+            a.name = name.clone();
+        }
+    }
+}
+
 /// Push Settings into the running integration, at boot and on every change:
 /// the triage engine's settings (undo depth and toast, notification policy;
 /// REQ-SET-24, REQ-SET-15), the Dock badge, the possibly-critical keywords (REQ-TRI-38), each
@@ -929,6 +943,7 @@ pub fn default_integration() -> Integration {
 /// (REQ-SET-21).
 pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
     hub.set_addresses(s);
+    name_accounts(hub, s);
     {
         let mut t = hub.triage.lock().unwrap();
         let tz = t.settings.tz_offset_min;
@@ -937,10 +952,7 @@ pub fn apply_settings(hub: &Hub, s: &crate::settings::Settings) {
         t.keywords = s.keyword_list();
         let ids: Vec<_> = t.inbox.accounts.keys().cloned().collect();
         for id in ids {
-            if let (Some(core), Some(a)) = (s.core_account(id.as_str()), t.inbox.account_mut(&id)) {
-                if let Some(label) = s.account(id.as_str()).map(|x| x.label.clone()).filter(|l| !l.is_empty()) {
-                    a.short_name = label;
-                }
+            if let Some(core) = s.core_account(id.as_str()) {
                 t.set_account(&id, core);
             }
         }

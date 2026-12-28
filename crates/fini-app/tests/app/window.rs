@@ -193,7 +193,7 @@ fn key_23_win_23_account_filter_and_token() {
     assert_eq!(m.rows().len(), 3);
     keys(&mut m, "cmd-2");
     assert_eq!(inbox_ids(&m), vec!["b"]);
-    assert_eq!(m.filter_tokens()[0].0, "● DEV ×");
+    assert_eq!(m.filter_tokens()[0].name, "DEV");
     assert_eq!(m.title(), "Important · DEV — Fini");
     keys(&mut m, "cmd-0");
     assert_eq!(m.rows().len(), 3);
@@ -844,7 +844,7 @@ fn mnu_13_account_menus_rebuild_on_add() {
         mb.registry.add(AccountId::new("new"), fini_core::ProviderKind::Gmail, "new@x", "NEW");
         let mut e = extra.accounts[0].clone();
         e.account.id = AccountId::new("new");
-        e.short_label = "NEW".into();
+        e.name = "NEW".into();
         mb.accounts.push(e);
         mb.reindex();
     }

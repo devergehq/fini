@@ -45,6 +45,7 @@ async fn acct(id: &str, name: &str, address: &str, storage: StateStorage, aliase
     let account = SearchAccount {
         id: AccountId::new(id),
         name: name.into(),
+        words: vec![],
         address: address.into(),
         storage,
         aliases: aliases.iter().map(|s| s.to_string()).collect(),
@@ -597,7 +598,7 @@ async fn src_22_from_me_includes_send_as_aliases() {
     let from_alias = (hit("me", "t-alias", 5, "sent from alias"), Doc { from: "pat@alias.example".into(), subject: "sent from alias".into(), ..Default::default() });
     let from_primary = (hit("me", "t-primary", 4, "sent from primary"), Doc { from: "pat@primary.example".into(), subject: "sent from primary".into(), ..Default::default() });
     let src = Arc::new(GmailSemantics { account: id.clone(), primary: "pat@primary.example".into(), messages: vec![from_alias, from_primary], asked: Default::default() });
-    let account = SearchAccount { id: id.clone(), name: "me".into(), address: "pat@primary.example".into(), storage: StateStorage::OnAccount, aliases: vec!["pat@alias.example".into()] };
+    let account = SearchAccount { id: id.clone(), name: "me".into(), words: vec![], address: "pat@primary.example".into(), storage: StateStorage::OnAccount, aliases: vec!["pat@alias.example".into()] };
     let plain = src.threads("from:pat@primary.example", None, 50).await.unwrap();
     assert!(!plain.hits.iter().any(|h| h.thread.as_str() == "t-alias"), "a plain from:<primary> query misses it");
     let e = Engine { accounts: vec![(account, src.clone())], local: Arc::new(NoLocal) };
@@ -766,4 +767,43 @@ async fn src_20_sidebar_shows_saved_search_counts() {
     let labels = w.sidebar_count_labels();
     assert_eq!(labels[row(&w, "GitHub")].as_deref(), Some("12"));
     assert_eq!(labels[row(&w, "Jira")], None);
+}
+
+// ---- One name per account (D215) -----------------------------------------
+
+fn called(id: &str, name: &str, words: &[&str], address: &str) -> SearchAccount {
+    SearchAccount { id: AccountId::new(id), name: name.into(), words: words.iter().map(|w| w.to_string()).collect(), address: address.into(), storage: StateStorage::OnAccount, aliases: vec![] }
+}
+
+/// The accounts a typed or saved query goes to.
+fn asked(q: &str, accounts: &[SearchAccount]) -> Vec<String> {
+    let q = query::parse(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    fini_app::search::plan::plan(&q.unwrap(), accounts).accounts.iter().map(|a| a.account.to_string()).collect()
+}
+
+#[test]
+fn src_09_account_finds_the_description_and_the_old_short_label() {
+    let all = [
+        called("one", "Acme Legal", &["Acme Legal", "JOB"], "pat@first.example"),
+        called("two", "Job", &["Job", "TWO"], "pat@second.example"),
+        // Shown by its address, for another has its name.
+        called("three", "pat@third.example", &["Personal", ""], "pat@third.example"),
+    ];
+    assert_eq!(asked("account:\"Acme Legal\" hi", &all), ["one"]);
+    assert_eq!(asked("account:\"acme legal\" hi", &all), ["one"]);
+    assert_eq!(asked("account:two hi", &all), ["two"], "a search saved with the old label");
+    assert_eq!(asked("account:job hi", &all), ["one", "two"], "one's old label and the other's name: both");
+    assert_eq!(asked("account:personal hi", &all), ["three"]);
+    assert_eq!(asked("account:\"\" hi", &all), Vec::<String>::new(), "an account without an old label is not meant by nothing");
+}
+
+/// A quote mark ends a phrase, so a name goes without its own.
+#[test]
+fn src_09_a_name_with_a_quote_mark_can_be_searched() {
+    let all = [called("one", "Jo \"Work\" Mail", &["Jo \"Work\" Mail"], "pat@first.example"), called("two", "Other", &[], "pat@second.example")];
+    assert_eq!(asked("account:\"Jo Work Mail\" hi", &all), ["one"], "typed");
+    let mb = Builder::default().account("one", "Jo \"Work\" Mail", "pat@first.example").build();
+    let offered = operators::suggest("account:jo", &search::vocabulary(&mb));
+    assert_eq!(offered.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Jo Work Mail"]);
+    assert_eq!(asked(&format!("account:\"{}\" hi", offered[0].text), &all), ["one"], "taken from the box");
 }

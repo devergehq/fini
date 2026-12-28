@@ -662,7 +662,7 @@ pub fn search_results(model: &mut WindowModel) {
     let (accounts, hits): (Vec<_>, Vec<Hit>) = {
         let s = model.shared.borrow();
         let mb = &s.mailbox;
-        let accounts = mb.accounts.iter().map(|a| (a.account.id.clone(), a.short_label.clone())).collect();
+        let accounts = mb.accounts.iter().map(|a| (a.account.id.clone(), a.name())).collect();
         let hits = ids
             .iter()
             .filter_map(|id| mb.threads.iter().find(|t| t.id.as_str() == *id))
@@ -824,7 +824,7 @@ pub fn empty_list(model: &mut WindowModel, state: &str) {
     let mut s = model.shared.borrow_mut();
     s.mailbox.threads.retain(|t| !gone.contains(&t.id));
     s.mailbox.touch();
-    let id_of = |s: &crate::views::main::model::Shared, short: &str| s.mailbox.accounts.iter().find(|a| a.short_label == short || a.account.display_name == short).map(|a| a.id().clone());
+    let id_of = |s: &crate::views::main::model::Shared, short: &str| s.mailbox.accounts.iter().find(|a| a.name == short || a.account.display_name == short).map(|a| a.id().clone());
     match state {
         "loading" => {
             if let Some(a) = s.mailbox.accounts.iter_mut().find(|a| a.account.display_name == "Deverge") {

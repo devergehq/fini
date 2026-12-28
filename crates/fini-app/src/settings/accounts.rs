@@ -30,18 +30,7 @@ pub fn kind_parse(s: &str) -> ProviderKind {
     }
 }
 
-/// 12's default short label: `ME` for gmail.com, otherwise the first three
-/// letters of the domain, upper-case (`DEV`).
-pub fn default_label(address: &str) -> String {
-    let domain = fini_core::account::domain_of(address).to_ascii_lowercase();
-    if domain == "gmail.com" || domain == "googlemail.com" {
-        return "ME".into();
-    }
-    domain.chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect::<String>().to_ascii_uppercase()
-}
-
-/// The default account name, the full label the sidebar and the reader's
-/// account chip show (D158): `Personal` for consumer webmail, otherwise the
+/// The default account name (D158): `Personal` for consumer webmail, otherwise the
 /// domain's first part with a capital (`deverge.com.au` → `Deverge`).
 pub fn default_name(address: &str) -> String {
     let domain = fini_core::account::domain_of(address).to_ascii_lowercase();
@@ -66,11 +55,6 @@ pub fn account_name(name: &str, address: &str) -> String {
     } else {
         n.to_string()
     }
-}
-
-/// The 2–4 character rule for the short label.
-pub fn valid_label(l: &str) -> bool {
-    (2..=4).contains(&l.chars().count())
 }
 
 impl AccountSettings {
@@ -180,7 +164,7 @@ impl Settings {
     }
 
     /// A newly connected account goes last, with the first unused colour
-    /// (REQ-PRV-26) and 12's default label and description.
+    /// (REQ-PRV-26).
     pub fn add_account(&mut self, id: &str, kind: ProviderKind, address: &str, name: &str, ownership: Ownership) -> &AccountSettings {
         let mut r = self.registry();
         let colour = r.add(AccountId::new(id), kind, address, name).colour.number();
@@ -189,7 +173,6 @@ impl Settings {
             kind: kind_str(kind).into(),
             address: address.into(),
             name: name.into(),
-            label: default_label(address),
             color: colour,
             ownership: ownership.as_str().into(),
             ..AccountSettings::default()
@@ -410,6 +393,21 @@ impl Settings {
     /// The colour token the sidebar dot and row marker draw for an account.
     pub fn account_colour_token(&self, id: &str) -> Option<&'static str> {
         self.account(id).and_then(|a| PaletteColour::new(a.color)).map(|c| c.token())
+    }
+
+    /// The name each account is shown by, in position order: its own name
+    /// (D158), or its address as long as another account has the same name
+    /// (D215). The one place that decides it.
+    pub fn shown_names(&self) -> Vec<(AccountId, String)> {
+        let own: Vec<String> = self.accounts.iter().map(|a| a.shown_name()).collect();
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        let name = |a: &AccountSettings, n: &String| if own.iter().filter(|o| same(o, n)).count() > 1 { a.address.clone() } else { n.clone() };
+        self.accounts.iter().zip(&own).map(|(a, n)| (a.account_id(), name(a, n))).collect()
+    }
+
+    /// [`shown_names`](Self::shown_names) for one account; empty if there is none.
+    pub fn shown_name_of(&self, id: &str) -> String {
+        self.shown_names().into_iter().find(|(a, _)| a.as_str() == id).map(|(_, n)| n).unwrap_or_default()
     }
 
     /// A `fini_core::Account` carrying this account's settings (the triage

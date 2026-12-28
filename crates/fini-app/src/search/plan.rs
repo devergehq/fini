@@ -15,19 +15,31 @@ use fini_core::ids::AccountId;
 #[derive(Clone, Debug)]
 pub struct SearchAccount {
     pub id: AccountId,
-    /// Short name ("Deverge").
+    /// The name it is shown by ("Deverge").
     pub name: String,
+    /// What a search may call it besides: its Description, and the short
+    /// label it had before D215.
+    pub words: Vec<String>,
     pub address: String,
     pub storage: StateStorage,
     /// Send-as aliases (`users.settings.sendAs`), primary excluded.
     pub aliases: Vec<String>,
 }
 
+/// An account's name as a search has it: a quote mark ends a phrase, so the
+/// name goes without them (D215).
+pub fn spoken(name: &str) -> String {
+    name.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl SearchAccount {
     /// Whether `account:<v>` names this account.
     pub fn matches(&self, v: &str) -> bool {
-        let v = v.to_lowercase();
-        self.name.to_lowercase() == v || self.address.to_lowercase() == v || self.id.as_str().eq_ignore_ascii_case(&v) || self.address.to_lowercase().contains(&v)
+        let v = spoken(v).to_lowercase();
+        if v.is_empty() {
+            return false;
+        }
+        std::iter::once(&self.name).chain(&self.words).any(|n| spoken(n).to_lowercase() == v) || self.address.to_lowercase() == v || self.id.as_str().eq_ignore_ascii_case(&v) || self.address.to_lowercase().contains(&v)
     }
 }
 

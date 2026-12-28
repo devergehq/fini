@@ -221,8 +221,8 @@ VISION marks snooze "(later)" and lists only the Important/Other split for triag
 
 - **REQ-TRI-01** The default view is a unified inbox that merges inbox mail from all connected accounts into one list sorted by most recent message time.
   Acceptance: With three accounts each holding inbox mail, the default view lists threads from all three interleaved in descending order of latest message time.
-- **REQ-TRI-02** Each row in any list shows the account it belongs to as an account colour marker and the account's short name. The marker is a 3 pt stripe at the row's left edge, with the short name in its tooltip, drawn whenever more than one account is in view (D170).
-  Acceptance: In a list containing threads from three accounts, every row shows a colour marker and short name matching its account in Settings › Accounts.
+- **REQ-TRI-02** Each row in any list shows the account it belongs to as an account colour marker and the account's name (D215). The marker is a 3 pt stripe at the row's left edge, with the name and the address in its tooltip, drawn whenever more than one account is in view (D170).
+  Acceptance: In a list containing threads from three accounts, every row shows a colour marker, and in its tooltip the name, matching its account in Settings › Accounts.
 - **REQ-TRI-03** Any view can be filtered to a single account, or a chosen subset of accounts, from the sidebar or by keyboard, and the filter persists across launches.
   Acceptance: Selecting one account in the sidebar shows only that account's threads in Important, Other and Screener; after quitting and relaunching, the same filter is active and shown in the toolbar.
 - **REQ-TRI-04** Critical mail appears in a pinned band at the top of every inbox view (the unified inbox, Other, Other › Notifications, Other › Marketing and the Screener), unfiltered or filtered to any accounts, with a distinct `critical.bar` edge and count; the band does not appear in Starred, Snoozed, Muted, Screened Out, All Mail or search results. A thread in the band is listed in the band only, never again among the rows below it (D159).

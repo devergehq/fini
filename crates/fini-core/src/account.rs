@@ -224,6 +224,18 @@ impl ConsentRecord {
 }
 
 /// Whether an MCP agent client may see an account (REQ-SEC-39).
+/// The longest account name inside a sentence, a menu, a title or a notification (D215).
+pub const NAME_IN_TEXT: usize = 40;
+
+/// An account's name for running text: whole, or its first 39 characters and "…".
+pub fn brief_name(name: &str) -> String {
+    if name.chars().count() <= NAME_IN_TEXT {
+        return name.to_string();
+    }
+    let cut: String = name.chars().take(NAME_IN_TEXT - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 pub fn agent_may_see(account: &Account, consent: Option<&ConsentRecord>, client: &str) -> bool {
     match account.data_owner_class() {
         DataOwnerClass::Own => true,
