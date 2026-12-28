@@ -26,6 +26,8 @@ pub enum Health {
     AuthExpired,
     /// `detail` is the provider's own message ("Invalid label name"), shown and logged.
     ProviderError { status: u16, retry_in: u32, detail: String },
+    /// Fini itself stopped while syncing the account (D214); no provider is to blame.
+    Stopped,
     RateLimited { paused_for: u32 },
     Paused,
 }
@@ -62,6 +64,7 @@ impl AccountEntry {
         match &self.health {
             Health::AuthExpired => Some(format!("{}: sign-in expired", self.short_label)),
             Health::ProviderError { status, .. } => Some(format!("{}: provider error ({status})", self.short_label)),
+            Health::Stopped => Some(format!("{}: error", self.short_label)),
             Health::RateLimited { .. } => Some(format!("{}: rate limited", self.short_label)),
             Health::Paused => Some(format!("{}: paused", self.short_label)),
             _ => None,

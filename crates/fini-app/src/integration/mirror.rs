@@ -29,6 +29,7 @@ pub fn shell_health(s: &SyncState) -> Health {
                 Err(_) => Health::ProviderError { status: 0, retry_in: 0, detail: reason.clone() },
             }
         }
+        SyncState::Stopped { .. } => Health::Stopped,
         SyncState::Offline => Health::Paused,
     }
 }

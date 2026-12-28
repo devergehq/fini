@@ -164,6 +164,7 @@ struct AccountData {
 pub struct MemorySyncStore {
     data: Mutex<HashMap<AccountId, AccountData>>,
     state_reads_fail: AtomicBool,
+    panics: Mutex<Option<&'static str>>,
 }
 
 impl MemorySyncStore {
@@ -180,6 +181,17 @@ impl MemorySyncStore {
     /// writes over what it could not read is caught.
     pub fn fail_state_reads(&self, fails: bool) {
         self.state_reads_fail.store(fails, Ordering::SeqCst);
+    }
+
+    /// Makes every call of one method panic, for tests of what goes on after it:
+    /// `enqueue`, `save_states` or `saved_state`; `None` ends it.
+    pub fn panic_in(&self, method: Option<&'static str>) {
+        *self.panics.lock().unwrap() = method;
+    }
+
+    fn trip(&self, method: &str) {
+        let hit = *self.panics.lock().unwrap() == Some(method);
+        assert!(!hit, "the store stopped in {method}");
     }
 
     /// The keys saved for one account.
@@ -224,6 +236,7 @@ impl SyncStore for MemorySyncStore {
         self.with(a, |d| d.full_sync = p)
     }
     fn enqueue(&self, a: &AccountId, op: LabelOp) -> u64 {
+        self.trip("enqueue");
         self.with(a, |d| {
             d.next_seq += 1;
             let seq = d.next_seq;
@@ -272,6 +285,7 @@ impl SyncStore for MemorySyncStore {
         })
     }
     fn saved_state(&self, a: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.trip("saved_state");
         if self.state_reads_fail.load(Ordering::SeqCst) {
             return Err("saved state unavailable".into());
         }
@@ -284,6 +298,7 @@ impl SyncStore for MemorySyncStore {
         Ok(self.with(a, |d| d.saved.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()))
     }
     fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
+        self.trip("save_states");
         self.with(a, |d| {
             for (k, v) in changes {
                 match v {

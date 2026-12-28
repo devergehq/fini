@@ -192,8 +192,8 @@ Fini is **one process**: the GPUI app hosts sync, rules, MCP and the inbox agent
   Acceptance: With networking off, Done on 5 messages removes them from the list at once, the account shows "Offline · 5 pending", and after reconnecting Gmail shows the 5 messages without `INBOX` within 60 s.
 - **REQ-PLT-17** A send attempted offline goes into a visible Outbox, from which it can be cancelled until it is sent. It is sent on reconnect only if it is less than 24 hours old; otherwise it waits for the user to confirm.
   Acceptance: A message sent offline appears in Outbox and can be cancelled from there. After reconnecting within 24 hours it is sent and appears in Gmail Sent. A message queued more than 24 hours ago shows "Send now?" instead of being sent.
-- **REQ-PLT-18** Each account shows an explicit state: `syncing`, `up to date`, `offline`, `auth expired` or `error <reason>`. A dead token shows a one-key re-auth prompt instead of a silent retry loop.
-  Acceptance: Revoking Fini's access in the Google account page makes that account show the re-authenticate prompt within one poll interval, and other accounts keep syncing.
+- **REQ-PLT-18** Each account shows an explicit state: `syncing`, `up to date`, `offline`, `auth expired` or `error <reason>`. A dead token shows a one-key re-auth prompt instead of a silent retry loop. A fault in Fini that stops one account's sync does not stop the others: that account is read again from the store and tried again by itself, after 1 s, then 2 s, 4 s and so on up to 5 minutes, or at once when the user refreshes; what the user decided and the changes that wait are kept, and the log names the place in the code, never the mail (D214).
+  Acceptance: Revoking Fini's access in the Google account page makes that account show the re-authenticate prompt within one poll interval, and other accounts keep syncing. With a test provider that panics for one account, the other account's new mail still arrives in the same pass, and the first account syncs again once the panics end.
 
 ### Performance budgets
 

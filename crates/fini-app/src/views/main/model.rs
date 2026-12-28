@@ -783,6 +783,11 @@ impl WindowModel {
                     },
                     critical: false,
                 }),
+                Health::Stopped => out.push(Banner {
+                    account: Some(a.id().clone()),
+                    text: fini_sync::status::stopped_text(&a.account.email),
+                    critical: false,
+                }),
                 Health::RateLimited { paused_for } => out.push(Banner {
                     account: Some(a.id().clone()),
                     text: format!("Gmail is rate limiting {} (429). Retrying in {paused_for} s", a.account.email),

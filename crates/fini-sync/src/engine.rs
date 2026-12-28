@@ -279,6 +279,24 @@ impl AccountSync {
 
     /// Keep every fetched source in `raw`, and read it from there before fetching
     /// (REQ-PRV-40): the DKIM check, classification and the reader share one copy.
+    /// A cycle, or what follows on one, panicked: what this holds may be changed half
+    /// way. It is read again from the store, as at launch. What was still to be handed
+    /// over stays, and so do the user's choices.
+    pub fn start_over(&mut self, address: String) {
+        let mut s = Self::new(self.account.clone(), self.display_name.clone(), self.provider.clone(), self.store.clone(), self.auth.clone(), self.clock.clone());
+        s.raw = self.raw.take();
+        s.local_auth = self.local_auth.take();
+        (s.focused, s.poll_ms) = (self.focused, self.poll_ms);
+        (s.pages_per_cycle, s.fetch_per_cycle) = (self.pages_per_cycle, self.fetch_per_cycle);
+        s.new_mail = std::mem::take(&mut self.new_mail);
+        s.arrived = std::mem::take(&mut self.arrived);
+        s.removed = std::mem::take(&mut self.removed);
+        s.rejected = std::mem::take(&mut self.rejected);
+        (s.status.last_ok_ms, s.status.set_aside) = (self.status.last_ok_ms, self.status.set_aside);
+        s.status.state = SyncState::Stopped { address };
+        *self = s;
+    }
+
     pub fn with_raw_cache(mut self, raw: Arc<dyn RawCache>) -> Self {
         self.raw = Some(raw);
         self
@@ -603,7 +621,7 @@ impl AccountSync {
     }
 
     async fn cycle(&mut self) -> Result<(), ProviderError> {
-        if matches!(self.status.state, SyncState::Offline | SyncState::Error { .. }) {
+        if matches!(self.status.state, SyncState::Offline | SyncState::Error { .. } | SyncState::Stopped { .. }) {
             self.status.state = SyncState::Syncing;
         }
         self.check_names();

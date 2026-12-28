@@ -63,6 +63,30 @@ fn tri_24_transient_failures_retry_and_a_403_reverts_with_a_banner() {
     assert_eq!(t.queue.waiting_text(), None);
 }
 
+/// A change that must wait holds up the later changes of its own account, in their
+/// order, and nobody else's.
+#[test]
+fn tri_24_a_change_that_waits_holds_up_its_own_account_only() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for a in [DEVERGE, PERSONAL] {
+        deliver(&mut t, &mut g, important(a, "one", NOW), NOW);
+        deliver(&mut t, &mut g, important(a, "two", NOW), NOW);
+    }
+    drain(&mut t, &mut g, NOW);
+    g.script.push_back(Err(ProviderError::Transient("503".into())));
+    for (a, th) in [(DEVERGE, "one"), (DEVERGE, "two"), (PERSONAL, "one")] {
+        t.act(TriageAction::Done, &[key(a, th)], NOW);
+    }
+    let r = t.sync_queue(NOW, &mut g, 10);
+    assert_eq!((r.calls, r.retried, r.applied_batches), (2, 1, 1));
+    assert!(!g.has(PERSONAL, "one-m", &Label::Inbox), "the other account's went");
+    assert!(g.has(DEVERGE, "one-m", &Label::Inbox) && g.has(DEVERGE, "two-m", &Label::Inbox), "both wait");
+    assert!(t.queue.next_due_ms().is_some_and(|due| due > NOW), "nothing is due before the first");
+    drain(&mut t, &mut g, NOW);
+    assert!(!g.has(DEVERGE, "one-m", &Label::Inbox) && !g.has(DEVERGE, "two-m", &Label::Inbox));
+}
+
 #[test]
 fn tri_34_bulk_done_of_3000_threads_batches_retries_429_and_reports_progress() {
     let mut t = triage();

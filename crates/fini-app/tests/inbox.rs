@@ -101,6 +101,10 @@ struct FakeGmail {
     raw_only: Mutex<Option<String>>,
     /// Every label operation Gmail accepted, in order.
     accepted: Mutex<Vec<LabelOp>>,
+    /// While set, asking for changes panics, with a message that holds mail.
+    panics: AtomicBool,
+    /// When changes were asked for.
+    asked: AtomicUsize,
 }
 
 impl FakeGmail {
@@ -244,6 +248,8 @@ impl Provider for FakeGmail {
         Ok(SyncCursor(self.s.lock().unwrap().hid.to_string()))
     }
     async fn changes_since(&self, c: &SyncCursor) -> ProviderResult<ChangeSet> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panics.load(Ordering::SeqCst), "{SECRET}");
         self.check()?;
         let from: u64 = c.0.parse().unwrap_or(0);
         let s = self.s.lock().unwrap();
@@ -3407,6 +3413,7 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
     kind("an account that has synced", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().last_sync_ms = None) });
     let status = |f: fn(&mut fini_sync::AccountStatus)| -> Change { let a = dev.clone(); Box::new(move |h| f(h.status.lock().unwrap().get_mut(&a).unwrap())) };
     kind("a sync error", status(|s| s.state = fini_sync::SyncState::Error { reason: "500 no".into() }));
+    kind("a sync that stopped inside Fini", status(|s| s.state = fini_sync::SyncState::Stopped { address: "dev@fini.example".into() }));
     kind("offline", status(|s| s.state = fini_sync::SyncState::Offline));
     kind("first sync's progress", status(|s| s.first_sync = Some((1, 2))));
     kind("more of first sync's progress", status(|s| s.first_sync = Some((2, 2))));
@@ -5619,4 +5626,319 @@ fn tri_47_five_thousand_records_take_a_few_requests_behind_the_users_own() {
     assert_eq!(world.gmail("me").gets.load(Ordering::SeqCst), gets, "and no message is fetched for it");
     assert!(longest < Duration::from_millis(250), "the window waited {longest:?}");
     integration::runtime::uninstall();
+}
+
+// ───────────────────────── a panic in one account's part of a pass ─────────────────────────
+
+/// What the test's panic says: a subject and an address, which no log may hold.
+const SECRET: &str = "Offer for Quentin from quentin@secret.example";
+const STOPPED: &str = "Fini couldn't sync dev@fini.example. It will try again by itself.";
+
+/// Two accounts with mail, synced. `dev`'s part of a pass comes first.
+fn two_accounts(tweak: impl Fn(&mut AccountInfo)) -> World {
+    let mut w = World::with(&[("dev", "DEV"), ("me", "ME")], tweak);
+    for (a, id) in [("dev", "d0"), ("dev", "d1"), ("me", "m0")] {
+        w.deliver(a, id, MailClass::Important);
+    }
+    w.tick_until_synced();
+    w.tick();
+    w
+}
+
+impl World {
+    /// `ms` pass and the integration ticks.
+    fn step(&mut self, ms: u64) {
+        self.clock.advance(ms);
+        let now = self.clock_ms();
+        self.rt.block_on(self.integ.tick(now));
+    }
+
+    fn holds(&self, account: &str) -> Vec<String> {
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let mut ids: Vec<String> = t.inbox.messages().filter(|(k, _)| k.account.as_str() == account).map(|(k, _)| k.message.as_str().to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn state(&self, account: &str) -> SyncState {
+        self.hub().status.lock().unwrap()[&AccountId::new(account)].state.clone()
+    }
+
+    fn banners(&self) -> Vec<String> {
+        let texts = viewer(&self.hub()).banners().into_iter().map(|b| b.text).collect();
+        integration::runtime::uninstall();
+        texts
+    }
+}
+
+/// One account's pass panics, again and again: the other account syncs in the same pass
+/// and in the next, and the account that stopped says so and syncs again once it can.
+#[test]
+fn plt_18_a_panic_in_one_account_leaves_the_others_syncing() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    assert_eq!((w.holds("dev"), w.holds("me")), (vec!["d0".into(), "d1".into()], vec!["m0".into()]));
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    for n in 1..4 {
+        w.deliver("dev", &format!("late{n}"), MailClass::Important);
+        w.deliver("me", &format!("m{n}"), MailClass::Important);
+        w.tick();
+        assert_eq!(w.holds("me").len(), 1 + n, "the other account, pass {n}");
+        assert_eq!(w.holds("dev"), ["d0", "d1"], "its own mail stays");
+    }
+    assert_eq!((w.state("dev"), w.state("me")), (SyncState::Stopped { address: "dev@fini.example".into() }, SyncState::Ok));
+    assert_eq!(w.banners(), [STOPPED]);
+    let status = w.hub().status.lock().unwrap()[&AccountId::new("dev")].clone();
+    assert!(status.last_ok_ms.is_some(), "it has synced before");
+    assert_eq!(fini_app::views::activity::state_text(&status, 0).0, STOPPED);
+    assert_eq!(status.state.descriptor("Deverge").tooltip, STOPPED);
+
+    w.gmail("dev").panics.store(false, Ordering::SeqCst);
+    w.tick();
+    assert_eq!(w.holds("dev"), ["d0", "d1", "late1", "late2", "late3"]);
+    assert_eq!((w.state("dev"), w.banners()), (SyncState::Ok, vec![]));
+}
+
+/// It is left alone for longer after each panic, but not when the user asks for a sync.
+/// Once it has worked for a while, it starts from the shortest wait again.
+#[test]
+fn plt_18_an_account_that_panics_waits_longer_each_time() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let asked = |w: &World| w.gmail("dev").asked.load(Ordering::SeqCst);
+    // The seconds between one try and the next.
+    let gaps = |w: &mut World, seconds: usize| {
+        let (mut gaps, mut since) = (vec![], 0);
+        for _ in 0..seconds {
+            let before = asked(w);
+            w.step(1_000);
+            since += 1;
+            if asked(w) > before {
+                gaps.push(since);
+                since = 0;
+            }
+        }
+        gaps
+    };
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.tick();
+    assert_eq!(gaps(&mut w, 1_300), [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300], "five minutes at most");
+
+    let before = asked(&w);
+    w.hub().request(integration::Cmd::PollNow);
+    w.step(1_000);
+    assert_eq!(asked(&w), before + 1, "the user asked");
+
+    w.gmail("dev").panics.store(false, Ordering::SeqCst);
+    w.hub().request(integration::Cmd::PollNow);
+    w.step(1_000);
+    assert_eq!(w.state("dev"), SyncState::Ok);
+    for _ in 0..12 {
+        w.tick();
+    }
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.tick();
+    assert_eq!(gaps(&mut w, 8), [1, 2, 4], "it worked in between");
+}
+
+/// The log says which account and where in the code, and nothing of the panic's own words.
+#[test]
+fn plt_23_the_log_has_the_place_of_a_panic_and_no_mail() {
+    let _alone = timing_exclusive();
+    let dir = tempfile::tempdir().unwrap();
+    let ring = fini_platform::log::ActivityRing::new(500);
+    let sub = fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir.path()).unwrap(), ring.clone());
+    tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        let mut w = two_accounts(|_| {});
+        w.gmail("dev").panics.store(true, Ordering::SeqCst);
+        w.tick();
+    });
+    let file: String = std::fs::read_dir(dir.path()).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let line = file.lines().find(|l| l.contains("sync: stopped with a panic")).unwrap_or_else(|| panic!("{file}"));
+    assert!(line.contains("account=dev") && line.contains("tests/inbox.rs:"), "{line}");
+    for word in ["Quentin", "Offer", "secret.example", "dev@"] {
+        assert!(!file.contains(word), "{word} is in the log");
+        assert!(ring.lines().iter().all(|l| !l.text.contains(word)), "{word} is in Sync Activity");
+    }
+}
+
+/// Panics once, when the source of `id` is read while triage's lock is held.
+struct PanicsUnderTheLock {
+    inner: Arc<fini_sync::MemoryRawCache>,
+    hub: Arc<Hub>,
+    id: &'static str,
+    done: AtomicBool,
+}
+
+impl fini_sync::RawCache for PanicsUnderTheLock {
+    fn get(&self, account: &fini_provider::AccountId, id: &str) -> Option<Vec<u8>> {
+        if id == self.id && !self.done.load(Ordering::SeqCst) {
+            if self.hub.triage.try_lock().is_err() {
+                self.done.store(true, Ordering::SeqCst);
+                panic!("{SECRET}");
+            }
+        }
+        self.inner.get(account, id)
+    }
+    fn put(&self, account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
+        self.inner.put(account, id, raw)
+    }
+    fn remove(&self, account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        self.inner.remove(account, id)
+    }
+    fn contains(&self, account: &fini_provider::AccountId, id: &str) -> bool {
+        self.inner.contains(account, id)
+    }
+}
+
+/// A panic in the middle of new mail, with triage's lock held: the window still reads the
+/// model, the account's mail is loaded again and whole, new mail is still new (screened,
+/// and announced once), and what the user decided is kept.
+#[test]
+fn plt_18_an_account_caught_half_way_is_loaded_again() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|i| {
+        i.account.screener_on = true;
+        i.account.state_storage = fini_core::StateStorage::LocalOnly;
+    });
+    let (hub, dev) = (w.hub(), AccountId::new("dev"));
+    let old = fini_triage::ThreadKey { account: dev.clone(), thread: fini_core::ids::ThreadId::new("th-d0") };
+    let now = w.clock_ms();
+    {
+        let mut t = hub.triage.lock().unwrap();
+        t.reclassify(&old, MailClass::Marketing, false, now);
+        // Its label is on this Mac only.
+        let muted = fini_triage::ThreadKey { account: dev.clone(), thread: fini_core::ids::ThreadId::new("th-d1") };
+        t.act(fini_core::TriageAction::Mute, &[muted], now);
+        t.screener.account_mut(&dev).screened_in.insert(SenderKey::Address("friend@a.example".into()));
+    }
+    w.tick();
+    w.notes.0.lock().unwrap().clear();
+    let raw = Arc::new(PanicsUnderTheLock { inner: w.raw.clone(), hub: hub.clone(), id: "stranger", done: AtomicBool::new(false) });
+    hub.raw.install(raw.clone());
+    w.deliver("dev", "known", MailClass::Important);
+    let at = w.next_date + 500;
+    w.gmail("dev").deliver("stranger", ("Stranger", "who@strangers.example"), "Hello", "", None, at);
+    let decided = hub.triage.lock().unwrap().snapshot_account(&dev).to_bytes();
+    w.tick();
+    assert!(raw.done.load(Ordering::SeqCst), "it panicked under the lock");
+
+    assert_eq!(w.holds("dev"), ["d0", "d1", "known", "stranger"]);
+    assert_eq!(w.holds("me"), ["m0"]);
+    let labels = |id: &str| {
+        let t = hub.triage.lock().unwrap();
+        t.inbox.message(&fini_triage::MessageKey { account: dev.clone(), message: MessageId::new(id) }).unwrap().labels.clone()
+    };
+    assert!(labels("stranger").contains(&Label::Screener), "still new: {:?}", labels("stranger"));
+    assert!(labels("d0").contains(&Label::Class(MailClass::Marketing)), "{:?}", labels("d0"));
+    assert!(labels("d1").contains(&Label::Muted), "a label kept on this Mac: {:?}", labels("d1"));
+    {
+        let t = hub.triage.lock().unwrap();
+        assert_eq!(t.inbox.thread(&old).unwrap().class_override, Some(MailClass::Marketing));
+        assert_eq!(String::from_utf8(t.snapshot_account(&dev).to_bytes()), String::from_utf8(decided), "what the user decided");
+    }
+    let told: Vec<String> = w.notes.0.lock().unwrap().iter().map(|n| n.thread.thread.as_str().to_string()).collect();
+    assert_eq!(told.iter().filter(|t| *t == "th-known").count(), 1, "{told:?}");
+    w.step(1_000);
+    assert_eq!((w.state("dev"), w.banners()), (SyncState::Ok, vec![]));
+    // The labels kept on this Mac are still what a relaunch finds.
+    w.relaunch();
+    w.tick();
+    let hub = w.hub();
+    let t = hub.triage.lock().unwrap();
+    let labels = |id: &str| t.inbox.message(&fini_triage::MessageKey { account: dev.clone(), message: MessageId::new(id) }).unwrap().labels.clone();
+    assert!(labels("d0").contains(&Label::Class(MailClass::Marketing)));
+    assert!(labels("d1").contains(&Label::Muted));
+}
+
+/// A change its account cannot take waits, and is sent when it can. The other account's
+/// change does not wait for it.
+#[test]
+fn plt_18_a_change_that_panics_waits_and_holds_up_no_other_account() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let hub = w.hub();
+    let thread = |a: &str, id: &str| fini_triage::ThreadKey { account: AccountId::new(a), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    w.accts[0].store.panic_in(Some("enqueue"));
+    let now = w.clock_ms();
+    for k in [thread("dev", "d0"), thread("me", "m0")] {
+        hub.triage.lock().unwrap().act(fini_core::TriageAction::ToggleStar, &[k], now);
+    }
+    w.tick();
+    let starred = |w: &World, a: &str, id: &str| w.gmail(a).label_names(id).contains("STARRED");
+    assert!(starred(&w, "me", "m0"), "the other account's change");
+    assert!(matches!(w.state("dev"), SyncState::Stopped { .. }), "{:?}", w.state("dev"));
+    w.accts[0].store.panic_in(None);
+    w.tick();
+    w.tick();
+    assert!(starred(&w, "dev", "d0"));
+    let stars = w.gmail("dev").accepted.lock().unwrap().iter().filter(|op| op.add.iter().any(|l| l == "STARRED")).count();
+    assert_eq!(stars, 1, "once");
+    assert_eq!(w.state("dev"), SyncState::Ok);
+}
+
+/// One account's store panics as its decisions are written: the other's are written, and
+/// its own once it can.
+#[test]
+fn plt_18_a_panic_while_saving_loses_no_decision() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let hub = w.hub();
+    for a in ["dev", "me"] {
+        let mut t = hub.triage.lock().unwrap();
+        t.screener.account_mut(&AccountId::new(a)).screened_in.insert(SenderKey::Address("friend@a.example".into()));
+        t.mark_unsaved(&AccountId::new(a));
+    }
+    let saved = |w: &World, n: usize| {
+        use fini_sync::SyncStore as _;
+        let a = &w.accts[n];
+        a.store.saved_state(&a.id, integration::saved::STATE_KEY).unwrap().is_some_and(|b| String::from_utf8_lossy(&b).contains("friend@a.example"))
+    };
+    w.accts[0].store.panic_in(Some("save_states"));
+    w.tick();
+    assert_eq!((saved(&w, 0), saved(&w, 1)), (false, true));
+    w.accts[0].store.panic_in(None);
+    w.tick();
+    assert!(saved(&w, 0));
+}
+
+/// An account that waits after a panic can still be removed.
+#[test]
+fn plt_18_an_account_that_panicked_can_be_removed() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.tick();
+    w.hub().disconnect(AccountId::new("dev"));
+    w.step(100);
+    assert!(w.hub().removed.lock().unwrap().contains(&AccountId::new("dev")));
+    assert_eq!((w.holds("dev").len(), w.holds("me").len()), (0, 1));
+    w.tick();
+    assert!(!w.hub().status.lock().unwrap().contains_key(&AccountId::new("dev")));
+}
+
+/// A panic outside any account's part, here as an account is added: the loop goes on.
+#[test]
+fn plt_18_the_loop_goes_on_after_a_pass_that_panics() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let hub = w.hub();
+    let store = Arc::new(MemorySyncStore::new());
+    store.panic_in(Some("saved_state"));
+    let gmail = w.accts[1].gmail.clone();
+    let new = integration::engine::NewAccount { info: account("bad", "BAD"), provider: gmail.clone(), store, auth: w.accts[1].auth.clone(), clock: w.clock.clone() };
+    hub.adds.lock().unwrap().push(new);
+    w.clock.advance(31_000);
+    w.deliver("me", "after", MailClass::Important);
+    let sync = integration::runtime::start(std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults())));
+    let t0 = Instant::now();
+    let there = || hub.triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == "after");
+    while !there() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the loop stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!sync.is_finished());
+    sync.abort();
 }

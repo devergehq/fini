@@ -190,6 +190,21 @@ impl Triage {
         !self.pending_local.is_empty() && self.pending_local.contains_key(&(account.0.clone(), message.0.clone()))
     }
 
+    /// Take an account's mail out of the model, to be loaded again from its store. What
+    /// the user decided stays: the classes given to threads and the `Fini/*` labels kept
+    /// here wait for the mail, as after [`Triage::restore_account`].
+    pub fn unload_mail(&mut self, account: &AccountId) {
+        let Some(info) = self.inbox.account(account).cloned() else { return };
+        self.pending_overrides = self.overrides().into_iter().filter(|o| &o.thread.account == account || self.inbox.thread(&o.thread).is_none()).collect();
+        let owed = self.owed.get(account);
+        let mine = self.inbox.messages().filter(|(k, _)| &k.account == account);
+        let kept = mine.filter(|(k, _)| info.local_only() || owed.is_some_and(|o| o.contains(&k.message)));
+        let kept: Vec<_> = kept.map(|(k, m)| ((account.0.clone(), k.message.0.clone()), fini_labels(m))).collect();
+        self.pending_local.extend(kept);
+        self.inbox.remove_account(account);
+        self.inbox.add_account(info);
+    }
+
     /// Forget everything decided for an account that is being removed.
     pub(crate) fn forget_account(&mut self, account: &AccountId) {
         self.snoozes.due.retain(|_, (k, _)| &k.account != account);

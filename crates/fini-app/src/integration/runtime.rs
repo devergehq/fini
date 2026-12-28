@@ -890,10 +890,25 @@ pub fn start(mut integration: Integration) -> tokio::task::JoinHandle<()> {
         }
     });
     spawn(async move {
+        let mut in_a_row = 0;
         loop {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-            integration.tick(now).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // An account that panics is seen to inside the pass. This is for the rest of
+            // it: the loop goes on whatever happens, and waits longer each time.
+            let wait = match super::guard::caught(integration.tick(now)).await {
+                Ok(()) => {
+                    in_a_row = 0;
+                    1_000
+                }
+                Err(place) => {
+                    in_a_row += 1;
+                    let wait = super::engine::wait_ms(in_a_row);
+                    tracing::error!(%place, in_a_row, next_in_s = wait / 1000, "sync: a pass stopped with a panic");
+                    integration.pass_stopped(&place);
+                    wait
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
         }
     })
 }

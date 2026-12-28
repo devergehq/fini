@@ -168,6 +168,7 @@ pub fn state_text(s: &AccountStatus, tz_min: i32) -> (String, Tone) {
         SyncState::BlockedByAdmin { code, .. } => (format!("Error: blocked by your admin ({code})"), Tone::Error),
         SyncState::ClientInvalid { code } => (format!("Error: OAuth client invalid ({code})"), Tone::Error),
         SyncState::Error { reason } => (format!("Error: {reason}"), Tone::Error),
+        SyncState::Stopped { address } => (fini_sync::status::stopped_text(address), Tone::Error),
         _ if s.catching_up && !s.short_wait => match s.next_due_ms {
             Some(at) => (format!("Rate limited, retrying at {}", clock(at as i64, tz_min)), Tone::Warning),
             None => ("Rate limited, retrying soon".into(), Tone::Warning),
