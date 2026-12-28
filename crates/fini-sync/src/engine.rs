@@ -94,6 +94,9 @@ struct Late {
 const LISTED: &str = "resync/listed/";
 /// Saved state: the ids to ask for, because the resync did not list them.
 const UNLISTED: &str = "resync/unlisted";
+/// Saved state: no row holds one of Fini's labels by name, and only a change that waits
+/// can put a name in one.
+const NAMES_CHECKED: &str = "rows/names-checked";
 
 /// A page of a full sync that is being fetched. Only in memory: after a restart the page
 /// is listed again.
@@ -171,6 +174,8 @@ pub struct AccountSync {
     unlisted: VecDeque<String>,
     /// Asking waits for the next sync that works: an answer failed.
     look_up_paused: bool,
+    /// `NAMES_CHECKED` is saved, or this launch has looked.
+    names_checked: bool,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
     /// Local DKIM/DMARC re-verification at sync (REQ-SEC-14); `None` turns it off.
@@ -181,14 +186,36 @@ pub struct AccountSync {
     poll_ms: u64,
 }
 
-/// Takes label `id` off a message's row, also where the row has it by name: Fini writes
-/// the name while Gmail has not given the label an id yet, and a name left behind would
-/// put the label back.
-fn take_label(m: &mut MessageMeta, id: &str, names: &HashMap<String, String>) {
-    m.mailboxes.remove(id);
-    if let Some(name) = names.get(id) {
+/// Takes a label off a message's row, given by id or by name, under both: Fini writes the
+/// name while Gmail has not given the label an id yet, and what is left behind would put
+/// the label back.
+fn take_label(m: &mut MessageMeta, label: &str, names: &HashMap<String, String>) {
+    m.mailboxes.remove(label);
+    if let Some(name) = names.get(label) {
         m.mailboxes.remove(name);
+    } else if let Some((id, _)) = names.iter().find(|(_, n)| *n == label) {
+        m.mailboxes.remove(id);
     }
+}
+
+/// Fini's labels a row holds by name although `names` has their id: the row gets the id.
+/// Not the Screener's: its name in the row is what keeps mail waiting there when Gmail
+/// drops the label (REQ-TRI-16). Returns whether the row changed.
+fn names_to_ids(m: &mut MessageMeta, names: &HashMap<String, String>) -> bool {
+    let mut changed = false;
+    for (id, name) in names.iter().filter(|(id, n)| id != n && fini_core::label::is_fini_name(n)) {
+        if fini_core::Label::parse(name) != fini_core::Label::Screener && m.mailboxes.remove(name) {
+            let _ = m.mailboxes.insert(id.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether a row still holds one of Fini's labels by a name that has no id in `names`.
+fn name_left(m: &MessageMeta, names: &HashMap<String, String>) -> bool {
+    let by_name = |l: &&String| fini_core::label::is_fini_name(l) && fini_core::Label::parse(l) != fini_core::Label::Screener;
+    m.mailboxes.iter().filter(by_name).any(|l| !names.contains_key(l))
 }
 
 impl AccountSync {
@@ -227,6 +254,7 @@ impl AccountSync {
             progressed: false,
             unlisted: VecDeque::new(),
             look_up_paused: true,
+            names_checked: false,
             next_poll_ms: 0,
             local_auth: None,
             rejected: Vec::new(),
@@ -234,6 +262,7 @@ impl AccountSync {
         };
         s.refresh_pending();
         s.unlisted = s.store.saved_state(&s.account, UNLISTED).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        s.names_checked = matches!(s.store.saved_state(&s.account, NAMES_CHECKED), Ok(Some(_)));
         match s.store.saved_states(&s.account, LATE) {
             Ok(marks) => {
                 let read = |(k, v): (String, Vec<u8>)| Some((k.strip_prefix(LATE)?.to_string(), serde_json::from_slice(&v).ok()?));
@@ -485,6 +514,7 @@ impl AccountSync {
                 changes.push((e.seq, (!op.add.is_empty() || !op.remove.is_empty()).then_some(op)));
             }
         }
+        self.names_may_be_left();
         self.store.rewrite_outbox(&self.account, changes)?;
         self.refresh_pending();
         Ok(())
@@ -576,6 +606,7 @@ impl AccountSync {
         if matches!(self.status.state, SyncState::Offline | SyncState::Error { .. }) {
             self.status.state = SyncState::Syncing;
         }
+        self.check_names();
         with_priority(Priority::Interactive, self.flush_outbox()).await?;
         self.fetch_owed().await?;
         let budget = self.fetch_per_cycle.saturating_mul(WITH_SOURCE);
@@ -695,8 +726,7 @@ impl AccountSync {
         let total = all.len();
         for original in all {
             if let Some((status, message)) = original.add.iter().chain(original.remove.iter()).find_map(|l| refused.get(l)) {
-                self.rejected.push(RejectedOp { op: original, status: *status, message: message.clone() });
-                self.status.set_aside += 1;
+                self.set_aside(original, *status, message.clone());
                 continue;
             }
             let mut op = vec![original.clone()];
@@ -709,8 +739,7 @@ impl AccountSync {
                     Some((status, message)) => {
                         tracing::warn!(account = %self.account.as_str(), %label, status, %message, "sync: label refused, changes needing it set aside");
                         refused.insert(label, (status, message.clone()));
-                        self.rejected.push(RejectedOp { op: original, status, message });
-                        self.status.set_aside += 1;
+                        self.set_aside(original, status, message);
                     }
                     None => return Err(e),
                 },
@@ -746,8 +775,7 @@ impl AccountSync {
                                     remove = ?original.remove,
                                     "sync: change refused, set aside"
                                 );
-                                self.rejected.push(RejectedOp { op: original, status, message });
-                                self.status.set_aside += 1;
+                                self.set_aside(original, status, message);
                             }
                             None => return Err(e),
                         },
@@ -969,7 +997,50 @@ impl AccountSync {
         (answered, metas, None)
     }
 
-    /// Replace label names with Gmail ids, creating labels that do not exist yet.
+    /// Rows that hold a label's name, whose id is known by now, get the id: rows of
+    /// earlier versions, and those a refused or dropped change left. It reads every row,
+    /// so it is marked as done, but not while a row holds a name whose id is not known.
+    /// From then on a change that writes a name gives the row the id when it is sent
+    /// (`resolve_label_names`), or ends in `names_may_be_left`.
+    fn check_names(&mut self) {
+        if std::mem::replace(&mut self.names_checked, true) {
+            return;
+        }
+        let names = self.store.label_names(&self.account);
+        let mut left = false;
+        for mut m in self.store.messages(&self.account) {
+            if names_to_ids(&mut m, &names) {
+                self.store.put_message(&self.account, m.clone());
+            }
+            left |= name_left(&m, &names);
+        }
+        if !left {
+            self.mark_names_checked(Some(vec![1]));
+        }
+    }
+
+    /// A change was refused or dropped, so its name may stay in a row: the next pass looks
+    /// through the rows again, or the next launch.
+    fn names_may_be_left(&mut self) {
+        if std::mem::take(&mut self.names_checked) {
+            self.mark_names_checked(None);
+        }
+    }
+
+    fn mark_names_checked(&self, mark: Option<Vec<u8>>) {
+        if let Err(e) = self.store.save_states(&self.account, vec![(NAMES_CHECKED.into(), mark)]) {
+            tracing::warn!(account = %self.account.as_str(), error = %e, "sync: whether the rows were checked could not be saved");
+        }
+    }
+
+    fn set_aside(&mut self, op: LabelOp, status: u16, message: String) {
+        self.rejected.push(RejectedOp { op, status, message });
+        self.status.set_aside += 1;
+        self.names_may_be_left();
+    }
+
+    /// Replace label names with Gmail ids, creating labels that do not exist yet, in the
+    /// operations and in the rows of their messages.
     /// On failure, names the label that failed.
     async fn resolve_label_names(&mut self, ops: &mut [LabelOp]) -> Result<(), (String, ProviderError)> {
         let names = self.store.label_names(&self.account);
@@ -991,6 +1062,13 @@ impl AccountSync {
         if !created.is_empty() {
             let mut names = names;
             names.extend(created.into_iter().map(|(n, id)| (id, n)));
+            for id in ops.iter().flat_map(|op| &op.message_ids) {
+                if let Some(mut m) = self.store.message(&self.account, id) {
+                    if names_to_ids(&mut m, &names) {
+                        self.store.put_message(&self.account, m);
+                    }
+                }
+            }
             self.store.set_label_names(&self.account, names);
         }
         Ok(())
@@ -1294,13 +1372,13 @@ impl AccountSync {
                 Change::LabelsRemoved { provider_message_id, mailbox_ids } => {
                     if let Some(mut m) = self.store.message(&self.account, &provider_message_id) {
                         for l in &mailbox_ids {
-                            // Other labels of Fini's own keep their name here: mail in the
+                            // The Screener's label keeps its name here: mail in the
                             // Screener stays there when Gmail drops the label (REQ-TRI-16).
                             match names.get(l).map(|n| fini_core::Label::parse(n)) {
-                                Some(fini_core::Label::Class(_)) => take_label(&mut m, l, &names),
-                                _ => {
+                                Some(fini_core::Label::Screener) => {
                                     m.mailboxes.remove(l);
                                 }
+                                _ => take_label(&mut m, l, &names),
                             }
                         }
                         self.store.put_message(&self.account, m);

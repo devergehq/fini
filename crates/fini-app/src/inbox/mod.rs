@@ -175,7 +175,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
             }
             None => None,
         },
-        // On a blocked thread, Allow is Unblock: screen_in replaces the
+        // On a blocked thread, Allow is Unblock: it replaces the
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
             let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
@@ -190,7 +190,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(t.screen_in_all(&senders, class, now))
+                Some(t.screen_in_threads(&keys, class, now))
             } else {
                 Some(t.screen_out_all(&senders, now))
             }
