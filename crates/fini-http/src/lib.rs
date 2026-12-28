@@ -1,4 +1,4 @@
-//! How long Fini waits for a mail or calendar provider (REQ-PRV-41): a limit on silence,
+//! How long Fini waits for a mail or calendar provider (REQ-PRV-44): a limit on silence,
 //! never on a whole request, because a large message takes long on a slow line. Every
 //! request to a provider goes through [`Http::send`], so this is the one place that decides.
 
