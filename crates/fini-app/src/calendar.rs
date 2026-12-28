@@ -456,10 +456,11 @@ impl Center {
         self.agendas.values_mut().for_each(|a| a.months.retry());
     }
 
-    /// What Google says of an event opened from a month: `None` when it is gone.
-    pub fn opened(&mut self, account: &AccountId, calendar: &str, id: &str, now_is: Option<&fini_provider::calendar::Event>, zone: &TimeZone) {
+    /// What Google says of an event opened from a month, asked for at `asked`:
+    /// `None` when it is gone.
+    pub fn opened(&mut self, account: &AccountId, calendar: &str, id: &str, now_is: Option<&fini_provider::calendar::Event>, asked: i64, zone: &TimeZone) {
         let Some(agenda) = self.agendas.get_mut(account) else { return };
-        let rows = agenda.months.correct(calendar, id, now_is, zone);
+        let rows = agenda.months.correct(calendar, id, now_is, asked, zone);
         if rows.is_empty() {
             return;
         }

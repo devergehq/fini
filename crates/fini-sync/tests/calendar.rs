@@ -396,6 +396,7 @@ async fn far_days_are_read_without_guests_or_descriptions() {
     let asked = mock.requests();
     assert_eq!(asked.len(), 3, "every page");
     for r in &asked {
+        assert!(r.query.contains("maxResults=2500"), "few and large pages: {}", r.query);
         assert!(r.query.contains("attendees%28self%2CresponseStatus%29") && r.query.contains("organizer%28self%29"), "{}", r.query);
         assert!(["description", "hangoutLink", "conferenceData", "email", "displayName"].iter().all(|f| !r.query.contains(f)), "{}", r.query);
     }

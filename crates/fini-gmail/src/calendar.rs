@@ -334,7 +334,7 @@ impl CalendarApi for GoogleCalendar {
 
     async fn briefs(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Brief>, CalendarError> {
         let (from, to) = (rfc3339(from_ms), rfc3339(to_ms));
-        let q = [("fields", BRIEF), ("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
+        let q = [("fields", BRIEF), ("maxResults", "2500"), ("singleEvents", "true"), ("orderBy", "startTime"), ("timeMin", from.as_str()), ("timeMax", to.as_str())];
         let items = self.all(&["calendars", calendar, "events"], &q).await?;
         tracing::debug!(fields = %field_names(&items), "calendar: fields of a month");
         Ok(items.iter().filter_map(brief).collect())

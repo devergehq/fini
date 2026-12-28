@@ -178,15 +178,20 @@ impl Months {
             return (None, self.refused.insert(key, at).is_none());
         };
         let was_refused = self.refused.remove(&key).is_some();
-        for (id, (to, _)) in self.said.iter().filter(|(_, (_, given))| at <= given + LAG) {
-            for b in Arc::make_mut(&mut month.events) {
-                put_answer(b, id, *to);
-            }
-        }
+        self.put_said(Arc::make_mut(&mut month.events).as_mut_slice(), at);
         let same = self.have.get(&key).is_some_and(|m| m.events == month.events && (m.from_ms, m.to_ms) == (month.from_ms, month.to_ms));
         let row = (!same).then(|| self.row_of(&key, &month));
         self.have.insert(key, month);
         (row, !same || was_refused)
+    }
+
+    /// What was asked for at `asked` may not know the answers given since.
+    fn put_said(&self, events: &mut [Brief], asked: i64) {
+        for (id, (to, _)) in self.said.iter().filter(|(_, (_, given))| asked <= given + LAG) {
+            for b in events.iter_mut() {
+                put_answer(b, id, *to);
+            }
+        }
     }
 
     fn row_of(&self, key: &Key, m: &Month) -> Row {
@@ -208,12 +213,14 @@ impl Months {
     }
 
     /// What Google says now of one event that was opened: `None` when it is
-    /// gone. A stored month never keeps the old one.
-    pub(super) fn correct(&mut self, calendar: &str, id: &str, now_is: Option<&Event>, zone: &TimeZone) -> Vec<Row> {
-        let new = now_is.map(Brief::of);
+    /// gone. A stored month never keeps the old one, but an answer given, or a
+    /// month read, after it was asked for at `asked` is newer.
+    pub(super) fn correct(&mut self, calendar: &str, id: &str, now_is: Option<&Event>, asked: i64, zone: &TimeZone) -> Vec<Row> {
+        let mut new = now_is.map(Brief::of);
+        self.put_said(new.as_mut_slice(), asked);
         let at = new.as_ref().and_then(|b| span(&b.when, zone));
         self.change(|k, m| {
-            if k.1 != calendar {
+            if k.1 != calendar || m.read_ms > asked {
                 return false;
             }
             let there = m.events.iter().position(|b| b.id == id);

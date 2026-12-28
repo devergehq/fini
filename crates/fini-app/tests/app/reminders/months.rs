@@ -241,17 +241,53 @@ fn win_33_an_opened_event_corrects_the_stored_month(cx: &mut TestAppContext) {
     let zone = dc::melbourne();
     let title = |c: &Center| all(months(c)).iter().find(|b| b.id == "e").map(|b| b.title.clone());
     let before = c.month_changes;
-    c.opened(&client(), "primary", "e", Some(&e), &zone);
+    c.opened(&client(), "primary", "e", Some(&e), now, &zone);
     assert_eq!(c.month_changes, before, "as it was");
-    c.opened(&client(), "primary", "e", Some(&Event { title: "Renamed".into(), ..e.clone() }), &zone);
+    c.opened(&client(), "primary", "e", Some(&Event { title: "Renamed".into(), ..e.clone() }), now, &zone);
     assert_eq!(title(&c).as_deref(), Some("Renamed"));
-    c.opened(&client(), "primary", "e", Some(&Event { title: "Moved".into(), ..on("e", "2026-11-10T10:00:00+11:00") }), &zone);
+    c.opened(&client(), "primary", "e", Some(&Event { title: "Moved".into(), ..on("e", "2026-11-10T10:00:00+11:00") }), now, &zone);
     let held = |c: &Center, m: Date| months(c).get(m, "primary").unwrap().events.iter().any(|b| b.id == "e");
     assert!(held(&c, NOV) && !held(&c, FEB), "moved to another month");
-    c.opened(&client(), "primary", "e", None, &zone);
+    c.opened(&client(), "primary", "e", None, now, &zone);
     assert_eq!(title(&c), None, "gone");
     wait_stored();
     assert_eq!(ids(&all(Agenda::stored(&store(), &client()).months())), ["other"]);
+}
+
+/// What Google said of an opened event before an answer was given does not
+/// undo that answer, nor a month that was read since.
+#[gpui::test]
+fn win_33_an_opened_event_does_not_undo_a_newer_answer(cx: &mut TestAppContext) {
+    let _r = Rig::new(cx, true);
+    let cal = OfflineCalendar::new(true, vec![]);
+    let own = invite("own", "2027-02-10T10:00:00+11:00");
+    let date = Event { series: Some("standup".into()), ..invite("standup_1", "2027-02-11T10:00:00+11:00") };
+    put(&cal, "primary", vec![own.clone(), date.clone()]);
+    let now = clock("08:00");
+    let mut c = center_of(&cal, now);
+    page(&mut c, &cal, &[FEB], now);
+    let zone = dc::melbourne();
+    let answers = |m: &Months| all(m).iter().map(|b| b.answer.unwrap()).collect::<Vec<_>>();
+    let given = [Response::Accepted, Response::Declined];
+    let said = now + 60_000;
+    c.answered(&client(), "own", given[0], said);
+    c.answered(&client(), "standup", given[1], said);
+    // Asked for before the answers, and within Google's lag after them.
+    for asked in [now, said + 9_000] {
+        for e in [&own, &date] {
+            c.opened(&client(), "primary", &e.id, Some(e), asked, &zone);
+        }
+        assert_eq!(answers(months(&c)), given);
+    }
+    wait_stored();
+    assert_eq!(answers(Agenda::stored(&store(), &client()).months()), given, "and in the row");
+    // Later it is Google's word: answered again somewhere else.
+    c.opened(&client(), "primary", "own", Some(&own), said + 60_000, &zone);
+    assert_eq!(answers(months(&c))[0], Response::NeedsAction);
+    // A month read after the event was asked for is newer.
+    page(&mut c, &cal, &[FEB], now + 2 * 60 * 60_000);
+    c.opened(&client(), "primary", "own", None, now + 60 * 60_000, &zone);
+    assert_eq!(all(months(&c)).len(), 2);
 }
 
 /// Months that are over go by the Mac's date, also when Google cannot be
