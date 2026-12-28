@@ -68,6 +68,10 @@ fn render_with(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f3
             let s3 = shared.clone();
             cx.open_window(size(px(w), px(h)), move |window, cx| cx.new(|cx| fini_app::design_capture::CalendarBoard::new(&s3, window, cx))).unwrap().into()
         }
+        "calendar-week-month" => {
+            let s3 = shared.clone();
+            cx.open_window(size(px(w), px(h)), move |window, cx| cx.new(|cx| fini_app::design_capture::WeekMonthBoard::new(&s3, window, cx))).unwrap().into()
+        }
         "compose" => {
             let s3 = shared.clone();
             cx.open_window(size(px(w), px(h)), move |window, cx| cx.new(|cx| MainView::new(fini_app::design_capture::compose_window(&s3), None, window, cx))).unwrap().into()
@@ -254,6 +258,56 @@ fn pixels_calendar_agenda_light() {
 #[test]
 fn pixels_calendar_agenda_dark() {
     gate("calendar-agenda-dark");
+}
+
+#[test]
+fn pixels_calendar_week_light() {
+    gate("calendar-week-light");
+}
+
+#[test]
+fn pixels_calendar_week_dark() {
+    gate("calendar-week-dark");
+}
+
+#[test]
+fn pixels_calendar_month_light() {
+    gate("calendar-month-light");
+}
+
+#[test]
+fn pixels_calendar_month_dark() {
+    gate("calendar-month-dark");
+}
+
+#[test]
+fn pixels_calendar_week_month_states_light() {
+    gate("calendar-week-month-states-light");
+}
+
+#[test]
+fn pixels_calendar_week_month_states_dark() {
+    gate("calendar-week-month-states-dark");
+}
+
+#[test]
+fn pixels_calendar_event_from_week_light() {
+    gate("calendar-event-from-week-light");
+}
+
+#[test]
+fn pixels_calendar_event_from_week_dark() {
+    gate("calendar-event-from-week-dark");
+}
+
+#[test]
+fn pixels_calendar_agenda_past_day_light() {
+    gate("calendar-agenda-past-day-light");
+}
+
+#[test]
+fn pixels_calendar_agenda_past_day_dark() {
+    gate("calendar-agenda-past-day-dark");
 }
 
 #[test]

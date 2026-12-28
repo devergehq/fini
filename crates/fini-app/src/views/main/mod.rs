@@ -350,7 +350,7 @@ impl MainView {
         self.after_change(window, cx);
     }
 
-    fn theme(&self) -> Theme {
+    pub(crate) fn theme(&self) -> Theme {
         self.model.shared.borrow().theme()
     }
 }
@@ -602,8 +602,9 @@ impl MainView {
             };
             title = title.child(text(name, h(t, "text.primary"), 600.0).probe("view-title"));
             let tokens = m.filter_tokens();
-            // The Calendar says how far ahead it shows.
-            let ahead = calendar.then_some("next 30 days");
+            // The Calendar's list says how far ahead it goes.
+            let agenda = crate::areas::area_ref::<crate::calendar::area::CalendarArea>(m).is_some_and(|a| a.mode() == crate::calendar::area::Mode::Agenda);
+            let ahead = (calendar && agenda).then_some("next 30 days");
             let scope = [tokens.is_empty().then_some("All accounts"), ahead].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             if !scope.is_empty() {
                 title = title.child(text(scope, h(t, "text.tertiary"), 400.0).probe("toolbar-scope"));

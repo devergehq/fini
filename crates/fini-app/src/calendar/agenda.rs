@@ -5,6 +5,7 @@
 //! Stored in the encrypted store, a row for each part, so a launch without a
 //! connection has them. Past days go with the first read after midnight.
 
+use super::months::{self, Months};
 use fini_core::ids::AccountId;
 use fini_provider::calendar::{CalendarApi, CalendarError, CalendarInfo, Event, Response, Upcoming, When};
 use jiff::tz::TimeZone;
@@ -19,7 +20,7 @@ const DAY: i64 = 24 * 60 * 60_000;
 /// How often the list of calendars and the later days are read again.
 const HOURLY: i64 = 60 * 60_000;
 /// Today and the next 7 days.
-const NEAR_DAYS: i64 = 8;
+pub(super) const NEAR_DAYS: i64 = 8;
 /// Today and the next 30 days.
 const ALL_DAYS: i64 = 31;
 
@@ -78,6 +79,8 @@ pub struct Agenda {
     /// them has been read.
     old: Option<Vec<Upcoming>>,
     said: Said,
+    /// The days Week and Month show around these.
+    pub(crate) months: Months,
 }
 
 /// One range of one calendar, read.
@@ -116,7 +119,7 @@ pub struct Row {
 }
 
 impl Row {
-    fn new(key: impl Into<String>, value: Option<Vec<u8>>) -> Row {
+    pub(super) fn new(key: impl Into<String>, value: Option<Vec<u8>>) -> Row {
         Row { key: key.into(), value, replaced: None }
     }
 
@@ -205,6 +208,12 @@ pub enum Came {
     /// What the store holds, once after the calendar goes on.
     Stored(Agenda),
     Read(Outcome),
+    /// One month of one calendar.
+    Month(months::Came),
+    /// No more months come; why, when it stopped early.
+    MonthsEnded(Option<CalendarError>),
+    /// An event that was opened; `None` when Google has it no more.
+    Event(super::live::Opened, Result<Option<Event>, CalendarError>),
 }
 
 /// Answers given in Fini that a read may not show yet.
@@ -237,6 +246,8 @@ impl Agenda {
                 times = serde_json::from_slice(&bytes).unwrap_or_default();
             } else if key == OLD {
                 a.old = Some(serde_json::from_slice(&bytes).unwrap_or_default());
+            } else if let Some(k) = months::of_row(&key) {
+                a.months.add_stored(k, &bytes);
             } else if let (Some(k), Ok(r)) = (Range::of_row(&key), serde_json::from_slice(&bytes)) {
                 a.reads.insert(k, r);
             }
@@ -244,7 +255,18 @@ impl Agenda {
         for ((range, id), r) in &mut a.reads {
             r.read_ms = times.get(&range.row(id)).copied().unwrap_or(r.read_ms);
         }
+        a.months.set_times(&times);
         a
+    }
+
+    pub fn months(&self) -> &Months {
+        &self.months
+    }
+
+    /// When each part was read, as a row.
+    pub(super) fn times(&self) -> Row {
+        let times: BTreeMap<String, i64> = self.reads.iter().map(|((range, id), r)| (range.row(id), r.read_ms)).chain(self.months.times()).collect();
+        Row::new(TIMES, Some(serde_json::to_vec(&times).expect("plain data")))
     }
 
     pub fn calendars(&self) -> &[CalendarInfo] {
@@ -297,6 +319,7 @@ impl Agenda {
                 }
                 there
             });
+            rows.extend(self.months.clear(|(_, id)| calendars.iter().any(|c| c.id == *id && c.shown)));
             let listed = Listed { read_ms: now, calendars };
             rows.push(Row::new(LIST, small(serde_json::to_vec(&listed))));
             self.listed = Some(listed);
@@ -314,8 +337,7 @@ impl Agenda {
             self.reads.insert(key, read);
         }
         if came {
-            let times: BTreeMap<String, i64> = self.reads.iter().map(|((range, id), r)| (range.row(id), r.read_ms)).collect();
-            rows.push(Row::new(TIMES, small(serde_json::to_vec(&times))));
+            rows.push(self.times());
             let oldest = self.reads.values().map(|r| r.read_ms).min().unwrap_or(now);
             let had = self.said.len();
             self.said.retain(|_, (_, at)| oldest <= *at + LAG);

@@ -1,8 +1,9 @@
 //! A mock Gmail send endpoint on 127.0.0.1:0 for tests (no network, no real accounts).
 
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fini_core::send::BoxFuture;
 use fini_core::{AccessToken, AccountId, SendError};
@@ -18,6 +19,10 @@ pub struct RecordedSend {
 
 /// Serves `messages.send` and `drafts.send`. `fail_status` makes every request answer that
 /// status instead (e.g. 401 for a revoked token).
+///
+/// Every mock in a test process is a path on one server: a `tiny_http` server starts four
+/// threads that outlive it by five seconds, so a server for each of hundreds of short
+/// tests used up the threads a small machine allows.
 pub struct MockGmail {
     pub url: String,
     pub sent: Arc<Mutex<Vec<RecordedSend>>>,
@@ -29,77 +34,125 @@ pub struct MockGmail {
     pub drop_reply: Arc<Mutex<bool>>,
     /// Accept the message, then keep the connection open and say nothing.
     pub stall_reply: Arc<Mutex<bool>>,
-    server: Arc<tiny_http::Server>,
-    thread: Option<JoinHandle<()>>,
+    id: String,
+}
+
+/// What the server knows of one mock.
+struct Served {
+    sent: Arc<Mutex<Vec<RecordedSend>>>,
+    fail_status: Arc<Mutex<Option<u16>>>,
+    gone_threads: Arc<Mutex<Vec<(String, u16)>>>,
+    drop_reply: Arc<Mutex<bool>>,
+    stall_reply: Arc<Mutex<bool>>,
+    /// Held open until the mock goes.
+    unanswered: Mutex<Vec<tiny_http::Request>>,
+}
+
+/// The mocks there are now, by the first part of their path.
+static MOCKS: Mutex<BTreeMap<String, Arc<Served>>> = Mutex::new(BTreeMap::new());
+
+/// A test that failed with a lock held does not take the other tests' mocks with it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The address of the one server, started by the first mock.
+fn server() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind mock");
+        let url = format!("http://{}", server.server_addr().to_ip().expect("ip addr"));
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let (id, path) = req.url().trim_start_matches('/').split_once('/').unwrap_or_default();
+                let (path, mock) = (format!("/{path}"), lock(&MOCKS).get(id).cloned());
+                match mock {
+                    Some(mock) => mock.answer(req, path),
+                    None => drop(req.respond(tiny_http::Response::from_string("{}").with_status_code(404))),
+                }
+            }
+        });
+        url
+    })
+}
+
+impl Served {
+    fn answer(&self, mut req: tiny_http::Request, path: String) {
+        let mut body = String::new();
+        let _ = req.as_reader().read_to_string(&mut body);
+        let auth = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+            .map(|h| h.value.to_string())
+            .unwrap_or_default();
+        if let Some(code) = *lock(&self.fail_status) {
+            let r = tiny_http::Response::from_string(r#"{"error":{"message":"mock failure"}}"#)
+                .with_status_code(code);
+            let _ = req.respond(r);
+            return;
+        }
+        let ok_path = path == "/gmail/v1/users/me/messages/send" || path == "/gmail/v1/users/me/drafts/send";
+        if !ok_path || !auth.starts_with("Bearer ") {
+            let _ = req.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+            return;
+        }
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let refused = lock(&self.gone_threads).iter().find(|(t, _)| json["threadId"] == t.as_str()).map(|(_, status)| *status);
+        if let Some(status) = refused {
+            let _ = req.respond(tiny_http::Response::from_string(r#"{"error":{"message":"Requested entity was not found."}}"#).with_status_code(status));
+            return;
+        }
+        let n = {
+            let mut v = lock(&self.sent);
+            v.push(RecordedSend { path, authorization: auth, body: json.clone() });
+            v.len()
+        };
+        if *lock(&self.stall_reply) {
+            lock(&self.unanswered).push(req);
+            return;
+        }
+        if *lock(&self.drop_reply) {
+            // Bytes that are no HTTP answer: the client's request
+            // fails at once, as when the connection breaks.
+            let mut out = req.into_writer();
+            let _ = out.write_all(b"\0\r\n\r\n");
+            let _ = out.flush();
+            return;
+        }
+        let thread = json["threadId"].as_str().map(str::to_string).unwrap_or(format!("t-{n}"));
+        let resp = serde_json::json!({ "id": format!("m-{n}"), "threadId": thread, "labelIds": ["SENT"] });
+        let _ = req.respond(
+            tiny_http::Response::from_string(resp.to_string()).with_header(
+                "Content-Type: application/json".parse::<tiny_http::Header>().unwrap(),
+            ),
+        );
+    }
 }
 
 impl MockGmail {
     pub fn start() -> Self {
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock"));
-        let url = format!("http://{}", server.server_addr().to_ip().expect("ip addr"));
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let fail_status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
-        let drop_reply = Arc::new(Mutex::new(false));
-        let stall_reply = Arc::new(Mutex::new(false));
-        let stalling = stall_reply.clone();
-        let gone_threads: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
-        let (s, rec, fail, dropping, gone) = (server.clone(), sent.clone(), fail_status.clone(), drop_reply.clone(), gone_threads.clone());
-        let thread = std::thread::spawn(move || {
-            let mut unanswered = vec![];
-            for mut req in s.incoming_requests() {
-                let mut body = String::new();
-                let _ = req.as_reader().read_to_string(&mut body);
-                let auth = req
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.equiv("Authorization"))
-                    .map(|h| h.value.to_string())
-                    .unwrap_or_default();
-                let path = req.url().to_string();
-                if let Some(code) = *fail.lock().unwrap() {
-                    let r = tiny_http::Response::from_string(r#"{"error":{"message":"mock failure"}}"#)
-                        .with_status_code(code);
-                    let _ = req.respond(r);
-                    continue;
-                }
-                let ok_path = path == "/gmail/v1/users/me/messages/send" || path == "/gmail/v1/users/me/drafts/send";
-                if !ok_path || !auth.starts_with("Bearer ") {
-                    let _ = req.respond(tiny_http::Response::from_string("{}").with_status_code(404));
-                    continue;
-                }
-                let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-                let refused = gone.lock().unwrap().iter().find(|(t, _)| json["threadId"] == t.as_str()).map(|(_, status)| *status);
-                if let Some(status) = refused {
-                    let _ = req.respond(tiny_http::Response::from_string(r#"{"error":{"message":"Requested entity was not found."}}"#).with_status_code(status));
-                    continue;
-                }
-                let n = {
-                    let mut v = rec.lock().unwrap();
-                    v.push(RecordedSend { path, authorization: auth, body: json.clone() });
-                    v.len()
-                };
-                if *stalling.lock().unwrap() {
-                    unanswered.push(req);
-                    continue;
-                }
-                if *dropping.lock().unwrap() {
-                    // Bytes that are no HTTP answer: the client's request
-                    // fails at once, as when the connection breaks.
-                    let mut out = req.into_writer();
-                    let _ = out.write_all(b"\0\r\n\r\n");
-                    let _ = out.flush();
-                    continue;
-                }
-                let thread = json["threadId"].as_str().map(str::to_string).unwrap_or(format!("t-{n}"));
-                let resp = serde_json::json!({ "id": format!("m-{n}"), "threadId": thread, "labelIds": ["SENT"] });
-                let _ = req.respond(
-                    tiny_http::Response::from_string(resp.to_string()).with_header(
-                        "Content-Type: application/json".parse::<tiny_http::Header>().unwrap(),
-                    ),
-                );
-            }
-        });
-        MockGmail { url, sent, fail_status, gone_threads, drop_reply, stall_reply, server, thread: Some(thread) }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
+        let m = MockGmail {
+            url: format!("{}/{id}", server()),
+            sent: Arc::default(),
+            fail_status: Arc::default(),
+            gone_threads: Arc::default(),
+            drop_reply: Arc::default(),
+            stall_reply: Arc::default(),
+            id,
+        };
+        let served = Served {
+            sent: m.sent.clone(),
+            fail_status: m.fail_status.clone(),
+            gone_threads: m.gone_threads.clone(),
+            drop_reply: m.drop_reply.clone(),
+            stall_reply: m.stall_reply.clone(),
+            unanswered: Mutex::default(),
+        };
+        lock(&MOCKS).insert(m.id.clone(), Arc::new(served));
+        m
     }
 
     /// Messages in the mock account's Sent, in order.
@@ -120,10 +173,8 @@ impl MockGmail {
 
 impl Drop for MockGmail {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        let gone = lock(&MOCKS).remove(&self.id);
+        drop(gone);
     }
 }
 

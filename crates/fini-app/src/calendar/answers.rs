@@ -242,10 +242,15 @@ pub fn version() -> u64 {
 
 /// The answer that waits for an event: its own date's, else its series'.
 pub fn waiting(a: &AccountId, e: &Event) -> Option<Ask> {
+    waiting_for(a, &e.id, e.series.as_deref())
+}
+
+/// The same for an event of a month, known by its ids.
+pub fn waiting_for(a: &AccountId, id: &str, series: Option<&str>) -> Option<Ask> {
     STATE.with_borrow(|w| {
         let asks = w.asks.get(a)?;
         let of = |id: &str| asks.iter().rev().find(|x| x.target == id);
-        of(&e.id).or_else(|| of(e.series.as_deref()?)).cloned()
+        of(id).or_else(|| of(series?)).cloned()
     })
 }
 

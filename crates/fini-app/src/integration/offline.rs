@@ -16,7 +16,7 @@ use fini_provider::model::{
     Address, Change, ChangeSet, Draft, DraftContent, LabelOp, Mailbox as PMailbox, MailboxKind, MailboxShape, Memberships, MessageMeta,
     MessageRef, Page, SendAsAlias, SyncCursor, TriageVerb,
 };
-use fini_provider::calendar::{CalendarApi, CalendarError, CalendarEvent, CalendarInfo, Consent, Event, Guest, NewEvent, Person, Response, When};
+use fini_provider::calendar::{Brief, CalendarApi, CalendarError, CalendarEvent, CalendarInfo, Consent, Event, Guest, NewEvent, Person, Response, When};
 use fini_provider::{Provider, ProviderError, ProviderResult};
 use fini_sync::auth::{AccountAuth, ReauthError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -443,6 +443,14 @@ fn event_of(u: &fini_provider::calendar::Upcoming) -> Event {
     }
 }
 
+fn touches(e: &Event, from: i64, to: i64) -> bool {
+    match &e.when {
+        When::At { start_ms, end_ms, .. } => *end_ms > from && *start_ms < to,
+        // A date counts in UTC here.
+        When::Days { from: first, to: end } => utc(end).is_some_and(|t| t > from) && utc(first).is_some_and(|t| t < to),
+    }
+}
+
 /// An in-memory Google Calendar: events by UID, answers and additions kept in
 /// place, every call written down. It never opens a socket.
 pub struct OfflineCalendar {
@@ -529,12 +537,22 @@ impl CalendarApi for OfflineCalendar {
         if calendar == PRIMARY {
             all.extend(self.ahead.lock().unwrap().iter().map(event_of));
         }
-        all.retain(|e| match &e.when {
-            When::At { start_ms, end_ms, .. } => *end_ms > from && *start_ms < to,
-            // A date counts in UTC here.
-            When::Days { from: first, to: end } => utc(end).is_some_and(|t| t > from) && utc(first).is_some_and(|t| t < to),
-        });
+        all.retain(|e| touches(e, from, to));
         Ok(all)
+    }
+    async fn briefs(&self, calendar: &str, from: i64, to: i64) -> Result<Vec<Brief>, CalendarError> {
+        self.background.lock().unwrap().push(format!("month {calendar}"));
+        self.answers()?;
+        if self.broken.lock().unwrap().iter().any(|b| b == calendar || *b == format!("month {calendar}")) {
+            return Err(CalendarError::Other("Google Calendar answered 400".into()));
+        }
+        let all = self.agenda.lock().unwrap().get(calendar).cloned().unwrap_or_default();
+        Ok(all.iter().filter(|e| touches(e, from, to)).map(Brief::of).collect())
+    }
+    async fn event(&self, calendar: &str, id: &str) -> Result<Option<Event>, CalendarError> {
+        self.background.lock().unwrap().push(format!("event {calendar} {id}"));
+        self.answers()?;
+        Ok(self.agenda.lock().unwrap().get(calendar).and_then(|all| all.iter().find(|e| e.id == id).cloned()))
     }
     async fn answer(&self, _: &fini_core::HumanCaller, id: &str, me: &str, r: Response) -> Result<CalendarEvent, CalendarError> {
         self.call(format!("answer {id} {me} {}", r.as_str()))?;

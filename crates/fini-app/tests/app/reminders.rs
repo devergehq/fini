@@ -1,6 +1,8 @@
 //! Invite banners and meeting reminders (REQ-SET-28), with a fake clock, the
 //! fake platform and an in-memory calendar. Nothing reaches macOS or Google.
 
+mod months;
+
 use fini_app::calendar::{Arrived, Center, Post};
 use fini_app::design_capture::{self as dc, INVITES};
 use fini_app::integration::offline::OfflineCalendar;

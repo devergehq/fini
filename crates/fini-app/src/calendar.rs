@@ -11,6 +11,7 @@ pub mod area;
 pub mod book;
 pub mod detail;
 pub mod live;
+pub mod months;
 
 use crate::reader::invite;
 use agenda::{Agenda, Outcome};
@@ -130,6 +131,10 @@ pub struct Center {
     /// the first time.
     asked: BTreeMap<AccountId, Option<i64>>,
     held: BTreeMap<AccountId, Held>,
+    /// The accounts whose months are being read.
+    paging: BTreeSet<AccountId>,
+    /// When a month read last ended early, and nothing was wrong with the month.
+    stopped: BTreeMap<AccountId, i64>,
     /// Whether each account's calendar was on at the last pass.
     was_on: BTreeMap<AccountId, bool>,
     /// Reminders already posted, with the event's start.
@@ -142,6 +147,8 @@ pub struct Center {
     pub lost: BTreeSet<AccountId>,
     /// Goes up when events come, change or go.
     pub changes: u64,
+    /// The same for the months of Week and Month.
+    pub month_changes: u64,
 }
 
 /// Whether the account's calendar is on (12 §7a): permission given, and not turned off.
@@ -267,6 +274,8 @@ impl Center {
             reminded.extend(self.reminded.remove(&a).unwrap_or_default());
             out.banners.extend(reminded.keys().filter_map(|k| reminder_of(&a, k)));
             self.agendas.remove(&a);
+            self.stopped.remove(&a);
+            self.month_changes += 1;
             answers::forget(&a);
             self.changes += 1;
             self.events.remove(&a);
@@ -367,8 +376,10 @@ impl Center {
     /// a series' dates are read again.
     pub fn answered(&mut self, account: &AccountId, id: &str, to: fini_provider::calendar::Response, now: i64) {
         let Some(agenda) = self.agendas.get_mut(account) else { return };
-        let row = agenda.answered(id, to, now);
-        let one = agenda.has(id);
+        let mut rows = vec![agenda.answered(id, to, now)];
+        rows.extend(agenda.months.answered(id, to, now));
+        let one = agenda.has(id) || agenda.months.has(id);
+        self.month_changes += 1;
         self.events.insert(account.clone(), agenda.upcoming());
         self.changes += 1;
         if !one {
@@ -377,7 +388,90 @@ impl Center {
             }
         }
         if let Some(s) = crate::storage::installed().filter(|_| !invite::is_gone(account)) {
-            agenda::store(&s.store, account, vec![row]);
+            agenda::store(&s.store, account, rows);
+        }
+    }
+
+    /// The months to read now of those on screen, by account, and marked as
+    /// being read. Those that are over by the Mac's date go first, with their
+    /// rows, whether Google can be reached or not.
+    pub fn months_due(&mut self, wanted: &[jiff::civil::Date], now: i64, zone: &TimeZone) -> Vec<(AccountId, Vec<months::Want>)> {
+        let today = book::date(now, zone);
+        let (first, end) = months::range(today);
+        let mut out = vec![];
+        for (a, agenda) in &mut self.agendas {
+            let gone = agenda.months.clear(|(m, _)| (first..end).contains(m));
+            if !gone.is_empty() {
+                self.month_changes += 1;
+                if let Some(s) = crate::storage::installed().filter(|_| !invite::is_gone(a)) {
+                    agenda::store(&s.store, a, gone);
+                }
+            }
+            let within = |since: i64, wait: i64| (0..wait).contains(&(now - since));
+            let held = self.held.get(a).is_some_and(|h| within(h.since, h.wait)) || self.stopped.get(a).is_some_and(|t| within(*t, REFRESH));
+            if held || self.lost.contains(a) || self.paging.contains(a) || !self.asked.contains_key(a) {
+                continue;
+            }
+            let due = agenda.months.due(wanted, agenda.calendars(), today, zone, now);
+            if !due.is_empty() {
+                self.paging.insert(a.clone());
+                out.push((a.clone(), due));
+            }
+        }
+        out
+    }
+
+    /// A month came, or was refused.
+    pub fn month_came(&mut self, account: &AccountId, came: months::Came) {
+        // Turned off, or no longer shown, while the read was out.
+        let Some(agenda) = self.agendas.get_mut(account).filter(|_| self.asked.contains_key(account)) else { return };
+        if !agenda.calendars().iter().any(|c| c.id == came.key.1 && c.shown) {
+            return;
+        }
+        let (row, changed) = agenda.months.take(came);
+        self.month_changes += u64::from(changed);
+        let rows = row.into_iter().chain([agenda.times()]).collect();
+        if let Some(s) = crate::storage::installed().filter(|_| !invite::is_gone(account)) {
+            agenda::store(&s.store, account, rows);
+        }
+    }
+
+    /// The months asked for were read, or the reading stopped.
+    pub fn months_ended(&mut self, account: &AccountId, failed: bool, now: i64) {
+        self.paging.remove(account);
+        self.stopped.remove(account);
+        if failed {
+            self.stopped.insert(account.clone(), now);
+        }
+    }
+
+    /// Whether the last read of the months on screen stopped early.
+    pub fn months_stopped(&self, account: &AccountId) -> bool {
+        self.stopped.contains_key(account)
+    }
+
+    /// Google can be reached again: the months on screen need not wait.
+    pub fn resume_months(&mut self, account: &AccountId) {
+        self.stopped.remove(account);
+    }
+
+    /// The person's Retry, for the months too.
+    pub fn retry_months(&mut self) {
+        self.stopped.clear();
+        self.agendas.values_mut().for_each(|a| a.months.retry());
+    }
+
+    /// What Google says of an event opened from a month, asked for at `asked`:
+    /// `None` when it is gone.
+    pub fn opened(&mut self, account: &AccountId, calendar: &str, id: &str, now_is: Option<&fini_provider::calendar::Event>, asked: i64, zone: &TimeZone) {
+        let Some(agenda) = self.agendas.get_mut(account) else { return };
+        let rows = agenda.months.correct(calendar, id, now_is, asked, zone);
+        if rows.is_empty() {
+            return;
+        }
+        self.month_changes += 1;
+        if let Some(s) = crate::storage::installed().filter(|_| !invite::is_gone(account)) {
+            agenda::store(&s.store, account, rows);
         }
     }
 
