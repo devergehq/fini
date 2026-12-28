@@ -179,6 +179,8 @@ pub struct MemorySyncStore {
     data: Mutex<HashMap<AccountId, AccountData>>,
     state_reads_fail: AtomicBool,
     panics: Mutex<Option<&'static str>>,
+    /// How many more times the outbox can be saved, and whether it panics after that.
+    outbox_saves: Mutex<Option<(usize, bool)>>,
 }
 
 impl MemorySyncStore {
@@ -201,6 +203,12 @@ impl MemorySyncStore {
     /// `enqueue`, `rewrite_outbox`, `save_states` or `saved_state`; `None` ends it.
     pub fn panic_in(&self, method: Option<&'static str>) {
         *self.panics.lock().unwrap() = method;
+    }
+
+    /// Lets the outbox be saved `after` more times; then each save fails with an error, or
+    /// panics. `None` ends it.
+    pub fn fail_outbox_saves(&self, after: Option<usize>, panics: bool) {
+        *self.outbox_saves.lock().unwrap() = after.map(|n| (n, panics));
     }
 
     fn trip(&self, method: &str) {
@@ -263,6 +271,19 @@ impl SyncStore for MemorySyncStore {
     }
     fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<QueuedOp>)>) -> Result<(), String> {
         self.trip("rewrite_outbox");
+        let fails = match &mut *self.outbox_saves.lock().unwrap() {
+            Some((0, panics)) => Some(*panics),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        };
+        match fails {
+            Some(true) => panic!("the outbox could not be saved"),
+            Some(false) => return Err("database or disk is full".into()),
+            None => {}
+        }
         self.with(a, |d| {
             for (seq, op) in changes {
                 match op {

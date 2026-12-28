@@ -6300,6 +6300,78 @@ fn tri_24_a_crash_around_a_refusal_loses_nothing() {
     integration::runtime::uninstall();
 }
 
+/// The user was told, but the refused changes cannot be taken out of the outbox for some
+/// passes: each is said once, also when the account is connected again meanwhile, and they
+/// go as soon as it can be saved.
+#[test]
+fn tri_24_a_refusal_is_said_once_while_the_outbox_cannot_be_saved() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    for (panics, again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let at = format!("panics {panics}, connected again {again}");
+        let mut world = World::quiet(&["a", "b"]);
+        world.refuse("STARRED");
+        world.act("a", TriageAction::ToggleStar);
+        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).len();
+        // The answer is saved; what comes after is not.
+        world.accts[0].store.fail_outbox_saves(Some(1), panics);
+        for pass in 0..5 {
+            world.tick();
+            assert_eq!((world.said().len(), saved(&world)), (1, 1), "{at}, pass {pass}: said, and still saved");
+            if again && pass == 2 {
+                let a = &world.accts[0];
+                world.integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+            }
+        }
+        world.accts[0].store.fail_outbox_saves(None, false);
+        // After five panics in a row the account waits a while.
+        for _ in 0..4 {
+            world.tick();
+        }
+        assert_eq!((world.said().len(), saved(&world)), (1, 0), "{at}: taken out, and not said again");
+        assert_eq!(world.has("a", Label::Starred), OFF, "{at}");
+        // The next refusal is said as usual.
+        world.act("b", TriageAction::ToggleStar);
+        world.tick();
+        assert_eq!((world.said().len(), saved(&world)), (2, 0), "{at}: the next one");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Gmail's answers cannot be saved for some passes: nothing is said and nothing is lost,
+/// what the user changes meanwhile included. Once they can be, each refusal is said once.
+#[test]
+fn tri_24_answers_that_cannot_be_saved_are_asked_for_again() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    for panics in [false, true] {
+        let mut world = World::quiet(&["a", "b"]);
+        world.refuse("STARRED");
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::Done);
+        world.act("b", TriageAction::ToggleStar);
+        world.accts[0].store.fail_outbox_saves(Some(0), panics);
+        for pass in 0..4 {
+            world.tick();
+            if pass == 1 {
+                world.act("b", TriageAction::Done);
+            }
+            let seen = (world.has("a", Label::Starred).0, world.has("a", Label::Inbox).0, world.has("b", Label::Starred).0);
+            println!("panics {panics}, pass {pass}: a starred, a in the inbox, b starred {seen:?}, {:?}", world.state("me"));
+            assert_eq!((world.said().len(), world.waits()), (0, if pass == 0 { 3 } else { 4 }), "panics {panics}, pass {pass}: all wait");
+        }
+        world.accts[0].store.fail_outbox_saves(None, false);
+        for _ in 0..12 {
+            world.tick();
+        }
+        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).len()), (2, 0), "panics {panics}: each said once");
+        for id in ["a", "b"] {
+            assert_eq!((world.has(id, Label::Starred), world.has(id, Label::Inbox)), (OFF, OFF), "panics {panics}: {id}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
 /// What the user changes while Gmail refuses an older change stays in the window, and
 /// reaches Gmail.
 #[test]

@@ -486,6 +486,9 @@ pub struct Linked {
     /// Provider labels last mirrored into triage, per provider message id.
     seen: HashMap<String, BTreeSet<Label>>,
     pending: Vec<Pending>,
+    /// The outbox entries the user was told are refused, should taking them out fail:
+    /// each is said once in one run of Fini.
+    told: HashSet<u64>,
     connected: bool,
     own: Vec<String>,
     /// New and just fetched mail whose source is still to come: it is not in the inbox
@@ -786,7 +789,8 @@ impl Integration {
             let (add, remove) = labels_in(&e.queued.op, &names);
             pending.extend(e.queued.op.message_ids.into_iter().map(|m| Pending { seq: e.seq, message: MessageId::new(m), add: add.clone(), remove: remove.clone(), since_accepted: 0 }));
         }
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], syncing: false });
+        let told = self.accounts.remove(&id).map(|l| l.told).unwrap_or_default();
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, told, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], syncing: false });
         self.hub.bump();
     }
 
@@ -1372,7 +1376,9 @@ impl Integration {
         let account = l.sync.account.clone();
         let names = l.names();
         let mut banners = vec![];
-        for r in refused {
+        let new: Vec<_> = refused.into_iter().filter(|r| !l.told.contains(&r.seq)).collect();
+        let seqs: Vec<u64> = new.iter().map(|r| r.seq).collect();
+        for r in new {
             l.pending.retain(|p| p.seq != r.seq);
             // Mail deleted meanwhile is not said to be refused.
             let threads: BTreeSet<ThreadKey> = r.op.message_ids.iter()
@@ -1385,9 +1391,12 @@ impl Integration {
                 banners.push(rej.banner());
             }
         }
-        hub.triage.lock().unwrap().banners.extend(banners);
+        if !seqs.is_empty() {
+            hub.triage.lock().unwrap().banners.extend(banners);
+            l.told.extend(seqs);
+            hub.bump();
+        }
         l.sync.take_rejections();
-        hub.bump();
     }
 
     /// Cached provider labels of one message (tests).
