@@ -1125,19 +1125,40 @@
    "fill": "$acct-personal"
   },
   {
-   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
-   "name": "Personal Label",
-   "type": "text",
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Name",
+   "name": "Personal Name",
+   "type": "frame",
    "depth": 5,
    "x": 38,
    "y": 632,
    "w": 148,
+   "h": 16
+  },
+  {
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Label",
+   "name": "Personal Label",
+   "type": "text",
+   "depth": 6,
+   "x": 38,
+   "y": 632,
+   "w": 54,
    "h": 16,
    "fontSize": 13,
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
    "content": "Personal"
+  },
+  {
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Folders Chevron",
+   "name": "Personal Folders Chevron",
+   "type": "icon",
+   "depth": 6,
+   "x": 97,
+   "y": 634,
+   "w": 12,
+   "h": 12,
+   "fill": "$faint"
   },
   {
    "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Personal Item / Personal Count",
@@ -1176,19 +1197,40 @@
    "fill": "$acct-work"
   },
   {
-   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Label",
-   "name": "Deverge Label",
-   "type": "text",
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name",
+   "name": "Deverge Name",
+   "type": "frame",
    "depth": 5,
    "x": 38,
    "y": 664,
    "w": 144,
+   "h": 16
+  },
+  {
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name / Deverge Label",
+   "name": "Deverge Label",
+   "type": "text",
+   "depth": 6,
+   "x": 38,
+   "y": 664,
+   "w": 52,
    "h": 16,
    "fontSize": 13,
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
    "content": "Deverge"
+  },
+  {
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name / Deverge Folders Chevron",
+   "name": "Deverge Folders Chevron",
+   "type": "icon",
+   "depth": 6,
+   "x": 95,
+   "y": 666,
+   "w": 12,
+   "h": 12,
+   "fill": "$faint"
   },
   {
    "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Deverge Item / Deverge Count",
@@ -1227,19 +1269,40 @@
    "fill": "$acct-client"
   },
   {
-   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Client Item / Client Label",
-   "name": "Client Label",
-   "type": "text",
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Client Item / Client Name",
+   "name": "Client Name",
+   "type": "frame",
    "depth": 5,
    "x": 38,
    "y": 696,
    "w": 148,
+   "h": 16
+  },
+  {
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Client Item / Client Name / Client Label",
+   "name": "Client Label",
+   "type": "text",
+   "depth": 6,
+   "x": 38,
+   "y": 696,
+   "w": 36,
    "h": 16,
    "fontSize": 13,
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
    "content": "Client"
+  },
+  {
+   "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Client Item / Client Name / Client Folders Chevron",
+   "name": "Client Folders Chevron",
+   "type": "icon",
+   "depth": 6,
+   "x": 79,
+   "y": 698,
+   "w": 12,
+   "h": 12,
+   "fill": "$faint"
   },
   {
    "path": "Calendar — Google Consent — Light / Body / Sidebar / Accounts Section / Client Item / Client Count",
