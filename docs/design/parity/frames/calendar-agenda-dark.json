@@ -543,12 +543,12 @@
   },
   {
    "name": "Personal Label",
-   "path": "Calendar — Agenda — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Label",
+   "path": "Calendar — Agenda — Dark / Body / Sidebar / Accounts Section / Personal Item / Personal Name / Personal Label",
    "role": "text",
    "bounds": [
     38,
     632,
-    148,
+    54,
     16
    ],
    "selector": "sidebar-label-personal",
@@ -577,12 +577,12 @@
   },
   {
    "name": "Deverge Label",
-   "path": "Calendar — Agenda — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Label",
+   "path": "Calendar — Agenda — Dark / Body / Sidebar / Accounts Section / Deverge Item / Deverge Name / Deverge Label",
    "role": "text",
    "bounds": [
     38,
     664,
-    144,
+    52,
     16
    ],
    "selector": "sidebar-label-deverge",
@@ -611,12 +611,12 @@
   },
   {
    "name": "Client Label",
-   "path": "Calendar — Agenda — Dark / Body / Sidebar / Accounts Section / Client Item / Client Label",
+   "path": "Calendar — Agenda — Dark / Body / Sidebar / Accounts Section / Client Item / Client Name / Client Label",
    "role": "text",
    "bounds": [
     38,
     696,
-    148,
+    36,
     16
    ],
    "selector": "sidebar-label-client",

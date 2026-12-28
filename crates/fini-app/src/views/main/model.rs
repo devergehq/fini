@@ -396,6 +396,9 @@ pub fn notice(shared: &SharedRef, line: String) {
     shared.borrow_mut().mailbox.notices.push(line);
 }
 
+/// Ends the sidebar label of an account that must sign in again (10 "States").
+pub const AUTH_MARK: &str = " ⚠ auth";
+
 impl WindowModel {
     pub fn new(shared: SharedRef, kind: WindowKind) -> WindowModel {
         let (w, h) = kind.default_size();
@@ -1028,7 +1031,7 @@ impl WindowModel {
         // Account rows carry the account's name, as the sidebar frame does
         // ("Personal", "Deverge", "Client"; D158).
         for a in &s.mailbox.accounts {
-            let auth = if a.needs_reauth() { " ⚠ auth" } else { "" };
+            let auth = if a.needs_reauth() { AUTH_MARK } else { "" };
             let name = a.name();
             out.push((format!("{name}{auth}"), None));
             if self.expanded_accounts.contains(a.id()) {
@@ -2413,7 +2416,7 @@ impl WindowModel {
         if view.is_some() {
             return None;
         }
-        let bare = |l: &str| l.trim_end_matches(" ⚠ auth").to_string();
+        let bare = |l: &str| l.trim_end_matches(AUTH_MARK).to_string();
         let label = bare(&label);
         // Two accounts may share a name (two "Personal" Gmail accounts): the
         // n-th row with this name is the n-th account with it.

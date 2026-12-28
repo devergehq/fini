@@ -16,5 +16,8 @@ unset RUSTUP_TOOLCHAIN RUSTUP_TOOLCHAIN_SOURCE
 frame=${1:-}
 filter=pixels_${frame//-/_}
 out=$(cargo test -q -p fini-app --test app "$filter" -- --nocapture --test-threads=1 2>&1) && st=0 || st=$?
-grep -E '^DESIGN-GATE' <<<"$out" || true
+# With -q the runner's progress dots stand before a result line.
+lines=$(grep -oE 'DESIGN-GATE frame=.*' <<<"$out") || true
+[ -z "$lines" ] || printf '%s\n' "$lines"
 [ "$st" -eq 0 ] || { grep -E 'panicked|error' <<<"$out" | head -20; exit 1; }
+[ -n "$lines" ] || { echo "design-gate: no frame was compared${frame:+ for \"$frame\"}" >&2; exit 1; }

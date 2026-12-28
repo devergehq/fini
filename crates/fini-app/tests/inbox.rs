@@ -2210,6 +2210,80 @@ fn prv_26_accounts_listed_in_settings_order_not_id_order() {
     integration::runtime::uninstall();
 }
 
+/// Does VoiceOver hear the sidebar row whose label starts with `name` as selected?
+fn row_selected(vcx: &mut VisualTestContext, name: &str) -> bool {
+    fn find(v: &serde_json::Value, name: &str) -> Option<bool> {
+        match v {
+            serde_json::Value::Object(m) => {
+                let is = |k: &str, f: &dyn Fn(&str) -> bool| m.get(k).and_then(|x| x.as_str()).is_some_and(f);
+                if is("role", &|r| r == "Link") && is("label", &|l| l.starts_with(name)) {
+                    return Some(m.iter().any(|(k, x)| k.contains("elected") && x.as_bool() == Some(true)));
+                }
+                m.values().find_map(|x| find(x, name))
+            }
+            serde_json::Value::Array(a) => a.iter().find_map(|x| find(x, name)),
+            _ => None,
+        }
+    }
+    vcx.simulate_accessibility_activation();
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    let json = vcx.update(|w, _| w.debug_a11y_tree_json()).expect("a11y tree");
+    find(&serde_json::from_str(&json).unwrap(), name).unwrap_or_else(|| panic!("no row {name}"))
+}
+
+/// A click anywhere on an account's row, its name too, shows only that account
+/// and marks the row; the triangle alone opens and closes its folders
+/// (REQ-TRI-03, REQ-WIN-22). "All accounts" goes back.
+#[gpui::test]
+fn win_22_an_account_row_filters_and_only_its_triangle_folds(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("me", "ME"), ("dev", "DEV")]);
+    world.deliver("me", "a", MailClass::Important);
+    world.deliver("dev", "b", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    let (view, vcx) = window(cx, &hub);
+    let at = |vcx: &mut VisualTestContext, sel: &'static str| vcx.debug_bounds(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
+    let click = |vcx: &mut VisualTestContext, p: gpui::Point<gpui::Pixels>| {
+        vcx.simulate_click(p, gpui::Modifiers::none());
+        vcx.run_until_parked();
+    };
+    let state = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| (v.model.filter.iter().map(|a| a.to_string()).collect::<Vec<_>>(), v.model.expanded_accounts.len(), row_ids(&v.model)));
+    let all = state(vcx);
+    assert_eq!((all.0.len(), all.1, all.2.len()), (0, 0, 2));
+    assert!(!row_selected(vcx, "DEV"));
+
+    // The name's centre, the dot, and the empty space before the count.
+    let (row, name) = (at(vcx, "sidebar-item-dev"), at(vcx, "sidebar-label-dev"));
+    let mid = row.center().y;
+    for p in [name.center(), gpui::point(row.left() + px(12.), mid), gpui::point(row.right() - px(40.), mid)] {
+        click(vcx, p);
+        assert_eq!(state(vcx), (vec!["dev".to_string()], 0, vec!["th-b".to_string()]), "{p:?}");
+        assert!(row_selected(vcx, "DEV") && !row_selected(vcx, "ME"));
+        // A second click keeps the account.
+        click(vcx, p);
+        assert_eq!(state(vcx).0, ["dev"], "{p:?} again");
+        let back = at(vcx, "sidebar-all-accounts").center();
+        click(vcx, back);
+        assert_eq!(state(vcx), all);
+        assert!(!row_selected(vcx, "DEV"));
+    }
+
+    // The triangle: the folders, and no filter.
+    let i = view.read_with(vcx, |v, _| (0..v.model.sidebar().len()).find(|&i| v.model.sidebar_account(i) == Some(AccountId::new("dev")))).unwrap();
+    let triangle: &'static str = Box::leak(format!("sidebar-disclosure-{i}").into_boxed_str());
+    for open in [1, 0] {
+        let b = at(vcx, triangle);
+        assert!(b.left() >= name.right() && b.right() <= row.right(), "after the name, in the row: {b:?}");
+        click(vcx, b.center());
+        assert_eq!(state(vcx), (vec![], open, all.2.clone()));
+    }
+    vcx.update(|w, _| w.remove_window());
+    vcx.run_until_parked();
+    integration::runtime::uninstall();
+}
+
 /// Operations Gmail accepted for message `id` that add `label`.
 fn ops_adding(g: &FakeGmail, id: &str, label: &str) -> usize {
     g.accepted.lock().unwrap().iter().filter(|o| o.message_ids.iter().any(|m| m == id) && o.add.iter().any(|l| l == label)).count()
