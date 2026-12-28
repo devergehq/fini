@@ -134,6 +134,11 @@ fn run(cx: &mut TestAppContext, frame: &str) {
             let handle = cx.add_window(move |window, cx| fini_app::design_capture::CalendarBoard::new(&s3, window, cx));
             VisualTestContext::from_window(handle.into(), cx)
         }
+        "calendar-week-month" => {
+            let s3 = shared.clone();
+            let handle = cx.add_window(move |window, cx| fini_app::design_capture::WeekMonthBoard::new(&s3, window, cx));
+            VisualTestContext::from_window(handle.into(), cx)
+        }
         "compose" => {
             let s3 = shared.clone();
             let handle = cx.add_window(move |window, cx| MainView::new(fini_app::design_capture::compose_window(&s3), None, window, cx));
@@ -297,6 +302,56 @@ fn parity_calendar_agenda_light() {
 #[test]
 fn parity_calendar_agenda_dark() {
     real_text("calendar-agenda-dark");
+}
+
+#[test]
+fn parity_calendar_week_light() {
+    real_text("calendar-week-light");
+}
+
+#[test]
+fn parity_calendar_week_dark() {
+    real_text("calendar-week-dark");
+}
+
+#[test]
+fn parity_calendar_month_light() {
+    real_text("calendar-month-light");
+}
+
+#[test]
+fn parity_calendar_month_dark() {
+    real_text("calendar-month-dark");
+}
+
+#[test]
+fn parity_calendar_week_month_states_light() {
+    real_text("calendar-week-month-states-light");
+}
+
+#[test]
+fn parity_calendar_week_month_states_dark() {
+    real_text("calendar-week-month-states-dark");
+}
+
+#[test]
+fn parity_calendar_event_from_week_light() {
+    real_text("calendar-event-from-week-light");
+}
+
+#[test]
+fn parity_calendar_event_from_week_dark() {
+    real_text("calendar-event-from-week-dark");
+}
+
+#[test]
+fn parity_calendar_agenda_past_day_light() {
+    real_text("calendar-agenda-past-day-light");
+}
+
+#[test]
+fn parity_calendar_agenda_past_day_dark() {
+    real_text("calendar-agenda-past-day-dark");
 }
 
 #[test]

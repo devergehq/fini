@@ -2,9 +2,11 @@
 //! States") and its rows in the sidebar.
 
 mod detail;
+pub mod month;
+mod week;
 
 use crate::calendar::answers::{self, Ask};
-use crate::calendar::area::{names, CalendarArea, Page, Panel, GRID_TOP, HOUR, LIST_TOP, NARROW};
+use crate::calendar::area::{names, CalendarArea, Mode, Page, Panel, GRID_TOP, HOUR, LIST_TOP, NARROW};
 use crate::calendar::book::{self, Copy, Entry, Line, DAYS};
 use crate::calendar::live::{self, Attempt};
 use crate::reader::invite;
@@ -73,39 +75,113 @@ pub fn next_row(now: i64) -> Option<(usize, String, String)> {
 pub fn pane(v: &MainView, t: &Theme, w: f32, cx: &mut Context<MainView>) -> AnyElement {
     let m = &v.model;
     let Some(a) = crate::areas::area_ref::<CalendarArea>(m) else { return div().into_any_element() };
+    let narrow = w < NARROW;
+    a.set_narrow(narrow);
     let base = div().id("calendar").debug_selector(|| "calendar".into()).role(Role::Main).aria_label("Calendar").size_full().flex().flex_col().bg(t.hsla("bg.window"));
     let Some(p) = a.page(m) else {
         // The days are being made: a moment, unless an account still loads.
         return base.children(a.first(m).map(|p| div().flex_1().child(panel(t, &p, m.shared.borrow().clock_ms(), cx)))).into_any_element();
     };
-    a.place(&p);
-    let narrow = w < NARROW;
+    match p.mode {
+        Mode::Agenda => a.place(&p),
+        Mode::Week if !narrow => a.place_week(&p),
+        Mode::Week | Mode::Month => {}
+    }
     let d = Draw { t, p: &p, a, narrow };
     let body = div().debug_selector(|| "cal-body".into()).flex_1().min_h_0().w_full().flex().border_t_1().border_color(t.hsla("border.subtle"));
     let body = if p.alone() {
         body.children(p.panel.as_ref().map(|x| panel(t, x, p.now, cx)))
+    } else if p.mode != Mode::Agenda {
+        body.child(if narrow { d.dots(w, m.height, cx) } else if p.mode == Mode::Week { d.week(w, cx) } else { d.month(w, cx) })
     } else {
         let (list, side) = if narrow { (w, w) } else { (LIST, w - LIST) };
         body.when(!narrow || !p.open, |b| b.child(d.list(list, m.height, cx))).when(p.open, |b| b.child(d.detail(side, cx))).when(!narrow && !p.open, |b| b.child(d.grid(side, cx)))
     };
-    base.child(if narrow { d.narrow_header(cx) } else { d.header(m, cx) }).children(d.strip(cx)).child(body).into_any_element()
+    // What lies under the menu of views takes no click while it is open: neither
+    // a day, nor the menu's own button, which would open it again.
+    let under = a.menu_is_open().then(|| gpui::deferred(div().id("cal-views-under").absolute().top_0().left_0().size_full().occlude()));
+    base.relative().child(if narrow { d.narrow_header(cx) } else { d.header(m, cx) }).children(d.strip(cx)).child(body).children(under).into_any_element()
 }
 
 /// `Today`, `Tomorrow`, or `None` for the other days.
 fn near(p: &Page, day: usize) -> Option<&'static str> {
-    [Some("Today"), Some("Tomorrow")].get(day - p.today).copied().flatten()
+    ["Today", "Tomorrow"].get(day.checked_sub(p.today)?).copied()
+}
+
+/// How far a day is that is none of Agenda's own: `5 days ago`, `in 40 days`.
+fn away(p: &Page, day: usize) -> Option<String> {
+    match day as i64 - p.today as i64 {
+        -1 => Some("yesterday".into()),
+        n if n < 0 => Some(format!("{} days ago", -n)),
+        n if n >= DAYS as i64 => Some(format!("in {n} days")),
+        _ => None,
+    }
+}
+
+fn capital(s: &str) -> String {
+    let mut all = s.chars();
+    all.next().map(|c| c.to_uppercase().chain(all).collect()).unwrap_or_default()
+}
+
+/// `This week`, `Next week`, `3 weeks ago`
+fn week_near(p: &Page) -> String {
+    match (p.week.start / 7) as i64 - (p.today / 7) as i64 {
+        0 => "This week".into(),
+        1 => "Next week".into(),
+        -1 => "Last week".into(),
+        n if n < 0 => format!("{} weeks ago", -n),
+        n => format!("In {n} weeks"),
+    }
+}
+
+/// `This month`, `Last month`, `In 2 months`
+fn month_near(p: &Page, first: usize) -> String {
+    let months = |d: usize| i64::from(p.book.days[d].date.year()) * 12 + i64::from(p.book.days[d].date.month());
+    match months(first) - months(p.today) {
+        0 => "This month".into(),
+        1 => "Next month".into(),
+        -1 => "Last month".into(),
+        n if n < 0 => format!("{} months ago", -n),
+        n => format!("In {n} months"),
+    }
+}
+
+/// The view's heading: `Tuesday 22 December`, `21 – 27 December`,
+/// `28 December – 3 January`, `December 2026`; `short` in a narrow window.
+pub fn title(p: &Page, short: bool) -> String {
+    let days = &p.book.days;
+    if p.mode == Mode::Agenda {
+        return days[p.day].date.strftime(if short { "%a %-d %b" } else { "%A %-d %B" }).to_string();
+    }
+    if let Some(m) = p.month {
+        return days[m].date.strftime("%B %Y").to_string();
+    }
+    let (from, to) = (days[p.week.start].date, days[p.week.end - 1].date);
+    let full = if short { "%-d %b" } else { "%-d %B" };
+    format!("{} – {}", from.strftime(if from.month() == to.month() { "%-d" } else { full }), to.strftime(full))
 }
 
 /// Under the date: `Today · 7 events · next: Design review in 25 min`.
 pub fn subtitle(p: &Page) -> String {
     let b = &p.book;
-    let n = b.days[p.day].items.iter().filter(|i| b.is_shown(i, p.shown)).count();
-    // Before the first read Fini cannot say that there are none.
-    let unread = p.alone() && matches!(p.panel, Some(Panel::Loading { .. } | Panel::Offline { as_of: None, .. } | Panel::Failed { as_of: None, .. }));
+    // Of a month its own days, not those of the others in its weeks.
+    let days = match p.mode {
+        Mode::Agenda => p.day..p.day + 1,
+        Mode::Week => p.week.clone(),
+        Mode::Month => p.month_days(),
+    };
+    let week = p.mode != Mode::Agenda;
+    let n = if week { p.count(&days) } else { b.days[p.day].items.iter().filter(|i| b.is_shown(i, p.shown)).count() };
+    // Before the first read Fini cannot say that there are none, nor of a day
+    // of a month that was not read.
+    let unread = p.alone() && matches!(p.panel, Some(Panel::Loading { .. } | Panel::Offline { as_of: None, .. } | Panel::Failed { as_of: None, .. })) || (week || p.far) && b.days[days.clone()].iter().any(|d| d.is_unread(p.shown));
     let count = (!unread).then(|| plural(n, "event"));
-    let next = p.drawn.next.map(|n| &b.entries[n]).filter(|e| p.day == p.today && b.day_of(e.start_ms) == Some(p.today));
+    let next = p.drawn.next.map(|n| &b.entries[n]).filter(|e| b.day_of(e.start_ms).is_some_and(|d| if week { days.contains(&p.today) && days.contains(&d) } else { p.day == p.today && d == p.today }));
     let next = next.map(|e| format!("next: {} {}", brief(&e.title), book::how_soon(e.start_ms, p.now, &b.zone)));
-    [near(p, p.day).map(str::to_string), count, next].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let when = if let Some(m) = p.month { Some(month_near(p, m)) } else if week { Some(week_near(p)) } else { near(p, p.day).map(str::to_string).or_else(|| Some(capital(&away(p, p.day)?))) };
+    // Not a day that looks free.
+    let count = count.or_else(|| (week || p.far).then(|| "not read yet".into()));
+    [when, count, next].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 struct Draw<'a> {
@@ -156,6 +232,11 @@ impl Draw<'_> {
 
     fn header(&self, m: &crate::views::main::model::WindowModel, cx: &mut Context<MainView>) -> Div {
         let (p, b) = (self.p, &self.p.book);
+        let (previous, following) = match p.mode {
+            Mode::Agenda => ("Previous day", "Next day"),
+            Mode::Week => ("Previous week", "Next week"),
+            Mode::Month => ("Previous month", "Next month"),
+        };
         let chips = b.accounts.iter().enumerate().filter(|(_, x)| m.filter.is_empty() || m.filter.contains(&x.id)).map(|(n, x)| {
             let (off, id) = (self.a.is_hidden(&x.id), x.id.clone());
             let dot = account_colour(self.t, x.color);
@@ -192,29 +273,47 @@ impl Draw<'_> {
             .p(px(2.))
             .rounded(px(6.))
             .bg(self.c("bg.row.hover"))
-            .child(arrow("cal-previous", "chevron-left", "Previous day", "fini.calendar.previous_day", p.day > p.today, cx))
+            .child(arrow("cal-previous", "chevron-left", previous, "fini.calendar.previous_day", p.leads(-1), cx))
             .child(self.today_button("bg.window", cx))
-            .child(arrow("cal-next", "chevron-right", "Next day", "fini.calendar.next_day", p.day + 1 < b.days.len(), cx));
-        // Week and Month come with Stage 4b (D178).
-        let views = [("Agenda", true), ("Week", false), ("Month", false)].map(|(name, live)| {
+            .child(arrow("cal-next", "chevron-right", following, "fini.calendar.next_day", p.leads(1), cx));
+        let views = Mode::ALL.map(|to| {
+            let name = to.name();
             let id = format!("cal-view-{}", name.to_lowercase());
-            let (weight, colour) = if live { (600., "text.primary") } else { (400., "text.tertiary") };
-            button(id.clone(), if live { name.to_string() } else { format!("{name}, not available yet") })
-                .aria_selected(live)
+            let on_it = to == p.mode;
+            // The frames of Agenda have the other two fainter than those of Week and Month.
+            let (weight, colour) = if on_it { (600., "text.primary") } else { (400., if p.mode != Mode::Agenda { "text.secondary" } else { "text.tertiary" }) };
+            button(id.clone(), name)
+                .aria_selected(on_it)
                 .px(px(12.))
                 .py(px(4.))
                 .rounded(px(5.))
-                .when(live, |d| d.bg(self.c("bg.window")))
+                .when(on_it, |d| d.bg(self.c("bg.window")))
+                .when(!on_it, |d| d.cursor_pointer().on_click(on(cx, move |a, w| a.turn(w, to))))
                 .child(text(name, 12., weight, self.c(colour)).probe(format!("{id}-label")))
         });
         let switch = div().debug_selector(|| "cal-views".into()).flex_none().flex().items_center().gap(px(2.)).p(px(2.)).rounded(px(6.)).bg(self.c("bg.row.hover")).children(views);
+        let back = p.back.map(|to| {
+            button("cal-back-to", format!("Back to {}", to.name()))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(self.c("bg.row.hover"))
+                .cursor_pointer()
+                .child(crate::icons::icon("arrow-left", 14., self.c("text.secondary")))
+                .child(text(to.name(), 12., 500., self.c("text.primary")).probe("cal-back-to-label"))
+                .on_click(on(cx, |a, _| { a.back(); }))
+        });
         let title = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(cut(text(b.days[p.day].date.strftime("%A %-d %B").to_string(), 22., 600., self.c("text.primary"))).probe("cal-title"))
+            .child(cut(text(title(p, false), 22., 600., self.c("text.primary"))).probe("cal-title"))
             .child(cut(text(subtitle(p), 12., 400., self.c("text.tertiary"))).probe("cal-subtitle"));
         div()
             .debug_selector(|| "cal-header".into())
@@ -226,17 +325,65 @@ impl Draw<'_> {
             .flex()
             .items_center()
             .gap(px(16.))
+            .children(back)
             .child(title)
             .child(div().flex_none().flex().items_center().gap(px(6.)).children(chips))
             .child(nav)
             .child(switch)
     }
 
+    /// Agenda, Week and Month under the narrow window's button.
+    fn view_menu(&self, cx: &mut Context<MainView>) -> AnyElement {
+        let rows = Mode::ALL.map(|to| {
+            let on_it = to == self.p.mode;
+            button(format!("cal-view-{}", to.name().to_lowercase()), to.name())
+                .role(Role::MenuItem)
+                .aria_selected(on_it)
+                .h(px(25.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|d| d.bg(self.c("border.subtle")))
+                .child(div().size(px(12.)).flex_none().when(on_it, |d| d.child(crate::icons::icon("check", 12., self.c("text.primary")))))
+                .child(text(to.name(), 12., 400., self.c("text.primary")))
+                .on_click(on(cx, move |a, w| if on_it { a.set_menu(false) } else { a.turn(w, to) }))
+        });
+        let list = div()
+            .id("cal-views-list")
+            .debug_selector(|| "cal-views-list".into())
+            .role(Role::Menu)
+            .aria_label("View")
+            .absolute()
+            .top(px(28.))
+            .right_0()
+            .occlude()
+            .min_w(px(120.))
+            .p(px(4.))
+            .rounded(px(8.))
+            .bg(self.c("bg.row.hover"))
+            .border_1()
+            .border_color(self.c("border.subtle"))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|v, _, window, cx| {
+                crate::areas::with_area(&mut v.model, |a: &mut CalendarArea, _| a.set_menu(false));
+                v.after_change(window, cx);
+            }))
+            .children(rows);
+        gpui::deferred(list).with_priority(1).into_any_element()
+    }
+
     fn narrow_header(&self, cx: &mut Context<MainView>) -> Div {
-        let date = self.p.book.days[self.p.day].date.strftime("%a %-d %b").to_string();
-        let menu = div()
-            .debug_selector(|| "cal-view-menu".into())
-            .flex_none()
+        let date = title(self.p, true);
+        let menu = button("cal-view-menu", format!("View: {}", self.p.mode.name()))
+            .relative()
+            .cursor_pointer()
+            .on_click(on(cx, |a, _| a.set_menu(!a.menu_is_open())))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -244,8 +391,9 @@ impl Draw<'_> {
             .py(px(4.))
             .rounded(px(5.))
             .bg(self.c("bg.row.hover"))
-            .child(text("Agenda", 12., 500., self.c("text.primary")).probe("cal-view-agenda-label"))
-            .child(crate::icons::icon("chevron-down", 12., self.c("text.secondary")));
+            .child(text(self.p.mode.name(), 12., 500., self.c("text.primary")).probe("cal-view-agenda-label"))
+            .child(crate::icons::icon("chevron-down", 12., self.c("text.secondary")))
+            .children(self.a.menu_is_open().then(|| self.view_menu(cx)));
         div()
             .debug_selector(|| "cal-header".into())
             .flex_none()
@@ -392,13 +540,18 @@ impl Draw<'_> {
         match line {
             Line::Day(d) => {
                 let date = b.days[d].date;
-                let (name, sub) = match self.near(d) {
-                    Some(near) => (near.to_string(), date.strftime("%a %-d %b")),
-                    None if d < p.today + 7 => (date.strftime("%A").to_string(), date.strftime("%-d %b")),
-                    None => (date.strftime("%a %-d %b").to_string(), date.strftime("")),
+                let (name, sub) = match (self.near(d), away(p, d)) {
+                    (Some(near), _) => (near.to_string(), date.strftime("%a %-d %b").to_string()),
+                    (_, Some(away)) => {
+                        let unread = if b.days[d].is_unread(p.shown) { " · not read yet" } else { "" };
+                        (date.strftime("%A").to_string(), format!("{} · {away}{unread}", date.strftime("%-d %b")))
+                    }
+                    _ if d < p.today + 7 => (date.strftime("%A").to_string(), date.strftime("%-d %b").to_string()),
+                    _ => (date.strftime("%a %-d %b").to_string(), String::new()),
                 };
                 let row = div().id(("cal-day", n)).role(Role::Heading).aria_label(date.strftime("%A %-d %B").to_string()).h_full().px(px(28.)).pt(px(12.)).flex().items_start().gap(px(8.));
-                row.child(text(name, 12., 600., self.c("text.primary")).probe(id("title"))).child(text(sub.to_string(), 12., 400., faint).probe(id("sub"))).into_any_element()
+                let tone = if d < p.today { faint } else { self.c("text.primary") };
+                row.child(text(name, 12., 600., tone).probe(id("title"))).child(text(sub, 12., 400., faint).probe(id("sub"))).into_any_element()
             }
             Line::Now => {
                 let red = self.c("critical.text");
@@ -492,8 +645,8 @@ impl Draw<'_> {
             .flex()
             .items_start()
             .gap(px(8.))
-            .child(text(day.date.strftime("%a %-d").to_string().to_uppercase(), 12., 600., if today { red } else { self.c("text.primary") }).probe("cal-grid-title"))
-            .children(self.near(p.day).map(|n| text(n, 12., 400., faint).probe("cal-grid-sub")));
+            .child(text(day.date.strftime("%a %-d").to_string().to_uppercase(), 12., 600., if today { red } else if p.day < p.today { faint } else { self.c("text.primary") }).probe("cal-grid-title"))
+            .children(self.near(p.day).map(str::to_string).or_else(|| away(p, p.day)).map(|n| text(n, 12., 400., faint).probe("cal-grid-sub")));
         let bands: Vec<_> = day.items.iter().enumerate().filter(|(_, i)| b.entries[i.entry].band && b.is_shown(i, p.shown)).collect();
         let band = (!bands.is_empty()).then(|| {
             let chips = bands.into_iter().map(|(n, i)| {

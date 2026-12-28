@@ -784,6 +784,7 @@ fn set_26_remote_content_ask_always_never_persists() {
 const READ_BY: &[(&str, &str, &str)] = &[
     ("general.badge", "integration/runtime.rs", "s.triage_settings()"),
     ("calendar.show_in_sidebar", "calendar/live.rs", "s.calendar.show_in_sidebar"),
+    ("calendar.week_start", "calendar/live.rs", "s.calendar.week_start"),
     ("calendar.show_declined", "integration/runtime.rs", "settings.calendar.show_declined"),
     ("general.sync_interval_secs", "integration/runtime.rs", "s.general.poll_interval_ms()"),
     ("general.downloads_dir", "views/reader/mod.rs", "settings.general.downloads_dir"),

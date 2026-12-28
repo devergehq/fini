@@ -170,3 +170,22 @@ async fn cmp_31_the_plain_queue_never_repeats_an_unconfirmed_send() {
     assert_eq!(gmail.sent().len(), 1);
     assert_eq!(outbox.items()[0].state, OutboxState::Failed("not sure it was sent: the connection failed".into()));
 }
+
+/// Hundreds of tests start a mock: they share one server, whose threads are few, and each
+/// still has its own mail and its own faults.
+#[tokio::test]
+async fn mocks_share_one_server_and_nothing_else() {
+    let human = HumanCaller::for_tests();
+    let mocks: Vec<_> = (0..20).map(|_| MockGmail::start()).collect();
+    let servers: std::collections::BTreeSet<_> = mocks.iter().map(|m| m.url.split('/').nth(2).unwrap()).collect();
+    assert_eq!(servers.len(), 1);
+    let to = |i: usize| GmailSendProvider::with_base_url(mocks[i].url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    *mocks[3].fail_status.lock().unwrap() = Some(503);
+    for i in [2, 3, 4] {
+        assert_eq!(fini_core::send(&human, &to(i), msg(&format!("to {i}"))).await.is_ok(), i != 3);
+    }
+    let got: Vec<usize> = mocks.iter().map(|m| m.sent().len()).collect();
+    assert_eq!(got.iter().sum::<usize>(), 2);
+    assert_eq!((got[2], got[4]), (1, 1));
+    assert!(String::from_utf8(mocks[4].sent_raw().remove(0)).unwrap().contains("Subject: to 4"));
+}

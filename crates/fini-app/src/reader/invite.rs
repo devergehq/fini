@@ -269,6 +269,17 @@ fn response(a: Answer) -> Response {
     }
 }
 
+/// The address an answer is given with. Of an event of Week or Month Fini has
+/// none, for guests' addresses are not kept there: then Google is asked.
+async fn guest(api: &dyn CalendarApi, id: &str, me: String) -> Result<String, CalendarError> {
+    if !me.is_empty() {
+        return Ok(me);
+    }
+    let e = api.event("primary", id).await?;
+    let address = e.and_then(|e| e.guests.into_iter().find(|g| g.me)).map(|g| g.person.address).filter(|a| !a.is_empty());
+    address.ok_or_else(|| CalendarError::Other("Google Calendar doesn't list you as a guest of this event any more.".into()))
+}
+
 /// Do one job. The writes need the app's `HumanCaller` (REQ-ATT-23).
 pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) -> Done {
     let not_ready = || CalendarError::Other("Fini is still starting. Try again in a moment.".into());
@@ -292,7 +303,10 @@ pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) ->
             let result = match found {
                 Lookup::Found(e) => match e.me.clone() {
                     // Not a guest, or the organiser: there is no answer to set.
-                    Some((me, _)) if !e.mine => api.answer(human, &e.id, &me, response(answer)).await.map_err(Lookup::Failed),
+                    Some((me, _)) if !e.mine => match guest(api.as_ref(), &e.id, me).await {
+                        Ok(me) => api.answer(human, &e.id, &me, response(answer)).await.map_err(Lookup::Failed),
+                        Err(e) => Err(Lookup::Failed(e)),
+                    },
                     _ => Err(Lookup::Found(e)),
                 },
                 other => Err(other),
@@ -320,7 +334,10 @@ pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) ->
                     Ok(false) if began.elapsed().as_millis() as u64 >= left_ms => Err(Kept::Started),
                     Ok(false) => {
                         let (id, me) = (&ask.target, ask.event().me.map(|x| x.0).unwrap_or_default());
-                        api.answer(h, id, &me, ask.answer).await.map_err(Kept::Failed)
+                        match guest(api.as_ref(), id, me).await {
+                            Ok(me) => api.answer(h, id, &me, ask.answer).await.map_err(Kept::Failed),
+                            Err(e) => Err(Kept::Failed(e)),
+                        }
                     }
                     Err(k) => Err(k),
                 },

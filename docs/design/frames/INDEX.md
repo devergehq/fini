@@ -2,6 +2,8 @@
 
 Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = slug, pen node id in brackets.
 
+The Week, Month, event-from-week and past-day frames are exported at 2x, without the 1 px outline Pencil draws around a frame, and halved: at 1x that outline moves the picture by half a pixel.
+
 - `window-unified-inbox-dark.png`: Window — Unified Inbox — Dark [KgU6L]
 - `window-unified-inbox-light.png`: Window — Unified Inbox — Light [vojRS]
 - `window-thread-reading-dark.png`: Window — Thread Reading — Dark [H8FuH]
@@ -51,3 +53,13 @@ Exported at 1x from ~/Documents/email-client.pen (pencil `Export`). File name = 
 - `calendar-states-dark.png`: Calendar — States — Dark [Oq1wu]
 - `calendar-event-detail-light.png`: Calendar — Event Detail — Light [yrlad]
 - `calendar-event-detail-dark.png`: Calendar — Event Detail — Dark [v6DuBS]
+- `calendar-week-light.png`: Calendar — Week — Light [WIvoh]
+- `calendar-week-dark.png`: Calendar — Week — Dark [nTUf9]
+- `calendar-month-light.png`: Calendar — Month — Light [wH715]
+- `calendar-month-dark.png`: Calendar — Month — Dark [N2TfK]
+- `calendar-week-month-states-light.png`: Calendar — Week and Month States — Light [YYOLy]
+- `calendar-week-month-states-dark.png`: Calendar — Week and Month States — Dark [OJUke]
+- `calendar-event-from-week-light.png`: Calendar — Event from Week — Light [P46I2]
+- `calendar-event-from-week-dark.png`: Calendar — Event from Week — Dark [i0SAzE]
+- `calendar-agenda-past-day-light.png`: Calendar — Agenda on a Past Day — Light [n4u0ko]
+- `calendar-agenda-past-day-dark.png`: Calendar — Agenda on a Past Day — Dark [bgX2v]
