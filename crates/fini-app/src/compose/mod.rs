@@ -561,20 +561,32 @@ impl ComposeArea {
         self.active.set(Some(id));
         let filled = e.take_filled(id);
         let c = e.composers.get_mut(&id).unwrap();
-        if let Some(line) = filled {
+        if let Some(mut filled) = filled {
             // Its original came: the shell gets the quote and the files. The
             // text, the cursor and the fields are the person's.
+            if let (Some(h), Some(were)) = (w.compose.as_mut(), filled.were.take()) {
+                let shown = match c.field {
+                    Field::To => Some(&were[0]),
+                    Field::Cc => Some(&were[1]),
+                    Field::Bcc => Some(&were[2]),
+                    Field::Subject => None,
+                };
+                if shown.is_some_and(|s| *s != h.draft.recipients.text) {
+                    // Typed since: the recipients are the person's.
+                    [c.to, c.cc, c.bcc] = were;
+                    filled.line = None;
+                } else if shown.is_some() {
+                    h.draft.recipients = host_draft(c).recipients;
+                }
+            }
             let new = host_draft(c);
             if let Some(h) = w.compose.as_mut() {
                 (h.draft.quote, h.draft.attachments) = (new.quote, new.attachments);
-                if h.draft.recipients.text != c.field_text(c.field) {
-                    h.draft.recipients = new.recipients;
-                }
             }
             if w.hint.as_deref() == Some(whole::WAITING) {
                 w.hint = None;
             }
-            if let Some(line) = line {
+            if let Some(line) = filled.line {
                 w.toast = Some(line.into());
             }
         }

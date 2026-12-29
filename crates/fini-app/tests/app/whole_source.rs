@@ -560,6 +560,25 @@ fn cmp_06_recipients_the_person_changed_stay() {
     }
 }
 
+/// The source comes between a key press in To and the window's next look.
+#[test]
+fn cmp_06_an_address_being_typed_as_the_source_comes_stays() {
+    for raw in [with(DESK), WHOLE.to_string()] {
+        let (env, mut w, id) = waiting("fini.reply");
+        w.compose.as_mut().unwrap().draft.recipients = fini_app::state::text::TextBuffer::new("kate@client.example, more@client.example");
+        env.sealed.get().unwrap().seal("t1-m1", &raw);
+        env.eng.borrow_mut().originals_settled(&[key()], &[]);
+        env.pump();
+        compose::fill_arrived(&env.shared, &env.eng);
+        w.run("fini.compose.tick");
+        let typed = ["kate@client.example", "more@client.example"];
+        assert_eq!(emails(&w.compose.as_ref().unwrap().draft.recipients.text), typed);
+        assert_eq!(to_cc(&env, id).0, typed);
+        assert_eq!(w.toast, None);
+        assert!(env.eng.borrow().get(id).unwrap().quote.is_some());
+    }
+}
+
 /// Empty, not an address, only the user's own, or From again: as without one.
 #[test]
 fn cmp_06_a_reply_to_that_asks_for_nothing_else_leaves_from() {

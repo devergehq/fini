@@ -1480,6 +1480,52 @@ fn cmp_05_a_reply_goes_into_its_own_conversation_after_a_sync_took_that_away(cx:
     }
 }
 
+/// From the command to Gmail and back: the source is not on this Mac, so it
+/// is downloaded, sealed, read and quoted, and a forward gets its text too.
+#[gpui::test]
+fn cmp_08_a_source_that_is_only_in_gmail_is_downloaded_and_quoted(cx: &mut TestAppContext) {
+    for cmd in ["fini.reply", "fini.forward"] {
+        let cx = &mut cx.new_app();
+        let mut r = rig(cx);
+        let storage = fini_app::storage::Storage::new(r.store.clone(), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), r.dir.path().join("dl"));
+        storage.install(Some(&r.integ.hub));
+        let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));
+        r.view.update(r.vcx, |v, _| {
+            v.model.go(View::AllMail);
+            let mb = v.model.shared.clone();
+            let received = |t: &ThreadId| mb.borrow().mailbox.thread_messages(t).iter().all(|m| !m.labels.contains(&Label::Draft) && !m.labels.contains(&Label::Sent));
+            let (i, t) = v.model.rows().into_iter().map(|r| r.thread).enumerate().find(|(_, t)| received(t)).expect("a received conversation");
+            v.model.place_cursor(i, Some(t));
+        });
+        let ids: Vec<_> = r.shared.borrow().mailbox.messages.values().map(|m| m.id.clone()).collect();
+        ids.iter().for_each(|id| drop(storage.raw.remove(id.as_str())));
+        r.run(cmd, None);
+        let eng = fini_app::compose::engine(&r.shared);
+        r.settled(&mut ui);
+        let message = {
+            let e = eng.borrow();
+            let c = e.composers.values().next().expect("a composer");
+            assert_eq!(c.original_line(), Some(fini_app::compose::whole::DOWNLOADING), "{cmd}");
+            c.awaits.as_ref().unwrap().message.clone()
+        };
+        runtime::runtime().block_on(async {
+            let list = tokio::time::timeout(Duration::from_secs(5), r.integ.hub.next_opened()).await.expect("compose asked for the source");
+            fini_app::integration::engine::fetch_opened(&r.integ.hub, list).await;
+        });
+        r.settled(&mut ui);
+        r.run("fini.compose.tick", None);
+        let raw = r.mock.with(|s| s.messages.values().find(|m| m.id == message.as_str()).unwrap().raw.clone());
+        let whole = fini_app::compose::original::Original::parse(r.account.clone(), message.clone(), ThreadId::new(""), &raw).plain();
+        assert!(!whole.trim().is_empty());
+        let e = eng.borrow();
+        let c = e.composers.values().next().unwrap();
+        assert!(c.awaits.is_none(), "{cmd}: {:?}", c.original_line());
+        assert_eq!(c.quote.as_ref().expect("its quote").text.trim(), whole.trim(), "{cmd}");
+        drop(e);
+        fini_app::storage::uninstall();
+    }
+}
+
 /// A click, Next, another view: the reply closes, saved, and opens again with
 /// its conversation, once.
 #[gpui::test]

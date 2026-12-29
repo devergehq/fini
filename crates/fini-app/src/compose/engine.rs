@@ -251,7 +251,7 @@ pub struct ComposeEngine {
     /// The revision of each waiting draft that the file has.
     pub(super) kept_revs: HashMap<ComposerId, u64>,
     /// Composers whose original came since their window last looked.
-    pub(super) filled: HashMap<ComposerId, Option<String>>,
+    pub(super) filled: HashMap<ComposerId, super::whole::Filled>,
     /// Originals that were read and are to be put in their composers.
     pub(super) arrived: Vec<(ComposerId, Box<Original>, Vec<fini_mime::headers::RawHeader>)>,
     pub settings: ComposeSettings,

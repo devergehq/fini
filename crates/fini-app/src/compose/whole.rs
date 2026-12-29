@@ -119,6 +119,16 @@ impl Awaited {
     }
 }
 
+/// What the window is to know of an original that was filled in.
+#[derive(Debug, Default)]
+pub struct Filled {
+    /// To, Cc and Bcc before its Reply-To changed them. Text the window has
+    /// that is not this was typed meanwhile, and counts.
+    pub were: Option<[String; 3]>,
+    /// What to say about the new ones.
+    pub line: Option<String>,
+}
+
 /// What came of reading a source from the store.
 #[derive(Debug)]
 pub enum Read {
@@ -251,16 +261,17 @@ impl ComposeEngine {
         let (account, alias) = self.identities.reply_from(&o);
         let now = self.now();
         let Some(mut c) = self.composers.remove(&id) else { return };
-        let mut line = None;
+        let mut filled = Filled::default();
         if let Some(a) = c.awaits.take() {
             let untouched = a.opened.as_ref().is_some_and(|[to, cc, bcc]| (to, cc, bcc) == (&c.to, &c.cc, &c.bcc));
             if untouched && !a.forward && (confirmed || a.anyway) {
                 if let Some((to, cc, names)) = self.identities.reply_to_recipients(&o, a.all) {
-                    c.to = super::addr::join(&to);
-                    c.cc = super::addr::join(&cc);
-                    c.show_cc |= !cc.is_empty();
+                    let to = std::mem::replace(&mut c.to, super::addr::join(&to));
+                    let cc = std::mem::replace(&mut c.cc, super::addr::join(&cc));
+                    filled.were = Some([to, cc, c.bcc.clone()]);
+                    c.show_cc |= !c.cc.is_empty();
                     // Said when they may have read another address.
-                    line = a.drawn.get().then(|| format!("Replies go to {names}."));
+                    filled.line = a.drawn.get().then(|| format!("Replies go to {names}."));
                 }
             }
             if !a.from_chosen && c.account == account && !alias.email.is_empty() && !super::addr::same(&alias.email, &c.from) {
@@ -291,13 +302,12 @@ impl ComposeEngine {
         }
         self.composers.insert(id, c);
         if !self.closed.contains(&id) {
-            self.filled.insert(id, line);
+            self.filled.insert(id, filled);
         }
     }
 
     /// The original came since this composer's window last looked.
-    /// `Some(line)`: with what to say about its recipients.
-    pub(super) fn take_filled(&mut self, id: ComposerId) -> Option<Option<String>> {
+    pub(super) fn take_filled(&mut self, id: ComposerId) -> Option<Filled> {
         self.filled.remove(&id)
     }
 
