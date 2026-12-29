@@ -330,6 +330,50 @@ async fn sec_14_a_slow_sender_domain_does_not_hold_up_other_messages() {
     }
 }
 
+/// While set, a look-up stops Fini's code.
+struct Stops {
+    dns: Arc<LoggingDns>,
+    on: std::sync::atomic::AtomicBool,
+}
+
+impl TxtSource for Stops {
+    fn txt(&self, name: &str) -> Option<Vec<String>> {
+        assert!(!self.on.load(Ordering::SeqCst), "stopped");
+        self.dns.txt(name)
+    }
+}
+
+/// REQ-SEC-14: a message whose check stops half-way is listed, and its sender is not
+/// confirmed. The same message is confirmed when the check runs to its end.
+#[tokio::test]
+async fn sec_14_a_check_that_stops_confirms_nobody() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let d = Arc::new(Stops { dns: dns(), on: false.into() });
+    let (store, mut sync) = launch(&e, &mock, &clock, Some(d.clone()));
+    sync.tick().await;
+    let a = AccountId::new("pat");
+    for (i, (id, stops)) in [("18c1aSTOP0000001", true), ("18c1aSTOP0000002", false)].into_iter().enumerate() {
+        d.on.store(stops, Ordering::SeqCst);
+        mock.with(|s| {
+            s.insert_message(MockMessage {
+                id: id.into(),
+                thread_id: id.into(),
+                labels: ["INBOX".to_string()].into(),
+                raw: as_delivered(&signed("Amount due: $42.00\r\n")).into_bytes(),
+                internal_date: (T0 / 1000) as i64 * 1000 + i as i64,
+                snippet: "Amount due".into(),
+            })
+        });
+        run(&mut sync, &clock, 31).await;
+        assert!(sync.inbox().iter().any(|m| m.provider_message_id == id), "{id} is listed");
+        let result = SyncStore::local_auth(&*store, &a, id);
+        assert_eq!(result.is_none(), stops, "{id}: {result:?}");
+        assert_eq!(result.and_then(|r| r.dmarc), (!stops).then_some(AuthStatus::Pass), "{id}");
+    }
+}
+
 // ---------------- REQ-SEC-28 ----------------
 
 /// REQ-SEC-28: "Remove account and wipe" revokes the grant at Google's revoke endpoint:
