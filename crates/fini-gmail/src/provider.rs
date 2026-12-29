@@ -476,16 +476,50 @@ pub fn message_meta(msg: &Message) -> ProviderResult<m::MessageMeta> {
 /// the words of the headers it gives as metadata (RFC 2047); here Fini does.
 fn whole_message(mut msg: Message) -> ProviderResult<(m::MessageMeta, Vec<u8>)> {
     let raw = decode_b64url(msg.raw.take().as_deref().ok_or_else(|| ProviderError::Protocol("no raw".into()))?)?;
-    let headers = fini_mime::headers::parse_header_section(&raw[..fini_mime::headers::body_offset(&raw)]);
+    let meta = readable(|| from_source(&mut msg, &raw))?;
+    Ok((meta, raw))
+}
+
+fn from_source(msg: &mut Message, raw: &[u8]) -> ProviderResult<m::MessageMeta> {
+    fini_mime::fault::at("headers", raw);
+    let headers = fini_mime::headers::parse_header_section(&raw[..fini_mime::headers::body_offset(raw)]);
     let headers = headers.into_iter().map(|h| Header { name: h.name, value: h.value.trim().to_string() }).collect();
     msg.payload = Some(MessagePart { headers, ..Default::default() });
-    let mut meta = message_meta(&msg)?;
+    let mut meta = message_meta(msg)?;
     let words = fini_mime::headers::decode_words;
     meta.subject = meta.subject.map(|s| words(&s));
     for a in meta.from.iter_mut().chain(&mut meta.to).chain(&mut meta.cc) {
         a.name = a.name.take().map(|n| words(&n));
     }
-    Ok((meta, raw))
+    Ok(meta)
+}
+
+/// Turn one message's bytes into what Fini keeps of it. If Fini's code stops on them,
+/// that is an error of this message alone, told by its place (D220).
+fn readable<T>(f: impl FnOnce() -> ProviderResult<T>) -> ProviderResult<T> {
+    fini_core::guard::caught_now(f).unwrap_or_else(|place| Err(ProviderError::Protocol(format!("this message could not be read: stopped at {place}"))))
+}
+
+/// What a row lacks because the message's headers could not be read when it came, from
+/// its source. What Gmail told stays. `None` when nothing is missing or found.
+pub fn fill_from_source(row: &m::MessageMeta, raw: &[u8]) -> Option<m::MessageMeta> {
+    if row.from.is_some() {
+        return None;
+    }
+    let mut found = from_source(&mut Message::default(), raw).ok()?;
+    let mut full = row.clone();
+    full.from = found.from.take();
+    full.subject = full.subject.or(found.subject.take());
+    full.rfc822_message_id = full.rfc822_message_id.or(found.rfc822_message_id.take());
+    for (of, got) in [(&mut full.to, found.to), (&mut full.cc, found.cc)] {
+        if of.is_empty() {
+            *of = got;
+        }
+    }
+    if full.delivered_to.is_empty() {
+        full.delivered_to = found.delivered_to;
+    }
+    (full != *row).then_some(full)
 }
 
 /// Asks for each message, a few at a time, and keeps what came when one failed. Those
@@ -678,7 +712,12 @@ impl Provider for GmailProvider {
             ("metadataHeaders", "Delivered-To".into()),
         ];
         match self.get_json::<Message>(&format!("messages/{id}"), &q).await {
-            Ok(msg) => message_meta(&msg).map(Some),
+            // A row with the ids, the labels and the date is better than no row.
+            Ok(mut msg) => readable(|| message_meta(&msg)).or_else(|e| {
+                tracing::warn!(error = ?e, "gmail: a message's headers could not be read");
+                msg.payload = None;
+                message_meta(&msg)
+            }).map(Some),
             Err(ProviderError::NotFound) => Ok(None),
             Err(e) => Err(e),
         }

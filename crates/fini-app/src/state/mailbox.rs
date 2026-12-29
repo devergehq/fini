@@ -470,6 +470,9 @@ pub struct Mailbox {
     pub starred_by: BTreeMap<ThreadId, String>,
     /// Possibly-critical items in Screener and Other (REQ-TRI-39).
     pub possibly_critical: Tracked<BTreeSet<ThreadId>>,
+    /// Messages Fini could not sort: they show in Important while they have no
+    /// class (D220).
+    pub unsorted: Tracked<BTreeSet<MessageId>>,
     pub provider: RecordingProvider,
     /// Changes the provider refused and Fini reverted ("Couldn't apply Mark
     /// as Read to 1 thread: the server refused it (403)"), newest last,
@@ -498,6 +501,7 @@ impl Mailbox {
             ("messages", *self.messages == *other.messages),
             ("tags", *self.tags == *other.tags),
             ("possibly critical", *self.possibly_critical == *other.possibly_critical),
+            ("unsorted", *self.unsorted == *other.unsorted),
             ("attachments", *self.attachments == *other.attachments),
             ("invites", *self.invites == *other.invites),
             ("index", self.index == other.index),
@@ -529,6 +533,7 @@ impl Mailbox {
             marks,
             tags,
             possibly_critical,
+            unsorted,
             notices,
             registry,
             index,
@@ -557,7 +562,7 @@ impl Mailbox {
             looked: _,
         } = self;
         let index: BTreeMap<_, _> = index.iter().collect();
-        let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{index:?}");
+        let mail = format!("{threads:#?}\n{messages:#?}\n{attachments:?}\n{invites:?}\n{tags:?}\n{possibly_critical:?}\n{unsorted:?}\n{index:?}");
         let rest = format!("{accounts:?}\n{online} {offline_by_choice} {network_lost}\n{allowed:?}\n{screener_waiting:?}\n{senders_rev:?} {sent_rev:?}\n{generation:?}");
         format!("{mail}\n{rest}\n{shown:?}\n{marks:?}\n{notices:?}\n{:?}\n{}", registry.ordered(), redo.len())
     }
@@ -573,7 +578,7 @@ impl Mailbox {
 /// When what is kept is out of date: `rev`, then the threads, the messages, the
 /// allowed senders and the possibly-critical set, each of which notices by
 /// itself when it is written to.
-type Stamp = [u64; 5];
+type Stamp = [u64; 6];
 
 /// Which messages compose says are drafts, and which are no more.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -714,7 +719,7 @@ impl Mailbox {
     }
 
     fn stamp(&self) -> Stamp {
-        [self.rev.get(), self.threads.rev(), self.messages.rev(), self.allowed.rev(), self.possibly_critical.rev()]
+        [self.rev.get(), self.threads.rev(), self.messages.rev(), self.allowed.rev(), self.possibly_critical.rev(), self.unsorted.rev()]
     }
 
     /// Rebuild the thread index and re-sort accounts into registry order,
@@ -821,7 +826,7 @@ impl Mailbox {
     /// The class a thread is listed under (03 REQ-TRI-43), if in the inbox.
     pub fn class(&self, id: &ThreadId) -> Option<MailClass> {
         let t = self.thread(id)?;
-        thread_view_class(t.class_override, self.thread_messages(id))
+        thread_view_class(t.class_override, self.thread_messages(id), |m| self.unsorted.contains(&m.id))
     }
 
     /// The class for display even when done.
@@ -868,7 +873,7 @@ impl Mailbox {
     /// What one pass over a thread's messages tells the list.
     fn facts(&self, t: &Thread) -> Facts {
         let msgs: Vec<&Message> = t.messages.iter().filter_map(|m| self.messages.get(m)).collect();
-        let class = thread_view_class(t.class_override, msgs.iter().copied());
+        let class = thread_view_class(t.class_override, msgs.iter().copied(), |m| self.unsorted.contains(&m.id));
         let labels = msgs.iter().flat_map(|m| &m.labels).filter_map(bit).fold(0, |all, b| all | b);
         Facts { class, labels }
     }

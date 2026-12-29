@@ -1124,6 +1124,20 @@ fn stored_message(e: &Env, id: &str) {
     e.store.upsert_synced_message(&m).unwrap();
 }
 
+/// A message whose files cannot be listed has no records, and the next one has its own.
+#[test]
+fn att_01_a_message_whose_files_cannot_be_listed_has_no_records() {
+    let e = env();
+    let cache = e.cache(cache::DEFAULT_CAP);
+    let a = AccountId::new("a");
+    ["m1", "m2"].iter().for_each(|id| stored_message(&e, id));
+    let odd = [&source()[..], b"fini-test-fault:parts;"].concat();
+    cache::from_source(&cache, &a, "m1", &odd).unwrap();
+    cache::from_source(&cache, &a, "m2", &source()).unwrap();
+    let count = |id: &str| e.store.attachments_for_message(&a, &MessageId::new(id)).unwrap().len();
+    assert_eq!((count("m1"), count("m2")), (0, 4));
+}
+
 /// Every attachment is recorded from the source, with what the record says of it: nothing is asked of Gmail and no second copy is kept.
 #[test]
 fn att_01_records_come_from_the_source() {

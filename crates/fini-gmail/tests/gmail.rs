@@ -922,6 +922,33 @@ async fn prv_40_a_whole_message_gives_the_same_row_as_its_metadata() {
     assert!(m.mailboxes.contains("INBOX"));
 }
 
+/// One message whose headers stop Fini's code comes with what Gmail made of them, and the
+/// others are whole. A row that lacks its sender takes it from the source, and nothing
+/// that Gmail told is changed (D220).
+#[tokio::test]
+async fn prv_40_a_message_that_cannot_be_read_leaves_the_row() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_mailbox(3, 3, 1_790_000_000_000);
+    let (p, _) = provider(&mock).await;
+    let clean = fini_gmail::mock::raw_of(&mock, &ids[1]).unwrap();
+    let odd = [&clean[..], b"fini-test-fault:headers;"].concat();
+    mock.with(|s| s.messages.get_mut(&ids[1]).unwrap().raw = String::from_utf8(odd).unwrap().into());
+    let (got, err) = p.get_whole_kept(&ids).await;
+    assert_eq!(err, None);
+    let sources: Vec<bool> = got.iter().map(|(_, m)| m.as_ref().unwrap().1.is_some()).collect();
+    assert_eq!(sources, [true, false, true]);
+    let row = got[1].1.clone().unwrap().0;
+    assert_eq!(row.subject.as_deref(), Some("Mail 1"));
+
+    use fini_gmail::provider::fill_from_source;
+    assert_eq!(fill_from_source(&row, &clean), None, "nothing is missing");
+    let bare = fini_provider::model::MessageMeta { from: None, subject: None, ..row.clone() };
+    let full = fill_from_source(&bare, &clean).unwrap();
+    assert_eq!((&full.from, &full.subject), (&row.from, &row.subject));
+    let named = fini_provider::model::MessageMeta { subject: Some("As Gmail told".into()), ..bare };
+    assert_eq!(fill_from_source(&named, &clean).unwrap().subject.as_deref(), Some("As Gmail told"));
+}
+
 /// One message whose source will not come does not hold up the others: its row comes
 /// without it. A refusal stops the rest and keeps what came.
 #[tokio::test]

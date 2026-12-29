@@ -33,7 +33,7 @@ mod from_nothing {
 
     fn belongs(mb: &Mailbox, view: &View, t: &Thread) -> bool {
         let msgs: Vec<&Message> = t.messages.iter().filter_map(|m| mb.messages.get(m)).collect();
-        let class = thread_view_class(t.class_override, msgs.iter().copied());
+        let class = thread_view_class(t.class_override, msgs.iter().copied(), |m| mb.unsorted.contains(&m.id));
         let labels: BTreeSet<Label> = msgs.iter().flat_map(|m| m.labels.iter().cloned()).collect();
         let has = |l: &Label| labels.contains(l);
         let screener = has(&Label::Screener);
@@ -71,7 +71,7 @@ mod from_nothing {
         let mut threads: Vec<&Thread> = mb.threads.iter().filter(|t| passes(filter, &t.account_id)).collect();
         threads.sort_by(|a, b| b.last_date_ms.cmp(&a.last_date_ms).then(a.id.cmp(&b.id)));
         let row = |t: &Thread, critical_band| Row { thread: t.id.clone(), account: t.account_id.clone(), critical_band };
-        let critical = |t: &Thread| thread_view_class(t.class_override, t.messages.iter().filter_map(|m| mb.messages.get(m))) == Some(MailClass::Critical);
+        let critical = |t: &Thread| thread_view_class(t.class_override, t.messages.iter().filter_map(|m| mb.messages.get(m)), |m| mb.unsorted.contains(&m.id)) == Some(MailClass::Critical);
         let mut out = vec![];
         if view.is_inbox_view() {
             out.extend(threads.iter().filter(|t| critical(t)).map(|t| row(t, true)));

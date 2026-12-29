@@ -97,6 +97,9 @@ pub struct MessageMeta {
     pub new_sender: bool,
     /// The sender key used by Screener decisions and sender memory.
     pub sender_key: SenderKey,
+    /// Fini could not sort it. It says where the message shows while it has no
+    /// class label (D220), and is never saved: the next load tries again.
+    pub unsorted: bool,
 }
 
 /// Per-thread local state.
@@ -399,7 +402,12 @@ impl Inbox {
     /// Where the thread shows (REQ-TRI-43), from core's placement rule.
     pub fn thread_class(&self, k: &ThreadKey) -> Option<MailClass> {
         let t = self.threads.get(k)?;
-        fini_core::class::thread_view_class(t.class_override, self.thread_messages(k))
+        fini_core::class::thread_view_class(t.class_override, self.thread_messages(k), |m| self.unsorted(&k.account, &m.id))
+    }
+
+    /// Fini could not sort this message (D220).
+    pub fn unsorted(&self, account: &AccountId, message: &MessageId) -> bool {
+        self.meta.get(&MessageKey { account: account.clone(), message: message.clone() }).is_some_and(|m| m.unsorted)
     }
 
     /// The thread waits in the Screener: every inbox message carries

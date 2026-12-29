@@ -6,6 +6,8 @@
 //! [`TxtSource`], never when a message is opened (REQ-USR-10). Claimed
 //! `Authentication-Results` headers are never trusted for a verdict (D46).
 
+use crate::attachments::meta::{summary, Summary};
+use fini_core::guard::caught_now;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::label::Label;
 use fini_core::mail::{Address, Message};
@@ -118,4 +120,45 @@ pub fn mail_item_verified(account: &AccountId, meta: &MessageMeta, names: &HashM
         item.auth = auth_results(local);
     }
     Ingested { item, local_auth: local }
+}
+
+/// What a load made of one message.
+pub struct Read {
+    pub mail: Ingested,
+    /// What the list shows of its files, from its source.
+    pub parts: Option<Summary>,
+    /// The row, where the source had what it lacked: to be stored.
+    pub row: Option<MessageMeta>,
+    /// The places in Fini's code that stopped on it, for the log.
+    pub stopped: Vec<String>,
+}
+
+/// Read one message for the list. This is work on its bytes alone: a message it stops on
+/// goes on as its row (D220). The store, the network and every lock are outside.
+pub fn read_mail(account: &AccountId, meta: &MessageMeta, names: &HashMap<String, String>, raw: Option<&[u8]>, local: Option<LocalAuthResult>) -> Read {
+    let mut stopped = vec![];
+    let filled = match raw.map(|r| caught_now(|| fini_sync::fill_from_source(meta, r))) {
+        Some(Ok(row)) => Some(row),
+        Some(Err(place)) => {
+            stopped.push(place);
+            None
+        }
+        // Its source did not come. With neither sender nor subject, nothing did: there is
+        // nothing to sort it by.
+        None if meta.mailboxes.contains("INBOX") && meta.from.is_none() && meta.subject.is_none() => None,
+        None => Some(None),
+    };
+    let parts = raw.and_then(|r| caught_now(|| summary(r)).map_err(|place| stopped.push(place)).ok());
+    let readable = filled.is_some();
+    let row = filled.flatten();
+    let meta = row.as_ref().unwrap_or(meta);
+    let whole = readable.then(|| caught_now(|| mail_item_verified(account, meta, names, raw, local.clone())).map_err(|place| stopped.push(place)).ok()).flatten();
+    let mail = whole.unwrap_or_else(|| {
+        let message = caught_now(|| message_of(account, meta, names)).unwrap_or_else(|place| {
+            stopped.push(place);
+            message_of(account, &MessageMeta { snippet: String::new(), ..meta.clone() }, names)
+        });
+        Ingested { item: MailItem::unreadable(message), local_auth: raw.and(local) }
+    });
+    Read { mail, parts, row, stopped }
 }

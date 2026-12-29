@@ -308,6 +308,11 @@ pub fn classified_as(message: &fini_core::ids::MessageId, shell_class: Option<fi
                     return Some(format!("Classified as {} · Reclassified by you as {}", c.short_name(), c.short_name()));
                 }
                 let c = &m.classification;
+                if m.unsorted {
+                    let waits = t.inbox.message(&k).is_some_and(|x| x.in_inbox() && x.labels.contains(&fini_core::label::Label::Screener));
+                    let place = if waits { "the Screener" } else { c.class.short_name() };
+                    return Some(format!("Shown in {place} · {}", c.reason));
+                }
                 return Some(format!("Classified as {} · {}", c.class.short_name(), c.reason));
             }
         }

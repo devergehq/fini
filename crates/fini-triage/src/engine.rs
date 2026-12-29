@@ -11,7 +11,9 @@ use crate::snooze::{SnoozePreset, Snoozes};
 use crate::view::{AccountFilter, View};
 use fini_core::undo::UNDO_CAPACITY;
 use fini_core::{Account, AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
-use fini_rules::{ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey};
+use crate::state::Record;
+use fini_core::guard::caught_now;
+use fini_rules::{Classification, ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey, Stage};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Settings the engine reads (12 Settings › Inbox & Triage, Notifications).
@@ -151,6 +153,50 @@ pub fn lane_name(c: MailClass) -> &'static str {
     }
 }
 
+/// Why a message has the place it has when Fini could not sort it (D220).
+pub const UNSORTED: &str = "Fini couldn't sort this message";
+
+/// Where a message that goes into the model comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Load {
+    /// It just arrived: it is screened and may be announced.
+    New,
+    /// It was here already, without a class.
+    Held,
+    /// It was here already, with its class.
+    Stored,
+}
+
+/// What was worked out about one message, before anything is changed.
+pub(crate) struct Sorted {
+    pub classification: Classification,
+    /// The label change, already on the message.
+    pub delta: LabelDelta,
+    pub possibly_critical: Vec<KeywordHit>,
+    pub sender_key: SenderKey,
+    pub new_sender: bool,
+    pub screened: bool,
+    pub quiet: bool,
+    pub record: Record,
+    pub unsorted: bool,
+}
+
+impl Sorted {
+    pub fn new(classification: Classification, m: &Message) -> Self {
+        Sorted {
+            classification,
+            delta: LabelDelta::effective(m, &[], &[]),
+            possibly_critical: vec![],
+            sender_key: SenderKey::Address(String::new()),
+            new_sender: false,
+            screened: false,
+            quiet: false,
+            record: Record::None,
+            unsorted: false,
+        }
+    }
+}
+
 /// What ingesting one message did.
 #[derive(Clone, Debug)]
 pub struct IngestOutcome {
@@ -221,6 +267,8 @@ pub struct Triage {
     pub(crate) owed: BTreeMap<AccountId, BTreeSet<MessageId>>,
     /// Accounts that stopped being Local only while Fini runs.
     pub(crate) switched: BTreeSet<AccountId>,
+    /// Places where sorting a message stopped, for the log.
+    stopped: Vec<String>,
 }
 
 /// The provider half of a local delta: Local-only accounts keep every
@@ -256,6 +304,7 @@ impl Triage {
             unsaved: BTreeMap::new(),
             owed: BTreeMap::new(),
             switched: BTreeSet::new(),
+            stopped: vec![],
         }
     }
 
@@ -314,24 +363,97 @@ impl Triage {
         self.ingest_inner(it, now_ms, false)
     }
 
-    fn ingest_inner(&mut self, mut it: MailItem, now_ms: i64, existing: bool) -> IngestOutcome {
+    fn ingest_inner(&mut self, it: MailItem, now_ms: i64, existing: bool) -> IngestOutcome {
         let acct = it.message.account_id.clone();
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
-        let info = self.inbox.account(&acct);
-        let screener_on = !existing && info.is_some_and(|i| i.account.screener_on);
-        let thread_override = self.thread_override(&key);
-        let screened_in = self.screener.is_screened_in(&acct, &it);
-        let ctx = ClassifyContext { thread_override, screened_in, screener_on };
-        let c = self.pipeline.classify(&it, &ctx);
+        let (it, d) = self.sorted(it, &key, if existing { Load::Held } else { Load::New });
+        // From here on nothing reads what the message says.
+        let notification = if existing || !it.message.in_inbox() {
+            None
+        } else {
+            let policy = &self.settings.notify;
+            let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
+            let rule_notify = d.classification.actions.contains(&RuleAction::Notify);
+            policy.decide_at(minute, &acct, d.classification.class, d.screened, !d.possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
+                thread: key.clone(),
+                account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
+                sender: match policy.preview {
+                    true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
+                    false => HIDDEN_TITLE.into(),
+                },
+                subject: if policy.preview { it.message.subject.clone() } else { String::new() },
+                sound: policy.sound.clone().filter(|_| sound),
+            })
+        };
+        let (class, delta, screened, quiet) = (d.classification.class, d.delta.clone(), d.screened, d.quiet);
+        if !d.unsorted || !delta.add.is_empty() || !delta.remove.is_empty() {
+            let pd = provider_delta(&delta, self.local_only(&acct));
+            let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
+            self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
+            self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
+        }
+        self.enter(it, &key, d);
+        IngestOutcome { key, class, delta, screened, quiet, notification }
+    }
 
-        let first_time = self.screener.is_first_time(&acct, &it) && !self.pipeline.any_rule_matches(&it);
+    /// Work a message out. One that Fini cannot sort goes on with what its row says
+    /// and costs no other message anything (D220). Working it out changes nothing
+    /// here, so there is nothing to put right after a panic but `it`'s labels.
+    pub(crate) fn sorted(&mut self, mut it: MailItem, key: &ThreadKey, load: Load) -> (MailItem, Sorted) {
+        let labels = it.message.labels.clone();
+        if !it.unreadable {
+            let this = &*self;
+            let got = caught_now(|| {
+                fini_core::fault::at("sort", it.body_text.as_bytes());
+                match load {
+                    Load::Stored => this.sort_stored(&mut it, key),
+                    _ => this.sort(&mut it, key, load == Load::New),
+                }
+            });
+            match got {
+                Ok(d) => return (it, d),
+                Err(place) => self.stopped.push(place),
+            }
+            it.message.labels = labels;
+        }
+        let mut it = MailItem::unreadable(it.message);
+        let d = self.unsorted(&mut it, key, load);
+        (it, d)
+    }
+
+    /// Put a message in the model as it was worked out. Nothing here reads what the
+    /// message says.
+    pub(crate) fn enter(&mut self, it: MailItem, key: &ThreadKey, d: Sorted) {
+        self.settle_record(&key.account, &it.message.id, d.record);
+        let meta = MessageMeta { sender_key: d.sender_key, classification: d.classification, possibly_critical: d.possibly_critical, new_sender: d.new_sender, unsorted: d.unsorted };
+        self.inbox.insert_classified(it.message, meta);
+        self.settle_override(key);
+    }
+
+    /// The places in Fini's code where sorting a message stopped, since the last call.
+    pub fn take_stopped(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.stopped)
+    }
+
+    /// What the rules make of a message. `it` gets the labels that follow.
+    fn sort(&self, it: &mut MailItem, key: &ThreadKey, new: bool) -> Sorted {
+        let acct = &key.account;
+        // New mail has no saved labels, unless its account is loaded again.
+        let record = if new { Record::None } else { self.put_on_record(it, key) };
+        let screener_on = new && self.inbox.account(acct).is_some_and(|i| i.account.screener_on);
+        let thread_override = self.thread_override(key);
+        let screened_in = self.screener.is_screened_in(acct, it);
+        let ctx = ClassifyContext { thread_override, screened_in, screener_on };
+        let c = self.pipeline.classify(it, &ctx);
+
+        let first_time = self.screener.is_first_time(acct, it) && !self.pipeline.any_rule_matches(it);
         let mut add: Vec<Label> = vec![Label::Class(c.class)];
         let mut remove: Vec<Label> = MailClass::ALL.into_iter().filter(|x| *x != c.class).map(Label::Class).collect();
         let mut screened = false;
-        let mut quiet = matches!(self.screener.decision_for(&acct, &it), Some((_, Decision::Out))) || self.inbox.any_label(&key, &Label::Muted);
+        let mut quiet = matches!(self.screener.decision_for(acct, it), Some((_, Decision::Out))) || self.inbox.any_label(key, &Label::Muted);
         if it.message.in_inbox() && c.class != MailClass::Critical {
-            let thread_muted = self.inbox.any_label(&key, &Label::Muted);
-            if let Some((_, Decision::Out)) = self.screener.decision_for(&acct, &it) {
+            let thread_muted = self.inbox.any_label(key, &Label::Muted);
+            if let Some((_, Decision::Out)) = self.screener.decision_for(acct, it) {
                 // Screened-out sender: out of the inbox at sync (REQ-TRI-19).
                 add.push(Label::ScreenedOut);
                 remove.push(Label::Inbox);
@@ -344,6 +466,11 @@ impl Triage {
                 add.push(Label::Screener);
                 screened = true;
             }
+        }
+        // It waited in the Screener because it could not be sorted. What the Screener
+        // would not have held leaves it now (D220).
+        if !new && (c.class == MailClass::Critical || c.stage.is_recognised() || !first_time) {
+            remove.push(Label::Screener);
         }
         for a in &c.actions {
             match a {
@@ -365,34 +492,55 @@ impl Triage {
         quiet |= [Label::ScreenedOut, Label::Muted].iter().any(|l| it.message.labels.contains(l));
         quiet = screened || quiet && !it.message.in_inbox();
 
-        let possibly_critical = self.keywords.scan(&it, &c).unwrap_or_default();
+        let possibly_critical = self.keywords.scan(it, &c).unwrap_or_default();
         let new_sender = c.class == MailClass::Critical && first_time;
-        let rule_notify = c.actions.contains(&RuleAction::Notify);
-        let meta = MessageMeta { sender_key: SenderKey::for_item(&it), classification: c.clone(), possibly_critical: possibly_critical.clone(), new_sender };
-        let notification = if existing || !it.message.in_inbox() {
-            None
-        } else {
-            let policy = &self.settings.notify;
-            let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
-            policy.decide_at(minute, &acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
-                thread: key.clone(),
-                account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
-                sender: match policy.preview {
-                    true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
-                    false => HIDDEN_TITLE.into(),
-                },
-                subject: if policy.preview { it.message.subject.clone() } else { String::new() },
-                sound: policy.sound.clone().filter(|_| sound),
-            })
+        Sorted { delta, possibly_critical, sender_key: SenderKey::for_item(it), new_sender, screened, quiet, record, ..Sorted::new(c, &it.message) }
+    }
+
+    /// What is known of a message that cannot be sorted: its row. The user's own
+    /// decisions about the thread and the address hold; it gets no class label, as its
+    /// class is not known, and is marked possibly critical, as nothing rules that out
+    /// (D220). `it` holds nothing but the row.
+    fn unsorted(&self, it: &mut MailItem, key: &ThreadKey, load: Load) -> Sorted {
+        let acct = &key.account;
+        let record = if load == Load::New { Record::None } else { self.put_on_record(it, key) };
+        let chosen = self.thread_override(key);
+        let blocked = matches!(self.screener.decision_for(acct, it), Some((_, Decision::Out)));
+        let screener_on = load == Load::New && self.inbox.account(acct).is_some_and(|i| i.account.screener_on);
+        let screened = it.message.in_inbox() && !blocked && screener_on && chosen.is_none() && self.screener.is_first_time(acct, it);
+        let (add, remove) = match () {
+            _ if load == Load::Stored || !it.message.in_inbox() || chosen == Some(MailClass::Critical) => (vec![], vec![]),
+            _ if blocked => (vec![Label::ScreenedOut], vec![Label::Inbox, Label::Screener]),
+            _ if screened => (vec![Label::Screener], vec![]),
+            _ => (vec![], vec![]),
         };
-        let local_only = self.local_only(&acct);
-        let pd = provider_delta(&delta, local_only);
-        let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
-        self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
-        self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
-        self.inbox.insert_classified(it.message, meta);
-        self.settle_override(&key);
-        IngestOutcome { key, class: c.class, delta, screened, quiet, notification }
+        let delta = LabelDelta::effective(&it.message, &add, &remove);
+        delta.apply(&mut it.message.labels);
+        let stored = fini_core::class::class_of(&it.message.labels);
+        let (stage, reason) = match chosen {
+            Some(c) => (Stage::UserOverride, format!("Reclassified by you as {}", c.short_name())),
+            None => (Stage::Default, UNSORTED.into()),
+        };
+        let class = stored.or(chosen).unwrap_or(MailClass::Important);
+        let c = Classification { class, stage, reason, detector: None, overridden: None, auth_warning: false, actions: vec![], matched_rules: vec![] };
+        let marked = it.message.in_inbox() && chosen.is_none() && class != MailClass::Critical;
+        let possibly_critical = if marked { vec![KeywordHit::not_read()] } else { vec![] };
+        let quiet = screened || !it.message.in_inbox();
+        Sorted { delta, possibly_critical, sender_key: SenderKey::for_item(it), screened, quiet, record, unsorted: true, ..Sorted::new(c, &it.message) }
+    }
+
+    /// The source of a message has come that could not be sorted without it: sort it as
+    /// mail that was here already, with nothing announced. One the user has given a
+    /// class since keeps it. Whether it is sorted now.
+    pub fn sort_again(&mut self, mut it: MailItem, now_ms: i64) -> bool {
+        let mk = MessageKey { account: it.message.account_id.clone(), message: it.message.id.clone() };
+        let Some(held) = self.inbox.message(&mk).filter(|_| self.inbox.unsorted(&mk.account, &mk.message)) else { return false };
+        if fini_core::class::class_of(&held.labels).is_some() {
+            return false;
+        }
+        it.message.labels = held.labels.clone();
+        self.ingest_inner(it, now_ms, true);
+        !self.inbox.unsorted(&mk.account, &mk.message)
     }
 
     /// The source of a message has come that was classified as `was` without it
@@ -410,13 +558,26 @@ impl Triage {
             return false;
         }
         it.message = held;
-        let ctx = ClassifyContext { thread_override: None, screened_in: self.screener.is_screened_in(&acct, &it), screener_on: false };
-        let c = self.pipeline.classify(&it, &ctx);
-        let first_time = self.screener.is_first_time(&acct, &it) && !self.pipeline.any_rule_matches(&it);
-        // Markers the user's yes to this sender cleared do not come back (REQ-TRI-40).
-        let possibly_critical = match self.screener.decision_for(&acct, &it) {
-            Some((_, Decision::In { .. })) => self.inbox.meta(&mk).map(|m| m.possibly_critical.clone()),
-            _ => self.keywords.scan(&it, &c),
+        let this = &*self;
+        let got = caught_now(|| {
+            fini_core::fault::at("sort", it.body_text.as_bytes());
+            let ctx = ClassifyContext { thread_override: None, screened_in: this.screener.is_screened_in(&acct, &it), screener_on: false };
+            let c = this.pipeline.classify(&it, &ctx);
+            let first_time = this.screener.is_first_time(&acct, &it) && !this.pipeline.any_rule_matches(&it);
+            // Markers the user's yes to this sender cleared do not come back (REQ-TRI-40).
+            let possibly_critical = match this.screener.decision_for(&acct, &it) {
+                Some((_, Decision::In { .. })) => this.inbox.meta(&mk).map(|m| m.possibly_critical.clone()),
+                _ => this.keywords.scan(&it, &c),
+            };
+            (c, first_time, possibly_critical, SenderKey::for_item(&it))
+        });
+        let (c, first_time, possibly_critical, sender_key) = match got {
+            Ok(got) => got,
+            // The class it has stays.
+            Err(place) => {
+                self.stopped.push(place);
+                return false;
+            }
         };
         let others: Vec<Label> = MailClass::ALL.into_iter().filter(|x| *x != c.class).map(Label::Class).collect();
         let delta = LabelDelta::effective(&it.message, &[Label::Class(c.class)], &others);
@@ -429,7 +590,7 @@ impl Triage {
             self.queue.enqueue("Classify", vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
         }
         let new_sender = c.class == MailClass::Critical && first_time;
-        let meta = MessageMeta { sender_key: SenderKey::for_item(&it), classification: c, possibly_critical: possibly_critical.unwrap_or_default(), new_sender };
+        let meta = MessageMeta { sender_key, classification: c, possibly_critical: possibly_critical.unwrap_or_default(), new_sender, unsorted: false };
         self.inbox.insert_classified(it.message, meta);
         changed
     }

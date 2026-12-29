@@ -9,7 +9,7 @@ description = "Fini domain model: accounts, mail, labels, classes, triage, undo,
 default = []
 # `HumanCaller::for_tests()`: lets test code in other crates hold a
 # HumanCaller without racing `claim()`. Enable it only under
-# [dev-dependencies]; fini-mcp and fini-agent must never enable it.
+# [dev-dependencies]; it also turns on `fault`. fini-mcp and fini-agent must never enable it.
 test-support = []
 
 [dependencies]

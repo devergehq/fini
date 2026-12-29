@@ -5,8 +5,8 @@
 //! a Local-only account's `Fini/*` labels one message at a time (D187); this
 //! crate defines both and marks what changed.
 
-use crate::engine::Triage;
-use crate::model::{MessageKey, MessageMeta, ThreadKey};
+use crate::engine::{Load, Sorted, Triage};
+use crate::model::{MessageKey, ThreadKey};
 use crate::screener::{AccountScreener, Decision, ScreenerBook};
 use crate::snooze::Snoozes;
 use crate::view::{AccountFilter, View};
@@ -105,6 +105,18 @@ impl AccountState {
     }
 }
 
+/// What a message's saved labels came to when it loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Record {
+    None,
+    /// None of it counts any more.
+    Dropped,
+    /// Its labels are on the message, and stay on this Mac.
+    Kept,
+    /// Its labels are on the message, and the provider is still to get them.
+    Owed,
+}
+
 impl Triage {
     /// What to save for `account` now. State restored at launch whose mail has
     /// not loaded yet is in it, so saving halfway through a load loses nothing.
@@ -184,10 +196,13 @@ impl Triage {
         self.pending_overrides.extend(s.overrides);
     }
 
-    /// Whether saved `Fini/*` labels are waiting for this message to load
-    /// (Local-only accounts).
-    pub fn has_saved_labels(&self, account: &AccountId, message: &MessageId) -> bool {
-        !self.pending_local.is_empty() && self.pending_local.contains_key(&(account.0.clone(), message.0.clone()))
+    /// Whether a saved class waits for this message to load (Local-only accounts).
+    pub fn has_saved_class(&self, account: &AccountId, message: &MessageId) -> bool {
+        if self.pending_local.is_empty() {
+            return false;
+        }
+        let names = self.pending_local.get(&(account.0.clone(), message.0.clone()));
+        names.is_some_and(|n| n.iter().any(|n| matches!(Label::parse(n), Label::Class(_))))
     }
 
     /// Take an account's mail out of the model, to be loaded again from its store. What
@@ -292,8 +307,11 @@ impl Triage {
     /// left its label), and marks this Mac's own decisions still say. A mute, a
     /// `Fini/Done` or a rule's label may have been undone without a trace, and
     /// would hide mail: they are dropped.
-    fn take_record(&mut self, it: &mut MailItem, key: &ThreadKey, names: Vec<String>) {
-        let (acct, id) = (key.account.clone(), it.message.id.clone());
+    ///
+    /// This only puts the labels on `it`: [`Triage::settle_record`] takes the record.
+    pub(crate) fn put_on_record(&self, it: &mut MailItem, key: &ThreadKey) -> Record {
+        let acct = key.account.clone();
+        let Some(names) = self.pending_local.get(&(acct.0.clone(), it.message.id.0.clone())) else { return Record::None };
         let fini = |l: &Label| fini_core::label::is_fini_name(&l.name());
         let mut record: BTreeSet<Label> = names.iter().map(|n| Label::parse(n)).collect();
         let ours = self.local_only(&acct);
@@ -311,13 +329,24 @@ impl Triage {
                 _ => false,
             });
             if record.is_empty() {
-                self.unsaved.entry(acct).or_default().labels.insert(id);
-                return;
+                return Record::Dropped;
             }
         }
         it.message.labels.extend(record);
-        if !ours {
-            self.owed.entry(acct).or_default().insert(id);
+        if ours { Record::Kept } else { Record::Owed }
+    }
+
+    /// The message goes into the model with what [`Triage::put_on_record`] made of
+    /// its record: the record waits no longer.
+    pub(crate) fn settle_record(&mut self, account: &AccountId, message: &MessageId, r: Record) {
+        if r == Record::None {
+            return;
+        }
+        self.pending_local.remove(&(account.0.clone(), message.0.clone()));
+        match r {
+            Record::Dropped => drop(self.unsaved.entry(account.clone()).or_default().labels.insert(message.clone())),
+            Record::Owed => drop(self.owed.entry(account.clone()).or_default().insert(message.clone())),
+            Record::Kept | Record::None => {}
         }
     }
 
@@ -402,23 +431,25 @@ impl Triage {
     /// Re-load a cached message at launch: no new classification side
     /// effects, no provider writes, no screening. Local-only `fini/*`
     /// labels and thread overrides come back from the restored state.
-    pub fn hydrate(&mut self, mut it: MailItem) {
-        let acct = it.message.account_id.clone();
-        let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
-        if let Some(names) = self.pending_local.remove(&(acct.0.clone(), it.message.id.0.clone())) {
-            self.take_record(&mut it, &key, names);
-        }
-        let thread_override = self.thread_override(&key);
-        let ctx = ClassifyContext { thread_override, screened_in: true, screener_on: false };
-        let mut c = self.pipeline.classify(&it, &ctx);
+    ///
+    /// The restored labels stay with the message whatever its content does: they
+    /// leave the saved state in the step that puts the message in the model.
+    pub fn hydrate(&mut self, it: MailItem) {
+        let key = ThreadKey { account: it.message.account_id.clone(), thread: it.message.thread_id.clone() };
+        let (it, d) = self.sorted(it, &key, Load::Stored);
+        self.enter(it, &key, d);
+    }
+
+    /// The class stored with the message is the record; the rest is worked out.
+    pub(crate) fn sort_stored(&self, it: &mut MailItem, key: &ThreadKey) -> Sorted {
+        let record = self.put_on_record(it, key);
+        let ctx = ClassifyContext { thread_override: self.thread_override(key), screened_in: true, screener_on: false };
+        let mut c = self.pipeline.classify(it, &ctx);
         match fini_core::class::class_of(&it.message.labels) {
-            Some(existing) => c.class = existing, // the stored class is the record
+            Some(existing) => c.class = existing,
             None => c.class_delta(&it.message).apply(&mut it.message.labels),
         }
-        let possibly_critical = self.keywords.scan(&it, &c).unwrap_or_default();
-        let meta = MessageMeta { sender_key: SenderKey::for_item(&it), classification: c, possibly_critical, new_sender: false };
-        self.inbox.insert_classified(it.message, meta);
-        self.settle_override(&key);
+        Sorted { possibly_critical: self.keywords.scan(it, &c).unwrap_or_default(), sender_key: SenderKey::for_item(it), record, ..Sorted::new(c, &it.message) }
     }
 
     /// A restored class moves onto its thread once the thread has loaded; the
