@@ -996,6 +996,7 @@ impl ComposeEngine {
     /// Why Send cannot go ahead, or must ask first (REQ-CMP-07/23/24/26).
     /// `Err(msg)` blocks; `Ok(Some(msg))` asks once; `Ok(None)` sends.
     pub fn preflight(&mut self, id: ComposerId) -> Result<Option<String>, String> {
+        self.recipients_stay(id);
         if self.needs_from(id) {
             return Err("Choose a From address before sending.".into());
         }

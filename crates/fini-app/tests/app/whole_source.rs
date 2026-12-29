@@ -620,6 +620,79 @@ fn cmp_06_a_reply_to_that_comes_after_send_changes_nothing() {
     assert_eq!(emails(&header(&sent_one(&env, &env.me), "To").unwrap()), ["kate@client.example"]);
 }
 
+/// A press on Send, also one that asks or has to wait, is for the recipients
+/// on screen. The quote still comes.
+#[test]
+fn cmp_06_recipients_stay_once_send_was_pressed() {
+    for missing in [true, false] {
+        let (env, mut w, id) = late("fini.reply", &with(DESK), true, |env, w, id| {
+            env.type_body(w, "Hello");
+            if missing {
+                env.eng.borrow_mut().originals_settled(&[], &[key()]);
+            }
+            w.run("fini.send");
+            let says = if missing { compose::whole::REPLY_WITHOUT } else { compose::whole::WAITING };
+            assert_eq!(w.hint.as_deref(), Some(says));
+            assert_eq!(to_cc(env, id).0, ["kate@client.example"]);
+        });
+        assert_eq!(to_cc(&env, id).0, ["kate@client.example"], "missing: {missing}");
+        assert_eq!(w.toast, None);
+        assert!(env.eng.borrow().get(id).unwrap().quote.is_some());
+        w.run("fini.send");
+        env.advance(10_001);
+        w.run("fini.compose.tick");
+        env.pump();
+        let raw = sent_one(&env, &env.me);
+        assert_eq!(emails(&header(&raw, "To").unwrap()), ["kate@client.example"], "missing: {missing}");
+        assert!(String::from_utf8_lossy(&raw).contains("The very last sentence."));
+    }
+}
+
+#[test]
+fn cmp_06_recipients_stay_after_undo_send() {
+    let (env, mut w, id) = waiting("fini.reply");
+    let shown = to_cc(&env, id);
+    env.type_body(&mut w, "Hello");
+    fail(&env, &mut w);
+    w.run("fini.send");
+    w.run("fini.send");
+    assert_eq!(env.eng.borrow().sends.len(), 1);
+    w.run("fini.undo");
+    assert!(env.eng.borrow().sends.is_empty(), "the send was undone");
+    let id = env.active(&w);
+    env.sealed.get().unwrap().seal("t1-m1", &with(DESK));
+    env.eng.borrow_mut().originals_settled(&[key()], &[]);
+    env.pump();
+    w.run("fini.compose.tick");
+    assert!(env.eng.borrow().get(id).unwrap().quote.is_some(), "the original came");
+    assert_eq!(to_cc(&env, id), shown);
+}
+
+/// The press changes no text, and the file on this Mac has it all the same.
+#[test]
+fn cmp_06_a_press_on_send_outlives_a_relaunch() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("drafts.json");
+    let (env, mut w, id) = waiting("fini.reply");
+    let shown = to_cc(&env, id);
+    env.eng.borrow_mut().keep_drafts_in(file.clone());
+    env.type_body(&mut w, "Hello");
+    env.settle(&mut w);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Hello"));
+    w.run("fini.send");
+    assert_eq!(w.hint.as_deref(), Some(compose::whole::WAITING));
+    env.settle(&mut w);
+    let after = env_with(false);
+    env.sealed.get().unwrap().seal("t1-m1", &with(DESK));
+    after.eng.borrow_mut().keep_drafts_in(file);
+    let mut w = after.window();
+    after.settle(&mut w);
+    after.settle(&mut w);
+    let id = after.eng.borrow().composers.values().next().unwrap().id;
+    assert!(after.eng.borrow().get(id).unwrap().quote.is_some());
+    assert_eq!(to_cc(&after, id), shown);
+}
+
 /// Gmail's own verdict on the sender: failed.
 const FAILED: &str = "Received: from mx.client.example (mx.client.example [203.0.113.9]) by mx.google.com with ESMTPS id a1; Mon, 7 Dec 2026 22:00:02 +0000\nAuthentication-Results: mx.google.com; spf=fail smtp.mailfrom=client.example; dkim=none; dmarc=fail (p=REJECT) header.from=client.example\nReply-To: desk@elsewhere.example";
 

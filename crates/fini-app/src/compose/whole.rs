@@ -315,6 +315,19 @@ impl ComposeEngine {
         !self.filled.is_empty()
     }
 
+    /// Send was pressed: the recipients on screen are the person's, whatever
+    /// the original asks for when it comes.
+    pub(super) fn recipients_stay(&mut self, id: ComposerId) {
+        let Some(a) = self.composers.get_mut(&id).and_then(|c| c.awaits.as_mut()) else { return };
+        if a.opened.take().is_some() {
+            // No text changed, so the file would not follow by itself.
+            self.kept_revs.remove(&id);
+            if self.kept.contains_key(&id) {
+                self.keep_kept();
+            }
+        }
+    }
+
     /// Send was pressed without the original: `Err` while it may still come,
     /// `Ok(true)` when the person is to be asked first.
     pub(super) fn without_original(&mut self, id: ComposerId) -> Result<Option<&'static str>, String> {
