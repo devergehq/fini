@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 # `fault`: a test's mail can stop a named step. Only under [dev-dependencies].
-test-support = []
+test-support = ["fini-core/test-support"]
 
 [dependencies]
 base64 = "0.23.1"

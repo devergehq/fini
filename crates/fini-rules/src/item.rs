@@ -102,11 +102,19 @@ pub struct MailItem {
     pub body_text: String,
     pub attachment_names: Vec<String>,
     pub auth: AuthResults,
+    /// Its source could not be taken apart, or never came: only `message` counts,
+    /// and it is not to be sorted (D220).
+    pub unreadable: bool,
 }
 
 impl MailItem {
     pub fn new(message: Message) -> Self {
-        MailItem { message, headers: vec![], body_text: String::new(), attachment_names: vec![], auth: AuthResults::default() }
+        MailItem { message, headers: vec![], body_text: String::new(), attachment_names: vec![], auth: AuthResults::default(), unreadable: false }
+    }
+
+    /// A message of which only the list's row can be used.
+    pub fn unreadable(message: Message) -> Self {
+        MailItem { unreadable: true, ..MailItem::new(message) }
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {

@@ -11,7 +11,7 @@
 
 use futures::StreamExt as _;
 use super::guard::{caught, caught_now, Mutex};
-use super::item::{labels_of, mail_item_verified, NoDns};
+use super::item::{labels_of, read_mail, NoDns};
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::label::Label;
 use fini_core::triage::LabelDelta;
@@ -1223,9 +1223,9 @@ impl Integration {
             let raws: Vec<Result<(Option<Vec<u8>>, bool), String>> = futures::stream::iter(fetches).buffered(RAW_FETCH_CONCURRENCY).collect().await;
             // A Local-only account's classes are in its saved triage state, not on
             // the provider: that mail is hydrated too, with the labels it had.
-            let saved_labels: HashSet<String> = {
+            let saved_class: HashSet<String> = {
                 let t = self.hub.triage.lock().unwrap();
-                chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_labels(id, &MessageId::new(m.as_str()))).cloned().collect()
+                chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_class(id, &MessageId::new(m.as_str()))).cloned().collect()
             };
             let mut items = Vec::with_capacity(chunk.len());
             let mut without_source = vec![];
@@ -1254,14 +1254,21 @@ impl Integration {
                 // Sync verified DKIM/DMARC when it fetched the message and
                 // stored the verdict; ingest reads it rather than looking up again.
                 let local = l.store.local_auth(id, &m.provider_message_id);
-                if let Some(r) = raw.as_deref() {
-                    self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), crate::attachments::meta::summary(r));
+                // One that stops Fini's code goes on as its row, and is tried again at the
+                // next load (D220).
+                let read = read_mail(id, m, &names, raw.as_deref(), local);
+                log_stopped(id, read.stopped);
+                if let Some(parts) = read.parts {
+                    self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), parts);
                 }
-                let stored = stored || (!is_new && saved_labels.contains(&m.provider_message_id));
+                if let Some(row) = read.row {
+                    l.store.put_message(id, row);
+                }
+                let stored = stored || (!is_new && saved_class.contains(&m.provider_message_id));
                 if raw.is_none() && !stored && m.mailboxes.contains("INBOX") {
                     without_source.push(m.provider_message_id.clone());
                 }
-                items.push((is_new, stored, mail_item_verified(id, m, &names, raw.as_deref(), local)));
+                items.push((is_new, stored, read.mail));
                 l.seen.insert(m.provider_message_id.clone(), labels);
             }
             {
@@ -1276,7 +1283,10 @@ impl Integration {
                 // First connection in this process: seed the Screener from history
                 // (REQ-TRI-17). Every chunk of the first load does, so old mail never
                 // reaches the Screener just because it loaded in a later chunk.
-                let history: Vec<_> = if first_load { items.iter().map(|(_, _, i)| i.item.message.clone()).collect() } else { vec![] };
+                // Mail that waits in the Screener unsorted says nothing about its sender.
+                let waits = |m: &fini_core::Message| m.labels.contains(&Label::Screener) && fini_core::class::class_of(&m.labels).is_none();
+                let counts = |i: &fini_rules::MailItem| !i.unreadable && !waits(&i.message);
+                let history: Vec<_> = if first_load { items.iter().filter(|(_, _, i)| counts(&i.item)).map(|(_, _, i)| i.item.message.clone()).collect() } else { vec![] };
                 let mut existing = vec![];
                 let mut hydrate = vec![];
                 let mut new = vec![];
@@ -1305,10 +1315,14 @@ impl Integration {
                         None => posted.extend(out.notification),
                     }
                 }
+                log_stopped(id, t.take_stopped());
+                // Only inbox mail that was to be sorted in this load and had no source is
+                // here: one that Fini could not sort has no class to name (D220).
                 let class = |m: String| {
                     let k = fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m.as_str()) };
-                    let class = fini_core::class::class_of(&t.inbox.message(&k)?.labels)?;
-                    Some((m, Label::Class(class).name()))
+                    let held = t.inbox.message(&k)?;
+                    let class = fini_core::class::class_of(&held.labels).map(|c| Label::Class(c).name());
+                    (class.is_some() || held.in_inbox() && t.inbox.unsorted(id, &k.message)).then_some((m, class))
                 };
                 let classes = without_source.into_iter().filter_map(class).collect();
                 l.sync.classified_without_source(classes);
@@ -1325,14 +1339,27 @@ impl Integration {
         let mut reclassified = 0usize;
         for (mid, class) in &late {
             let (Some(raw), Some(m)) = (raw_cache.get(&pid, mid), l.store.message(id, mid)) else { continue };
-            let it = mail_item_verified(id, &m, &names, Some(&raw), l.store.local_auth(id, mid));
-            let message = MessageId::new(mid.as_str());
-            self.hub.parts.lock().unwrap().insert(message.clone(), crate::attachments::meta::summary(&raw));
+            let read = read_mail(id, &m, &names, Some(&raw), l.store.local_auth(id, mid));
+            log_stopped(id, read.stopped);
+            let (it, message) = (read.mail, MessageId::new(mid.as_str()));
+            if let Some(parts) = read.parts {
+                self.hub.parts.lock().unwrap().insert(message.clone(), parts);
+            }
+            if let Some(row) = read.row {
+                l.store.put_message(id, row);
+            }
             if let Some(a) = it.local_auth {
                 self.hub.local_auth.lock().unwrap().insert(message, a);
             }
-            if let Some(Label::Class(was)) = class.as_deref().map(Label::parse) {
-                reclassified += self.hub.triage.lock().unwrap().classify_late(it.item, was) as usize;
+            {
+                let mut t = self.hub.triage.lock().unwrap();
+                reclassified += match class.as_deref().map(Label::parse) {
+                    // It keeps the class it got without its source.
+                    Some(Label::Class(_)) if it.item.unreadable => false,
+                    Some(Label::Class(was)) => t.classify_late(it.item, was),
+                    _ => t.sort_again(it.item, now_ms),
+                } as usize;
+                log_stopped(id, t.take_stopped());
             }
             if hook.is_some() {
                 synced.push(SyncedMessage { account: id.clone(), provider: l.provider.clone(), message: mid.clone(), raw: None, now_ms });
@@ -1412,6 +1439,14 @@ impl Integration {
     /// Outbox entries still waiting for the provider.
     pub fn outbox_len(&self, account: &AccountId) -> usize {
         self.accounts.get(account).map(|l| l.sync.waiting().len()).unwrap_or(0)
+    }
+}
+
+/// One message stopped Fini's code at these places. The place only: anything else could
+/// hold mail.
+fn log_stopped(account: &AccountId, places: Vec<String>) {
+    for place in places {
+        tracing::warn!(account = %account.as_str(), %place, "inbox: a message could not be read; it is listed by its row");
     }
 }
 

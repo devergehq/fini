@@ -17,6 +17,7 @@
 //! - [`security`]: pure security policy (auth verdicts, phishing warnings,
 //!   remote content and trackers, read receipts, log redaction).
 //! - [`wipe`]: the wipe report.
+//! - [`fault`]: tests only, a message that stops one step.
 //! - [`rev`]: whether a store changed since something was derived from it.
 //! - [`send`]: the `SendProvider` trait declaration (implemented only in
 //!   fini-send) and the `HumanCaller`-gated `send` entry point.
@@ -24,6 +25,7 @@
 pub mod account;
 pub mod caller;
 pub mod class;
+pub mod fault;
 pub mod guard;
 pub mod ids;
 pub mod label;

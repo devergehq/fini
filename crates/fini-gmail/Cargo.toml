@@ -37,6 +37,7 @@ async-trait = "0.1"
 fini-platform = { path = "../fini-platform" }
 tempfile = "3"
 fini-gmail = { path = ".", features = ["test-support"] }
+fini-core = { path = "../fini-core", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [target.'cfg(not(windows))'.dependencies]

@@ -108,6 +108,10 @@ struct FakeGmail {
     accepted: Mutex<Vec<LabelOp>>,
     /// While set, asking for changes panics, with a message that holds mail.
     panics: AtomicBool,
+    /// Rows of these come with their ids, labels and date only.
+    bare: Mutex<BTreeSet<String>>,
+    /// The sources of these fail.
+    raw_fails: Mutex<BTreeSet<String>>,
     /// When changes were asked for.
     asked: AtomicUsize,
     /// While not empty, a batch of several operations is refused as a whole, and each
@@ -236,7 +240,16 @@ impl Provider for FakeGmail {
         self.check()?;
         self.gets.fetch_add(ids.len(), Ordering::SeqCst);
         let s = self.s.lock().unwrap();
-        Ok(ids.iter().filter_map(|id| s.messages.get(id).map(|m| self.meta(id, m))).collect())
+        let bare = self.bare.lock().unwrap();
+        let row = |id: &String| {
+            let mut m = self.meta(id, s.messages.get(id)?);
+            if bare.contains(id) {
+                (m.from, m.subject, m.snippet, m.rfc822_message_id) = (None, None, String::new(), None);
+                (m.to, m.delivered_to) = (vec![], vec![]);
+            }
+            Some(m)
+        };
+        Ok(ids.iter().filter_map(row).collect())
     }
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
         self.check()?;
@@ -244,6 +257,9 @@ impl Provider for FakeGmail {
         if let Some(n) = self.raw_refuse.lock().unwrap().get_mut(id).filter(|n| **n > 0) {
             *n -= 1;
             return Err(ProviderError::RateLimited { retry_after_ms: Some(10) });
+        }
+        if self.raw_fails.lock().unwrap().contains(id) {
+            return Err(ProviderError::Http { status: 500, message: "backendError".into() });
         }
         while self.raw_only.lock().unwrap().as_deref().is_some_and(|only| only != id) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -6579,4 +6595,329 @@ fn tri_24_the_notice_of_a_refused_class_says_what_is_true() {
     world.tick();
     assert_eq!(world.said(), ["Couldn't apply the change to 1 thread: the server refused it (403)"]);
     integration::runtime::uninstall();
+}
+
+// ───────────────────────── a message Fini cannot read ─────────────────────────
+
+const STRANGER: (&str, &str) = ("Stranger", "who@strangers.example");
+
+impl World {
+    /// Mail for "dev" that stops Fini's code at `step` each time it is read.
+    fn odd(&mut self, id: &str, step: &str, from: (&str, &str)) {
+        self.next_date += 1000;
+        let raw = format!("From: {} <{}>\r\nTo: {ME}\r\nSubject: Quentin's Offer\r\n\r\nhello fini-test-fault:{step};\r\n", from.0, from.1);
+        self.gmail("dev").deliver(id, from, "Quentin's Offer", "", Some(raw), self.next_date);
+    }
+    /// A later Fini can read it: its source no longer stops anything.
+    fn mend(&self, id: &str) {
+        let mut s = self.gmail("dev").s.lock().unwrap();
+        let m = s.messages.get_mut(id).unwrap();
+        m.raw = String::from_utf8(m.raw.clone()).unwrap().replace("fini-test-fault", "nothing").into_bytes();
+        if fini_sync::RawCache::contains(&*self.raw, &AccountId::new("dev"), id) {
+            fini_sync::RawCache::put(&*self.raw, &AccountId::new("dev"), id, &m.raw);
+        }
+    }
+    fn again(&mut self) {
+        self.relaunch();
+        for _ in 0..4 {
+            self.tick();
+        }
+    }
+    fn unsorted(&self, id: &str) -> bool {
+        self.hub().triage.lock().unwrap().inbox.unsorted(&AccountId::new("dev"), &fini_core::ids::MessageId::new(id))
+    }
+    fn fini_labels(&self, id: &str) -> Vec<String> {
+        self.gmail("dev").label_names(id).into_iter().filter(|l| l.starts_with("Fini/")).collect()
+    }
+    fn views(&self, id: &str) -> Vec<View> {
+        let v = listed_in(&self.hub(), &format!("th-{id}"));
+        integration::runtime::uninstall();
+        v
+    }
+    /// The details panel's line on where the message shows.
+    fn panel(&self, id: &str) -> String {
+        let _shown = viewer(&self.hub());
+        let line = fini_app::reader::classified_as(&fini_core::ids::MessageId::new(id), None).unwrap();
+        integration::runtime::uninstall();
+        line
+    }
+    fn told(&self, id: &str) -> usize {
+        self.notes.0.lock().unwrap().iter().filter(|n| n.thread.thread.as_str() == format!("th-{id}")).count()
+    }
+}
+
+/// A message Fini cannot read or sort is listed with what its row says, beside the
+/// others, also after a relaunch.
+#[test]
+fn tri_50_a_message_fini_cannot_read_is_listed_beside_the_rest() {
+    let _shared = timing_shared();
+    for step in ["parse", "sort", "parts", "headers"] {
+        let mut w = two_accounts(|_| {});
+        // Headers are read again only where the row has no sender.
+        if step == "headers" {
+            w.gmail("dev").bare.lock().unwrap().extend(["bad".to_string(), "bad2".to_string()]);
+        }
+        for n in 0..60 {
+            w.deliver("dev", &format!("old{n:02}"), MailClass::Important);
+        }
+        w.tick();
+        w.odd("bad", step, STRANGER);
+        w.odd("bad2", step, STRANGER);
+        w.deliver("dev", "after", MailClass::Important);
+        w.deliver("me", "m1", MailClass::Important);
+        w.tick();
+        // The changes this made go to Gmail.
+        w.tick();
+        for when in ["at once", "after a relaunch"] {
+            assert_eq!((w.holds("dev").len(), w.holds("me").len()), (65, 2), "{step}, {when}");
+            assert_eq!((w.state("dev"), w.banners()), (SyncState::Ok, vec![]), "{step}, {when}");
+            // Files that cannot be listed are no reason not to sort it.
+            let sorted = step == "parts";
+            assert_eq!(w.unsorted("bad"), !sorted, "{step}, {when}");
+            assert_eq!(w.fini_labels("bad").len(), usize::from(sorted), "{step}, {when}");
+            if !sorted {
+                assert_eq!(w.views("bad"), [View::Inbox, View::Important], "{step}, {when}");
+                let hub = w.hub();
+                assert!(hub.triage.lock().unwrap().inbox.possibly_critical(&fini_triage::ThreadKey::new("dev", "th-bad")));
+                assert_eq!(w.panel("bad"), "Shown in Important · Fini couldn't sort this message");
+            }
+            w.again();
+        }
+    }
+}
+
+/// It is announced once, as Important mail, and not again when Fini can read it: then it
+/// goes to its own lane, and Gmail gets its class.
+#[test]
+fn tri_50_a_message_read_later_is_announced_once_and_takes_its_lane() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    w.odd("bad", "parse", ("Shop", "news@shop.example"));
+    w.tick();
+    assert_eq!(w.told("bad"), 1);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!(w.told("bad"), 1);
+    w.mend("bad");
+    w.relaunch();
+    w.hub().triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("news@shop.example".into()), MailClass::Marketing);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert!(!w.unsorted("bad"));
+    assert_eq!((w.views("bad"), w.told("bad")), (vec![View::Other, View::Marketing], 0));
+    assert_eq!(w.fini_labels("bad"), ["Fini/Marketing"]);
+}
+
+/// The Screener and a block go by the address, which the row has.
+#[test]
+fn tri_50_the_screener_and_a_block_hold_for_a_message_fini_cannot_read() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|i| i.account.screener_on = true);
+    let dev = AccountId::new("dev");
+    let spam = SenderKey::Address("spam@x.example".into());
+    w.hub().triage.lock().unwrap().screener.account_mut(&dev).set_decision(spam, Some(fini_triage::Decision::Out));
+    w.hub().triage.lock().unwrap().mark_unsaved(&dev);
+    w.odd("bad", "parse", STRANGER);
+    w.odd("out", "parse", ("Spam", "spam@x.example"));
+    let at = w.next_date + 500;
+    w.gmail("dev").deliver("stranger", ("Other", "other@strangers.example"), "Hello", "", None, at);
+    w.tick();
+    w.tick();
+    for when in ["at once", "after a relaunch", "once it can be read"] {
+        assert_eq!(w.views("bad"), [View::Screener], "{when}");
+        assert_eq!(w.views("stranger"), [View::Screener], "{when}");
+        assert_eq!(w.views("out"), [View::ScreenedOut], "{when}");
+        if when == "at once" {
+            assert_eq!(w.fini_labels("bad"), ["Fini/Screener"]);
+            assert_eq!(w.fini_labels("out"), ["Fini/Screened Out"]);
+            assert_eq!(w.told("bad"), 1, "possibly critical mail in the Screener is announced");
+            assert_eq!(w.panel("bad"), "Shown in the Screener · Fini couldn't sort this message");
+            // Read there, and nothing decided: its sender is still new.
+            let delta = LabelDelta { message: fini_core::ids::MessageId::new("bad"), add: [].into(), remove: [Label::Unread].into() };
+            {
+                let hub = w.hub();
+                let mut t = hub.triage.lock().unwrap();
+                t.inbox.apply_delta(&dev, &delta);
+                t.queue.enqueue("Test", vec![(dev.clone(), delta.clone())], vec![(dev.clone(), delta)], HashMap::new());
+            }
+            w.tick();
+            w.tick();
+            assert!(!w.gmail("dev").label_names("bad").contains("UNREAD"));
+        } else {
+            w.mend("bad");
+        }
+        w.again();
+    }
+    assert!(w.fini_labels("bad").len() == 2 && !w.unsorted("bad"), "{:?}", w.fini_labels("bad"));
+}
+
+/// A row that came with neither sender nor source: each launch asks for the source, it is
+/// sorted when it comes, and the row gets what it lacked.
+#[test]
+fn prv_42_a_row_without_a_sender_is_filled_when_its_source_comes() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    for of in [&w.gmail("dev").bare, &w.gmail("dev").raw_fails] {
+        of.lock().unwrap().insert("bad".into());
+    }
+    w.odd("bad", "nothing", ("Quentin", "quentin@secret.example"));
+    for _ in 0..12 {
+        w.tick();
+    }
+    let given_up = w.sources_asked("bad");
+    assert!(w.unsorted("bad") && w.fini_labels("bad").is_empty() && w.to_come() == 0, "given up in this launch");
+    w.tick();
+    assert_eq!(w.sources_asked("bad"), given_up);
+    w.again();
+    assert!(w.sources_asked("bad") > given_up && w.to_come() == 1, "the next launch asks again");
+    w.gmail("dev").raw_fails.lock().unwrap().clear();
+    for _ in 0..4 {
+        w.tick();
+    }
+    let sender = |w: &World| {
+        let hub = w.hub();
+        let t = hub.triage.lock().unwrap();
+        let m = t.inbox.message(&fini_triage::MessageKey { account: AccountId::new("dev"), message: fini_core::ids::MessageId::new("bad") }).unwrap();
+        (m.from.email.clone(), m.subject.clone())
+    };
+    let whole = ("quentin@secret.example".to_string(), "Quentin's Offer".to_string());
+    assert_eq!((sender(&w), w.unsorted("bad"), w.to_come()), (whole.clone(), false, 0));
+    assert_eq!(w.told("bad"), 0, "not new any more");
+    let asked = w.sources_asked("bad");
+    w.again();
+    assert_eq!((sender(&w), w.sources_asked("bad")), (whole, asked), "the row is stored, and the source is not asked for again");
+}
+
+/// Old mail without a class is not mail whose source is missing: a launch asks for none.
+/// Inbox mail that can be sorted asks at most once, when it gets its class (REQ-PRV-42).
+#[test]
+fn prv_41_old_mail_without_a_class_asks_for_no_source() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let dev = AccountId::new("dev");
+    for n in 0..80 {
+        let mut row = w.accts[0].store.message(&dev, "d0").unwrap();
+        row.provider_message_id = format!("arch{n}");
+        row.provider_thread_id = format!("th-arch{n}");
+        row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["CATEGORY_UPDATES".to_string()]).unwrap();
+        (row.from, row.subject) = if n % 2 == 0 { (None, None) } else { (row.from, row.subject) };
+        w.accts[0].store.put_message(&dev, row);
+    }
+    let asked = w.gmail("dev").raw_order.lock().unwrap().len();
+    for _ in 0..2 {
+        w.again();
+        assert_eq!(w.holds("dev").len(), 82);
+        assert_eq!((w.gmail("dev").raw_order.lock().unwrap().len(), w.to_come()), (asked, 0));
+    }
+    // Inbox mail whose class was taken off: "d0" has its source here, "d1" has not.
+    for id in ["d0", "d1"] {
+        let mut row = w.accts[0].store.message(&dev, id).unwrap();
+        row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["INBOX".to_string()]).unwrap();
+        w.accts[0].store.put_message(&dev, row);
+        w.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().labels = ["INBOX".to_string()].into();
+    }
+    fini_sync::RawCache::remove(&*w.raw, &dev, "d1").unwrap();
+    let before = (w.sources_asked("d0"), w.sources_asked("d1"));
+    for _ in 0..3 {
+        w.again();
+        assert_eq!((w.sources_asked("d0"), w.sources_asked("d1"), w.to_come()), (before.0, before.1 + 1, 0));
+        assert!(!w.unsorted("d0") && !w.unsorted("d1"));
+    }
+}
+
+/// A Local-only account's labels are nowhere but on this Mac.
+#[test]
+fn tri_47_local_only_labels_outlive_a_message_fini_cannot_read() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|i| i.account.state_storage = fini_core::StateStorage::LocalOnly);
+    let dev = AccountId::new("dev");
+    let k = fini_triage::ThreadKey::new("dev", "th-d0");
+    w.hub().triage.lock().unwrap().act(fini_core::TriageAction::Mute, &[k], 0);
+    w.tick();
+    let labels = |w: &World| w.hub().triage.lock().unwrap().inbox.message(&fini_triage::MessageKey { account: dev.clone(), message: fini_core::ids::MessageId::new("d0") }).unwrap().labels.clone();
+    let before = labels(&w);
+    assert!(before.contains(&Label::Muted) && fini_core::class::class_of(&before).is_some());
+    let clean = fini_sync::RawCache::get(&*w.raw, &dev, "d0").unwrap();
+    for (when, raw) in [("stopped", [&clean[..], b"fini-test-fault:parse;"].concat()), ("stopped again", [&clean[..], b"fini-test-fault:sort;"].concat()), ("read", clean.clone())] {
+        fini_sync::RawCache::put(&*w.raw, &dev, "d0", &raw);
+        w.again();
+        assert_eq!((labels(&w), w.unsorted("d0")), (before.clone(), when != "read"), "{when}");
+    }
+    assert!(w.fini_labels("d0").is_empty());
+}
+
+/// A fault of the store is not a fault of the message (D214): nothing is listed as if
+/// it could not be read.
+#[test]
+fn plt_18_a_store_that_stops_makes_no_message_unreadable() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    w.accts[0].store.panic_in(Some("local_auth"));
+    w.relaunch();
+    w.tick();
+    assert!(matches!(w.state("dev"), SyncState::Stopped { .. }));
+    assert_eq!((w.holds("dev").len(), w.holds("me").len()), (0, 1));
+    w.accts[0].store.panic_in(None);
+    for _ in 0..4 {
+        w.tick();
+    }
+    assert_eq!((w.holds("dev"), w.unsorted("d0")), (vec!["d0".into(), "d1".into()], false));
+}
+
+/// The log says which account and where in the code, and nothing of the message.
+#[test]
+fn plt_23_the_log_has_the_place_and_nothing_of_a_message_fini_cannot_read() {
+    let _alone = timing_exclusive();
+    let dir = tempfile::tempdir().unwrap();
+    let ring = fini_platform::log::ActivityRing::new(500);
+    let sub = fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir.path()).unwrap(), ring.clone());
+    tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        let mut w = two_accounts(|_| {});
+        for step in ["parse", "sort", "parts"] {
+            w.odd(&format!("bad-{step}"), step, ("Quentin", "quentin@secret.example"));
+        }
+        w.tick();
+    });
+    let file: String = std::fs::read_dir(dir.path()).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let lines: Vec<&str> = file.lines().filter(|l| l.contains("could not be read")).collect();
+    assert!(lines.len() == 3 && lines.iter().all(|l| l.contains("account=dev") && l.contains("fault.rs:")), "{file}");
+    for word in ["Quentin", "Offer", "secret.example", "dev@", "bad-"] {
+        assert!(lines.iter().all(|l| !l.contains(word)), "{word} is in the log");
+        assert!(ring.lines().iter().filter(|l| l.text.contains("could not be read")).all(|l| !l.text.contains(word)), "{word} is in Sync Activity");
+    }
+}
+
+/// A source that comes late and cannot be read or sorted leaves the class the message
+/// got without it, and is not asked for again.
+#[test]
+fn prv_42_a_late_source_fini_cannot_read_leaves_the_class() {
+    let _shared = timing_shared();
+    for step in ["parse", "sort"] {
+        // The source of old mail comes after its row.
+        let mut w = with_old_mail(0);
+        w.gmail("dev").raw_refuse.lock().unwrap().insert("bad".into(), 1);
+        w.odd("bad", step, STRANGER);
+        for _ in 0..20 {
+            if w.class_in_fini("bad").is_none() {
+                w.tick();
+            }
+        }
+        let class = w.class_in_fini("bad");
+        assert!(class.is_some() && w.to_come() > 0, "{step}: sorted by its row");
+        // What Fini learns of the sender meanwhile is for the next mail.
+        w.hub().triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address(STRANGER.1.into()), MailClass::Marketing);
+        assert_ne!(class, Some(MailClass::Marketing));
+        for _ in 0..5 {
+            w.tick();
+        }
+        assert_eq!((w.class_in_fini("bad"), w.unsorted("bad"), w.to_come()), (class, false, 0), "{step}");
+        assert_eq!((w.holds("dev").len(), w.state("dev")), (2, SyncState::Ok), "{step}");
+        let asked = w.sources_asked("bad");
+        w.again();
+        assert_eq!((w.class_in_fini("bad"), w.sources_asked("bad")), (class, asked), "{step}: after a relaunch");
+    }
 }

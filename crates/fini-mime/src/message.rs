@@ -177,6 +177,7 @@ pub fn parts_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
 /// Every part that is a file or an inline image, those the body draws too, in order: what
 /// is recorded of a message (REQ-ATT-01). With the HTML bodies, from one parse.
 pub fn all_files_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
+    crate::fault::at("parts", raw);
     let Some(m) = MessageParser::new().parse(raw) else { return (vec![], vec![]) };
     let named = |p: &MessagePart| p.attachment_name().is_some_and(|n| !n.trim().is_empty());
     let file = |p: &MessagePart| !p.is_multipart() && (p.is_attachment() || named(p) || (p.content_id().is_some() && !p.is_text()));

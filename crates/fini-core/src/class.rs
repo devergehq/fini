@@ -105,7 +105,15 @@ pub fn class_of(labels: &std::collections::BTreeSet<Label>) -> Option<MailClass>
 /// Where a thread shows (03 REQ-TRI-43): a thread override wins; otherwise
 /// the highest class held by any message that still carries `INBOX`.
 /// Returns `None` when no message carries `INBOX` (the thread is done).
-pub fn thread_view_class<'a>(override_class: Option<MailClass>, messages: impl IntoIterator<Item = &'a Message>) -> Option<MailClass> {
+///
+/// A message without a class counts as Notifications, unless Fini tried to sort
+/// it and could not (`unsorted`): that one counts as Important, so that it is
+/// seen (D220).
+pub fn thread_view_class<'a>(
+    override_class: Option<MailClass>,
+    messages: impl IntoIterator<Item = &'a Message>,
+    unsorted: impl Fn(&Message) -> bool,
+) -> Option<MailClass> {
     let mut best: Option<MailClass> = None;
     let mut any_inbox = false;
     for m in messages {
@@ -113,7 +121,7 @@ pub fn thread_view_class<'a>(override_class: Option<MailClass>, messages: impl I
             continue;
         }
         any_inbox = true;
-        let c = class_of(&m.labels).unwrap_or(MailClass::Notification);
+        let c = class_of(&m.labels).unwrap_or_else(|| if unsorted(m) { MailClass::Important } else { MailClass::Notification });
         best = Some(best.map_or(c, |b| b.max(c)));
     }
     if !any_inbox {
@@ -143,12 +151,12 @@ mod tests {
         a.labels.remove(&Label::Inbox); // done earlier
         let mut b = Message::fixture("b", "t", "acct");
         b.labels.insert(Label::Class(MailClass::Notification));
-        assert_eq!(thread_view_class(None, [&a, &b]), Some(MailClass::Notification));
+        assert_eq!(thread_view_class(None, [&a, &b], |_| false), Some(MailClass::Notification));
         b.labels.remove(&Label::Class(MailClass::Notification));
         b.labels.insert(Label::Class(MailClass::Critical));
-        assert_eq!(thread_view_class(None, [&a, &b]), Some(MailClass::Critical));
-        assert_eq!(thread_view_class(Some(MailClass::Marketing), [&a, &b]), Some(MailClass::Marketing));
+        assert_eq!(thread_view_class(None, [&a, &b], |_| false), Some(MailClass::Critical));
+        assert_eq!(thread_view_class(Some(MailClass::Marketing), [&a, &b], |_| false), Some(MailClass::Marketing));
         b.labels.remove(&Label::Inbox);
-        assert_eq!(thread_view_class(None, [&a, &b]), None);
+        assert_eq!(thread_view_class(None, [&a, &b], |_| false), None);
     }
 }

@@ -350,13 +350,17 @@ fn take_all(t: &Triage, mb: &mut Mailbox) -> usize {
     mb.threads.clear();
     mb.messages.clear();
     mb.possibly_critical.clear();
+    mb.unsorted.clear();
     mb.tags.clear();
     let mut newest = Vec::new();
     t.inbox.each_thread_shared(|k, st, msgs| {
         let Some(x) = taken(k, st, msgs, &mut newest) else { return };
         mb.threads.push(x.thread);
-        for (m, _) in msgs {
+        for (m, meta) in msgs {
             mb.messages.share(m);
+            if meta.is_some_and(|x| x.unsorted) {
+                mb.unsorted.insert(m.id.clone());
+            }
         }
         if x.possibly_critical {
             mb.possibly_critical.insert(k.thread.clone());
@@ -403,6 +407,7 @@ fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> 
                 let was = std::mem::replace(&mut mb.threads[i], x.thread);
                 for id in was.messages.iter().filter(|id| !st.messages.contains(id)) {
                     mb.messages.remove(id);
+                    mb.unsorted.remove(id);
                 }
             }
             Err(i) => {
@@ -410,8 +415,14 @@ fn take_threads(t: &Triage, mb: &mut Mailbox, changed: &BTreeSet<ThreadKey>) -> 
                 new = true;
             }
         }
-        for (m, _) in &msgs {
+        for (m, meta) in &msgs {
             mb.messages.share(m);
+            // Most mail is in neither, and a set that is written to counts as changed.
+            match (meta.is_some_and(|x| x.unsorted), mb.unsorted.contains(&m.id)) {
+                (true, false) => drop(mb.unsorted.insert(m.id.clone())),
+                (false, true) => drop(mb.unsorted.remove(&m.id)),
+                _ => {}
+            }
         }
         if x.possibly_critical {
             mb.possibly_critical.insert(k.thread.clone());
@@ -536,6 +547,7 @@ mod tests {
         mb.threads.clear();
         mb.messages.clear();
         mb.possibly_critical.clear();
+        mb.unsorted.clear();
         mb.tags.clear();
         for k in t.inbox.thread_keys() {
             let Some(st) = t.inbox.thread(k) else { continue };
@@ -551,6 +563,9 @@ mod tests {
             });
             for m in msgs {
                 mb.messages.insert(m.id.clone(), m.clone());
+                if t.inbox.unsorted(&k.account, &m.id) {
+                    mb.unsorted.insert(m.id.clone());
+                }
             }
             if t.inbox.possibly_critical(k) {
                 mb.possibly_critical.insert(k.thread.clone());
@@ -616,7 +631,7 @@ mod tests {
         use fini_triage::{MessageKey, ThreadKey};
         let labels = [Label::Inbox, Label::Unread, Label::Starred, Label::Draft, Label::Sent, Label::Screener, Label::Muted, Label::Trash, Label::User("Work".into())];
         let subjects = ["Lunch", "Invoice 12", "Weekly report", ""];
-        let mut seen = [0usize; 12];
+        let mut seen = [0usize; 13];
         for seed in 1..=18u64 {
             // Ids are shared by accounts in one mailbox of three, message ids in two.
             let (own_threads, own_messages) = (seed % 3 > 0, seed % 3 == 1);
@@ -650,7 +665,11 @@ mod tests {
                             // Few dates, so that messages of one thread share one.
                             m.date_ms = 1_700_000_000_000 + d.to(8) as i64 * 60_000;
                             let k = MessageKey { account: a.clone(), message: m.id.clone() };
-                            t.ingest(fini_rules::MailItem::new(m), 1_700_000_000_000);
+                            // Now and then one that cannot be sorted.
+                            let unsorted = d.to(6) == 0;
+                            seen[12] += usize::from(unsorted);
+                            let it = if unsorted { fini_rules::MailItem::unreadable(m) } else { fini_rules::MailItem::new(m) };
+                            t.ingest(it, 1_700_000_000_000);
                             // Named by a detector or a pack, which gives the row its chip.
                             let named = match d.to(5) {
                                 0 => c(Stage::CriticalDetector, Some("DocuSign envelope to sign"), ""),
@@ -780,7 +799,7 @@ mod tests {
                 }
             }
         }
-        assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second, one message of several and the last one deleted: {seen:?}");
+        assert!(seen.iter().all(|n| *n > 0) && seen[8] > 100 && seen[9] > 10, "accounts removed, chips, possibly critical, invites, longer threads, read, only the changes taken by the first window and the second, lists put right in the first and the second, one message of several and the last one deleted, not sorted: {seen:?}");
     }
 
     /// A thread that moved twice before anyone looked comes out of the place the

@@ -326,7 +326,8 @@ impl AccountSync {
     }
 
     /// Messages that have been in the store without their source, and now have it, each
-    /// with the class Fini gave it without (`None`: it had its class already). The caller
+    /// with the class Fini gave it without (`None`: it had its class already, or could not
+    /// be sorted). The caller
     /// works out again what depends on the source, then calls [`AccountSync::late_done`].
     pub fn take_late(&mut self) -> Vec<(String, Option<String>)> {
         let ready = std::mem::take(&mut self.late_ready);
@@ -338,16 +339,21 @@ impl AccountSync {
         self.forget_late(ids);
     }
 
-    /// Fini classified these messages without their source, each as named. The marks are
-    /// saved before the classes are: a class without one would stay as it is.
-    pub fn classified_without_source(&mut self, classes: Vec<(String, String)>) {
+    /// Fini classified these messages without their source, each as named, or could not
+    /// sort them without it (`None`). The marks are saved before the classes are: a class
+    /// without one would stay as it is. The caller names inbox mail only: the source of
+    /// any other is not wanted until it is opened.
+    pub fn classified_without_source(&mut self, classes: Vec<(String, Option<String>)>) {
         if self.raw.is_none() {
             return;
         }
-        let mark = |(id, class): (String, String)| {
+        let mark = |(id, class): (String, Option<String>)| {
             let held = self.late.get(&id).cloned();
+            if class.is_none() && held.is_some() {
+                return None;
+            }
             let mark = held.or_else(|| Some(Late { at: self.store.message(&self.account, &id)?.internal_date_ms, ..Default::default() }))?;
-            Some((id, Late { class: Some(class), ..mark }))
+            Some((id, Late { class, ..mark }))
         };
         let marks: Vec<_> = classes.into_iter().filter_map(mark).collect();
         if let Err(e) = self.mark_late(marks) {
@@ -988,7 +994,7 @@ impl AccountSync {
             }
             if let (true, Some(dns)) = (verify, dns.clone()) {
                 checks.push(async move {
-                    let verified = tokio::task::spawn_blocking(move || fini_mime::localauth::verify_at_sync(&raw, &*dns)).await;
+                    let verified = tokio::task::spawn_blocking(move || fini_core::guard::caught_now(|| fini_mime::localauth::verify_at_sync(&raw, &*dns))).await;
                     (id, verified)
                 });
             }
@@ -997,8 +1003,11 @@ impl AccountSync {
         // not hold up the others.
         let mut checks = futures::stream::iter(checks).buffer_unordered(SOURCE_CONCURRENCY);
         while let Some((id, verified)) = checks.next().await {
-            if let Ok(result) = verified {
-                self.store.set_local_auth(&self.account, &id, &result);
+            match verified {
+                Ok(Ok(result)) => self.store.set_local_auth(&self.account, &id, &result),
+                // It stays unverified.
+                Ok(Err(place)) => tracing::warn!(account = %self.account.as_str(), %place, "sync: a message's sender could not be checked"),
+                Err(_) => {}
             }
         }
         missing

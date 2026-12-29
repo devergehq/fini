@@ -138,6 +138,15 @@ pub async fn background(src: &dyn super::download::AttachmentSource, cache: &Cac
     out
 }
 
+/// The records `f` makes of one message. If it stops on it, that message has none, and the
+/// mail after it goes on (D220).
+fn made(account: &fini_core::ids::AccountId, f: impl FnOnce() -> Vec<AttachmentRecord>) -> Vec<AttachmentRecord> {
+    fini_core::guard::caught_now(f).unwrap_or_else(|place| {
+        tracing::warn!(account = %account.as_str(), %place, "attachments: a message's files could not be listed");
+        vec![]
+    })
+}
+
 /// Sync-time attachment work for a message whose source is here (REQ-ATT-01, REQ-ATT-20):
 /// record its attachments and cloud links. Nothing is downloaded, and no file is copied:
 /// each is cut from the source when it is used. Records made from Gmail's list, by Fini
@@ -148,7 +157,8 @@ pub fn from_source(cache: &Cache, account: &fini_core::ids::AccountId, message: 
         return Ok(());
     }
     let Some(m) = cache.store.message(account, &id)? else { return Ok(()) };
-    super::meta::from_source(account, message, m.thread_id.as_str(), m.date_ms, raw).iter().try_for_each(|r| cache.store.upsert_attachment(r))
+    let records = made(account, || super::meta::from_source(account, message, m.thread_id.as_str(), m.date_ms, raw));
+    records.iter().try_for_each(|r| cache.store.upsert_attachment(r))
 }
 
 /// The same for a message outside the inbox that Fini has no source of: record every attachment's
@@ -156,8 +166,11 @@ pub fn from_source(cache: &Cache, account: &fini_core::ids::AccountId, message: 
 /// (REQ-ATT-20), then download what the background policy allows (REQ-ATT-02).
 pub async fn on_sync(src: &dyn super::download::AttachmentSource, cache: &Cache, account: &fini_core::ids::AccountId, message: &str, now_ms: i64) -> Result<Vec<AttachmentRecord>, SearchError> {
     let m = src.message_parts(message).await?;
-    let mut records = super::meta::from_parts(account, &m);
-    records.extend(super::meta::cloud_records(account, &m));
+    let mut records = made(account, || {
+        let mut records = super::meta::from_parts(account, &m);
+        records.extend(super::meta::cloud_records(account, &m));
+        records
+    });
     for r in &records {
         cache.store.upsert_attachment(r).map_err(|e| SearchError { kind: ErrorKind::Other, reason: e.to_string() })?;
     }

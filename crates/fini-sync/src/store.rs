@@ -310,6 +310,7 @@ impl SyncStore for MemorySyncStore {
         self.with(a, |d| d.labels = names)
     }
     fn local_auth(&self, a: &AccountId, id: &str) -> Option<LocalAuthResult> {
+        self.trip("local_auth");
         self.with(a, |d| d.local_auth.get(id).cloned())
     }
     fn set_local_auth(&self, a: &AccountId, id: &str, r: &LocalAuthResult) {

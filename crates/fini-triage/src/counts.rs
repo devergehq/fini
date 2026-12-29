@@ -148,7 +148,7 @@ impl Inbox {
 
     /// Which counts a thread is in.
     fn adds(&self, k: &ThreadKey, t: &ThreadState, messages: &[&Message]) -> Adds {
-        let class = fini_core::class::thread_view_class(t.class_override, messages.iter().copied());
+        let class = fini_core::class::thread_view_class(t.class_override, messages.iter().copied(), |m| self.unsorted(&k.account, &m.id));
         let labelled = |l: &Label| messages.iter().any(|m| m.labels.contains(l));
         // As `in_screener`: a class means there is a message in the inbox.
         let screener = class.is_some_and(|c| c != MailClass::Critical)
