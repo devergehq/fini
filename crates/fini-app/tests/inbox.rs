@@ -41,6 +41,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "app/arrive.rs"]
+mod arrive;
+
+
 /// `usr_08` measures one frame's wall-clock time. Run in parallel with this binary's
 /// other tests on a 3-core CI runner it measured their scheduling (20 ms, PR #33), so it
 /// takes this lock exclusively and every other test here takes it shared.
@@ -2523,6 +2527,7 @@ fn cmp_30_send_and_done_archives_the_thread_in_gmail() {
     put_cursor_on(&mut w, "th-a");
     assert!(w.run("fini.open"));
     assert!(w.run("fini.reply"));
+    arrive::arrive(&w.shared);
     if let Some(h) = w.compose.as_mut() {
         h.draft.focus = fini_app::state::compose::ComposeFocus::Body;
     }
@@ -3778,6 +3783,8 @@ impl Win {
     fn reply_and_send(&mut self, thread: &str) {
         self.on(thread, "fini.open");
         self.run("fini.reply");
+        let shared = self.with(|v, _, _| v.model.shared.clone());
+        arrive::arrive(&shared);
         self.with(|v, _, _| {
             v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
             v.model.edit(Some("Thanks"));
@@ -4007,6 +4014,7 @@ fn win_10_send_and_done_closes_the_thread_window(cx: &mut TestAppContext) {
     let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
     thread.handle.update(cx, |v, w, cx| {
         v.run("fini.reply", None, w, cx);
+        arrive::arrive(&v.model.shared);
         v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
         v.model.edit(Some("Thanks, all done"));
         v.run("fini.send_and_done", None, w, cx);
@@ -4368,6 +4376,7 @@ fn cmp_30_send_and_done_on_a_done_thread_claims_no_done() {
     WindowModel::thread_window(shared.clone(), "th-a".into()).run("fini.done");
     let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
     w.run("fini.reply");
+    arrive::arrive(&w.shared);
     w.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
     w.edit(Some("One more thing"));
     w.run("fini.send_and_done");

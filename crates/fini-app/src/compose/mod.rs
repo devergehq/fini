@@ -31,6 +31,7 @@ pub mod sig_images;
 pub mod sig_render;
 pub mod spell;
 pub mod store;
+pub mod whole;
 
 pub use engine::{install_human, job_futures, pump, Backend, ComposeEngine, EngineRef, JobFuture};
 
@@ -99,11 +100,12 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
                     // composer is open (D174); the settings poll writes it.
                     if let Some(shared) = weak.upgrade() {
                         sync_signatures(&shared, &eng);
+                        fill_arrived(&shared, &eng);
                     }
                     crate::views::compose::kick(&eng);
                     cx.update(|cx| {
                         // A fetched draft opens now, not at the next tick.
-                        if let Some(shared) = weak.upgrade().filter(|_| eng.borrow().has_opened()) {
+                        if let Some(shared) = weak.upgrade().filter(|_| { let e = eng.borrow(); e.has_opened() || e.has_filled() }) {
                             crate::views::compose::tick_app(cx, &shared);
                         }
                         cx.refresh_windows()
@@ -203,10 +205,12 @@ pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
 /// overdue), and the shared undo stack follows. Returns whether holds were
 /// resumed, so a window puts their countdown up.
 pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
+    fill_arrived(shared, eng);
     let (resume, released) = {
         let mut e = eng.borrow_mut();
         let s = shared.borrow();
         e.follow(&s.mailbox, |a| s.settings.account(a.as_str()).map(|a| a.from_addresses()));
+        e.check_noted(|a, m| s.mailbox.messages.get(m).is_some_and(|x| x.account_id == *a));
         drop(s);
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
@@ -224,6 +228,17 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
     }
     crate::views::compose::kick(eng);
     !resume.is_empty()
+}
+
+/// Put the originals that were read in their composers. Whether a sender is
+/// confirmed depends on the people known here, so the engine cannot tell.
+pub fn fill_arrived(shared: &SharedRef, eng: &EngineRef) {
+    loop {
+        let Some((id, o, headers)) = eng.borrow_mut().take_arrived() else { return };
+        let m = shared.borrow().mailbox.messages.get(&o.message).filter(|m| m.account_id == o.account).cloned();
+        let confirmed = m.as_ref().is_some_and(|m| crate::reader::sender::confirmed(shared, m, &headers));
+        eng.borrow_mut().fill_original(id, *o, m.as_ref(), confirmed);
+    }
 }
 
 /// Put a held send on the undo stack, or let it go now when undo-send is off.
@@ -544,7 +559,26 @@ impl ComposeArea {
         };
         e.closed.remove(&id);
         self.active.set(Some(id));
+        let filled = e.take_filled(id);
         let c = e.composers.get_mut(&id).unwrap();
+        if let Some(line) = filled {
+            // Its original came: the shell gets the quote and the files. The
+            // text, the cursor and the fields are the person's.
+            let new = host_draft(c);
+            if let Some(h) = w.compose.as_mut() {
+                (h.draft.quote, h.draft.attachments) = (new.quote, new.attachments);
+                if h.draft.recipients.text != c.field_text(c.field) {
+                    h.draft.recipients = new.recipients;
+                }
+            }
+            if w.hint.as_deref() == Some(whole::WAITING) {
+                w.hint = None;
+            }
+            if let Some(line) = line {
+                w.toast = Some(line.into());
+            }
+        }
+        let Some(host) = &w.compose else { return };
         let d = &host.draft;
         let mut changed = false;
         if c.body != d.body.text {
@@ -842,13 +876,13 @@ impl ComposeArea {
         }
         let id = {
             let mut e = eng.borrow_mut();
-            let Some(o) = e.original(&msg) else {
-                // Never a reply that quietly quotes nothing.
-                w.toast = Some(crate::views::reader::SHOW_FAILED.into());
-                return true;
-            };
+            let o = original::Original::from_meta(&msg);
             let sel = arg.map(str::to_string).or_else(|| e.reader_selection.take());
-            e.respond(kind, &o, sel.as_deref())
+            let id = e.respond(kind, &o, sel.as_deref());
+            if let Some(a) = e.get_mut(id).and_then(|c| c.awaits.as_mut()) {
+                a.anyway = confirmed.is_some();
+            }
+            id
         };
         self.show(w, eng, id, Some(t));
         true
@@ -921,6 +955,9 @@ impl ComposeArea {
     /// countdown toast and the quit in progress.
     fn tick(&self, w: &mut WindowModel, eng: &EngineRef) {
         let resumed = tick_engine(&w.shared, eng);
+        if eng.borrow().has_filled() {
+            self.link(w, eng);
+        }
         countdown(w, eng, resumed);
         self.show_fetched(w, eng);
         let mut e = eng.borrow_mut();

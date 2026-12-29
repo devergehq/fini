@@ -168,6 +168,16 @@ pub fn notice(shared: &SharedRef, m: &Message) -> Option<SenderNotice> {
     known(shared).notice(&m.account_id, &facts_here(m)?)
 }
 
+/// Reply to `m`, whose headers these are, would open without a question
+/// (REQ-SEC-15).
+pub fn confirmed(shared_ref: &SharedRef, m: &Message, headers: &[RawHeader]) -> bool {
+    let boundary = shared().borrow().boundary.clone();
+    // One whose headers can't be worked out is not confirmed.
+    let Ok(facts) = crate::integration::guard::caught_now(|| facts(m, headers, &boundary)) else { return false };
+    let notice = facts.and_then(|f| known(shared_ref).notice(&m.account_id, &f));
+    fini_core::security::phishing::reply_question(notice.as_ref()).is_none()
+}
+
 /// Waiting in the Screener (REQ-ATT-38).
 pub fn in_screener(m: &Message) -> bool {
     m.in_inbox() && m.labels.contains(&Label::Screener)

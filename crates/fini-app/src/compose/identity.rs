@@ -120,6 +120,19 @@ impl Identities {
         (to, cc)
     }
 
+    /// The recipients that a message's Reply-To asks for, and the addresses it
+    /// names. `None` when it asks for nothing else than From: none, none that
+    /// can be read, or only the user's own.
+    pub fn reply_to_recipients(&self, o: &Original, all: bool) -> Option<(Vec<Address>, Vec<Address>, String)> {
+        let asked = self.without_mine(o.reply_to.clone());
+        if asked.is_empty() || self.is_mine(&o.from.email) || asked.len() == 1 && same(&asked[0].email, &o.from.email) {
+            return None;
+        }
+        let names = asked.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ");
+        let (to, cc) = self.reply_recipients(&Original { reply_to: asked, ..o.clone() }, all);
+        Some((to, cc, names))
+    }
+
     /// The user was only Bcc'd: none of their addresses is in `To` or `Cc` (REQ-CMP-07).
     pub fn bcc_only(&self, o: &Original) -> bool {
         !self.is_mine(&o.from.email) && !o.to.iter().chain(o.cc.iter()).any(|a| self.is_mine(&a.email))

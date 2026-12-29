@@ -700,6 +700,7 @@ mod keyboard_only {
 
         // Reply: inline composer, type, send.
         vcx.simulate_keystrokes("r");
+        crate::arrive::arrive(&shared);
         model(vcx, &mut |m| focus = m.focus);
         assert_eq!(focus, Pane::Compose);
         vcx.simulate_input("Thanks, will do.");

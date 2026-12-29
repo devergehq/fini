@@ -49,6 +49,7 @@ pub fn message_of(account: &AccountId, meta: &MessageMeta, names: &HashMap<Strin
         account_id: account.clone(),
         rfc822_id: meta.rfc822_message_id.clone(),
         from: meta.from.as_ref().map(address).unwrap_or(Address { name: None, email: String::new() }),
+        // Only the source has it: compose takes it from there (REQ-CMP-06).
         reply_to: vec![],
         to: meta.to.iter().map(address).collect(),
         cc: meta.cc.iter().map(address).collect(),

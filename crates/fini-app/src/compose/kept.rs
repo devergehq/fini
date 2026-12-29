@@ -323,10 +323,32 @@ impl ComposeEngine {
         })
     }
 
+    /// A draft whose original is on its way is kept here instead of in Gmail,
+    /// each text once, until Gmail has it (REQ-CMP-08). False when the file
+    /// cannot be written: Gmail is the only place left.
+    pub(super) fn keep_waiting(&mut self, id: ComposerId) -> bool {
+        let Some(rev) = self.composers.get(&id).map(|c| c.rev) else { return true };
+        if self.kept_revs.get(&id) == Some(&rev) {
+            return true;
+        }
+        let new = !self.kept.contains_key(&id);
+        if new {
+            self.kept.insert(id, Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false });
+        }
+        if self.keep_kept() {
+            self.kept_revs.insert(id, rev);
+            return true;
+        }
+        if new {
+            self.kept.remove(&id);
+        }
+        false
+    }
+
     /// The file follows its own drafts while Fini runs. Whether it does.
     pub(super) fn keep_kept(&mut self) -> bool {
         let unsaved = self.unsaved();
-        let ids = self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect();
+        let ids: Vec<ComposerId> = self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect();
         let r = self.keep(ids);
         if let Err(e) = &r {
             // The old entry stays: at the next start Gmail is looked at first.
@@ -374,6 +396,7 @@ impl ComposeEngine {
 
     /// Gmail has the text, or the person sent or discarded it.
     pub(super) fn kept_done(&mut self, id: ComposerId) {
+        self.kept_revs.remove(&id);
         if self.kept.remove(&id).is_some() {
             if let Some(c) = self.composers.get_mut(&id) {
                 line(c, None);

@@ -164,6 +164,9 @@ pub struct Composer {
     /// The draft came with formatting Markdown cannot keep, and the person
     /// has not said yet that it may go: nothing is saved (REQ-CMP-55).
     pub formatted: Option<Box<Formatted>>,
+    /// The message it answers or forwards, while its source is not here.
+    #[serde(default)]
+    pub awaits: Option<super::whole::Awaited>,
 }
 
 /// A draft as it was opened, for Cancel and for undoing a discard.
@@ -240,6 +243,7 @@ impl Composer {
             conflict: None,
             calendar_reply: None,
             formatted: None,
+            awaits: None,
         }
     }
 

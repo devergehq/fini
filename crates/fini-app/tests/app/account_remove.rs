@@ -342,6 +342,7 @@ fn reply(r: &mut Rig) -> ThreadId {
         t
     });
     r.run("fini.reply", None);
+    crate::arrive::arrive(&r.shared);
     r.view.update(r.vcx, |v, _| {
         v.model.compose.as_mut().expect("a composer").draft.focus = ComposeFocus::Body;
         v.model.edit(Some("Half-written reply"));
@@ -1339,6 +1340,7 @@ fn inbox_reply<'a>(cx: &'a mut TestAppContext) -> (Rig<'a>, Idle, ThreadId, Thre
         (l[1].thread.clone(), l[2].thread.clone())
     });
     r.run("fini.reply", None);
+    crate::arrive::arrive(&r.shared);
     r.typed("Half-written reply");
     r.run("fini.compose.tick", None);
     let mut ui = Idle(runtime::UiLoop::new(r.integ.hub.clone(), r.shared.clone()));

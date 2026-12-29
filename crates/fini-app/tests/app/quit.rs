@@ -239,6 +239,7 @@ fn write(w: &World, r: &mut Run, what: What) -> AnyWindowHandle {
     let main = r.windows(WindowKind::Viewer)[0].1;
     if what == What::Reply {
         r.keys(main, "r");
+        crate::arrive::arrive(&r.shared);
         r.type_text(main, "First words");
         r.type_text(main, " and the last");
         return main;
@@ -517,6 +518,7 @@ fn cmp_56_going_past_a_kept_reply_does_not_answer_it() {
         let mut r = w.start(true);
         let main = r.windows(WindowKind::Viewer)[0].1;
         r.keys(main, "r");
+        crate::arrive::arrive(&r.shared);
         r.type_text(main, "First words");
         r.command(main, "fini.compose.save", None);
         r.settle(&w);

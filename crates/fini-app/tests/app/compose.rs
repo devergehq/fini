@@ -43,6 +43,8 @@ struct Env {
     me: Account,
     dev: Account,
     store: MemoryStore,
+    /// The store, once a test has put a source in it.
+    sealed: std::cell::OnceCell<whole_source::Stored>,
 }
 
 fn send_as(list: &[(&str, &str, &str, bool)]) -> Vec<SendAs> {
@@ -111,7 +113,7 @@ fn env_with(launch_order: bool) -> Env {
             e.sync_accounts(&shared.borrow().mailbox.accounts);
         }
     }
-    let env = Env { rt, shared, eng, me, dev, store };
+    let env = Env { rt, shared, eng, me, dev, store, sealed: Default::default() };
     env.pump();
     if launch_order {
         env.eng.borrow_mut().sync_accounts(&env.shared.borrow().mailbox.accounts);
@@ -196,8 +198,27 @@ impl Env {
             if let Some(id) = p.message_id() {
                 m.rfc822_id = Some(format!("<{id}>"));
             }
+            // Sync keeps these from the same headers; a Reply-To it does not.
+            let o = compose::original::Original::parse(m.account_id.clone(), mid.clone(), m.thread_id.clone(), raw.as_bytes());
+            (m.from, m.to, m.cc) = (o.from, o.to, o.cc);
         }
-        self.eng.borrow_mut().originals.insert(mid, raw.into_bytes());
+        self.sealed.get_or_init(whole_source::stored).seal(mid.as_str(), &raw);
+    }
+
+    /// Reply, reply all or forward, once the message's source has been read
+    /// from the store. A message no test gave one has a plain one there.
+    fn answer(&self, w: &mut WindowModel, cmd: &str) {
+        if let Some(m) = w.focused_thread().and_then(|t| self.shared.borrow().mailbox.latest(&t).cloned()) {
+            let st = self.sealed.get_or_init(whole_source::stored);
+            if !st.has(m.id.as_str()) {
+                let id = m.rfc822_id.clone().unwrap_or_default();
+                let to = m.to.iter().map(|a| a.email.clone()).collect::<Vec<_>>().join(", ");
+                st.seal(m.id.as_str(), &format!("From: {}\nTo: {to}\nSubject: {}\nDate: Mon, 8 Dec 2026 09:00:00 +1100\nMessage-ID: {id}\nContent-Type: text/plain; charset=utf-8\n\n{}\n", m.from.email, m.subject, m.snippet));
+            }
+        }
+        w.run(cmd);
+        self.pump();
+        w.run("fini.compose.tick");
     }
 
     fn active(&self, w: &WindowModel) -> compose::composer::ComposerId {
@@ -394,7 +415,7 @@ fn cmp_03_pop_out_keeps_text_recipients_attachments_cursor() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Inline text here");
     w.compose.as_mut().unwrap().draft.body.set_cursor(6);
     w.run("fini.compose.field");
@@ -427,7 +448,7 @@ fn cmp_04_leaving_thread_keeps_draft_marker_and_restores() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Half-written reply");
     w.run("fini.compose.close"); // Esc
     assert!(w.compose.is_none());
@@ -451,7 +472,7 @@ fn cmp_05_reply_sets_in_reply_to_references_and_thread() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Paid, thanks.");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -480,7 +501,7 @@ Here is the contract.
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     let e = env.eng.borrow();
     let c = e.get(env.active(&w)).unwrap();
     let all: Vec<String> = compose::addr::addresses(&format!("{}, {}", c.to, c.cc)).into_iter().map(|a| a.email).collect();
@@ -503,7 +524,7 @@ Secret list.
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     env.type_body(&mut w, "Noted");
     w.run("fini.send");
     assert!(w.compose.is_some(), "warning instead of sending");
@@ -551,7 +572,7 @@ JVBERi0xLjQgYg==
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.forward");
+    env.answer(&mut w, "fini.forward");
     assert_eq!(w.compose.as_ref().unwrap().draft.attachments, vec!["a.pdf", "b.pdf"], "two removable chips");
     env.type_field(&mut w, "accounts@deverge.example");
     w.run_arg("fini.compose.remove_attachment", Some("1"));
@@ -559,7 +580,7 @@ JVBERi0xLjQgYg==
     w.run_arg("fini.compose.attach", None);
     // Put b back by re-forwarding: instead check both in a fresh forward.
     w.run("fini.compose.discard");
-    w.run("fini.forward");
+    env.answer(&mut w, "fini.forward");
     env.type_field(&mut w, "accounts@deverge.example");
     w.compose.as_mut().unwrap().draft.focus = ComposeFocus::Body;
     w.focus = Pane::Compose;
@@ -583,7 +604,7 @@ fn cmp_09_draft_created_on_first_edit_saved_after_two_seconds() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "H");
     env.pump();
     assert_eq!(env.drafts(&env.me).len(), 1, "created on the first edit");
@@ -697,7 +718,7 @@ Invoice query.
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Looking into it");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.dev);
@@ -741,7 +762,7 @@ fn cmp_13_cross_account_from_moves_draft_and_warns() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Moving this");
     env.settle(&mut w);
     assert_eq!(env.drafts(&env.me).len(), 1);
@@ -1092,7 +1113,7 @@ Here is the contract.
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     {
         let e = env.eng.borrow();
         let c = e.get(env.active(&w)).unwrap();
@@ -1253,10 +1274,10 @@ fn cmp_19_cmd_b_i_k_wrap_selection() {
 fn cmp_20_quote_is_byte_identical_collapsed_block() {
     let env = env();
     env.original("t1", HTML_ORIGINAL);
-    let original_html = parse(&env.eng.borrow().originals[&MessageId::new("t1-m1")]).html_bodies[0].clone();
+    let original_html = parse(HTML_ORIGINAL.replace('\n', "\r\n").as_bytes()).html_bodies[0].clone();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     let q = w.compose.as_ref().unwrap().draft.quote.clone().expect("one quote block");
     assert!(!q.expanded, "collapsed");
     // Space expands it when the block is focused.
@@ -1279,7 +1300,7 @@ fn cmp_20_delete_removes_quote_and_cmd_z_restores() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     w.compose.as_mut().unwrap().draft.focus = ComposeFocus::Quote;
     w.run("fini.quote.remove");
     w.run("fini.compose.tick");
@@ -1297,7 +1318,7 @@ fn cmp_21_reader_selection_limits_quote() {
     let mut w = env.window();
     env.select(&mut w, "t1");
     env.eng.borrow_mut().reader_selection = Some("Second sentence here.".into());
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "On that point");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -1509,7 +1530,7 @@ fn cmp_29_u_during_hold_cancels_and_reopens_unchanged() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Never arrives");
     w.compose.as_mut().unwrap().draft.body.set_cursor(5);
     w.run("fini.compose.tick");
@@ -1543,7 +1564,7 @@ fn cmp_30_send_and_done_then_undo_restores_both() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Done with this");
     w.run("fini.send_and_done");
     assert!(!env.shared.borrow().mailbox.in_inbox(&ThreadId::new("t3")), "thread leaves the inbox");
@@ -2034,7 +2055,7 @@ fn cmp_31_send_undo_and_send_again_is_one_message_with_a_new_id() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Once");
     w.run("fini.send");
     let first = ident(&env.store.load_all()[0].rfc822).message_ids;
@@ -2227,7 +2248,7 @@ fn cmp_39_one_undo_stack_shared_with_triage() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Reply first");
     w.run("fini.send");
     // E on another thread.
@@ -2434,7 +2455,7 @@ Line two
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Reply body");
     w.run("fini.compose.plain_text");
     send_and_release(&env, &mut w);
@@ -2466,7 +2487,7 @@ Line two
 
     // A reply whose quote was removed ends with the delimiter and signature too.
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     w.compose.as_mut().unwrap().draft.focus = ComposeFocus::Quote;
     w.run("fini.quote.remove");
     env.type_body(&mut w, "No quote");
@@ -2525,7 +2546,7 @@ fn cmp_43_quoted_cid_parts_carried_with_original_ids() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "With logo");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -2552,7 +2573,7 @@ Look: <b>hi</b>
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Literal");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -2586,7 +2607,7 @@ Content-Type: text/html
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     w.run("fini.compose.preview");
     let id = env.active(&w);
     let log = Log(Mutex::new(vec![]));
@@ -2610,7 +2631,7 @@ fn cmp_46_discard_deletes_and_undo_recreates() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "To be discarded");
     env.settle(&mut w);
     assert_eq!(env.drafts(&env.me).len(), 1);
@@ -2683,7 +2704,7 @@ Our invoice.
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     let id = env.active(&w);
     {
         let e = env.eng.borrow();
@@ -2693,7 +2714,7 @@ Our invoice.
         assert!(c.cc.is_empty());
     }
     w.run("fini.compose.discard");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     let id = env.active(&w);
     let e = env.eng.borrow();
     let c = e.get(id).unwrap();
@@ -2987,7 +3008,7 @@ fn cmp_09_drafts_save_through_spawned_executor() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Via the executor");
     loop {
         let futs = compose::job_futures(&env.eng);
@@ -3594,7 +3615,7 @@ fn cmp_47_a_draft_of_finis_own_opens_as_it_was_typed() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     let body = "Dear Kate,\n\n- *one*\n- two `x`\n\n5 * 3 and a_b_c\nnext line";
     env.type_body(&mut w, body);
     env.settle(&mut w);
@@ -4211,11 +4232,11 @@ fn cmp_04_undo_send_keeps_the_reply_that_was_open() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "First");
     w.run("fini.send");
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Second");
     w.run("fini.undo_send");
     assert_eq!(w.focused_thread(), Some(ThreadId::new("t1")));
@@ -4230,7 +4251,7 @@ fn cmp_04_undo_send_keeps_the_reply_that_was_open() {
 fn cmp_04_done_in_a_conversation_window_keeps_its_reply() {
     let env = env();
     let mut w = WindowModel::thread_window(env.shared.clone(), ThreadId::new("t1"));
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "From the window");
     w.run("fini.done");
     assert!(w.compose.is_none() && w.requests.contains(&Request::Close));
@@ -4246,7 +4267,7 @@ fn cmp_04_mark_all_done_keeps_the_open_reply() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Half-written");
     let others: Vec<ThreadId> = w.rows().into_iter().map(|r| r.thread).collect();
     w.dialog = Some(fini_app::views::main::model::Dialog::MarkAllDone { critical: vec![], others, include_critical: false });
@@ -4256,3 +4277,6 @@ fn cmp_04_mark_all_done_keeps_the_open_reply() {
     env.select(&mut w, "t1");
     assert_eq!(w.compose.as_ref().unwrap().draft.body.text, "Half-written");
 }
+
+#[path = "whole_source.rs"]
+pub(crate) mod whole_source;

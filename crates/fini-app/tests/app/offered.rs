@@ -73,6 +73,8 @@ fn open(kind: &str, shared: SharedRef) -> WindowModel {
         }
         "inline" => {
             m.run("fini.reply_all");
+            crate::arrive::arrive(&m.shared);
+            m.run("fini.compose.tick");
         }
         "search" => m.go(View::Search("agreement".into())),
         "drafts" => {

@@ -666,7 +666,8 @@ fn cmp_21_drag_selection_in_reader_limits_the_reply_quote(cx: &mut TestAppContex
     let raw = b"From: Kate <kate@client.example>\r\nTo: me@example.com\r\nSubject: Plan\r\nMessage-ID: <plan@client.example>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi there.\r\n\r\nFirst point to quote.\r\n\r\nSecond point to quote.\r\n\r\nRegards, Kate\r\n".to_vec();
     let mut o = open(cx, std::slice::from_ref(&raw), "cmp21");
     let eng = fini_app::compose::engine(&o.shared);
-    eng.borrow_mut().originals.insert(MessageId::new("t1-m1"), raw);
+    let stored = crate::compose::whole_source::stored();
+    stored.seal("t1-m1", std::str::from_utf8(&raw).unwrap());
     redraw(&mut o);
     let ps = state().borrow_mut().paragraphs(0);
     let idx = |s: &str| ps.iter().position(|p| p.trim() == s).expect(s);
@@ -688,6 +689,8 @@ fn cmp_21_drag_selection_in_reader_limits_the_reply_quote(cx: &mut TestAppContex
         v.model.run("fini.reply");
     });
     o.vcx.run_until_parked();
+    fini_app::integration::runtime::runtime().block_on(fini_app::compose::pump(&eng));
+    fini_app::compose::fill_arrived(&o.shared, &eng);
     let e = eng.borrow();
     let q = e.composers.values().last().and_then(|c| c.quote.as_ref()).expect("a reply with a quote");
     assert!(q.text.contains("First point to quote.") && q.text.contains("Second point to quote."), "{}", q.text);
@@ -1657,12 +1660,15 @@ fn rdr_37_edit_copy_is_enabled_by_selected_text_alone(cx: &mut TestAppContext) {
 fn cmp_21_html_selection_limits_the_reply_quote(cx: &mut TestAppContext) {
     let (mut o, b) = prose(cx, "cmp21-html");
     let eng = fini_app::compose::engine(&o.shared);
-    eng.borrow_mut().originals.insert(MessageId::new("t1-m1"), html("Org <org@example.com>", "Prose", "", PROSE));
+    let stored = crate::compose::whole_source::stored();
+    stored.seal("t1-m1", std::str::from_utf8(&html("Org <org@example.com>", "Prose", "", PROSE)).unwrap());
     drag(&mut o, at(b, 0., 28.), at(b, 700., 28.));
     o.view.update(o.vcx, |v, _| {
         v.model.run("fini.reply");
     });
     o.vcx.run_until_parked();
+    fini_app::integration::runtime::runtime().block_on(fini_app::compose::pump(&eng));
+    fini_app::compose::fill_arrived(&o.shared, &eng);
     let e = eng.borrow();
     let q = e.composers.values().last().and_then(|c| c.quote.as_ref()).expect("a reply with a quote");
     assert!(q.text.contains("Alpha bravo charlie") && !q.text.contains("foxtrot"), "only the selection: {}", q.text);

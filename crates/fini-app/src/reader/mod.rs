@@ -377,12 +377,14 @@ pub fn bodies_failed(failed: &[(fini_core::ids::AccountId, fini_core::ids::Messa
 }
 
 /// When each account last synced. An account that has synced since a failure
-/// is back online: what failed is asked for again if it is on screen.
-pub fn accounts_synced(ok: std::collections::HashMap<fini_core::ids::AccountId, u64>) {
+/// is back online: what failed is asked for again if it is on screen, or if a
+/// reply or forward still lacks it (`lacked`).
+pub fn accounts_synced(ok: std::collections::HashMap<fini_core::ids::AccountId, u64>, lacked: Vec<(fini_core::ids::AccountId, fini_core::ids::MessageId)>) {
     if shared().borrow().remote.synced == ok {
         return;
     }
-    let on_screen: std::collections::HashSet<_> = states().iter().flat_map(|s| s.borrow().cards.iter().map(|c| (c.account.clone(), c.id.clone())).collect::<Vec<_>>()).collect();
+    let mut on_screen: std::collections::HashSet<_> = states().iter().flat_map(|s| s.borrow().cards.iter().map(|c| (c.account.clone(), c.id.clone())).collect::<Vec<_>>()).collect();
+    on_screen.extend(lacked);
     let due = {
         let sh = shared();
         let r = &mut sh.borrow_mut().remote;

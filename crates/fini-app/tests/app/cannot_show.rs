@@ -223,11 +223,25 @@ fn rdr_41_find_goes_on_past_it_and_counts_it(cx: &mut TestAppContext) {
 fn rdr_41_a_reply_never_quotes_nothing_without_a_word(cx: &mut TestAppContext) {
     let raw = plain(&stop("parse"));
     let mut o = open(cx, &[&[raw.clone()]]);
-    fini_app::compose::engine(&o.shared).borrow_mut().originals.insert(MessageId::new("t1-m1"), raw);
-    for cmd in ["fini.reply", "fini.forward"] {
+    let store = crate::compose::whole_source::stored();
+    store.seal("t1-m1", std::str::from_utf8(&raw).unwrap());
+    let eng = fini_app::compose::engine(&o.shared);
+    for (cmd, asks) in [("fini.reply", "The original message could not be loaded. Press ⌘↩ again to reply without quoting it."), ("fini.forward", "The original message could not be loaded. Press ⌘↩ again to forward without its text and files.")] {
         o.run(cmd);
-        assert_eq!(o.toast().as_deref(), Some(LINE), "{cmd}");
-        assert!(o.view.read_with(o.vcx, |v, _| v.model.compose.is_none()), "{cmd}");
+        fini_app::integration::runtime::runtime().block_on(fini_app::compose::pump(&eng));
+        o.run("fini.compose.tick");
+        {
+            let mut e = eng.borrow_mut();
+            let c = e.composers.values_mut().find(|c| c.awaits.is_some()).expect("it knows that its original is missing");
+            c.to = "ava@vendor.example".into();
+            assert!(c.quote.is_none());
+            assert_eq!(c.original_line(), Some("The original message could not be loaded."), "{cmd}");
+        }
+        let id = eng.borrow().composers.values().find(|c| c.awaits.is_some()).unwrap().id;
+        assert_eq!(eng.borrow_mut().preflight(id), Ok(Some(asks.to_string())), "{cmd}");
+        assert!(eng.borrow().sends.is_empty());
+        eng.borrow_mut().composers.clear();
+        o.view.update(o.vcx, |v, _| v.model.compose = None);
     }
 }
 

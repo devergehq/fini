@@ -84,7 +84,10 @@ impl ComposeEngine {
             self.closed.remove(id);
             self.open.remove(id);
             self.out.remove(id);
+            self.kept_revs.remove(id);
+            self.filled.remove(id);
         }
+        self.originals_left(account);
         self.parked.retain(|_, id| !ids.contains(id));
         self.ended.extend(ids);
         self.discarded.retain(|_, c| c.account != *account);
@@ -105,6 +108,7 @@ impl ComposeEngine {
             | Job::Send { account: a, .. }
             | Job::ListSendAs { account: a }
             | Job::CheckKept { account: a, .. }
+            | Job::ReadOriginal { account: a, .. }
             | Job::ListDrafts { account: a, .. } => a != account,
         });
 

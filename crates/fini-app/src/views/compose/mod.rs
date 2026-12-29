@@ -807,6 +807,9 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
         let edit = |f: Field| host.filter(|_| focus == Some(ComposeFocus::Recipients) && c.field == f).map(|h| &h.draft.recipients);
         let mut field_picker = field_picker;
         let mut picker_for = |f: Field| if c.field == f { field_picker.take() } else { None };
+        if let Some(a) = &c.awaits {
+            a.drawn.set(true);
+        }
         col = col.child(field_row(t, c, Field::To, edit(Field::To), caret_on, picker_for(Field::To), cx));
         let cc = c.show_cc || !c.cc.is_empty();
         let bcc = c.show_bcc || !c.bcc.is_empty();
@@ -840,7 +843,8 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
         }
         col = col.child(field_row(t, c, Field::Subject, edit(Field::Subject), caret_on, None, cx));
     }
-    for (i, warn) in c.warnings.iter().enumerate() {
+    let lines = c.original_line().map(str::to_string).into_iter().chain(c.warnings.iter().cloned());
+    for (i, warn) in lines.enumerate() {
         col = col.child(div().id(SharedString::from(format!("compose-warning-{i}"))).role(Role::Alert).aria_label(SharedString::from(warn.clone())).mt(px(8.)).p(px(SPACING[2])).rounded(px(RADIUS_INPUT)).bg(h(t, "bg.warning.tint")).child(label(t, warn.clone(), "warning.text", "font.ui")));
     }
     // A compose window has no footer to say why Send did not go ahead.
