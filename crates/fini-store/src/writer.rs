@@ -26,7 +26,7 @@ impl Writer {
                 for job in rx {
                     // A write that panics ends itself, not the writer: its transaction
                     // is undone as it unwinds, and its caller hears `WriterGone`.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut conn)));
+                    let _ = fini_core::guard::caught_now(|| job(&mut conn));
                 }
                 // Channel closed: checkpoint the WAL before closing.
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");

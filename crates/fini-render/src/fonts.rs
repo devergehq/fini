@@ -5,7 +5,7 @@
 
 use blitz_dom::{FontContext, BULLET_FONT};
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
-use std::panic::catch_unwind;
+use fini_core::guard::caught_now;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -37,7 +37,7 @@ fn read() -> FontContext {
 }
 
 fn read_shared() -> Option<FontContext> {
-    let r = catch_unwind(|| {
+    let r = caught_now(|| {
         assert!(!BROKEN.load(SeqCst), "broken by a test");
         read()
     });
@@ -98,7 +98,7 @@ static BESIDE: AtomicUsize = AtomicUsize::new(0);
 fn beside(f: fn()) {
     BESIDE.fetch_add(1, SeqCst);
     let run = move || {
-        let r = catch_unwind(f);
+        let r = caught_now(f);
         BESIDE.fetch_sub(1, SeqCst);
         drop(r);
     };

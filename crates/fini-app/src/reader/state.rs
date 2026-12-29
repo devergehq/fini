@@ -4,6 +4,7 @@
 //! turns clicks into calls here.
 
 use super::source::{synthesise, BodySource, MemorySource};
+use crate::integration::guard::caught_now;
 use crate::views::reader::strips::STRIP_ROWS;
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::MetadataPanel;
@@ -173,6 +174,13 @@ pub struct Card {
     pub in_screener: bool,
     /// Its source is not here: the card shows the snippet.
     pub missing: bool,
+    /// Its source is here, but it can't be shown (REQ-RDR-41): the card says
+    /// so and shows the snippet.
+    pub broken: bool,
+    /// What the list knows of it, as a message: shown in place of its source.
+    gist: Vec<u8>,
+    /// The metadata panel was worked out once, so it can be on each frame.
+    panel_read: bool,
     pub body: Option<OpenedBody>,
     pub toggle: DarkToggle,
     /// Bumped whenever the body re-renders and its strips are painted anew.
@@ -207,6 +215,8 @@ pub struct RawView {
     pub mode: RawMode,
     /// The tab showing (window-metadata-and-raw-source, D142).
     pub tab: RawTab,
+    /// The source can't be taken apart: every tab shows it as it is.
+    pub whole: bool,
     /// The message's subject, which names a saved `.eml`.
     pub subject: String,
     /// Where "Save as .eml" last wrote the message, or why it could not.
@@ -218,6 +228,9 @@ impl RawView {
     /// Headers tab, otherwise the source as shown (decoded or exact).
     pub fn copy_text(&self) -> String {
         let exact = self.source.exact();
+        if self.whole {
+            return self.source.view(RawMode::Exact);
+        }
         match self.tab {
             RawTab::Headers => String::from_utf8_lossy(&exact[..fini_mime::headers::body_offset(exact).min(exact.len())]).into_owned(),
             _ => self.source.view(self.mode).to_string(),
@@ -405,17 +418,57 @@ impl Card {
     }
 
     fn open(&mut self, dark: bool) {
-        if self.body.is_none() {
+        if self.body.is_some() {
+            return;
+        }
+        let landed = self.pictures.landed();
+        let (opened, toggle) = {
             let sh = shared();
             let s = sh.borrow();
-            let gate = PlanGate::new(&self.pictures, &self.parsed);
             let policy = s.policy_for(self.account.as_str());
-            let landed = self.pictures.landed();
-            let b = OpenedBody::open(&self.parsed, &settings(&s, dark), &policy, &services(&s, &gate));
-            self.toggle = s.dark_default;
-            self.body = Some(b);
-            self.taken.landed = landed;
-            self.invalidate();
+            let opened = caught_now(|| {
+                let gate = PlanGate::new(&self.pictures, &self.parsed);
+                OpenedBody::open(&self.parsed, &settings(&s, dark), &policy, &services(&s, &gate))
+            });
+            (opened, s.dark_default)
+        };
+        match opened {
+            Ok(b) => {
+                self.toggle = toggle;
+                self.body = Some(b);
+                self.taken.landed = landed;
+                self.invalidate();
+            }
+            // The snippet instead, and nothing if that can't be shown either.
+            Err(place) if !self.broken => self.give_up(&place, dark),
+            Err(_) => {}
+        }
+    }
+
+    /// Something of this message can't be worked out: say so, and show the
+    /// snippet, or nothing if it is the snippet that can't be shown. Its
+    /// source is kept as it is, for the raw source view.
+    pub(super) fn give_up(&mut self, place: &str, dark: bool) {
+        // The place in Fini's code; nothing of the message.
+        tracing::warn!(account = %self.account.as_str(), place, "reader: a message can't be shown");
+        let again = std::mem::replace(&mut self.broken, true);
+        self.parsed = gist(&self.gist, std::mem::take(&mut self.parsed.raw));
+        self.body = None;
+        self.invalidate();
+        if !again && self.state == CardState::Expanded {
+            self.open(dark);
+        }
+    }
+
+    /// Run `f` on the body. One it fails on is not kept half changed.
+    pub(super) fn change_body<T>(&mut self, dark: bool, f: impl FnOnce(&mut OpenedBody) -> T) -> Option<T> {
+        let b = self.body.as_mut()?;
+        match caught_now(|| f(b)) {
+            Ok(t) => Some(t),
+            Err(place) => {
+                self.give_up(&place, dark);
+                None
+            }
         }
     }
 
@@ -445,6 +498,13 @@ impl Card {
         self.text = Some(t.clone());
         t
     }
+}
+
+/// The message `known` (from [`synthesise`]) holding the source `raw`.
+fn gist(known: &[u8], raw: Vec<u8>) -> ParsedMessage {
+    let nothing = || ParsedMessage { raw: vec![], headers: vec![], text_bodies: vec![], html_bodies: vec![], inline_parts: vec![], subject: None };
+    let known = caught_now(|| ParsedMessage::parse(known)).unwrap_or_else(|_| nothing());
+    ParsedMessage { raw, ..known }
 }
 
 /// Plain-text blocks flattened to (quote depth, text) paragraphs.
@@ -563,8 +623,17 @@ impl ReaderState {
                         missing.push((m.account_id.clone(), m.id.clone()));
                         synthesise(m)
                     });
-                let parsed = ParsedMessage::parse(&raw);
-                let facts = if gap { None } else { super::sender::facts(m, &parsed.headers, &s.boundary) };
+                let known = synthesise(m);
+                let read = caught_now(|| {
+                    let parsed = ParsedMessage::parse(&raw);
+                    let facts = if gap { None } else { super::sender::facts(m, &parsed.headers, &s.boundary) };
+                    (parsed, facts)
+                });
+                let broken = read.is_err();
+                let (parsed, facts) = read.unwrap_or_else(|place| {
+                    tracing::warn!(account = %m.account_id.as_str(), place, "reader: a message can't be read");
+                    (gist(&known, raw), None)
+                });
                 self.cards.push(Card {
                     id: m.id.clone(),
                     account: m.account_id.clone(),
@@ -577,6 +646,9 @@ impl ReaderState {
                     notice: None,
                     in_screener: false,
                     missing: gap,
+                    broken,
+                    gist: known,
+                    panel_read: false,
                     body: None,
                     toggle: s.dark_default,
                     generation: 0,
@@ -805,20 +877,26 @@ impl ReaderState {
 
     fn with_body(&mut self, i: usize, f: impl FnOnce(&mut OpenedBody, &mut RemotePolicy, &Services)) {
         let sh = shared();
-        let mut s = sh.borrow_mut();
-        let s = &mut *s;
-        let Some(parsed) = self.cards.get(i).map(|c| &c.parsed) else { return };
-        let pictures = self.cards[i].pictures.clone();
-        let gate = PlanGate::new(&pictures, parsed);
-        let svc = Services { engine: s.engine.as_ref(), fetcher: &gate, trackers: &s.trackers };
-        let mut policy = s.policy_for(self.cards[i].account.as_str());
-        if let Some(c) = self.cards.get_mut(i) {
-            if let Some(b) = c.body.as_mut() {
-                let landed = pictures.landed();
-                f(b, &mut policy, &svc);
-                c.taken.landed = landed;
-                c.invalidate();
-            }
+        let guard = sh.borrow();
+        let s = &*guard;
+        let Some(c) = self.cards.get_mut(i) else { return };
+        let mut failed = None;
+        if let Some(b) = c.body.as_mut() {
+            let mut policy = s.policy_for(c.account.as_str());
+            let landed = c.pictures.landed();
+            let (pictures, parsed) = (&c.pictures, &c.parsed);
+            failed = caught_now(|| {
+                let gate = PlanGate::new(pictures, parsed);
+                f(b, &mut policy, &Services { engine: s.engine.as_ref(), fetcher: &gate, trackers: &s.trackers });
+            })
+            .err();
+            c.taken.landed = landed;
+            c.invalidate();
+        }
+        drop(guard);
+        if let Some(place) = failed {
+            // Half changed: what was opened is not kept.
+            self.cards[i].give_up(&place, self.dark.unwrap_or(false));
         }
         self.refind(i);
     }
@@ -859,8 +937,63 @@ impl ReaderState {
         self.with_body(i, |b, p, s| b.show_plain(on, p, s));
     }
 
+    /// How many messages here can't be shown.
+    pub fn broken(&self) -> usize {
+        self.cards.iter().filter(|c| c.broken).count()
+    }
+
+    /// Work out what the drawing needs of each message's source, once and
+    /// before anything of it is drawn, so that a message it can't be done for
+    /// says so from its first frame.
+    pub fn work_out(&mut self, zone: &jiff::tz::TimeZone) {
+        let dark = self.dark.unwrap_or(false);
+        let thread = self.thread.clone().unwrap_or_else(|| ThreadId::new(""));
+        let any_open = self.cards.iter().any(|c| c.state == CardState::Expanded);
+        if self.metadata && self.cards.get(self.focus).is_some_and(|c| !c.panel_read) {
+            let r = caught_now(|| self.panel());
+            let c = &mut self.cards[self.focus];
+            c.panel_read = true;
+            if let Some(place) = r.err().filter(|_| !c.broken) {
+                c.give_up(&place, dark);
+            }
+        }
+        for c in self.cards.iter_mut().filter(|_| any_open) {
+            if c.invite.is_none() {
+                let r = caught_now(|| super::invite::of_message(&c.parsed, zone));
+                c.invite = Some(r.as_ref().ok().cloned().flatten());
+                if let Some(place) = r.err().filter(|_| !c.broken) {
+                    c.give_up(&place, dark);
+                }
+            }
+            if c.state != CardState::Expanded {
+                continue;
+            }
+            if c.chips.is_none() {
+                let r = caught_now(|| {
+                    // In the order the attachments area holds them, so chip k
+                    // here is chip k there (REQ-ATT-39).
+                    crate::attachments::meta::from_raw(&c.account, &c.id, &thread, "", c.date_ms, &c.parsed.raw)
+                        .into_iter()
+                        .map(|(r, b)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r), crate::attachments::risk::assess(&r.filename, &r.declared_type, Some(&b))))
+                        .collect()
+                });
+                c.chips = Some(r.as_ref().cloned().unwrap_or_default());
+                if let Some(place) = r.err().filter(|_| !c.broken) {
+                    c.give_up(&place, dark);
+                }
+            }
+            if let Err(place) = caught_now(|| c.body_text()) {
+                c.give_up(&place, dark);
+            }
+        }
+    }
+
     /// The metadata panel for the focused card (REQ-RDR-19 to 24).
     pub fn metadata_panel(&self) -> Option<MetadataPanel> {
+        caught_now(|| self.panel()).ok()?
+    }
+
+    fn panel(&self) -> Option<MetadataPanel> {
         let c = self.cards.get(self.focus)?;
         let sh = shared();
         let s = sh.borrow();
@@ -872,11 +1005,23 @@ impl ReaderState {
         if self.raw.is_some() {
             self.raw = None;
         } else if let Some(c) = self.cards.get(self.focus) {
+            let source = RawSource::from_bytes(c.parsed.raw.clone());
+            // Each tab is worked out as it is drawn; whether it can be is
+            // tried here, once.
+            let apart = caught_now(|| {
+                fini_mime::raw::mime_tree(source.exact());
+                source.view(RawMode::Decoded);
+                for h in fini_mime::headers::parse_header_section(source.exact()).iter().filter(|h| h.is("Authentication-Results")) {
+                    fini_mime::authres::parse_auth_results(&h.value);
+                }
+            });
+            let whole = apart.is_err();
             self.raw = Some(RawView {
                 card: self.focus,
-                source: RawSource::from_bytes(c.parsed.raw.clone()),
-                mode: RawMode::Decoded,
-                tab: RawTab::Headers,
+                source,
+                mode: if whole { RawMode::Exact } else { RawMode::Decoded },
+                tab: if whole { RawTab::Source } else { RawTab::Headers },
+                whole,
                 subject: c.parsed.subject.clone().unwrap_or_default(),
                 saved: None,
             });
@@ -884,13 +1029,13 @@ impl ReaderState {
     }
 
     pub fn set_raw_tab(&mut self, tab: RawTab) {
-        if let Some(r) = self.raw.as_mut() {
+        if let Some(r) = self.raw.as_mut().filter(|r| !r.whole) {
             r.tab = tab;
         }
     }
 
     pub fn set_raw_mode(&mut self, mode: RawMode) {
-        if let Some(r) = self.raw.as_mut() {
+        if let Some(r) = self.raw.as_mut().filter(|r| !r.whole) {
             r.mode = mode;
         }
     }

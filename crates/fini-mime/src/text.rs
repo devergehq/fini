@@ -23,6 +23,7 @@ pub struct Paragraph {
 /// ending in a space) are joined (RFC 3676 §4.2), space-stuffing is removed,
 /// and `delsp=yes` drops the trailing space before joining.
 pub fn paragraphs(text: &str, flowed: bool, delsp: bool) -> Vec<Paragraph> {
+    crate::fault::at("text", text.as_bytes());
     let mut out: Vec<Paragraph> = Vec::new();
     let mut open: Option<Paragraph> = None;
     for raw_line in text.split('\n') {

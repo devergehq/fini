@@ -34,6 +34,7 @@ pub struct ParsedMessage {
 
 impl ParsedMessage {
     pub fn parse(raw: &[u8]) -> Self {
+        crate::fault::at("parse", raw);
         let headers = parse_header_section(raw);
         let mut text_bodies = Vec::new();
         let mut html_bodies = Vec::new();
@@ -168,6 +169,7 @@ pub fn attachment_parts(raw: &[u8]) -> Vec<AttachmentPart> {
 
 /// [`attachment_parts`] and the HTML bodies (for the `cid:` rule), from one parse.
 pub fn parts_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
+    crate::fault::at("parts", raw);
     let Some(m) = MessageParser::new().parse(raw) else { return (vec![], vec![]) };
     (m.attachments().map(|p| attachment_part(&p)).collect(), html_of(&m))
 }

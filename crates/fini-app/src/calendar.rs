@@ -560,7 +560,10 @@ impl Center {
         if s.calendar.accounts.get(a.account.as_str()) == Some(&false) {
             return mail;
         }
-        let Some(i) = invite::of_message(&ParsedMessage::parse(&a.raw), zone) else { return mail };
+        // One that can't be read is told of as the mail it came in.
+        let found = crate::integration::guard::caught_now(|| invite::of_message(&ParsedMessage::parse(&a.raw), zone));
+        let found = found.inspect_err(|place| tracing::warn!(account = %a.account.as_str(), place, "calendar: an invite can't be read"));
+        let Some(i) = found.ok().flatten() else { return mail };
         let key = invite::Key::new(&a.account, &i);
         let seen_key = format!("invite-seen:{}|{}", key.uid, key.instance);
         let seen: bool = read(&a.account, &seen_key);

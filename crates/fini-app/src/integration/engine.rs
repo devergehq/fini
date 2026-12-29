@@ -683,7 +683,11 @@ async fn fetch_one(hub: &Hub, account: &AccountId, id: &MessageId) -> Result<(),
             return Err(Why::Connection);
         }
     };
-    hub.parts.lock().unwrap().insert(id.clone(), crate::attachments::meta::summary(&raw));
+    // The source is kept whatever its files' facts come to: the reader waits for it.
+    match caught_now(|| crate::attachments::meta::summary(&raw)) {
+        Ok(facts) => drop(hub.parts.lock().unwrap().insert(id.clone(), facts)),
+        Err(place) => tracing::warn!(account = %account.as_str(), place, "reader: a message's files can't be read"),
+    }
     hub.raw.put(&pid, id.as_str(), &raw);
     Ok(())
 }

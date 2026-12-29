@@ -284,10 +284,7 @@ fn sent_to(i: &Invite, who: &Who, headers: &str) -> String {
 pub fn for_message(state: &mut ReaderState, at: usize, w: &SharedRef, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let desk = invite::desk();
     let zone = desk.borrow().zone();
-    let mut all: Vec<Option<Rc<Invite>>> = vec![];
-    for c in &mut state.cards {
-        all.push(c.invite.get_or_insert_with(|| invite::of_message(&c.parsed, &zone)).clone());
-    }
+    let all: Vec<Option<Rc<Invite>>> = state.cards.iter().map(|c| c.invite.clone().flatten()).collect();
     let i = all[at].clone()?;
     let mail = state.cards[at].account.clone();
     let key = invite::Key::new(&mail, &i);

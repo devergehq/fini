@@ -482,6 +482,20 @@ fn src_12_matched_terms_highlight_in_snippet_and_body() {
     assert_eq!(local::highlight_terms(&n), vec!["invoice", "overdue"]);
 }
 
+/// Letters that change length in lower case, and words inside one another.
+#[test]
+fn src_12_a_highlight_starts_and_ends_between_letters() {
+    let on = |text: &str, terms: &[&str]| {
+        let terms: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
+        let r = local::highlight(text, &terms);
+        assert!(r.windows(2).all(|w| w[0].end <= w[1].start), "{r:?}");
+        r.into_iter().map(|r| text.get(r.clone()).unwrap_or_else(|| panic!("{r:?} is inside a letter")).to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(on("\u{130} a\u{e9}\u{e9} \u{1e9e}", &["\u{e9}"]), ["\u{e9}", "\u{e9}"]);
+    assert_eq!(on("\u{130}stanbul R\u{c9}SUM\u{c9}", &["r\u{e9}sum\u{e9}"]), ["R\u{c9}SUM\u{c9}"]);
+    assert_eq!(on("An invoice", &["voice", "invoice", "in"]), ["invoice"]);
+}
+
 // ---- REQ-SRC-20 / REQ-SRC-21 ----------------------------------------------
 
 #[tokio::test]

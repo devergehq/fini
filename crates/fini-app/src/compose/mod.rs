@@ -842,7 +842,11 @@ impl ComposeArea {
         }
         let id = {
             let mut e = eng.borrow_mut();
-            let o = e.original(&msg);
+            let Some(o) = e.original(&msg) else {
+                // Never a reply that quietly quotes nothing.
+                w.toast = Some(crate::views::reader::SHOW_FAILED.into());
+                return true;
+            };
             let sel = arg.map(str::to_string).or_else(|| e.reader_selection.take());
             e.respond(kind, &o, sel.as_deref())
         };

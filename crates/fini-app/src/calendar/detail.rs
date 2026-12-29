@@ -167,8 +167,12 @@ pub fn find(s: &fini_store::Store, raw: &fini_render::rawcache::RawSourceCache, 
         }
         // Its source may still be on the way: then the next look reads it.
         let source = raw.get(message.as_str()).ok().flatten()?;
-        let (parts, _) = fini_mime::message::parts_and_html(&source);
-        let i = parts.iter().find(|p| p.mime_type == "text/calendar").and_then(|p| fini_mime::invite::parse(&p.bytes, zone));
+        // One that can't be read is not the one looked for.
+        let read = crate::integration::guard::caught_now(|| {
+            let (parts, _) = fini_mime::message::parts_and_html(&source);
+            parts.iter().find(|p| p.mime_type == "text/calendar").and_then(|p| fini_mime::invite::parse(&p.bytes, zone))
+        });
+        let i = read.inspect_err(|place| tracing::warn!(account = %account.as_str(), place, "calendar: an invite can't be read")).ok().flatten();
         let u = i.filter(|i| i.method == fini_mime::invite::Method::Request).map(|i| i.uid);
         seen.lock().unwrap().insert(message.clone(), u.clone());
         u

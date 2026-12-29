@@ -176,8 +176,17 @@ impl AttachmentsArea {
         let Some(m) = m else { return false };
         let Some(raw) = crate::reader::state::raw_in_memory(&m.account_id, &m.id) else { return false };
         let sender = m.from.email.clone();
-        let chips = meta::from_raw(&m.account_id, &m.id, thread, &sender, m.date_ms, &raw);
-        let html = fini_mime::message::ParsedMessage::parse(&raw).html_bodies.into_iter().next().unwrap_or_default();
+        let read = crate::integration::guard::caught_now(|| {
+            let html = fini_mime::message::ParsedMessage::parse(&raw).html_bodies.into_iter().next().unwrap_or_default();
+            (meta::from_raw(&m.account_id, &m.id, thread, &sender, m.date_ms, &raw), html)
+        });
+        let (chips, html) = match read {
+            Ok(r) => r,
+            Err(place) => {
+                tracing::warn!(account = %m.account_id.as_str(), place, "attachments: a message's files can't be read");
+                return false;
+            }
+        };
         self.show_raw(chips, html);
         self.judge_sender(w);
         true

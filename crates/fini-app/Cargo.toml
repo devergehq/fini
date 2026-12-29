@@ -65,6 +65,7 @@ async-trait = "0.1"
 [dev-dependencies]
 fini-http = { path = "../fini-http" }
 fini-core = { path = "../fini-core", features = ["test-support"] }
+fini-mime = { path = "../fini-mime", features = ["test-support"] }
 fini-send = { path = "../fini-send", features = ["test-support"] }
 fini-sync = { path = "../fini-sync", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }

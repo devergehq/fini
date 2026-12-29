@@ -399,6 +399,7 @@ pub fn join_link(texts: &[&str]) -> Option<Join> {
 /// The invite in a `text/calendar` part, or `None` when it holds no usable event.
 /// Of several events (a series with changed instances) the series itself wins.
 pub fn parse(bytes: &[u8], local: &TimeZone) -> Option<Invite> {
+    crate::fault::at("invite", bytes);
     let text = String::from_utf8_lossy(bytes.get(..MAX_BYTES).unwrap_or(bytes));
     let ls = lines(text.trim_start_matches('\u{feff}'));
     let zones = zones(&ls);

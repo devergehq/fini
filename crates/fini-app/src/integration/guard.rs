@@ -4,12 +4,9 @@
 //!   window reads the same locks, and would end the app with its next frame.
 //! - [`caught`], [`caught_now`]: run something, and say where it panicked.
 
-use futures::FutureExt as _;
-use std::cell::RefCell;
+pub use fini_core::guard::{caught, caught_now};
 use std::convert::Infallible;
-use std::future::Future;
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{MutexGuard, Once, TryLockError};
+use std::sync::{MutexGuard, TryLockError};
 
 /// Someone holds the lock.
 #[derive(Debug)]
@@ -38,39 +35,4 @@ impl<T> Mutex<T> {
             Err(TryLockError::WouldBlock) => Err(Held),
         }
     }
-}
-
-thread_local! {
-    static PLACE: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// Note where each panic is, on its thread. Its message is not kept: it can
-/// hold what was being worked on, which is mail.
-fn note_places() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let before = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let place = info.location().map(|l| format!("{}:{}", l.file(), l.line()));
-            let _ = PLACE.try_with(|p| *p.borrow_mut() = place);
-            before(info);
-        }));
-    });
-}
-
-fn place() -> String {
-    PLACE.with(|p| p.borrow_mut().take()).unwrap_or_else(|| "an unknown place".into())
-}
-
-/// Run `f` to its end, or answer the file and line it panicked at.
-pub async fn caught<T>(f: impl Future<Output = T>) -> Result<T, String> {
-    note_places();
-    // The poll that panics is this one, so the place is this thread's.
-    AssertUnwindSafe(f).catch_unwind().await.map_err(|_| place())
-}
-
-/// [`caught`], for what does not wait.
-pub fn caught_now<T>(f: impl FnOnce() -> T) -> Result<T, String> {
-    note_places();
-    catch_unwind(AssertUnwindSafe(f)).map_err(|_| place())
 }
