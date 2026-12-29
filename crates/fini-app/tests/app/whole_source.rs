@@ -461,8 +461,14 @@ fn cmp_28_a_source_that_comes_after_send_changes_nothing() {
     env.type_body(&mut w, "As sent");
     fail(&env, &mut w);
     w.run("fini.send");
+    // It came after all, and is being read as the second press sends.
+    env.sealed.get().unwrap().seal("t1-m1", WHOLE);
+    env.eng.borrow_mut().originals_settled(&[key()], &[]);
     w.run("fini.send");
     let held = env.eng.borrow().sends[0].rfc822.clone();
+    env.pump();
+    w.run("fini.compose.tick");
+    assert_eq!(env.eng.borrow().sends[0].rfc822, held);
     arrive(&env, &mut w);
     assert_eq!(env.eng.borrow().sends[0].rfc822, held);
     env.advance(10_001);
@@ -602,6 +608,9 @@ fn cmp_06_a_reply_to_that_comes_after_send_changes_nothing() {
         env.type_body(w, "Hello");
         env.eng.borrow_mut().originals_settled(&[], &[key()]);
         w.run("fini.send");
+        // Being read as the second press sends.
+        env.sealed.get().unwrap().seal("t1-m1", &with(DESK));
+        env.eng.borrow_mut().originals_settled(&[key()], &[]);
         w.run("fini.send");
         assert_eq!(env.eng.borrow().sends.len(), 1);
     });
