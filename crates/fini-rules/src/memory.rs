@@ -1,5 +1,6 @@
 //! Sender memory (03 stage 3): the class the user last chose for a sender
-//! or List-Id with "Always for this sender" ticked, per account.
+//! or List-Id with "Always for this sender" ticked, per account. On a mailing
+//! list's mail the list's class wins over the address's (D217).
 
 use crate::classname;
 use crate::item::MailItem;
@@ -71,15 +72,14 @@ impl SenderMemory {
         self.map.get(&(account.clone(), key.clone())).copied()
     }
 
-    /// The entry deciding this message: address first, then List-Id.
+    /// The entry deciding this message: that of the key a choice made on it is
+    /// saved under ([`SenderKey::for_item`]), so that the choice holds for the next
+    /// mail like it; else the address's (D217). Whether the mail comes in at all is
+    /// the Screener's to say, by another rule (D213).
     pub fn lookup(&self, it: &MailItem) -> Option<(SenderKey, MailClass)> {
-        let acct = &it.message.account_id;
-        let addr = SenderKey::Address(it.from_email());
-        if let Some(c) = self.get(acct, &addr) {
-            return Some((addr, c));
-        }
-        let list = SenderKey::ListId(it.list_id()?);
-        self.get(acct, &list).map(|c| (list, c))
+        [SenderKey::for_item(it), SenderKey::Address(it.from_email())]
+            .into_iter()
+            .find_map(|k| self.get(&it.message.account_id, &k).map(|c| (k, c)))
     }
 
     pub fn entries(&self) -> Vec<MemoryEntry> {

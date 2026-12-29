@@ -2778,6 +2778,15 @@ fn arrive(world: &mut World, id: &str, email: &str) {
     world.tick();
 }
 
+/// The same, through the mailing list `news.studio.example`.
+fn via_list(world: &mut World, id: &str, email: &str) {
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver(id, ("Someone", email), &format!("Hello {id}"), "List-Id: Studio <news.studio.example>\r\n", None, d);
+    world.tick();
+    world.tick();
+}
+
 /// "me" with the Screener on and its first sync done: what arrives now is screened.
 fn screened_world(tweak: impl Fn(&mut AccountInfo)) -> World {
     let mut world = World::with(&[("me", "ME")], |i| {
@@ -2873,13 +2882,6 @@ fn tri_48_allow_after_the_first_block_ever_holds() {
 fn tri_48_allow_on_list_mail_unblocks_the_address_on_it_and_no_other() {
     let _shared = timing_shared();
     let mut world = screened_world(|_| {});
-    let via_list = |world: &mut World, id: &str, who: &str| {
-        world.next_date += 1000;
-        let d = world.next_date;
-        world.gmail("me").deliver(id, ("Someone", who), &format!("Hello {id}"), "List-Id: Studio <news.studio.example>\r\n", None, d);
-        world.tick();
-        world.tick();
-    };
     for (id, who) in [("a", "ann@x.example"), ("b", "bob@x.example")] {
         arrive(&mut world, id, who);
         decide(&world.hub(), &format!("th-{id}"), &["fini.screener.block"]);
@@ -2894,6 +2896,110 @@ fn tri_48_allow_on_list_mail_unblocks_the_address_on_it_and_no_other() {
     let blocked = |id: &str| listed_in(&hub, &format!("th-{id}")) == vec![View::ScreenedOut];
     assert_eq!(["a", "al", "al2", "b", "bl", "bl2"].map(blocked), [false, false, false, true, true, true]);
     integration::runtime::uninstall();
+}
+
+/// "me" with the Screener on, where Ann is allowed to the Inbox by her direct mail.
+fn ann_in_the_inbox() -> World {
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "d1", "ann@x.example");
+    decide(&world.hub(), "th-d1", &["fini.screener.allow"]);
+    world
+}
+
+/// Ann has a lane; "Always for this sender" on her mail through a list gives the list
+/// one. It holds for the list's next mail, also after a relaunch, and not for her direct
+/// mail; after an undo her own lane counts again (D217).
+#[test]
+fn tri_15_always_on_list_mail_holds_for_the_lists_next_mail() {
+    let _shared = timing_shared();
+    let mut world = ann_in_the_inbox();
+    let always_marketing = |world: &World, thread: &str| {
+        let mut w = viewer(&world.hub());
+        w.go(View::Important);
+        put_cursor_on(&mut w, thread);
+        w.run("fini.classify.marketing");
+        w.go(View::Marketing);
+        put_cursor_on(&mut w, thread);
+        w.run("fini.classify.sender");
+    };
+    via_list(&mut world, "l1", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l1"), IMPORTANT, "by her address");
+    always_marketing(&world, "th-l1");
+    via_list(&mut world, "l2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l2"), MARKETING, "the list's next mail");
+
+    undo(&world);
+    via_list(&mut world, "l3", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l3"), IMPORTANT, "undone: her address again");
+
+    always_marketing(&world, "th-l3");
+    world.tick();
+    world.relaunch();
+    world.tick();
+    via_list(&mut world, "l4", "ann@x.example");
+    arrive(&mut world, "d2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l4"), MARKETING, "after a relaunch");
+    assert_eq!(listed_in(&world.hub(), "th-d2"), IMPORTANT, "her direct mail");
+    integration::runtime::uninstall();
+}
+
+/// The same for a lane the list gets by Allow in Blocked, and by Move in Allowed (D217).
+#[test]
+fn tri_48_tri_49_a_lane_given_to_a_list_holds_for_its_next_mail() {
+    let _shared = timing_shared();
+    let mut world = ann_in_the_inbox();
+    via_list(&mut world, "l1", "ann@x.example");
+    on_selected(&world.hub(), View::Important, &["th-l1"], "fini.screener.block");
+    via_list(&mut world, "l2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l2"), [View::ScreenedOut], "a blocked list, though her address is allowed");
+
+    on_selected(&world.hub(), View::ScreenedOut, &["th-l2"], "fini.screener.allow_marketing");
+    via_list(&mut world, "l3", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l3"), MARKETING, "allowed to Marketing");
+
+    let mut w = viewer(&world.hub());
+    w.go(View::Allowed);
+    put_cursor_on(&mut w, "list:news.studio.example");
+    keys(&mut w, "p");
+    via_list(&mut world, "l4", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l4"), [View::Other, View::Notifications], "moved to Notifications");
+    arrive(&mut world, "d2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-d2"), IMPORTANT, "her direct mail");
+
+    // Her address blocked: the list's lane does not let her in (D213).
+    on_selected(&world.hub(), View::Important, &["th-d2"], "fini.screener.block");
+    via_list(&mut world, "l5", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l5"), [View::ScreenedOut], "a blocked address on a list with a lane");
+    integration::runtime::uninstall();
+}
+
+/// Mail that shows before its source goes by the address, for its List-Id is not known
+/// yet. When the source comes it moves to the list's lane (REQ-PRV-42, D217).
+#[test]
+fn prv_42_a_source_that_comes_later_brings_the_lists_lane() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    {
+        let hub = world.hub();
+        let mut t = hub.triage.lock().unwrap();
+        t.pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("ann@x.example".into()), MailClass::Important);
+        t.pipeline.memory.remember(&AccountId::new("dev"), SenderKey::ListId("news.studio.example".into()), MailClass::Marketing);
+    }
+    let old = T0 as i64 - 200 * 86_400_000;
+    world.gmail("dev").deliver("l1", ("Ann", "ann@x.example"), "Hello", "List-Id: Studio <news.studio.example>\r\n", None, old);
+    world.gmail("dev").raw_refuse.lock().unwrap().insert("l1".into(), 1);
+    for _ in 0..20 {
+        world.tick();
+        if world.class_in_fini("l1").is_some() {
+            break;
+        }
+    }
+    assert_eq!((world.class_in_fini("l1"), world.to_come()), (Some(MailClass::Important), 1), "without its source");
+    for _ in 0..6 {
+        world.tick();
+    }
+    assert_eq!((world.class_in_fini("l1"), world.to_come()), (Some(MailClass::Marketing), 0));
+    assert!(world.gmail("dev").label_names("l1").contains("Fini/Marketing"));
 }
 
 /// Once Gmail gave the label its id, the row has the id and not the name. Rows an

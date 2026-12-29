@@ -379,6 +379,54 @@ fn tri_41_authenticated_detector_overrides_rule_unless_rule_opts_in() {
     assert!(got.reason.contains("overrode sender memory"), "{}", got.reason);
 }
 
+/// Ann writes directly and through a list; `lanes` are what "acct" remembers.
+fn anns_mail(lanes: &[(SenderKey, MailClass)]) -> (Pipeline, MailItem, MailItem) {
+    let mut memory = SenderMemory::default();
+    for (key, class) in lanes {
+        memory.remember(&AccountId::new("acct"), key.clone(), *class);
+    }
+    let direct = mail("Ann", "ann@studio.example", "Hello");
+    let through_list = direct.clone().h("List-Id", "Studio <news.studio.example>");
+    (Pipeline::new(&[], memory, PackSet::shipped()).unwrap(), direct, through_list)
+}
+
+/// D217: on a list's mail the list's lane wins, and the reason names the List-Id.
+/// Ann's direct mail follows her address.
+#[test]
+fn tri_15_the_lists_lane_wins_on_its_mail() {
+    let (ann, list) = (SenderKey::Address("ann@studio.example".into()), SenderKey::ListId("news.studio.example".into()));
+    let (p, direct, through_list) = anns_mail(&[(ann, I), (list, M)]);
+    let got = p.classify(&through_list, &screened());
+    assert_eq!((got.class, got.stage, got.reason.as_str()), (M, S::SenderMemory, "Always Marketing for List-Id news.studio.example"));
+    let got = p.classify(&direct, &screened());
+    assert_eq!((got.class, got.stage, got.reason.as_str()), (I, S::SenderMemory, "Always Important for ann@studio.example"));
+
+    // The same entry is the one a critical detector names as overridden.
+    let (alerts, list) = (SenderKey::Address("noreply@github.com".into()), SenderKey::ListId("api.acme.github.com".into()));
+    let (p, ..) = anns_mail(&[(alerts, N), (list, M)]);
+    let alert = mail("GitHub", "noreply@github.com", "[acme/api] Dependabot alert: critical vulnerability in openssl")
+        .h("X-GitHub-Reason", "security_alert")
+        .h("List-Id", "<api.acme.github.com>")
+        .dkim("github.com");
+    let got = p.classify(&alert, &screened());
+    assert_eq!((got.class, got.overridden.as_deref()), (C, Some("sender memory 'List-Id api.acme.github.com → Marketing'")));
+}
+
+/// D217: a list without a lane, or a `List-Id` that names none, leaves the mail to the
+/// address's lane; a lane on another account counts for nothing.
+#[test]
+fn tri_15_without_a_lane_of_the_list_the_address_decides() {
+    let ann = SenderKey::Address("ann@studio.example".into());
+    let (mut p, direct, through_list) = anns_mail(&[(ann, I)]);
+    p.memory.remember(&AccountId::new("other"), SenderKey::ListId("news.studio.example".into()), M);
+    for it in [&through_list, &direct.clone().h("List-Id", "<>"), &direct.clone().h("List-Id", " ")] {
+        let got = p.classify(it, &screened());
+        assert_eq!((got.class, got.reason.as_str()), (I, "Always Important for ann@studio.example"));
+    }
+    assert_eq!(p.classify(&through_list.account("other"), &screened()).class, M);
+    assert_eq!(p.classify(&direct.account("other"), &screened()).stage, S::Default);
+}
+
 #[test]
 fn tri_33_unclassified_exactly_at_stages_7_and_8() {
     let p = test_pipeline();

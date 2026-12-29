@@ -210,4 +210,12 @@ mod tests {
         assert_eq!(it.list_id().as_deref(), Some("ci.example.github.com"));
         assert!(it.from_noreply());
     }
+
+    /// Not a key that unrelated senders would share.
+    #[test]
+    fn an_empty_list_id_is_none() {
+        for v in ["", " ", "<>", "< >", "Studio <>", "\t<\r\n >"] {
+            assert_eq!(list_id(v), None, "{v:?}");
+        }
+    }
 }
