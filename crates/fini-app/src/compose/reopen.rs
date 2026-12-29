@@ -22,6 +22,8 @@ pub struct Parts {
     pub in_reply_to: Option<String>,
     references: Vec<String>,
     message_id: Option<String>,
+    /// What it says of an original it lacks ([`super::whole::HEADER`]).
+    pub(super) original: Option<String>,
     text: String,
     /// The HTML before the quoted mail, and the quoted mail.
     html: Option<(String, String)>,
@@ -50,6 +52,7 @@ pub fn read(raw: &[u8]) -> Parts {
         in_reply_to: first("In-Reply-To"),
         references: first("References").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
         message_id: first("Message-ID"),
+        original: first(super::whole::HEADER),
         text: p.text_bodies.iter().map(|t| t.text.replace("\r\n", "\n")).collect::<Vec<_>>().join("\n"),
         subject: p.subject.unwrap_or_default(),
         html,

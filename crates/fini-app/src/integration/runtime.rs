@@ -131,7 +131,7 @@ impl UiLoop {
         }
         // Bodies the reader opened without a stored source: fetch them, and
         // show what came or failed (REQ-PRV-40).
-        let sources = exchange_sources(&self.hub, cx);
+        let sources = exchange_sources(&self.hub, &self.shared, cx);
         // List times say "9:41", "Yesterday" or "Tue": they change with the date
         // and the time zone. Compared here, not timed, so that a Mac that sleeps
         // through midnight or travels is right within a pass of waking.
@@ -857,7 +857,7 @@ impl CalendarLoop {
 /// arrived or failed, finish what waited for it, ask again for what an account
 /// back online can now answer, and request what is wanted (REQ-PRV-40). Returns
 /// whether something came back, for the window to be drawn.
-fn exchange_sources(hub: &Hub, cx: &mut gpui::App) -> bool {
+fn exchange_sources(hub: &Hub, shared: &SharedRef, cx: &mut gpui::App) -> bool {
     let arrived = std::mem::take(&mut *hub.bodies_arrived.lock().unwrap());
     let failed = std::mem::take(&mut *hub.bodies_failed.lock().unwrap());
     crate::reader::bodies_arrived(&arrived);
@@ -865,9 +865,14 @@ fn exchange_sources(hub: &Hub, cx: &mut gpui::App) -> bool {
     let settled = !arrived.is_empty() || !failed.is_empty();
     if settled {
         crate::attachments::sources_settled(cx, &arrived, &failed);
+        let eng = crate::compose::engine(shared);
+        let failed: Vec<_> = failed.iter().map(|(a, m, _)| (a.clone(), m.clone())).collect();
+        eng.borrow_mut().originals_settled(&arrived, &failed);
+        crate::views::compose::kick(&eng);
     }
     let synced = hub.status.lock().unwrap().iter().filter_map(|(a, s)| Some((a.clone(), s.last_ok_ms?))).collect();
-    crate::reader::accounts_synced(synced);
+    let lacked = crate::compose::engine(shared).borrow().missing_originals();
+    crate::reader::accounts_synced(synced, lacked);
     let wanted = crate::reader::take_wanted_bodies();
     if !wanted.is_empty() {
         hub.request(super::engine::Cmd::FetchBodies(wanted));

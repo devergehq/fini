@@ -268,6 +268,8 @@ fn key_26_esc_closes_suggestions_then_composer_keeping_draft() {
 fn key_27_quote_block_toggle_remove_restore() {
     let mut m = viewer(important(2));
     m.run("fini.reply");
+    crate::arrive::arrive(&m.shared);
+    m.run("fini.compose.tick");
     let q = m.compose.as_ref().unwrap().draft.quote.clone().unwrap();
     keys(&mut m, "down");
     assert_eq!(m.context(), "QuoteBlock");

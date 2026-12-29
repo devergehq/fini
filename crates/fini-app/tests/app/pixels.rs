@@ -591,6 +591,44 @@ fn shots_compose_refused() {
     }
 }
 
+/// A forward while its original downloads, and when it could not be had, light
+/// and dark, offscreen for the PR (fixture data only).
+#[test]
+fn shots_compose_original() {
+    use fini_app::compose::{composer::Kind, whole::{Awaited, Stage}};
+    for (name, stage) in [("downloading", Stage::Downloading), ("missing", Stage::Missing)] {
+        for dark in [false, true] {
+            let _g = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+                Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+            });
+            let shared = fini_app::design_capture::shared("compose", dark);
+            let s2 = shared.clone();
+            cx.update(|cx| fini_app::app::init(cx, s2));
+            let model = fini_app::design_capture::compose_window(&shared);
+            {
+                let eng = fini_app::compose::engine(&shared);
+                let mut e = eng.borrow_mut();
+                let c = e.composers.values_mut().next().expect("a composer");
+                let mut a = Awaited::new(c.account.clone(), fini_core::ids::MessageId::new("m"), Kind::Forward, None);
+                a.stage = stage;
+                c.awaits = Some(a);
+            }
+            let handle: gpui::AnyWindowHandle = cx.open_window(size(px(820.), px(720.)), move |window, cx| cx.new(|cx| MainView::new(model, None, window, cx))).unwrap().into();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+            let img = cx.capture_screenshot(handle).expect("headless render");
+            cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+            cx.run_until_parked();
+            fini_app::integration::runtime::uninstall();
+            let out = root().join("target/design-diff/shots");
+            std::fs::create_dir_all(&out).unwrap();
+            img.save(out.join(format!("compose-original-{name}-{}.png", if dark { "dark" } else { "light" }))).unwrap();
+        }
+    }
+}
+
 /// The reader's From Row with a long From, To and a Reply-To on another
 /// domain, in a narrow (~420 pt) and a wide reading pane, light and dark,
 /// offscreen for the PR (fixture data only).

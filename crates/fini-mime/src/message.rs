@@ -183,6 +183,48 @@ pub fn all_files_and_html(raw: &[u8]) -> (Vec<AttachmentPart>, Vec<String>) {
     (m.root().parts().filter(file).map(|p| attachment_part(&p)).collect(), html_of(&m))
 }
 
+/// What a message says and carries, for quoting it whole (REQ-CMP-08, REQ-CMP-20).
+#[derive(Debug, Clone, Default)]
+pub struct Contents {
+    /// The HTML body as it was sent. Several bodies follow each other in
+    /// order, a plain one among them as escaped text. `None`: all are plain.
+    pub html: Option<String>,
+    /// The plain text; `None` when there is only HTML.
+    pub text: Option<String>,
+    /// Every part that is not one of these texts, in order: attachments, and
+    /// what is only marked as inline.
+    pub files: Vec<AttachmentPart>,
+}
+
+pub fn contents(raw: &[u8]) -> Contents {
+    crate::fault::at("parts", raw);
+    let Some(m) = MessageParser::new().parse(raw) else { return Contents::default() };
+    let root = m.root();
+    let is_html = |p: &MessagePart| p.is_content_type("text", "html");
+    let texts = |list: Vec<MessagePart>| -> Vec<(bool, String)> { list.iter().filter(|p| p.is_text()).filter_map(|p| Some((is_html(p), p.text()?.into_owned()))).collect() };
+
+    let as_html = texts(root.html_body().collect());
+    let html = as_html.iter().any(|(html, _)| *html).then(|| match &as_html[..] {
+        [(_, one)] => one.clone(),
+        several => several.iter().map(|(html, t)| if *html { t.clone() } else { format!("<div style=\"white-space:pre-wrap\">{}</div>", escape(t)) }).collect(),
+    });
+    let as_text = texts(root.text_body().collect());
+    let text = as_text.iter().any(|(html, _)| !*html).then(|| match &as_text[..] {
+        [(_, one)] => one.clone(),
+        several => several.iter().map(|(html, t)| if *html { crate::text::html_to_text(t) } else { t.clone() }).collect::<Vec<_>>().join("\n"),
+    });
+
+    // Media marked as inline is in the lists of the bodies, not among the
+    // attachments, whether or not a body refers to it.
+    let media: Vec<_> = root.html_body().chain(root.text_body()).filter(|p| !p.is_text()).map(|p| p.id()).collect();
+    let files = root.parts().filter(|p| !p.is_multipart() && (p.is_attachment() || media.contains(&p.id()))).map(|p| attachment_part(&p)).collect();
+    Contents { html, text, files }
+}
+
+fn escape(t: &str) -> String {
+    t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn html_of(m: &Message) -> Vec<String> {
     m.root().html_body().filter(|p| p.is_content_type("text", "html")).filter_map(|p| p.text().map(|t| t.into_owned())).collect()
 }

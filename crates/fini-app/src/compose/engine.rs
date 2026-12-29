@@ -9,7 +9,7 @@ use super::elsewhere::{Seen, Why};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
 use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
-use super::{addr, contacts::ContactBook, mime, quote};
+use super::{addr, contacts::ContactBook, mime};
 use crate::state::mailbox::DraftMarks;
 use crate::state::toast::Toast;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
@@ -108,6 +108,8 @@ pub enum Job {
     /// The draft in Gmail a kept text belongs to: by its id, or, when a save
     /// got no answer, by the Message-ID.
     CheckKept { composer: ComposerId, account: AccountId, draft: Option<String>, message_id: String },
+    /// Read the message a composer answers or forwards from the store.
+    ReadOriginal { composer: ComposerId, account: AccountId, message: MessageId, store: super::whole::Sources },
 }
 
 /// What a save knows of its draft before it writes.
@@ -163,6 +165,7 @@ pub enum Done {
     DraftDropped { account: AccountId, draft: String, result: Result<bool, ProviderError> },
     DraftFetched { token: u64, result: Result<Box<Fetched>, ProviderError> },
     KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
+    OriginalRead { composer: ComposerId, message: MessageId, read: super::whole::Read },
 }
 
 /// A draft known at the provider, for the Drafts view and remote edits (REQ-CMP-10/47).
@@ -207,8 +210,6 @@ pub struct ComposeEngine {
     pub hosts: HashMap<u64, ComposerId>,
     /// Inline drafts left in a thread (REQ-CMP-04).
     pub parked: HashMap<ThreadId, ComposerId>,
-    /// Raw bytes of synced messages, by message id (reader/sync fill this).
-    pub originals: HashMap<MessageId, Vec<u8>>,
     /// Text selected in the reader when R/A/F is pressed (REQ-CMP-21).
     pub reader_selection: Option<String>,
     pub sends: Vec<StoredSend>,
@@ -247,6 +248,12 @@ pub struct ComposeEngine {
     pub(super) open: HashSet<ComposerId>,
     /// The text of each save that is under way ([`super::kept::of_composer`]).
     pub(super) out: HashMap<ComposerId, String>,
+    /// The revision of each waiting draft that the file has.
+    pub(super) kept_revs: HashMap<ComposerId, u64>,
+    /// Composers whose original came since their window last looked.
+    pub(super) filled: HashMap<ComposerId, super::whole::Filled>,
+    /// Originals that were read and are to be put in their composers.
+    pub(super) arrived: Vec<(ComposerId, Box<Original>, Vec<fini_mime::headers::RawHeader>)>,
     pub settings: ComposeSettings,
     /// False only while the user chose Go Offline: then nothing is sent. A
     /// failed send never changes it (REQ-CMP-31).
@@ -343,7 +350,6 @@ impl ComposeEngine {
             next_id: 1,
             hosts: HashMap::new(),
             parked: HashMap::new(),
-            originals: HashMap::new(),
             reader_selection: None,
             sends,
             store,
@@ -364,6 +370,9 @@ impl ComposeEngine {
             filed: HashSet::new(),
             open: HashSet::new(),
             out: HashMap::new(),
+            kept_revs: HashMap::new(),
+            filled: HashMap::new(),
+            arrived: vec![],
             settings: ComposeSettings::default(),
             online: true,
             unreachable: HashSet::new(),
@@ -409,6 +418,7 @@ impl ComposeEngine {
     pub fn busy(&self) -> bool {
         self.sends.iter().any(|s| s.state != SendState::Overdue && !self.cannot_go(s))
             || self.composers.values().any(|c| c.dirty() && (!c.asks() || c.unsaved_raw().is_some()) && !self.waits_for_person(c.id))
+            || self.awaits_originals()
             || self.looks()
             || self.drops()
             || self.newer.keys().any(|id| self.composers.contains_key(id))
@@ -583,7 +593,7 @@ impl ComposeEngine {
         std::mem::take(&mut self.seeds)
     }
 
-    fn apply_alias(&self, c: &mut Composer, al: &SendAsAlias) {
+    pub(super) fn apply_alias(&self, c: &mut Composer, al: &SendAsAlias) {
         c.from = al.email.clone();
         c.from_name = self.name_for(al);
         (c.signature_html, c.signature_parts) = self.signature_with_parts(&al.email);
@@ -619,25 +629,9 @@ impl ComposeEngine {
         self.hold(id, None)
     }
 
-    /// The original a reply quotes: its raw bytes if synced, else its metadata.
-    /// None when those bytes can't be read.
-    pub fn original(&self, m: &fini_core::mail::Message) -> Option<Original> {
-        match self.originals.get(&m.id) {
-            Some(raw) => {
-                let read = || Original::parse(m.account_id.clone(), m.id.clone(), m.thread_id.clone(), raw);
-                let mut o = crate::integration::guard::caught_now(read)
-                    .inspect_err(|place| tracing::warn!(account = %m.account_id.as_str(), place, "compose: a message can't be quoted"))
-                    .ok()?;
-                if o.from.email.is_empty() {
-                    o.from = m.from.clone();
-                }
-                Some(o)
-            }
-            None => Some(Original::from_meta(m)),
-        }
-    }
-
-    /// Reply, reply all or forward (REQ-CMP-01/05/06/07/08/11/20/21/48).
+    /// Reply, reply all or forward (REQ-CMP-01/05/06/07/08/11/48), from what
+    /// the synced row says. What it quotes and carries (REQ-CMP-20/21) comes
+    /// with the source ([`super::whole`]).
     pub fn respond(&mut self, kind: Kind, o: &Original, selection: Option<&str>) -> ComposerId {
         let id = self.alloc();
         let now = self.now();
@@ -649,10 +643,6 @@ impl ComposeEngine {
         match kind {
             Kind::Forward => {
                 c.subject = subject("Fwd", &o.subject);
-                let q = quote::forward(o, selection);
-                c.forward_headers = q.headers(o);
-                c.quote = Some(q);
-                c.attachments = o.attachments.clone();
             }
             _ => {
                 let (to, cc) = self.identities.reply_recipients(o, kind == Kind::ReplyAll);
@@ -660,14 +650,17 @@ impl ComposeEngine {
                 c.cc = addr::join(&cc);
                 c.show_cc = !cc.is_empty();
                 c.subject = subject("Re", &o.subject);
-                c.quote = Some(quote::reply(o, selection));
                 c.bcc_only = kind == Kind::ReplyAll && self.identities.bcc_only(o);
                 if c.bcc_only {
                     c.warnings.push("You received this as Bcc. Replying to everyone reveals that you were Bcc'd.".into());
                 }
             }
         }
+        let mut a = super::whole::Awaited::new(o.account.clone(), o.message.clone(), kind, selection);
+        a.opened = Some([c.to.clone(), c.cc.clone(), c.bcc.clone()]);
+        c.awaits = Some(a);
         self.composers.insert(id, c);
+        self.ask_originals();
         id
     }
 
@@ -706,6 +699,9 @@ impl ComposeEngine {
             return false;
         }
         self.person_saves(id);
+        if let Some(a) = self.composers.get_mut(&id).and_then(|c| c.awaits.as_mut()) {
+            a.from_chosen = true;
+        }
         if self.composers.get(&id).is_some_and(|c| c.account != acc_id) {
             self.kept_moved(id);
         }
@@ -737,7 +733,7 @@ impl ComposeEngine {
     // --------------------------------------------------------------- drafts
 
     fn content(c: &Composer, now: i64) -> DraftContent {
-        DraftContent { rfc822: c.unsaved_raw().cloned().unwrap_or_else(|| mime::build(c, now / 1000)), thread_id: c.thread.as_ref().map(|t| t.to_string()) }
+        DraftContent { rfc822: c.unsaved_raw().cloned().unwrap_or_else(|| c.noted(mime::build(c, now / 1000))), thread_id: c.thread.as_ref().map(|t| t.to_string()) }
     }
 
     /// Queue a provider write of this composer now (blur, close, first edit).
@@ -750,6 +746,10 @@ impl ComposeEngine {
         if c.saving || !c.dirty() || c.formatted.is_some() && c.unsaved_raw().is_none() {
             return;
         }
+        if c.waits_for_original() && self.keep_waiting(id) {
+            return;
+        }
+        let Some(c) = self.composers.get_mut(&id) else { return };
         if !self.backends.contains_key(&c.account) || self.kept.get(&id).is_some_and(|k| k.check != super::kept::Check::Clear) {
             return;
         }
@@ -761,6 +761,7 @@ impl ComposeEngine {
 
     /// Debounced autosave: 2 s after typing stops (REQ-CMP-09).
     pub fn autosave(&mut self) {
+        self.ask_originals();
         self.check_kept();
         self.drop_losers();
         let now = self.now();
@@ -847,8 +848,13 @@ impl ComposeEngine {
     pub fn restore_discard(&mut self, key: &str) -> Option<ComposerId> {
         let mut c = self.discarded.remove(key)?;
         c.saving = false;
+        if let Some(a) = c.awaits.as_mut() {
+            // An answer that came meanwhile found nothing to fill.
+            a.stage = Default::default();
+        }
         let id = c.id;
         self.composers.insert(id, c);
+        self.ask_originals();
         self.save_as_new(id);
         Some(id)
     }
@@ -932,6 +938,7 @@ impl ComposeEngine {
         self.wanted(&account, &draft.provider_draft_id);
         let c = self.from_draft(id, Fetched { account, draft, raw, parts }, thread.clone());
         self.composers.insert(id, c);
+        self.ask_originals();
         OpenDraft::Show(id, thread)
     }
 
@@ -944,6 +951,7 @@ impl ComposeEngine {
             Some(al) => self.apply_alias(&mut c, &al),
             None => c.from_name = name,
         }
+        c.awaits = parts.original.as_deref().map(|v| super::whole::Awaited::from_header(v, &account));
         let lost = super::reopen::fill(&mut c, parts);
         c.draft_id = Some(draft.provider_draft_id);
         c.base = Some(draft.provider_message_id);
@@ -988,6 +996,7 @@ impl ComposeEngine {
     /// Why Send cannot go ahead, or must ask first (REQ-CMP-07/23/24/26).
     /// `Err(msg)` blocks; `Ok(Some(msg))` asks once; `Ok(None)` sends.
     pub fn preflight(&mut self, id: ComposerId) -> Result<Option<String>, String> {
+        self.recipients_stay(id);
         if self.needs_from(id) {
             return Err("Choose a From address before sending.".into());
         }
@@ -995,6 +1004,7 @@ impl ComposeEngine {
             return Err("Fini has not looked at this draft in Gmail yet. Send it when you are online.".into());
         }
         let now = self.now();
+        let without = self.without_original(id)?;
         let c = self.composers.get_mut(&id).ok_or("no composer")?;
         if c.has_invalid_recipient() {
             return Err("Fix the address shown in red before sending.".into());
@@ -1015,6 +1025,14 @@ impl ComposeEngine {
                 Some(text)
             }
         };
+        if let Some(ask) = without {
+            if let Some(t) = confirm(c, super::whole::CONFIRM, ask.into()) {
+                return Ok(Some(t));
+            }
+            if let Some(a) = c.awaits.as_mut() {
+                a.without = true;
+            }
+        }
         if c.formatted.is_some() {
             if let Some(t) = confirm(c, "formatting", "This draft has formatting that Fini cannot keep. Press ⌘↩ again to send it without.".into()) {
                 return Ok(Some(t));
@@ -1574,6 +1592,7 @@ impl ComposeEngine {
             Done::DraftElsewhere { composer, account, draft, raw } => self.found_elsewhere(composer, account, draft, raw),
             Done::DraftDropped { account, draft, result } => self.draft_dropped(&account, &draft, result),
             Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
+            Done::OriginalRead { composer, message, read } => self.original_read(composer, &message, read),
             Done::Sent { key, result } => {
                 let now = self.now();
                 let Some(pos) = self.sends.iter().position(|s| s.key == key) else { return };
@@ -1985,6 +2004,10 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
                 Some(b) => find_kept(b, draft.as_deref(), &message_id).await,
             };
             Done::KeptChecked { composer, account, result }
+        }
+        Job::ReadOriginal { composer, account, message, store } => {
+            let read = super::whole::read_original(store, account, message.clone()).await;
+            Done::OriginalRead { composer, message, read }
         }
         Job::ListDrafts { account, since, open } => {
             let result = match backends.get(&account) {

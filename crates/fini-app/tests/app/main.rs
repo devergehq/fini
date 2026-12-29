@@ -12,6 +12,7 @@ mod calendar_detail;
 mod calendar_view;
 mod calendar_month;
 mod calendar_week;
+mod arrive;
 mod cannot_show;
 mod compose;
 mod compose_ui;
