@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# `fault`: a test's mail can stop a named step. Only under [dev-dependencies].
+test-support = []
+
 [dependencies]
 base64 = "0.23.1"
 # Invite times: the IANA zones, with daylight saving (already linked by gpui).

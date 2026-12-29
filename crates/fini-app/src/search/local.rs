@@ -88,40 +88,21 @@ pub fn highlight_terms(n: &Node) -> Vec<String> {
     out
 }
 
-/// Byte ranges of `text` to highlight, case-insensitive, merged and sorted.
+/// Byte ranges of `text` to highlight, whatever their case, merged and sorted.
+/// Each starts and ends between two letters.
 pub fn highlight(text: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
-    let lower = text.to_lowercase();
+    if terms.is_empty() {
+        return vec![];
+    }
+    let folded = fini_render::find::Folded::new(text.to_string());
+    let mut found: Vec<_> = terms.iter().flat_map(|t| folded.find(t)).collect();
+    found.sort_by_key(|r| r.start);
     let mut out: Vec<std::ops::Range<usize>> = vec![];
-    if lower.len() != text.len() {
-        // Lower-casing changed byte lengths: fall back to ASCII-only folding.
-        return highlight_ascii(text, terms);
-    }
-    for t in terms {
-        let t = t.to_lowercase();
-        if t.is_empty() {
-            continue;
-        }
-        let mut from = 0;
-        while let Some(i) = lower[from..].find(&t) {
-            out.push(from + i..from + i + t.len());
-            from += i + t.len();
+    for r in found {
+        match out.last_mut() {
+            Some(l) if r.start < l.end => l.end = l.end.max(r.end),
+            _ => out.push(r),
         }
     }
-    out.sort_by_key(|r| r.start);
-    out
-}
-
-fn highlight_ascii(text: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
-    let lower = text.to_ascii_lowercase();
-    let mut out = vec![];
-    for t in terms {
-        let t = t.to_ascii_lowercase();
-        let mut from = 0;
-        while let Some(i) = lower[from..].find(&t) {
-            out.push(from + i..from + i + t.len());
-            from += i + t.len().max(1);
-        }
-    }
-    out.sort_by_key(|r: &std::ops::Range<usize>| r.start);
     out
 }

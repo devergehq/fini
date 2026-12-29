@@ -24,6 +24,7 @@
 pub mod account;
 pub mod caller;
 pub mod class;
+pub mod guard;
 pub mod ids;
 pub mod label;
 pub mod mail;

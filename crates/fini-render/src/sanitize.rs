@@ -54,6 +54,7 @@ const REMOVED_WHOLE: &[&str] = &[
 ];
 
 pub fn sanitize(html: &str) -> Sanitized {
+    fini_mime::fault::at("html", html.as_bytes());
     let dom = crate::nesting::parse(html);
     let mut c = Collector::default();
     let mut colours = ColourFacts::default();

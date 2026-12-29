@@ -153,11 +153,14 @@ pub fn facts(m: &Message, headers: &[RawHeader], boundary: &ProviderBoundary) ->
     })
 }
 
-/// [`facts`] of a message whose source is held here.
+/// [`facts`] of a message whose source is held here; none if it can't be read.
 pub fn facts_here(m: &Message) -> Option<SenderFacts> {
     let raw = raw_in_memory(&m.account_id, &m.id)?;
     let boundary = shared().borrow().boundary.clone();
-    facts(m, &fini_mime::message::ParsedMessage::parse(&raw).headers, &boundary)
+    let facts = || facts(m, &fini_mime::message::ParsedMessage::parse(&raw).headers, &boundary);
+    crate::integration::guard::caught_now(facts)
+        .inspect_err(|place| tracing::warn!(account = %m.account_id.as_str(), place, "reader: a message's sender can't be read"))
+        .ok()?
 }
 
 /// The line the reader shows for `m`; none until its source is here.

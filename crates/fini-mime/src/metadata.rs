@@ -199,6 +199,7 @@ impl MetadataPanel {
         local: &LocalAuthResult,
         facts: &ProviderFacts,
     ) -> Self {
+        headers.iter().for_each(|h| crate::fault::at("panel", h.value.as_bytes()));
         let AuthVerdict { provider, claimed, .. } = select_verdict(headers, boundary);
         let auth_rows = provider.as_ref().map(|v| rows_from(v, local));
         let local_only = if provider.is_none() {

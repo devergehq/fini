@@ -195,6 +195,24 @@ fn set_28_a_quiet_invite_posts_no_banner_and_no_badge() {
     assert!(matches!(quiet(0, &s), Post::AsMail(_)));
 }
 
+/// Read as it arrives, with nothing opened: told of as the mail it came in.
+#[gpui::test]
+fn rdr_41_an_invite_that_cannot_be_read_is_told_of_as_mail(cx: &mut TestAppContext) {
+    let (s, zone, now) = (settings(), dc::melbourne(), clock("09:00"));
+    let raw = |step: &str| String::from_utf8(INVITES[0].raw()).unwrap().replace("UID:quarterly", &format!("X-NOTE:fini-test-fault:{step};\r\nUID:quarterly")).into_bytes();
+    for step in ["parse", "parts", "invite"] {
+        let post = Center::default().arrived(Arrived { raw: raw(step), ..arrived(0) }, &s, now, &zone);
+        assert!(matches!(post, Post::AsMail(_)), "{step}: {post:?}");
+    }
+    // The next one of the same pass has its banner.
+    let mut r = Rig::new(cx, false);
+    r.window(cx);
+    let hub = fini_app::integration::hub().unwrap();
+    hub.invites_arrived.lock().unwrap().extend([Arrived { raw: raw("invite"), mail: None, ..arrived(0) }, arrived(0)]);
+    r.tick(cx, clock("09:00"));
+    assert_eq!(r.posted().len(), 1);
+}
+
 /// *Show message preview* off: what it is and the account, with the buttons,
 /// and no word of the event in anything that is shown.
 #[test]

@@ -13,6 +13,7 @@
 //! Drawing lives in `crate::views::reader::find`.
 
 use super::state::{plain_paragraphs, shared, Card, ReaderState};
+use crate::integration::guard::caught_now;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_render::find::{unopened_text, Folded};
 use fini_render::reader::Body;
@@ -65,6 +66,8 @@ pub struct Unopened {
     without: Folded,
     /// With that history, if it has any.
     with: Option<Folded>,
+    /// Where reading it stopped, when it can't be read.
+    failed: Option<String>,
 }
 
 /// What a message's text is read from, to read it elsewhere.
@@ -84,14 +87,18 @@ impl Source {
     }
 
     fn read(self) -> Unopened {
+        caught_now(|| self.text()).unwrap_or_else(|place| Unopened { without: Folded::default(), with: None, failed: Some(place) })
+    }
+
+    fn text(self) -> Unopened {
         match self {
             Source::Html(html) => {
                 let s = sanitize(&html);
                 let (without, with) = unopened_text(&s);
-                Unopened { without: Folded::new(without), with: s.has_quotes.then(|| Folded::new(with)) }
+                Unopened { without: Folded::new(without), with: s.has_quotes.then(|| Folded::new(with)), failed: None }
             }
-            Source::Text(text, flowed, delsp) => Unopened { without: Folded::new(join(&plain_paragraphs(&fini_mime::text::blocks(fini_mime::text::paragraphs(&text, flowed, delsp)))).0), with: None },
-            Source::Nothing => Unopened { without: Folded::default(), with: None },
+            Source::Text(text, flowed, delsp) => Unopened { without: Folded::new(join(&plain_paragraphs(&fini_mime::text::blocks(fini_mime::text::paragraphs(&text, flowed, delsp)))).0), with: None, failed: None },
+            Source::Nothing => Unopened { without: Folded::default(), with: None, failed: None },
         }
     }
 }
@@ -384,6 +391,9 @@ impl ReaderState {
         for (k, u) in read {
             // Not if a step read it meanwhile, or this is another Find by now.
             if f.asked.remove(&k) {
+                if let (Some(place), Some(c)) = (&u.failed, self.cards.iter_mut().find(|c| c.account == k.account && c.id == k.id && !c.broken)) {
+                    c.give_up(place, self.dark.unwrap_or(false));
+                }
                 f.keep(k, u);
             }
         }
@@ -431,7 +441,11 @@ impl ReaderState {
             let k = f.cards[i].key.clone();
             if !f.texts.contains_key(&k) {
                 f.asked.remove(&k);
-                f.keep(k.clone(), Source::of(&self.cards[i]).read());
+                let u = Source::of(&self.cards[i]).read();
+                if let Some(place) = u.failed.as_ref().filter(|_| !self.cards[i].broken) {
+                    self.cards[i].give_up(place, self.dark.unwrap_or(false));
+                }
+                f.keep(k.clone(), u);
             }
             f.cards[i].unopened = f.texts.get(&k).cloned();
             f.cards[i].search(&f.query);
@@ -602,7 +616,7 @@ impl ReaderState {
             at: f.at.as_ref().map(|a| (0..a.card).map(|c| f.total(c)).sum::<usize>() + a.nth + 1),
             total: (0..f.cards.len()).map(|c| f.total(c)).sum(),
             waiting: missing.len() - failed,
-            failed,
+            failed: failed + self.broken(),
             counting: f.cards.len() != self.cards.len() || f.cards.iter().zip(&self.cards).any(|(t, c)| !t.ready(c)),
         })
     }

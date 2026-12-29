@@ -116,6 +116,7 @@ pub struct MimeNode {
 
 /// The message's parts, depth first.
 pub fn mime_tree(raw: &[u8]) -> Vec<MimeNode> {
+    crate::fault::at("raw", raw);
     let mut out = Vec::new();
     if let Some(msg) = mail_parser::MessageParser::new().parse(raw) {
         walk(msg.root().root_part(), 0, &mut out);

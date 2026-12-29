@@ -128,6 +128,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     let thread = w.focused_thread();
     let messages = thread.as_ref().map(|id| w.shared.borrow().mailbox.thread_messages(id).into_iter().cloned().collect()).unwrap_or_default();
     let now = Instant::now();
+    let broken;
     ensure_quit_hook(cx);
     crate::reader::set_ink(t.reader_ink());
     // Banner choices to keep: settings takes them, and its store writes the file (REQ-SET-22).
@@ -189,6 +190,9 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             s.find_open(id.clone(), Some(&w.find.text));
         }
         s.find_settle();
+        let zone = crate::reader::invite::desk().borrow().zone();
+        s.work_out(&zone);
+        broken = s.broken();
         find::read_on(&area.state, &mut s, cx);
     }
     look_for_pictures(&area.state, cx);
@@ -273,6 +277,13 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
                 panel = Some(metadata_panel(area, &t, w, class, cx));
             }
         }
+    }
+    if area.state.borrow().broken() != broken {
+        // One could not be fitted to its column: draw once more, with the line that says so.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
     if inline_compose {
         if let Some(e) = w.areas.iter().find_map(|a| a.render(Slot::Compose, w, cx)) {
@@ -391,6 +402,9 @@ fn bring_to_top(st: std::rc::Rc<std::cell::RefCell<crate::reader::state::ReaderS
 
 /// What the reader says when a message's source could not be fetched.
 const LOAD_FAILED: &str = "This message could not be loaded";
+
+/// What it says when the source is here and can't be shown (REQ-RDR-41).
+pub const SHOW_FAILED: &str = "Fini couldn't show this message.";
 
 /// Whether the search result `t` could not be fetched, from any account.
 fn result_failed(t: &ThreadId) -> bool {
@@ -728,18 +742,8 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
             cx.notify();
         })));
     }
-    // The strip from the raw source in memory, in the order the area holds
-    // it, so chip k here is chip k of the attachments area (REQ-ATT-39).
     let thread_id = s_thread.clone().unwrap_or_else(|| ThreadId::new(""));
-    let atts = c
-        .chips
-        .get_or_insert_with(|| {
-            crate::attachments::meta::from_raw(&c.account, &c.id, &thread_id, "", c.date_ms, &c.parsed.raw)
-                .into_iter()
-                .map(|(r, b)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r), crate::attachments::risk::assess(&r.filename, &r.declared_type, Some(&b))))
-                .collect()
-        })
-        .clone();
+    let atts = c.chips.clone().unwrap_or_default();
     let unconfirmed = c.facts.as_ref().is_some_and(|f| f.auth == Auth::Fail);
     let in_screener = c.in_screener;
     let msg_id = c.id.clone();
@@ -814,6 +818,12 @@ fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clo
     }
     if c.missing && crate::reader::shared().borrow().remote.bodies.has_failed(&(c.account.clone(), c.id.clone())) {
         card = card.child(notice(t, format!("reader-load-failed-{i}"), LOAD_FAILED.into(), true));
+    }
+    if c.broken {
+        let link = w.shared.borrow().mailbox.account(&c.account).and_then(|a| crate::views::main::copy::gmail_link(&a.account, &thread_id));
+        let line = if link.is_some() { format!("{SHOW_FAILED} It is still in Gmail.") } else { SHOW_FAILED.to_string() };
+        let open = link.map(|url| div().flex().flex_row().child(button(t, ("open-in-gmail", i), format!("open-in-gmail-{i}"), "Open in Gmail".into()).on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))));
+        card = card.child(notice(t, format!("reader-show-failed-{i}"), line, true).flex().flex_col().gap(px(SPACING[1])).children(open));
     }
     let body_text = c.body_text();
     let invite = invite::for_message(&mut s, i, &w.shared, t, cx);

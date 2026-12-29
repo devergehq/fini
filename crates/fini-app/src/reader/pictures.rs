@@ -156,6 +156,7 @@ impl ReaderState {
             return;
         }
         let edge = f32::from(self.scroll.bounds().top());
+        let dark = self.dark.unwrap_or(false);
         let (mut grown, mut scroll) = (0.0, 0.0);
         for i in 0..self.cards.len() {
             let c = &mut self.cards[i];
@@ -172,9 +173,7 @@ impl ReaderState {
                 _ => None,
             };
             let Some(Drawn { top, zoom }) = drawn else {
-                if let Some(b) = c.body.as_mut() {
-                    b.take_pictures(0.0);
-                }
+                c.change_body(dark, |b| b.take_pictures(0.0));
                 c.invalidate();
                 self.refind(i);
                 continue;
@@ -183,7 +182,7 @@ impl ReaderState {
             let before = c.drawn_height(zoom);
             let above = edge - top;
             let line = (above / zoom).max(0.0);
-            let at = c.body.as_mut().map_or(line, |b| b.take_pictures(line));
+            let at = c.change_body(dark, |b| b.take_pictures(line)).unwrap_or(line);
             let to = c.zoom_now(zoom, wide);
             let after = c.drawn_height(to);
             c.invalidate();

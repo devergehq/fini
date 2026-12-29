@@ -548,6 +548,9 @@ fn win_29_the_invites_mail_is_found_by_its_uid() {
         s.raw.put(id.as_str(), raw.as_bytes()).unwrap();
         s.store.upsert_attachment(&file(&id, &ThreadId::new(format!("t-{n}")), n)).unwrap();
     }
+    // One that can't be read, looked at first: the others are still found (REQ-RDR-41).
+    s.raw.put("m-9", b"Subject: Invite\r\n\r\nfini-test-fault:parts;").unwrap();
+    s.store.upsert_attachment(&file(&MessageId::new("m-9"), &ThreadId::new("t-9"), 9)).unwrap();
     let find = |account: &str, uid: &str| detail::find(&s.store, &s.raw, &(AccountId::new(account), uid.into()), &dc::melbourne());
     assert_eq!(find("client", "u-1"), Some(ThreadId::new("t-1")));
     assert_eq!(find("client", "u-2"), Some(ThreadId::new("t-2")));

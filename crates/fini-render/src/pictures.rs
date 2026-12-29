@@ -193,10 +193,10 @@ impl Pictures {
 
 fn give(handler: Box<dyn NetHandler>, asked: String, found: Option<Bytes>) {
     // A picture that cannot be read is one that did not come.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match found {
+    let _ = fini_core::guard::caught_now(|| match found {
         Some(b) => handler.bytes(asked, b),
         None => handler.error(asked, "it did not come".into()),
-    }));
+    });
 }
 
 /// The threads that download, shared by the messages of an app.
@@ -235,7 +235,7 @@ impl Loader {
             // Only the message holds on to its pictures: once it is left,
             // what comes back has nowhere to go.
             let (fetcher, p) = (p.fetcher.clone(), Arc::downgrade(&p));
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher.get(&url))).unwrap_or_else(|_| Err("the download failed".into()));
+            let got = fini_core::guard::caught_now(|| fetcher.get(&url)).unwrap_or_else(|_| Err("the download failed".into()));
             if let Some(p) = p.upgrade() {
                 p.land(url, got);
             }

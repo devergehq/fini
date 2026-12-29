@@ -620,16 +620,20 @@ impl ComposeEngine {
     }
 
     /// The original a reply quotes: its raw bytes if synced, else its metadata.
-    pub fn original(&self, m: &fini_core::mail::Message) -> Original {
+    /// None when those bytes can't be read.
+    pub fn original(&self, m: &fini_core::mail::Message) -> Option<Original> {
         match self.originals.get(&m.id) {
             Some(raw) => {
-                let mut o = Original::parse(m.account_id.clone(), m.id.clone(), m.thread_id.clone(), raw);
+                let read = || Original::parse(m.account_id.clone(), m.id.clone(), m.thread_id.clone(), raw);
+                let mut o = crate::integration::guard::caught_now(read)
+                    .inspect_err(|place| tracing::warn!(account = %m.account_id.as_str(), place, "compose: a message can't be quoted"))
+                    .ok()?;
                 if o.from.email.is_empty() {
                     o.from = m.from.clone();
                 }
-                o
+                Some(o)
             }
-            None => Original::from_meta(m),
+            None => Some(Original::from_meta(m)),
         }
     }
 

@@ -490,7 +490,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     let width = req.width;
     let html = document_html(&req);
     let mut asked = width;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = fini_core::guard::caught_now(|| {
         let cfg = DocumentConfig {
             viewport: Some(viewport(width, scale, req.scheme)),
             net_provider: Some(req.net.clone()),
@@ -499,12 +499,13 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(&html, cfg).into_inner();
+        fini_mime::fault::at("layout", html.as_bytes());
         let room = keep_room(&mut doc, &req.net);
         doc.resolve_at_time_origin();
         // Resources answered during parsing are applied on the next pass.
         doc.resolve_at_time_origin();
         (doc, room)
-    }));
+    });
     let (mut doc, mut room) = match result {
         Ok(d) => d,
         Err(_) => {
@@ -523,7 +524,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Select(pick, reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     let ix = index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc)));
                     let range = match pick {
                         Pick::Points(by, from, to) => ix.select(&doc, by, from, to),
@@ -531,25 +532,25 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                         Pick::Range(r) => ix.has(&r).then_some(r),
                     }?;
                     Some(Selected { rects: ix.rects(&doc, range.clone()), range })
-                }));
+                });
                 let _ = reply.send(r.unwrap_or_default());
             }
             Cmd::Copy(range, reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).copy(range)
-                }));
+                });
                 let _ = reply.send(r.unwrap_or_default());
             }
             Cmd::Visible(reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).text().to_string()
-                }));
+                });
                 let _ = reply.send(r.unwrap_or_default());
             }
             Cmd::Places(ranges, y0, y1, reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).places(&doc, &ranges, y0, y1)
-                }));
+                });
                 let _ = reply.send(r.unwrap_or_default());
             }
             Cmd::Paint(yoff, ph, reply) => {
@@ -558,13 +559,13 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 // tests and text positions are measured from the top.
                 let boxes = fixed.get_or_insert_with(|| fixed_boxes(&doc));
                 scroll_to(&mut doc, boxes, yoff as f64 / scale as f64);
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
                         |s| blitz_paint::paint_scene(s, &mut doc, scale as f64, pw, ph, 0, 0),
                         pw,
                         ph,
                     )
-                }))
+                })
                 .map(|rgba| Bitmap { width: pw, height: ph, rgba })
                 .map_err(|_| RenderError::Failed("paint panicked".into()));
                 scroll_to(&mut doc, boxes, 0.0);
@@ -608,7 +609,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 let _ = reply.send(found);
             }
             Cmd::Settle(line, reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     let at = nearest_text(&doc, line);
                     // A picture that is here has its own shape. One that did
                     // not come leaves its room as it is.
@@ -631,7 +632,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                     }
                     let now = at.and_then(|(id, was)| Some(line + doc.get_node(id)?.absolute_position(0.0, 0.0).y - was));
                     (content_height(&doc), width, now.unwrap_or(line))
-                }));
+                });
                 index = None;
                 fixed = None;
                 let _ = reply.send(r.map_err(|_| RenderError::Failed("renderer panicked".into())));
