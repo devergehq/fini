@@ -766,6 +766,9 @@ impl WindowModel {
         if let Some(n) = crate::compose::engine(&self.shared).borrow().signature_notice() {
             out.push(Banner { account: None, text: n, critical: false });
         }
+        if let Some(n) = crate::compose::engine(&self.shared).borrow().save_notice() {
+            out.push(Banner { account: None, text: n, critical: false });
+        }
         // A change the provider refused was reverted: say so (REQ-TRI-24).
         if let Some(n) = s.mailbox.notices.last() {
             out.push(Banner { account: None, text: n.clone(), critical: false });
@@ -2406,7 +2409,12 @@ impl WindowModel {
 
     pub fn click_banner(&mut self) {
         self.focus = Pane::Banner;
-        crate::compose::engine(&self.shared).borrow_mut().signature_failures.clear();
+        {
+            let eng = crate::compose::engine(&self.shared);
+            let mut e = eng.borrow_mut();
+            e.signature_failures.clear();
+            e.save_failure_read = true;
+        }
         // Clicking dismisses the refused-change notices; they have been read.
         if !self.shared.borrow().mailbox.notices.is_empty() {
             // With or without an account left: a removal is said here too.

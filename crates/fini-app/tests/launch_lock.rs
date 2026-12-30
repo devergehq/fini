@@ -242,7 +242,7 @@ fn plt_25_a_folder_that_cannot_be_opened_is_said_at_once_and_tried_again(cx: &mu
 fn plt_25_ending_a_fini_that_waits_writes_nothing(cx: &mut TestAppContext) {
     for how in ["cmd-q", "cmd-w", "close", "menu, before the line"] {
         let mut m = mac();
-        JsonFileStore { path: m.path("outbox.json") }.save(&[on_its_way()]).unwrap();
+        JsonFileStore::new(m.path("outbox-2.json")).save(&[on_its_way()]).unwrap();
         for name in ["drafts.json", "windows.json"] {
             std::fs::write(m.path(name), "{}").unwrap();
         }
@@ -278,7 +278,7 @@ fn plt_25_ending_a_fini_that_waits_writes_nothing(cx: &mut TestAppContext) {
 fn plt_25_a_message_sent_during_the_wait_does_not_come_back(cx: &mut TestAppContext) {
     for sent in [true, false] {
         let mut m = mac();
-        let outbox = JsonFileStore { path: m.path("outbox.json") };
+        let outbox = JsonFileStore::new(m.path("outbox-2.json"));
         outbox.save(&[on_its_way()]).unwrap();
         let mut cx = TestAppContext::build(gpui::TestDispatcher::new(0), None);
         m.start(&mut cx);
@@ -293,7 +293,7 @@ fn plt_25_a_message_sent_during_the_wait_does_not_come_back(cx: &mut TestAppCont
         let left: Vec<_> = eng.borrow().sends.iter().map(|s| s.key.clone()).collect();
         if sent {
             assert!(left.is_empty(), "neither shown as waiting nor sent again");
-            assert!(outbox.load().is_empty(), "nor written back");
+            assert!(outbox.load().sends.is_empty(), "nor written back");
         } else {
             // The same start does take up what the first one left unsent.
             assert_eq!(left, ["k"]);
@@ -446,6 +446,22 @@ fn tri_42_a_notification_clicked_during_the_wait_opens_its_mail_after_the_start(
     over(cx);
 }
 
+/// Both files are damaged: the banner shows the last line, the Outbox's.
+#[gpui::test]
+fn cmp_31_a_start_says_that_the_outbox_could_not_be_read(cx: &mut TestAppContext) {
+    let mut m = mac();
+    drop(m.first.take());
+    for name in ["drafts.json", "outbox-2.json"] {
+        std::fs::write(m.path(name), "{ not json").unwrap();
+    }
+    m.start(cx);
+    let shared = m.shared();
+    let said = shared.borrow().mailbox.notices.clone();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].starts_with("Fini could not read its Outbox. The file was set aside, not deleted."), "{said:?}");
+    over(cx);
+}
+
 /// A second start while the first Fini still finishes a removal: it touches
 /// nothing until it has the lock. Then the texts are gone before a window
 /// could send them, and the message that was on its way is said.
@@ -455,7 +471,7 @@ fn sec_29_a_start_beside_a_clean_up_waits_for_the_lock(cx: &mut TestAppContext) 
     let mut s = fini_app::settings::Settings::load(m.dir.path());
     let address = s.remove_account("deverge").expect("in the fixture").address;
     s.save(m.dir.path()).unwrap();
-    JsonFileStore { path: m.path("outbox.json") }.save(&[on_its_way()]).unwrap();
+    JsonFileStore::new(m.path("outbox-2.json")).save(&[on_its_way()]).unwrap();
     let before = m.files();
     m.start(cx);
     wait(cx, Duration::from_secs(20));
@@ -464,7 +480,7 @@ fn sec_29_a_start_beside_a_clean_up_waits_for_the_lock(cx: &mut TestAppContext) 
 
     m.first_ends(cx);
     assert!(m.has_started());
-    assert!(JsonFileStore { path: m.path("outbox.json") }.load().is_empty(), "gone, and not sent");
+    assert!(JsonFileStore::new(m.path("outbox-2.json")).load().sends.is_empty(), "gone, and not sent");
     let line = format!("Fini could not confirm that a message from {address} was sent. Check Sent in Gmail.");
     assert!(m.shared().borrow().mailbox.notices.contains(&line));
     let s = fini_app::settings::Settings::load(m.dir.path());

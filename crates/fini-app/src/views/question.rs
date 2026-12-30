@@ -107,7 +107,12 @@ pub fn over(w: &WindowModel) -> Option<Question> {
     let eng = crate::compose::engine(&w.shared);
     let e = eng.borrow();
     if e.quit == Some(crate::compose::engine::QuitState::Asking) {
-        return Some(Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-cancel"), "quit-cancel"));
+        let mut q = Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-cancel"), "quit-cancel");
+        if e.save_failed {
+            // The next launch would find nothing to send.
+            q.buttons.retain(|b| *b != "quit-later");
+        }
+        return Some(q);
     }
     if let Some(d) = &w.dialog {
         let (name, default) = match d {
@@ -133,7 +138,7 @@ pub fn over(w: &WindowModel) -> Option<Question> {
         // After a launch or a wake; it sends or drops a message, so nothing is
         // chosen for the user. Escape leaves it in the Outbox.
         // The same for one whose draft is no longer in Gmail (REQ-CMP-54).
-        let (sheet, buttons) = match s.draft_gone {
+        let (sheet, buttons) = match s.asks_about_draft() {
             true => ("draft-gone-sheet", ["draft-gone-discard", "draft-gone-edit", "draft-gone-send"]),
             false => ("overdue-sheet", ["overdue-discard", "overdue-edit", "overdue-send"]),
         };

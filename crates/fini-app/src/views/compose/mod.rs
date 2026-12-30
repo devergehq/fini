@@ -1313,12 +1313,13 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
             .border_1()
             .border_color(h(t, "border.subtle"))
             .child(label(t, format!("{n} message{} waiting to send.", if n == 1 { " is" } else { "s are" }), "text.primary", "font.ui"))
+            .when(e.save_failed, |d| d.child(label(t, QUIT_NOT_SAVED, "text.primary", "font.ui").debug_selector(|| "quit-not-saved".into())))
             .child(
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
                     .child(choice(t, w, "quit-cancel", "Cancel", cx))
-                    .child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx))
+                    .when(!e.save_failed, |d| d.child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx)))
                     .child(choice(t, w, "quit-send-now", "Send Now and Quit", cx)),
             );
         return Some(sheet.into_any_element());
@@ -1363,19 +1364,24 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
         return Some(sheet.into_any_element());
     }
     if question::draws(w, "overdue-sheet") {
-        let subject = e.overdue_asked()?.snapshot.subject.clone();
+        let s = e.overdue_asked()?;
+        let subject = &s.snapshot.subject;
+        let (title, text) = match s.asks_if_sent() {
+            true => ("A message may already have been sent", format!("“{subject}” may already have been sent.")),
+            false => ("A message was not sent on time", format!("“{subject}” was due to send more than 15 minutes ago and has not been sent.")),
+        };
         let sheet = div()
             .id("overdue-sheet")
             .debug_selector(|| "overdue-sheet".into())
             .role(Role::AlertDialog)
-            .aria_label("A message was not sent on time")
+            .aria_label(title)
             .flex()
             .flex_col()
             .gap(px(SPACING[3]))
             .p(px(SPACING[4]))
             .rounded(px(RADIUS_POPOVER))
             .bg(h(t, "bg.raised"))
-            .child(label(t, format!("“{subject}” was due to send more than 15 minutes ago and has not been sent."), "text.primary", "font.ui"))
+            .child(label(t, text, "text.primary", "font.ui"))
             .child(
                 div()
                     .flex()
@@ -1388,6 +1394,9 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
     }
     None
 }
+
+/// Under the quit question while the Outbox cannot be saved (REQ-CMP-38).
+const QUIT_NOT_SAVED: &str = "Fini could not save its Outbox, so a message that has not gone when Fini closes is lost.";
 
 /// A button of the quit or the overdue question.
 fn choice(t: &Theme, w: &WindowModel, id: &'static str, text: &'static str, cx: &mut Context<MainView>) -> gpui::Div {

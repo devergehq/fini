@@ -38,6 +38,7 @@ const WILL_RETRY: &str = " — will retry";
 pub const UNREACHED: &str = "Could not reach Gmail — will retry";
 /// The provider may have the message or not (REQ-CMP-31).
 pub const UNSURE: &str = "Not sure this was sent. Fini will check Sent before trying again.";
+const NOT_SAVED: &str = "Could not save the Outbox.";
 const SIGN_IN: &str = "Sign in again to send";
 /// On the composer *Edit* opens for such a message, and after its *Discard*.
 pub const MAYBE_SENT: &str = "This message may already have been sent. Check Sent before you send it again.";
@@ -282,6 +283,10 @@ pub struct ComposeEngine {
     pub focus_requests: Vec<ComposerId>,
     /// Errors to show (failed provider writes).
     pub notices: Vec<String>,
+    /// The last save of the Outbox failed: what waits is only in memory.
+    pub save_failed: bool,
+    /// The person has clicked the banner about it away.
+    pub save_failure_read: bool,
     /// The send-as list each account's provider last returned, kept even
     /// when it arrives before the engine knows the account (D174: at launch
     /// it used to be dropped, so every composer had no signature).
@@ -333,15 +338,18 @@ fn snapshot(c: &Composer) -> Snapshot {
 
 impl ComposeEngine {
     /// Use another store (the app's file store at startup). Entries it holds are loaded.
-    pub fn set_store(&mut self, store: Box<dyn SendStore>) {
-        self.sends = store.load();
+    /// Returns what the person has to know about it.
+    pub fn set_store(&mut self, store: Box<dyn SendStore>) -> Option<&'static str> {
+        let loaded = store.load();
+        self.sends = loaded.sends;
         self.from_file = self.sends.iter().map(|s| s.key.clone()).collect();
         self.store = store;
         self.recovered = false;
+        loaded.say
     }
 
     pub fn with_store(store: Box<dyn SendStore>) -> ComposeEngine {
-        let sends = store.load();
+        let sends = store.load().sends;
         let from_file = sends.iter().map(|s| s.key.clone()).collect();
         ComposeEngine {
             identities: Identities::default(),
@@ -388,6 +396,8 @@ impl ComposeEngine {
             jobs: vec![],
             focus_requests: vec![],
             notices: vec![],
+            save_failed: false,
+            save_failure_read: false,
             fetched: HashMap::new(),
             signatures: vec![],
             from_names: vec![],
@@ -485,6 +495,12 @@ impl ComposeEngine {
     /// The banner for failed alias fetches (D174), if any account's failed.
     pub fn signature_notice(&self) -> Option<String> {
         self.signature_failures.values().next().cloned()
+    }
+
+    /// The banner while the Outbox cannot be saved (REQ-CMP-31): until it can,
+    /// or until a click.
+    pub fn save_notice(&self) -> Option<String> {
+        (self.save_failed && !self.save_failure_read).then(|| NOT_SAVED.into())
     }
 
     fn label_of(&self, account: &AccountId) -> String {
@@ -1061,10 +1077,20 @@ impl ComposeEngine {
         Ok(None)
     }
 
-    pub(super) fn persist(&mut self) {
-        if let Err(e) = self.store.save(&self.sends) {
-            self.notices.push(format!("Could not save the Outbox: {e}"));
+    pub(super) fn save_sends(&mut self) -> std::io::Result<()> {
+        let r = self.store.save(&self.sends);
+        if let Err(e) = &r {
+            // The error's kind only: its text may quote the file.
+            tracing::warn!(kind = ?e.kind(), "outbox: could not be saved");
         }
+        // Each failure after a save that worked is news.
+        self.save_failure_read &= self.save_failed;
+        self.save_failed = r.is_err();
+        r
+    }
+
+    pub(super) fn persist(&mut self) {
+        let _ = self.save_sends();
         self.wake();
     }
 
@@ -1263,7 +1289,12 @@ impl ComposeEngine {
                 _ => {}
             }
         }
-        self.persist();
+        if self.sends.is_empty() {
+            // Nothing to write: a file left alone is not said twice.
+            self.wake();
+        } else {
+            self.persist();
+        }
         self.release_due(false);
         resume
     }
@@ -1300,6 +1331,9 @@ impl ComposeEngine {
                 let s = &mut self.sends[pos];
                 if s.unsure_since_ms.is_some() {
                     // As soon as a look in Sent can tell, and not before.
+                    if s.asks_if_sent() {
+                        s.state = SendState::Queued { error: UNSURE.into() };
+                    }
                     s.next_try_ms = now;
                     self.persist();
                     self.release_due(false);
@@ -1325,7 +1359,7 @@ impl ComposeEngine {
                     c.warnings.retain(|w| w != MAYBE_SENT);
                     c.warnings.push(MAYBE_SENT.into());
                 }
-                if s.asks_about_draft() {
+                if s.state == SendState::Overdue && s.draft_gone {
                     // The person knows: from here it is a new message.
                     c.draft_gone = false;
                     c.touch(self.now());
@@ -1391,6 +1425,7 @@ impl ComposeEngine {
             }
             SendState::Queued { error } => format!("Not sent: {error}"),
             SendState::Sending => "Sending…".into(),
+            SendState::Overdue if unsure => "May already have been sent. Send now, Edit or Discard".into(),
             SendState::Overdue if s.draft_gone => DRAFT_GONE.into(),
             SendState::Overdue => "Overdue — not sent. Send now, Edit or Discard".into(),
         }
@@ -1403,8 +1438,8 @@ impl ComposeEngine {
         let subject = if s.snapshot.subject.trim().is_empty() { "(no subject)".to_string() } else { s.snapshot.subject.trim().to_string() };
         let more = self.sends.len() - 1;
         let what = match &s.state {
+            SendState::Overdue | SendState::Queued { .. } if s.unsure_since_ms.is_some() => "may already have been sent and is waiting in the Outbox",
             SendState::Overdue => "was not sent and is waiting in the Outbox",
-            SendState::Queued { .. } if s.unsure_since_ms.is_some() => "may already have been sent and is waiting in the Outbox",
             SendState::Queued { .. } => "has not been sent and is waiting in the Outbox",
             _ => "is waiting to send",
         };
