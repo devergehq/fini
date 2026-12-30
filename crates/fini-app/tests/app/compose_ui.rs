@@ -1326,6 +1326,49 @@ fn the_quit_sheet_answers_to_enter_escape_and_tab() {
     });
 }
 
+/// While the Outbox cannot be saved, nothing would be sent at the next launch:
+/// the quit sheet says so and does not offer it (REQ-CMP-38).
+#[test]
+fn cmp_38_the_quit_sheet_does_not_offer_the_next_launch_when_the_outbox_is_not_saved() {
+    real_text(|cx| {
+        let (main, eng) = send_from_compose_window(cx, "hi there mate");
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-later") && !drawn(&mut m, "quit-not-saved"));
+        keys(&mut m, "escape");
+        eng.borrow_mut().save_failed = true;
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-sheet") && drawn(&mut m, "quit-not-saved"));
+        assert!(!drawn(&mut m, "quit-later"));
+        assert!(drawn(&mut m, "ring-quit-cancel"), "Cancel stays the default");
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-quit-send-now"), "Tab goes to the one that is left");
+        keys(&mut m, "enter");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1);
+    });
+}
+
+/// A message that may have gone asks that, whatever else is to be asked.
+#[test]
+fn cmp_31_a_message_that_may_have_been_sent_asks_that_first() {
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let mut m = vcx(cx, main);
+        {
+            let mut e = eng.borrow_mut();
+            let s = &mut e.sends[0];
+            (s.unsure_since_ms, s.draft_gone) = (Some(1), true);
+        }
+        assert!(drawn(&mut m, "overdue-sheet") && !drawn(&mut m, "draft-gone-sheet"));
+        for b in ["overdue-discard", "overdue-edit", "overdue-send"] {
+            assert!(drawn(&mut m, b), "{b}");
+        }
+        eng.borrow_mut().sends[0].unsure_since_ms = None;
+        assert!(drawn(&mut m, "draft-gone-sheet") && !drawn(&mut m, "overdue-sheet"));
+    });
+}
+
 /// Send Now and Quit by mouse.
 #[test]
 fn a_click_on_send_now_and_quit_sends() {

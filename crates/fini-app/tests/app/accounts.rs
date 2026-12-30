@@ -484,7 +484,7 @@ impl Synced {
         self.e._dir.path().to_path_buf()
     }
     fn outbox(&self) -> std::path::PathBuf {
-        self.dir().join("outbox.json")
+        self.dir().join("outbox-2.json")
     }
     fn drafts(&self) -> std::path::PathBuf {
         self.dir().join("drafts.json")
@@ -511,7 +511,7 @@ impl Synced {
         c.keep_unsaved().unwrap();
         let mut all = sends.to_vec();
         all.push(message(OTHER, "send-sam", waiting()));
-        JsonFileStore { path: self.outbox() }.save(&all).unwrap();
+        JsonFileStore::new(self.outbox()).save(&all).unwrap();
         assert!(self.has("draft-pat") && self.has("draft-sam"));
 
         self.settings.remove_account(self.account.as_str()).unwrap();
@@ -594,6 +594,40 @@ async fn sec_29_a_removal_cut_off_after_any_step_is_finished_at_the_next_start()
         let again = s.start();
         assert!(s.finish(&again, &s.e.connector).await.is_empty());
         s.all_gone(step);
+    }
+}
+
+/// The account's mail in an earlier version's Outbox and in half-written
+/// files goes too, also when a removal was cut off between the two files.
+#[tokio::test]
+async fn sec_29_an_earlier_outbox_goes_with_the_account() {
+    for both in [true, false] {
+        let mut s = synced().await;
+        s.cut_off(&[message(s.account.as_str(), "send-pat", waiting())]);
+        let old = s.dir().join("outbox.json");
+        let all = [message(s.account.as_str(), "older-pat", waiting()), message(OTHER, "older-sam", waiting())];
+        let list: Vec<_> = all
+            .iter()
+            .map(|m| {
+                let mut v = serde_json::to_value(m).unwrap();
+                v["rfc822"] = serde_json::json!(m.rfc822);
+                v
+            })
+            .collect();
+        std::fs::write(&old, serde_json::to_vec(&list).unwrap()).unwrap();
+        if !both {
+            std::fs::remove_file(s.outbox()).unwrap();
+        }
+        for tmp in ["outbox.tmp", "outbox-2.tmp"] {
+            std::fs::write(s.dir().join(tmp), "half of send-pat").unwrap();
+        }
+        let start = s.start();
+        for f in std::fs::read_dir(s.dir()).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("send-pat") && !text.contains("older-pat"), "both: {both}, {f:?}");
+        }
+        assert!(!old.exists() && s.has("older-sam"), "the other account keeps its own");
+        assert!(start.left.is_empty(), "nothing is left to do");
     }
 }
 

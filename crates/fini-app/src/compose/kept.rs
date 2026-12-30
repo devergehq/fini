@@ -204,9 +204,14 @@ impl File {
     }
 }
 
-/// A name beside `path` that is free.
-fn aside(path: &Path) -> PathBuf {
-    (1..).map(|n| path.with_extension(format!("unreadable-{n}.json"))).find(|p| p.symlink_metadata().is_err()).expect("a free name")
+/// The names a file gets when it is set aside, in order.
+pub(super) fn aside_names(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (1..).map(|n| path.with_extension(format!("unreadable-{n}.json")))
+}
+
+/// The first of them that is free.
+pub(super) fn aside(path: &Path) -> PathBuf {
+    aside_names(path).find(|p| p.symlink_metadata().is_err()).expect("a free name")
 }
 
 impl ComposeEngine {

@@ -41,7 +41,7 @@ gpui_platform.workspace = true
 accesskit = "0.24"
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 jiff = "0.2"
 # search and attachments areas
 futures = "0.3"

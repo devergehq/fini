@@ -1,0 +1,636 @@
+//! The Outbox file on this Mac (REQ-CMP-31): one that can't be read, and the
+//! change from `outbox.json` to `outbox-2.json` (D221). Made-up mail and local
+//! mocks only.
+
+use super::compose::{env, file_in_sent, mailbox, Env};
+use fini_app::compose::store::{JsonFileStore, SendState, Snapshot, StoredSend};
+use fini_app::compose::{self, engine::Backend, EngineRef};
+use fini_app::keymap::{Keymap, Platform, Preset};
+use fini_app::state::layout::WindowKind;
+use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
+use fini_app::views::question;
+use fini_core::ids::AccountId;
+use fini_send::mock::StaticTokens;
+use fini_send::GmailSendProvider;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+const NOW: i64 = super::compose::T0;
+const FILE: &str = "outbox-2.json";
+const OLD: &str = "outbox.json";
+const SOME: &str = "Fini could not read every message in its Outbox. The file was set aside, not deleted. The messages it could read are still in the Outbox. Any others will not be sent: check Sent in Gmail before you write them again.";
+const NONE: &str = "Fini could not read its Outbox. The file was set aside, not deleted. Messages in it will not be sent: check Sent in Gmail before you write them again.";
+const LEFT: &str = "Fini could not read its Outbox or set the file aside. Messages in it will not be sent now. Fini will try again the next time it opens. Until then, a message you send is not kept if Fini closes before it has gone.";
+
+/// A message that is due.
+fn message(words: &str) -> StoredSend {
+    StoredSend {
+        key: format!("k-{words}"),
+        account: "me".into(),
+        draft: None,
+        thread: None,
+        rfc822: format!("From: pat@example.com\r\nTo: kate@client.example\r\nMessage-ID: <{words}@example.com>\r\nSubject: {words}\r\n\r\nä {words}\r\n").into_bytes(),
+        release_at_ms: NOW,
+        state: SendState::Queued { error: "x".into() },
+        done_thread: None,
+        snapshot: Snapshot { from: "pat@example.com".into(), to: "kate@client.example".into(), subject: words.into(), ..Default::default() },
+        attempts: 1,
+        next_try_ms: NOW,
+        draft_gone: false,
+        send_anyway: false,
+        seen: Default::default(),
+        unsure_since_ms: None,
+    }
+}
+
+/// An entry as `outbox.json` has it: the message as a list of numbers.
+fn old_entry(s: &StoredSend) -> Value {
+    let mut v = serde_json::to_value(s).unwrap();
+    v["rfc822"] = json!(s.rfc822);
+    v
+}
+
+fn old_file(sends: &[StoredSend]) -> Vec<u8> {
+    serde_json::to_vec(&sends.iter().map(old_entry).collect::<Vec<_>>()).unwrap()
+}
+
+/// The new file, as Fini writes it. `took`: the old file it names.
+fn new_file(sends: &[StoredSend], took: Option<&[u8]>) -> Vec<u8> {
+    let mut head = json!({"version": 2, "messages": sends.len()});
+    if let Some(old) = took {
+        head["took"] = json!(hash(old));
+    }
+    let mut lines = vec![head.to_string()];
+    lines.extend(sends.iter().map(|s| serde_json::to_string(s).unwrap()));
+    (lines.join("\n") + "\n").into_bytes()
+}
+
+fn hash(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The old file the new one names now, if it does.
+fn took(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    let head: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    head.get("took").map(|t| t.as_str().unwrap().to_string())
+}
+
+struct Start {
+    shared: SharedRef,
+    eng: EngineRef,
+}
+
+/// Fini starts on the files in `dir`, looks at its Outbox and sends what is due.
+fn start(env: &Env, dir: &Path, now: i64) -> Start {
+    start_with(env, JsonFileStore::new(dir.join(FILE)), now)
+}
+
+/// A folder whose changes are not sure to last, from the call `works` on.
+fn unsure_folder(dir: &Path, works: usize) -> JsonFileStore {
+    let mut store = JsonFileStore::new(dir.join(FILE));
+    let calls = Cell::new(0);
+    store.sync_folder = Rc::new(move |_| {
+        calls.set(calls.get() + 1);
+        if calls.get() > works { Err(std::io::Error::other("no sync")) } else { Ok(()) }
+    });
+    store
+}
+
+fn start_with(env: &Env, store: JsonFileStore, now: i64) -> Start {
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mailbox(), Keymap::defaults(Platform::Mac, Preset::Fini))));
+    let eng = compose::engine(&shared);
+    eng.borrow_mut().set_clock(now);
+    compose::use_store(&shared, store);
+    for (id, a) in [("me", &env.me), ("dev", &env.dev)] {
+        let send = Arc::new(GmailSendProvider::with_base_url(a.send.url.clone(), Arc::new(StaticTokens("ya29.test"))));
+        eng.borrow_mut().register(AccountId::new(id), Backend { drafts: a.provider.clone(), send });
+    }
+    let s = Start { shared, eng };
+    s.go(env);
+    s
+}
+
+impl Start {
+    fn go(&self, env: &Env) {
+        for _ in 0..3 {
+            compose::tick_engine(&self.shared, &self.eng);
+            env.rt.block_on(compose::pump(&self.eng));
+        }
+    }
+    fn told(&self) -> Vec<String> {
+        self.shared.borrow().mailbox.notices.clone()
+    }
+    fn subjects(&self) -> Vec<String> {
+        self.eng.borrow().sends.iter().map(|s| s.snapshot.subject.clone()).collect()
+    }
+    fn states(&self) -> Vec<SendState> {
+        self.eng.borrow().sends.iter().map(|s| s.state.clone()).collect()
+    }
+    fn statuses(&self) -> Vec<String> {
+        self.eng.borrow().outbox().into_iter().map(|(_, s)| s).collect()
+    }
+    fn window(&self) -> WindowModel {
+        WindowModel::new(self.shared.clone(), WindowKind::Viewer)
+    }
+    fn banners(&self) -> Vec<String> {
+        self.window().banners().into_iter().map(|b| b.text).collect()
+    }
+    /// *Send now* on the first message, and the wait before the look in Sent.
+    fn send_now(&self, env: &Env) {
+        let key = self.eng.borrow().sends[0].key.clone();
+        self.eng.borrow_mut().outbox_action(&key, "send_now");
+        self.go(env);
+        self.eng.borrow_mut().advance(60_001);
+        self.go(env);
+    }
+    /// The person sends a new message.
+    fn send(&self, words: &str) {
+        let mut e = self.eng.borrow_mut();
+        let id = e.new_message(&AccountId::new("me"));
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.subject, c.body) = ("kate@client.example".into(), words.into(), words.into());
+        e.hold(id, None).unwrap();
+    }
+}
+
+/// The subjects of what reached the provider, sorted.
+fn sent(env: &Env) -> Vec<String> {
+    let mut v: Vec<String> = env.sent(&env.me).iter().map(|r| fini_mime::ParsedMessage::parse(r).subject.unwrap_or_default()).collect();
+    v.sort();
+    v
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+/// The files set aside.
+fn aside(dir: &Path) -> Vec<PathBuf> {
+    names(dir).into_iter().filter(|n| n.contains("unreadable")).map(|n| dir.join(n)).collect()
+}
+
+fn mode(p: &Path, m: u32) {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+}
+
+/// Bytes that make no sense: set aside as they are, the person is told, and
+/// what Fini writes later leaves them alone.
+#[test]
+fn cmp_31_a_damaged_outbox_is_set_aside() {
+    for bytes in [&b"{ not json"[..], b"", b"{\"a\":1}", b"\0\0\0\0"] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join(OLD), bytes).unwrap();
+        let s = start(&env, dir.path(), NOW);
+        assert_eq!(aside(dir.path()).len(), 1, "set aside");
+        assert_eq!(s.told(), [NONE]);
+        s.send("later");
+        s.go(&env);
+        let again = start(&env, dir.path(), NOW + 1_000);
+        assert_eq!(again.subjects(), ["later"], "Fini works on, in a file of its own");
+        assert_eq!(again.told(), Vec::<String>::new(), "said once");
+        assert_eq!(std::fs::read(&aside(dir.path())[0]).unwrap(), bytes, "as it was");
+        assert_eq!(aside(dir.path()).len(), 1);
+    }
+}
+
+/// One entry that can't be read costs only itself.
+#[test]
+fn cmp_31_one_unreadable_message_does_not_cost_the_others() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let mut all: Vec<Value> = ["one", "two", "three"].iter().map(|w| old_entry(&message(w))).collect();
+    all[1]["account"] = json!(7);
+    let bytes = serde_json::to_vec(&all).unwrap();
+    std::fs::write(dir.path().join(OLD), &bytes).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    assert_eq!(sent(&env), ["one", "three"]);
+    assert_eq!(s.told(), [SOME]);
+    assert_eq!(std::fs::read(&aside(dir.path())[0]).unwrap(), bytes);
+}
+
+/// Cut off in the middle of a message: those before it are whole.
+#[test]
+fn cmp_31_a_cut_off_outbox_keeps_the_messages_before_the_cut() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let bytes = old_file(&["one", "two", "three"].map(message));
+    let cut = &bytes[..bytes.len() - 40];
+    std::fs::write(dir.path().join(OLD), cut).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    assert_eq!(sent(&env), ["one", "two"]);
+    assert_eq!(s.told(), [SOME]);
+    assert_eq!(std::fs::read(&aside(dir.path())[0]).unwrap(), cut);
+}
+
+/// A file that can't be opened may be whole: it stays where it is, and the
+/// next start sends its messages, each once.
+#[test]
+fn cmp_31_an_outbox_that_cannot_be_opened_is_left_for_the_next_start() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let file = dir.path().join(OLD);
+    let bytes = old_file(&["one", "two"].map(message));
+    std::fs::write(&file, &bytes).unwrap();
+    mode(&file, 0);
+    let s = start(&env, dir.path(), NOW);
+    s.send("later");
+    s.go(&env);
+    assert_eq!(s.told().first().map(String::as_str), Some(LEFT));
+    assert_eq!(sent(&env), Vec::<String>::new());
+    assert_eq!(names(dir.path()), [OLD], "nothing is set aside or written");
+    mode(&file, 0o600);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let s = start(&env, dir.path(), NOW + 1_000);
+    assert_eq!((s.told(), sent(&env)), (vec![], vec!["one".to_string(), "two".into()]));
+    start(&env, dir.path(), NOW + 100_000);
+    assert_eq!(sent(&env).len(), 2);
+}
+
+const ASKS: &str = "May already have been sent. Send now, Edit or Discard";
+const NOT_SAVED: &str = "Could not save the Outbox.";
+
+/// A file that 0.1.45 wrote, with a message in its hold, one queued and one
+/// overdue: each goes out as it was written there.
+#[test]
+fn cmp_31_the_outbox_of_0_1_45_is_taken_over_and_sent_byte_for_byte() {
+    let old = include_bytes!("../fixtures/outbox-0.1.45.json");
+    let list: Vec<Value> = serde_json::from_slice(old).unwrap();
+    let mut want: Vec<Vec<u8>> = list.iter().map(|v| serde_json::from_value(v["rfc822"].clone()).unwrap()).collect();
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join(OLD), old).unwrap();
+    let held = list.iter().find(|v| v["state"] == "Held").unwrap()["release_at_ms"].as_i64().unwrap();
+    let s = start(&env, dir.path(), held - 1);
+    assert!(s.told().is_empty());
+    assert_eq!(names(dir.path()), [FILE], "the old file is gone");
+    assert_eq!(took(dir.path()), None);
+    assert_eq!(std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    let lines: Vec<Value> = text.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2, "the queued one has gone");
+    assert!(lines.iter().all(|l| l["rfc822"].is_string()), "no lists of numbers");
+    assert_eq!(s.states(), [SendState::Overdue, SendState::Held]);
+    s.eng.borrow_mut().advance(1);
+    s.go(&env);
+    assert_eq!(env.sent(&env.me).len(), 2);
+    let key = s.eng.borrow().sends[0].key.clone();
+    s.eng.borrow_mut().outbox_action(&key, "send_now");
+    s.go(&env);
+    let mut got = env.sent(&env.me);
+    (got.sort(), want.sort());
+    assert!(got == want, "byte for byte");
+    assert!(s.subjects().is_empty());
+}
+
+/// No file: nothing to say, and nothing is written.
+#[test]
+fn cmp_31_no_outbox_is_an_empty_one() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let s = start(&env, dir.path(), NOW);
+    assert!(s.told().is_empty() && s.banners().is_empty() && names(dir.path()).is_empty());
+}
+
+/// Cut off before the new file had its name: it starts again from the old one.
+#[test]
+fn cmp_31_cut_off_before_the_new_file_is_there() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let old = old_file(&["one", "two"].map(message));
+    std::fs::write(dir.path().join(OLD), &old).unwrap();
+    let half = new_file(&["one", "two"].map(message), Some(&old));
+    std::fs::write(dir.path().join("outbox-2.tmp"), &half[..half.len() / 2]).unwrap();
+    std::fs::write(dir.path().join("outbox.tmp"), "half of an older one").unwrap();
+    let s = start(&env, dir.path(), NOW);
+    assert_eq!((sent(&env), s.told()), (vec!["one".to_string(), "two".into()], vec![]));
+    assert_eq!(names(dir.path()), [FILE]);
+}
+
+/// Cut off before the old file was deleted, and one message has gone since:
+/// the old file is not read again.
+#[test]
+fn cmp_31_cut_off_before_the_old_file_is_deleted() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let old = old_file(&["one", "two"].map(message));
+    std::fs::write(dir.path().join(OLD), &old).unwrap();
+    std::fs::write(dir.path().join(FILE), new_file(&[message("two")], Some(&old))).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    assert_eq!((sent(&env), s.told()), (vec!["two".to_string()], vec![]));
+    assert_eq!(names(dir.path()), [FILE]);
+    assert_eq!(took(dir.path()), None);
+}
+
+/// The new file is there, but not sure to last: the old one stays, and the new
+/// one goes on naming it. No message goes twice, however often Fini starts.
+#[test]
+fn cmp_31_the_old_file_stays_until_the_new_one_is_sure_to_last() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let old = old_file(&["one", "two"].map(message));
+    std::fs::write(dir.path().join(OLD), &old).unwrap();
+    let mut s = start_with(&env, unsure_folder(dir.path(), 0), NOW);
+    for _ in 0..2 {
+        assert_eq!(sent(&env), ["one", "two"]);
+        assert_eq!(names(dir.path()), [FILE, OLD]);
+        assert_eq!(took(dir.path()), Some(hash(&old)), "in every save");
+        assert!(s.told().is_empty() && !s.eng.borrow().save_failed, "the messages are saved");
+        s = start_with(&env, unsure_folder(dir.path(), 0), NOW + 1_000);
+    }
+    // The next save tries again, in the same run too.
+    start(&env, dir.path(), NOW + 2_000);
+    assert_eq!((sent(&env).len(), names(dir.path())), (2, vec![FILE.to_string()]));
+    assert_eq!(took(dir.path()), None);
+}
+
+/// The old file is deleted, but that is not sure to last: a power cut may
+/// bring it back, so the new one goes on naming it.
+#[test]
+fn cmp_31_an_old_file_that_comes_back_is_not_read_again() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let old = old_file(&["one", "two"].map(message));
+    std::fs::write(dir.path().join(OLD), &old).unwrap();
+    start_with(&env, unsure_folder(dir.path(), 1), NOW);
+    assert_eq!((sent(&env).len(), names(dir.path())), (2, vec![FILE.to_string()]));
+    assert_eq!(took(dir.path()), Some(hash(&old)));
+    std::fs::write(dir.path().join(OLD), &old).unwrap();
+    let s = start(&env, dir.path(), NOW + 1_000);
+    assert_eq!((sent(&env).len(), s.subjects().len()), (2, 0));
+    assert_eq!(names(dir.path()), [FILE]);
+}
+
+/// An older Fini ran before the change was finished: each file may list what
+/// was sent from the other. Nothing goes by itself, also at later starts.
+#[test]
+fn cmp_31_fini_asks_when_an_older_one_ran_in_between() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let before = old_file(&["one", "two"].map(message));
+    std::fs::write(dir.path().join(FILE), new_file(&["one", "two"].map(message), Some(&before))).unwrap();
+    // It sent "one", and got a new message.
+    std::fs::write(dir.path().join(OLD), old_file(&["two", "three"].map(message))).unwrap();
+    for at in [NOW, NOW + 1_000_000] {
+        let s = start(&env, dir.path(), at);
+        s.eng.borrow_mut().advance(1_000_000);
+        s.go(&env);
+        assert_eq!(sent(&env), Vec::<String>::new());
+        assert_eq!(s.subjects(), ["one", "two", "three"], "each once");
+        assert_eq!(s.statuses(), [ASKS; 3]);
+        assert_eq!(s.eng.borrow().blocking_send().unwrap(), "“one” may already have been sent and is waiting in the Outbox, and 2 more messages");
+        assert!(question::over(&s.window()).unwrap().name.starts_with("overdue-sheet "));
+        assert_eq!(names(dir.path()), [FILE]);
+    }
+}
+
+fn asked(env: &Env, dir: &Path, m: StoredSend) -> Start {
+    std::fs::write(dir.join(FILE), new_file(&[m], Some(b"another file"))).unwrap();
+    std::fs::write(dir.join(OLD), b"[]").unwrap();
+    let s = start(env, dir, NOW);
+    assert_eq!(s.statuses(), [ASKS]);
+    s
+}
+
+/// *Send now* on such a message looks in Sent first.
+#[test]
+fn cmp_31_send_now_does_not_send_what_is_in_sent() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join(OLD), old_file(&[message("one")])).unwrap();
+    start(&env, dir.path(), NOW);
+    file_in_sent(&env.me, |s| s);
+    let s = asked(&env, dir.path(), message("one"));
+    s.send_now(&env);
+    assert_eq!((sent(&env), s.subjects()), (vec!["one".to_string()], vec![]), "not sent again, and out of the Outbox");
+}
+
+#[test]
+fn cmp_31_send_now_sends_what_is_not_in_sent() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let s = asked(&env, dir.path(), message("one"));
+    s.send_now(&env);
+    assert_eq!((sent(&env), s.subjects()), (vec!["one".to_string()], vec![]));
+}
+
+/// The look fails, or the person is offline: nothing is sent, and the message
+/// stays.
+#[test]
+fn cmp_31_send_now_sends_nothing_when_sent_cannot_be_read() {
+    for offline in [true, false] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let s = asked(&env, dir.path(), message("one"));
+        if offline {
+            s.shared.borrow_mut().mailbox.offline_by_choice = true;
+        } else {
+            env.me.gmail.script(Some("GET"), "/messages", 401, "{}", None, 2);
+        }
+        s.send_now(&env);
+        assert_eq!((sent(&env), s.subjects()), (vec![], vec!["one".to_string()]), "offline: {offline}");
+        assert!(s.eng.borrow().sends[0].unsure_since_ms.is_some());
+    }
+}
+
+/// Its draft is gone from Gmail too: that is asked second, and only of a
+/// message that is not in Sent.
+#[test]
+fn cmp_31_whether_it_was_sent_is_asked_before_its_draft() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let s = asked(&env, dir.path(), StoredSend { draft_gone: true, ..message("one") });
+    assert!(question::over(&s.window()).unwrap().name.starts_with("overdue-sheet "));
+    s.send_now(&env);
+    assert!(sent(&env).is_empty());
+    assert!(question::over(&s.window()).unwrap().name.starts_with("draft-gone-sheet "));
+    s.send_now(&env);
+    assert_eq!(sent(&env), ["one"]);
+}
+
+/// The change was finished, then an older Fini was used: its messages are
+/// added. The same message counts once, another with the same key is kept.
+#[test]
+fn cmp_31_the_messages_of_an_older_fini_are_added() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let waits = |w: &str| StoredSend { next_try_ms: NOW + 50_000, ..message(w) };
+    let other = StoredSend { key: message("one").key, ..waits("three") };
+    std::fs::write(dir.path().join(FILE), new_file(&["one", "two"].map(waits), None)).unwrap();
+    std::fs::write(dir.path().join(OLD), old_file(&[waits("two"), other])).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    let keys: Vec<String> = s.eng.borrow().sends.iter().map(|s| s.key.clone()).collect();
+    assert_eq!(keys, ["k-one", "k-two", "k-one-2"], "Send now, Edit and Discard go by the key");
+    s.eng.borrow_mut().advance(50_000);
+    s.go(&env);
+    assert_eq!((sent(&env), s.told()), (vec!["one".to_string(), "three".into(), "two".into()], vec![]));
+    assert_eq!(names(dir.path()), [FILE]);
+}
+
+/// The new file is damaged while the old one is there: Fini cannot tell what
+/// has gone, so it asks about every message that it can read.
+#[test]
+fn cmp_31_a_damaged_new_file_beside_the_old_one_asks_about_every_message() {
+    for line in [0, 1] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let old = old_file(&["one", "two"].map(message));
+        let new = String::from_utf8(new_file(&["one", "two", "three"].map(message), Some(&old))).unwrap();
+        let new: Vec<&str> = new.lines().enumerate().map(|(i, l)| if i == line { "{\"vers" } else { l }).collect();
+        let new = new.join("\n") + "\n";
+        std::fs::write(dir.path().join(OLD), &old).unwrap();
+        std::fs::write(dir.path().join(FILE), &new).unwrap();
+        // The old one goes only once the new one is sure to last.
+        let s = start_with(&env, unsure_folder(dir.path(), 1), NOW);
+        assert_eq!(s.told(), [SOME]);
+        assert!(dir.path().join(OLD).exists());
+        let mut all = s.subjects();
+        all.sort();
+        assert_eq!(all, ["one", "three", "two"], "line {line}");
+        let s = start(&env, dir.path(), NOW + 1_000);
+        assert_eq!((sent(&env), s.statuses()), (vec![], vec![ASKS.to_string(); 3]));
+        assert_eq!(std::fs::read(&aside(dir.path())[0]).unwrap(), new.as_bytes());
+        assert_eq!(names(dir.path()), [FILE, "outbox-2.unreadable-1.json"]);
+    }
+}
+
+/// Lines are missing, one is damaged, or it is of another version.
+#[test]
+fn cmp_31_a_damaged_new_file_is_set_aside() {
+    let whole = String::from_utf8(new_file(&["one", "two", "three"].map(message), None)).unwrap();
+    let lines: Vec<&str> = whole.lines().collect();
+    let missing = lines[..3].join("\n") + "\n";
+    let damaged = [lines[0], lines[1], "{\"key\":7}", lines[3]].join("\n") + "\n";
+    let cut = whole[..whole.len() - 40].to_string();
+    let later = whole.replace("\"version\":2", "\"version\":3");
+    for (what, bytes, goes, says) in [
+        ("missing", missing, vec!["one", "two"], SOME),
+        ("damaged", damaged, vec!["one", "three"], SOME),
+        ("cut", cut, vec!["one", "two"], SOME),
+        ("later", later, vec![], NONE),
+    ] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join(FILE), &bytes).unwrap();
+        let s = start(&env, dir.path(), NOW);
+        assert_eq!(sent(&env), goes, "{what}");
+        assert_eq!(s.told(), [says], "{what}");
+        assert_eq!(names(dir.path()), [FILE, "outbox-2.unreadable-1.json"], "{what}");
+        assert_eq!(std::fs::read(&aside(dir.path())[0]).unwrap(), bytes.as_bytes(), "{what}: as it was");
+    }
+}
+
+/// Cut off after the damaged file got its second name: it gets no third one.
+#[test]
+fn cmp_31_a_file_is_set_aside_once() {
+    for file in [OLD, FILE] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let (first, second) = (dir.path().join(file).with_extension("unreadable-1.json"), dir.path().join(file).with_extension("unreadable-2.json"));
+        std::fs::write(&first, "another one, from before").unwrap();
+        std::fs::write(dir.path().join(file), "{ not json").unwrap();
+        std::fs::hard_link(dir.path().join(file), &second).unwrap();
+        let s = start(&env, dir.path(), NOW);
+        assert_eq!(s.told(), [NONE]);
+        assert_eq!(aside(dir.path()), [first, second]);
+    }
+}
+
+/// It is set aside, but no new file can be written: the damaged one keeps its
+/// first name too, so the next start finds what this one could read.
+#[test]
+fn cmp_31_a_damaged_file_keeps_its_name_until_there_is_a_new_one() {
+    for file in [OLD, FILE] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let later = StoredSend { next_try_ms: NOW + 50_000, ..message("one") };
+        let bytes = if file == OLD { old_file(&[later, message("two")]) } else { new_file(&[later, message("two")], None) };
+        let cut = &bytes[..bytes.len() - 40];
+        std::fs::write(dir.path().join(file), cut).unwrap();
+        // A folder with the name of the temporary file is in the way.
+        let blocks = dir.path().join("outbox-2.tmp");
+        std::fs::create_dir(&blocks).unwrap();
+        let s = start(&env, dir.path(), NOW);
+        assert_eq!((s.told(), s.subjects()), (vec![SOME.to_string()], vec!["one".to_string()]));
+        assert_eq!(s.banners(), [NOT_SAVED, SOME]);
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), cut, "{file}");
+        std::fs::remove_dir(&blocks).unwrap();
+        let s = start(&env, dir.path(), NOW + 100_000);
+        assert_eq!((s.told(), sent(&env)), (vec![SOME.to_string()], vec!["one".to_string()]));
+        assert_eq!(aside(dir.path()).len(), 1, "{file}: set aside once");
+    }
+}
+
+/// A damaged file that cannot be set aside is left alone: nothing of it is
+/// sent, no save touches it, and a new message is known not to be kept.
+#[test]
+fn cmp_31_a_damaged_outbox_that_cannot_be_set_aside_is_left_alone() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let mut all: Vec<Value> = ["one", "two"].iter().map(|w| old_entry(&message(w))).collect();
+    all[1]["account"] = json!(7);
+    let bytes = serde_json::to_vec(&all).unwrap();
+    std::fs::write(dir.path().join(OLD), &bytes).unwrap();
+    mode(dir.path(), 0o500);
+    let s = start(&env, dir.path(), NOW);
+    let before = s.banners();
+    s.send("later");
+    s.go(&env);
+    let mut w = s.window();
+    w.run("app.quit");
+    let q = question::over(&w).expect("the message is counted");
+    let waits = s.eng.borrow().blocking_send();
+    let after = s.banners();
+    mode(dir.path(), 0o700);
+    assert_eq!(before, [LEFT], "one line at the start");
+    assert_eq!(after, [NOT_SAVED, LEFT]);
+    assert_eq!(q.buttons, ["quit-cancel", "quit-send-now"], "it would not go at the next launch");
+    assert_eq!(waits.unwrap(), "“later” is waiting to send");
+    assert_eq!((names(dir.path()), std::fs::read(dir.path().join(OLD)).unwrap()), (vec![OLD.to_string()], bytes));
+    assert!(sent(&env).is_empty());
+    // Nor later in this run, once the folder can be written.
+    s.go(&env);
+    s.eng.borrow_mut().advance(20_000);
+    s.go(&env);
+    assert_eq!((names(dir.path()), sent(&env)), (vec![OLD.to_string()], vec!["later".to_string()]));
+    let s = start(&env, dir.path(), NOW + 30_000);
+    assert_eq!((sent(&env), s.told()), (vec!["later".to_string(), "one".into()], vec![SOME.to_string()]));
+}
+
+/// The banner is there until a click or a save that works, and a failure after
+/// that is said again.
+#[test]
+fn cmp_31_an_outbox_that_cannot_be_saved_is_said() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let s = start(&env, dir.path(), NOW);
+    // A click with nothing to say does not hide what comes later.
+    s.window().click_banner();
+    let saved = |on: bool| mode(dir.path(), if on { 0o700 } else { 0o500 });
+    let mut seen = vec![];
+    for on in [false, true, false] {
+        saved(on);
+        s.send("words");
+        seen.push(s.banners());
+    }
+    s.window().click_banner();
+    seen.push(s.banners());
+    s.send("words");
+    seen.push(s.banners());
+    let asks = |s: &Start| {
+        let mut w = s.window();
+        w.run("app.quit");
+        question::over(&w).unwrap().buttons
+    };
+    let failing = asks(&s);
+    let mut w = s.window();
+    w.run("fini.quit.later");
+    let quits = w.requests.len();
+    saved(true);
+    s.send("words");
+    assert_eq!(seen, [vec![NOT_SAVED.to_string()], vec![], vec![NOT_SAVED.to_string()], vec![], vec![]]);
+    assert_eq!((failing, quits), (vec!["quit-cancel", "quit-send-now"], 0), "also once the banner was read");
+    assert_eq!(asks(&s), ["quit-cancel", "quit-later", "quit-send-now"]);
+}
+
+/// An account that is removed while an old file cannot be deleted for good is
+/// not done with (REQ-SEC-29).
+#[test]
+fn sec_29_a_removal_is_not_done_while_an_older_outbox_is_left() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let me = AccountId::new("me");
+    let mut m = message("one");
+    m.next_try_ms = NOW + 100_000;
+    std::fs::write(dir.path().join(OLD), old_file(&[m])).unwrap();
+    let s = start_with(&env, unsure_folder(dir.path(), 0), NOW);
+    assert!(!s.eng.borrow_mut().remove_account(&me).written, "the old file has its mail");
+    let s = start(&env, dir.path(), NOW);
+    assert!(s.eng.borrow_mut().finish_removal(&me).written);
+    assert_eq!(names(dir.path()), [FILE]);
+}

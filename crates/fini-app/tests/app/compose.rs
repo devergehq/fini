@@ -26,22 +26,22 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const T0: i64 = 1_765_700_000_000;
+pub const T0: i64 = 1_765_700_000_000;
 
 // ------------------------------------------------------------------ harness
 
-struct Account {
-    gmail: Arc<MockGmail>,
-    provider: Arc<dyn Provider>,
-    send: MockSend,
+pub struct Account {
+    pub gmail: Arc<MockGmail>,
+    pub provider: Arc<dyn Provider>,
+    pub send: MockSend,
 }
 
-struct Env {
-    rt: tokio::runtime::Runtime,
-    shared: SharedRef,
-    eng: EngineRef,
-    me: Account,
-    dev: Account,
+pub struct Env {
+    pub rt: tokio::runtime::Runtime,
+    pub shared: SharedRef,
+    pub eng: EngineRef,
+    pub me: Account,
+    pub dev: Account,
     store: MemoryStore,
     /// The store, once a test has put a source in it.
     sealed: std::cell::OnceCell<whole_source::Stored>,
@@ -71,7 +71,7 @@ const ME_SIG: &str = "<div><b>Pat Example</b><br><a href=\"https://pat.example.c
 const BILLING_SIG: &str = "<div><b>Deverge Billing</b><br><a href=\"https://deverge.example\">Deverge</a></div>";
 const DEV_SIG: &str = "<div>Pat — Deverge</div>";
 
-fn mailbox() -> Mailbox {
+pub fn mailbox() -> Mailbox {
     Builder::default()
         .account("me", "ME", "pat@example.com")
         .account("dev", "DEV", "pat@deverge.example")
@@ -81,7 +81,7 @@ fn mailbox() -> Mailbox {
         .build()
 }
 
-fn env() -> Env {
+pub fn env() -> Env {
     env_with(false)
 }
 
@@ -132,7 +132,7 @@ impl Env {
         self.rt.block_on(compose::pump(&self.eng));
     }
 
-    fn window(&self) -> WindowModel {
+    pub fn window(&self) -> WindowModel {
         let mut w = WindowModel::new(self.shared.clone(), WindowKind::Viewer);
         w.width = 1300.0;
         w.height = 800.0;
@@ -148,7 +148,7 @@ impl Env {
         cw
     }
 
-    fn advance(&self, ms: i64) {
+    pub fn advance(&self, ms: i64) {
         self.eng.borrow_mut().advance(ms);
     }
 
@@ -177,7 +177,7 @@ impl Env {
         })
     }
 
-    fn sent(&self, a: &Account) -> Vec<Vec<u8>> {
+    pub fn sent(&self, a: &Account) -> Vec<Vec<u8>> {
         a.send.sent_raw()
     }
 
@@ -1555,7 +1555,7 @@ trait LoadAll {
 impl LoadAll for MemoryStore {
     fn load_all(&self) -> Vec<fini_app::compose::store::StoredSend> {
         use fini_app::compose::store::SendStore;
-        self.load()
+        self.load().sends
     }
 }
 
@@ -1609,7 +1609,7 @@ fn cmp_31_offline_send_waits_in_outbox_then_delivers() {
 }
 
 /// Point an account's sends at a server that answers, or at nothing.
-fn set_network(env: &Env, id: &str, on: bool) {
+pub fn set_network(env: &Env, id: &str, on: bool) {
     let a = if id == "me" { &env.me } else { &env.dev };
     let url = if on { a.send.url.clone() } else { offline_url() };
     let send = Arc::new(GmailSendProvider::with_base_url(url, Arc::new(StaticTokens("ya29.test"))));
@@ -1626,7 +1626,7 @@ fn tick(env: &Env) {
 }
 
 /// What the send server accepted, put in the account's Sent as Gmail does.
-fn file_in_sent(a: &Account, change: impl Fn(String) -> String) {
+pub fn file_in_sent(a: &Account, change: impl Fn(String) -> String) {
     for (i, raw) in a.send.sent_raw().into_iter().enumerate() {
         let raw = change(String::from_utf8(raw).unwrap()).into_bytes();
         a.gmail.with(|s| {
@@ -2322,7 +2322,7 @@ fn cmp_40_an_overdue_question_put_aside_is_back_after_a_launch() {
 }
 
 /// Compose a message to Kate in a compose window with this subject, and press Send.
-fn send_titled(env: &Env, w: &mut WindowModel, subject: &str, body: &str) {
+pub fn send_titled(env: &Env, w: &mut WindowModel, subject: &str, body: &str) {
     w.run("fini.compose");
     let mut cw = env.compose_window(w);
     env.type_field(&mut cw, "kate@client.example");
@@ -3901,11 +3901,11 @@ fn sec_29_a_removed_account_takes_its_unsent_text() {
     use fini_app::compose::store::JsonFileStore;
     let env = env();
     let dir = tempfile::tempdir().unwrap();
-    let (outbox, drafts) = (dir.path().join("outbox.json"), dir.path().join("drafts.json"));
+    let (outbox, drafts) = (dir.path().join("outbox-2.json"), dir.path().join("drafts.json"));
     let me = AccountId::new("me");
     {
         let mut e = env.eng.borrow_mut();
-        e.set_store(Box::new(JsonFileStore { path: outbox.clone() }));
+        e.set_store(Box::new(JsonFileStore::new(outbox.clone())));
         e.recovered = true;
         e.keep_drafts_in(drafts.clone());
     }

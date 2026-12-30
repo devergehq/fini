@@ -7,11 +7,30 @@
 //! fini-store has no outbox API yet, so this is a small trait with a JSON
 //! file and an in-memory implementation; the file store is replaced by
 //! fini-store's once it lands.
+//!
+//! The file is `outbox-2.json` (D221), one JSON value per line, so a damaged
+//! line costs only itself: a [`Header`], then each message. The `outbox.json`
+//! of 0.1.45 and before is taken over once. The new file names the old one it
+//! took by its hash until the old one is gone for good, so that no message
+//! counts twice, whatever cuts Fini off.
 
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::path::PathBuf;
+use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// The Outbox's file in the support folder.
+pub const FILE: &str = "outbox-2.json";
+/// The one before it: a JSON list, with each message as a list of numbers.
+const OLD_FILE: &str = "outbox.json";
+const VERSION: u32 = 2;
+
+const SOME_READ: &str = "Fini could not read every message in its Outbox. The file was set aside, not deleted. The messages it could read are still in the Outbox. Any others will not be sent: check Sent in Gmail before you write them again.";
+const NONE_READ: &str = "Fini could not read its Outbox. The file was set aside, not deleted. Messages in it will not be sent: check Sent in Gmail before you write them again.";
+const LEFT_ALONE: &str = "Fini could not read its Outbox or set the file aside. Messages in it will not be sent now. Fini will try again the next time it opens. Until then, a message you send is not kept if Fini closes before it has gone.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendState {
@@ -47,6 +66,7 @@ pub struct StoredSend {
     pub account: String,
     pub draft: Option<String>,
     pub thread: Option<String>,
+    #[serde(with = "message")]
     pub rfc822: Vec<u8>,
     pub release_at_ms: i64,
     pub state: SendState,
@@ -83,15 +103,66 @@ impl StoredSend {
         self.unsure_since_ms.is_none_or(|t| now - t >= UNSURE_WAIT_MS)
     }
 
-    /// Waiting for an answer to "its draft is no longer in Gmail".
+    /// Waiting for an answer to "its draft is no longer in Gmail". Whether it
+    /// was sent already is asked first.
     pub fn asks_about_draft(&self) -> bool {
-        self.state == SendState::Overdue && self.draft_gone
+        self.state == SendState::Overdue && self.draft_gone && self.unsure_since_ms.is_none()
+    }
+
+    /// Waiting for an answer to "it may already have been sent".
+    pub fn asks_if_sent(&self) -> bool {
+        self.state == SendState::Overdue && self.unsure_since_ms.is_some()
     }
 }
 
+/// A message's bytes: base64, and in the old file a list of numbers.
+mod message {
+    use crate::compose::kept::b64;
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        b64::serialize(b, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Either;
+        impl<'de> Visitor<'de> for Either {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("base64 or a list of bytes")
+            }
+            fn visit_str<E: Error>(self, s: &str) -> Result<Vec<u8>, E> {
+                b64::decode(s).map_err(E::custom)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = vec![];
+                while let Some(b) = a.next_element()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(Either)
+    }
+}
+
+/// What a store has at a start.
+#[derive(Default)]
+pub struct Loaded {
+    pub sends: Vec<StoredSend>,
+    /// What the person has to know about it.
+    pub say: Option<&'static str>,
+}
+
 pub trait SendStore {
-    fn load(&self) -> Vec<StoredSend>;
-    fn save(&self, all: &[StoredSend]) -> std::io::Result<()>;
+    fn load(&self) -> Loaded;
+    fn save(&self, all: &[StoredSend]) -> io::Result<()>;
+    /// Whether what was saved last is all there is: no older or half-written
+    /// copy with other messages is left (REQ-SEC-29).
+    fn is_all(&self) -> bool {
+        true
+    }
 }
 
 /// In memory; clones share the entries, so a test can "relaunch" with the same store.
@@ -99,30 +170,265 @@ pub trait SendStore {
 pub struct MemoryStore(pub Rc<RefCell<Vec<StoredSend>>>);
 
 impl SendStore for MemoryStore {
-    fn load(&self) -> Vec<StoredSend> {
-        self.0.borrow().clone()
+    fn load(&self) -> Loaded {
+        Loaded { sends: self.0.borrow().clone(), say: None }
     }
-    fn save(&self, all: &[StoredSend]) -> std::io::Result<()> {
+    fn save(&self, all: &[StoredSend]) -> io::Result<()> {
         *self.0.borrow_mut() = all.to_vec();
         Ok(())
     }
 }
 
-/// A JSON file for this user only, written atomically (temp file then rename).
+/// The first line of the file.
+#[derive(Serialize, Deserialize)]
+struct Header {
+    version: u32,
+    /// How many lines follow: shows that some are missing.
+    messages: usize,
+    /// The hash of the old file whose messages are in this one, while that
+    /// file may still be there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    took: Option<String>,
+}
+
+/// What one file says.
+#[derive(Default)]
+struct Read {
+    sends: Vec<StoredSend>,
+    took: Option<String>,
+    /// All of it made sense.
+    whole: bool,
+}
+
+/// The file for this user only, written atomically (temp file then rename).
 pub struct JsonFileStore {
-    pub path: PathBuf,
+    path: PathBuf,
+    old: PathBuf,
+    /// The old file this one took over, until it is gone for good.
+    took: RefCell<Option<String>>,
+    /// The file could be neither read nor set aside: this run does not touch it.
+    left_alone: Cell<bool>,
+    /// Makes a folder's renames and deletions last through a power cut.
+    pub sync_folder: Rc<dyn Fn(&Path) -> io::Result<()>>,
+}
+
+impl JsonFileStore {
+    /// `path`: the new file's. The old one is its neighbour.
+    pub fn new(path: PathBuf) -> JsonFileStore {
+        JsonFileStore {
+            old: path.with_file_name(OLD_FILE),
+            path,
+            took: RefCell::default(),
+            left_alone: Cell::default(),
+            sync_folder: Rc::new(|d| std::fs::File::open(d)?.sync_all()),
+        }
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        (self.sync_folder)(self.path.parent().unwrap_or(Path::new(".")))
+    }
+
+    fn leave_alone(&self, e: &io::Error) -> Loaded {
+        // The error's kind only: its text may quote the file.
+        tracing::warn!(kind = ?e.kind(), "outbox: the file is left alone; nothing of it is sent in this run");
+        self.left_alone.set(true);
+        Loaded { sends: vec![], say: Some(LEFT_ALONE) }
+    }
+
+    /// Give a damaged file a second name. It keeps its first one until the new
+    /// file is renamed over it, so a crash in between loses nothing.
+    fn set_aside(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
+        let this = id(path)?;
+        // Such a crash left it with its second name already.
+        let named = super::kept::aside_names(path).map_while(|p| id(&p).ok()).any(|other| other == this);
+        if !named {
+            std::fs::hard_link(path, super::kept::aside(path))?;
+        }
+        self.sync()
+    }
+
+    fn write(&self, all: &[StoredSend]) -> io::Result<()> {
+        let mut out = vec![];
+        serde_json::to_writer(&mut out, &Header { version: VERSION, messages: all.len(), took: self.took.borrow().clone() })?;
+        for s in all {
+            out.push(b'\n');
+            serde_json::to_writer(&mut out, s)?;
+        }
+        out.push(b'\n');
+        let tmp = self.path.with_extension("tmp");
+        super::kept::write_private(&tmp, &out)?;
+        std::fs::rename(tmp, &self.path)
+    }
+
+    /// The new file has the old one's messages: the old one goes, once the new
+    /// one is sure to stay.
+    fn drop_old(&self) -> io::Result<()> {
+        self.sync()?;
+        remove(&self.old)?;
+        self.sync()
+    }
 }
 
 impl SendStore for JsonFileStore {
-    fn load(&self) -> Vec<StoredSend> {
-        std::fs::read(&self.path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fn load(&self) -> Loaded {
+        self.left_alone.set(false);
+        let (new, old) = match (read(&self.path), read(&self.old)) {
+            (Ok(new), Ok(old)) => (new, old),
+            // It may be whole: the next start tries again.
+            (Err(e), _) | (_, Err(e)) => return self.leave_alone(&e),
+        };
+        let old_hash = old.as_deref().map(hash);
+        let new = new.map(|b| parse(&b));
+        let taken = new.as_ref().is_some_and(|n| n.whole && n.took.is_some() && n.took == old_hash);
+        let old = old.filter(|_| !taken).map(|b| parse_old(&b));
+
+        let damaged = |f: &Option<Read>| f.as_ref().is_some_and(|f| !f.whole);
+        let (new_damaged, old_damaged) = (damaged(&new), damaged(&old));
+        for (_, path) in [(new_damaged, &self.path), (old_damaged, &self.old)].into_iter().filter(|(d, _)| *d) {
+            if let Err(e) = self.set_aside(path) {
+                return self.leave_alone(&e);
+            }
+        }
+
+        let changed = new_damaged || old.is_some() || taken;
+        let new_took = new.as_ref().and_then(|n| n.took.clone());
+        // A whole new file that names no old one was done with the change: an
+        // old file beside it is an older Fini's own, and is added. In any other
+        // case each file may list a message that was sent from the other.
+        let ask = old.is_some() && new.as_ref().is_some_and(|n| !n.whole || n.took.is_some());
+        let mut sends = new.map(|n| n.sends).unwrap_or_default();
+        for s in old.map(|o| o.sends).unwrap_or_default() {
+            add(&mut sends, s);
+        }
+        if ask {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            for s in &mut sends {
+                s.state = SendState::Overdue;
+                s.unsure_since_ms = Some(now);
+            }
+        }
+
+        // Half-written copies.
+        for p in [&self.path, &self.old] {
+            let _ = std::fs::remove_file(p.with_extension("tmp"));
+        }
+        *self.took.borrow_mut() = old_hash.or(new_took);
+        if changed {
+            tracing::info!(messages = sends.len(), new_damaged, old_damaged, ask, "outbox: written anew");
+            // Before any of it can be sent. Every later save tries again.
+            if let Err(e) = self.save(&sends) {
+                tracing::warn!(kind = ?e.kind(), "outbox: the file could not be written");
+            }
+        }
+        let say = (new_damaged || old_damaged).then_some(if sends.is_empty() { NONE_READ } else { SOME_READ });
+        Loaded { sends, say }
     }
-    fn save(&self, all: &[StoredSend]) -> std::io::Result<()> {
+
+    fn save(&self, all: &[StoredSend]) -> io::Result<()> {
+        if self.left_alone.get() {
+            return Err(io::Error::other("the file is left alone"));
+        }
         if let Some(d) = self.path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let tmp = self.path.with_extension("tmp");
-        super::kept::write_private(&tmp, &serde_json::to_vec(all).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, &self.path)
+        self.write(all)?;
+        if self.took.borrow().is_some() {
+            // The messages are saved. What fails from here on waits for the
+            // next save, and the file goes on naming the old one.
+            let done = self.drop_old().and_then(|()| {
+                self.took.take();
+                self.write(all)
+            });
+            if let Err(e) = done {
+                tracing::warn!(kind = ?e.kind(), "outbox: the change from the old file is not finished");
+            }
+        }
+        Ok(())
     }
+
+    fn is_all(&self) -> bool {
+        let tmp = [self.path.with_extension("tmp"), self.old.with_extension("tmp")];
+        !self.left_alone.get() && tmp.iter().all(|p| remove(p).is_ok()) && matches!(self.old.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+}
+
+/// `None` when there is no file.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// It is not there any more.
+fn remove(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn hash(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse(bytes: &[u8]) -> Read {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let mut lines = bytes.strip_suffix(b"\n").unwrap_or(bytes).split(|b| *b == b'\n');
+    let first = lines.next().unwrap_or_default();
+    if serde_json::from_slice::<Version>(first).is_ok_and(|v| v.version != VERSION) {
+        return Read::default();
+    }
+    let header: Option<Header> = serde_json::from_slice(first).ok();
+    let read: Vec<Option<StoredSend>> = lines.map(|l| serde_json::from_slice(l).ok()).collect();
+    let whole = header.as_ref().is_some_and(|h| h.messages == read.len()) && read.iter().all(Option::is_some);
+    Read { sends: read.into_iter().flatten().collect(), took: header.and_then(|h| h.took), whole }
+}
+
+/// The old file's list, entry by entry: one that makes no sense costs only
+/// itself, and those before a cut are kept.
+fn parse_old(bytes: &[u8]) -> Read {
+    struct Each<'a>(&'a mut Read);
+    impl<'de> serde::de::Visitor<'de> for Each<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of messages")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+            while let Some(raw) = a.next_element::<&'de RawValue>()? {
+                match serde_json::from_str(raw.get()) {
+                    Ok(s) => self.0.sends.push(s),
+                    Err(_) => self.0.whole = false,
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut out = Read { whole: true, ..Default::default() };
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    let end = serde::Deserializer::deserialize_seq(&mut d, Each(&mut out)).and_then(|()| d.end());
+    out.whole &= end.is_ok();
+    out
+}
+
+/// Add a message of the other file. The same bytes are the same message;
+/// another one with the same key gets a key of its own.
+fn add(sends: &mut Vec<StoredSend>, mut s: StoredSend) {
+    if sends.iter().any(|x| x.account == s.account && x.rfc822 == s.rfc822) {
+        return;
+    }
+    let key = s.key.clone();
+    for n in 2.. {
+        if sends.iter().all(|x| x.key != s.key) {
+            break;
+        }
+        s.key = format!("{key}-{n}");
+    }
+    sends.push(s);
 }
