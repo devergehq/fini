@@ -1,0 +1,4 @@
+{
+ "extends": "calendar-states-light.map.json",
+ "appearance": "dark"
+}

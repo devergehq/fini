@@ -98,7 +98,7 @@ Each principle below is restated as a testable requirement in the Requirements s
 - **REQ-USR-01** Fini treats the four mail classes (critical, important notification, unimportant notification, marketing) as the primary way the inbox is organised, and every message in the inbox has exactly one class at any time.
   Acceptance: For a test mailbox of 200 mixed messages, every inbox message shows exactly one class marker, and the four class counts add up to the inbox total.
 - **REQ-USR-02** Fini presents mail from every connected account in one unified inbox by default, with each row marked by its account.
-  Acceptance: With three accounts connected, a fresh launch opens to a single list containing messages from all three, each row showing its account colour and short name.
+  Acceptance: With three accounts connected, a fresh launch opens to a single list containing messages from all three, each row showing its account's colour, with the account's name in the marker's tooltip.
 - **REQ-USR-03** Critical mail cannot be missed: it is shown ahead of all other mail in the unified inbox and stays there until the user acts on it.
   Acceptance: A critical message received while 300 other messages are in the inbox appears in the top band of the unified inbox without scrolling, and remains there after app restart until marked done, snoozed or reclassified.
 - **REQ-USR-04** Classification never makes a message unreachable: every message in every class is viewable in its view, in All Mail and through search.

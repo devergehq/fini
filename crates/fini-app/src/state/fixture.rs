@@ -28,7 +28,7 @@ impl Builder {
         account.display_name = short.to_string();
         self.mb.accounts.push(AccountEntry {
             account,
-            short_label: short.to_string(),
+            name: short.to_string(),
             color,
             health: Health::Ok,
             last_sync: Some("09:14".into()),

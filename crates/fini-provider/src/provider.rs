@@ -28,6 +28,9 @@ pub enum ProviderError {
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
 
+/// A message's metadata and, if it came along, its raw RFC 5322 source.
+pub type WholeMessage = (MessageMeta, Option<Vec<u8>>);
+
 impl ProviderError {
     /// The provider does not offer this operation (a default trait body).
     pub fn unsupported(op: &str) -> Self {
@@ -52,6 +55,34 @@ pub trait Provider: Send + Sync {
     async fn list_messages(&self, page_token: Option<&str>) -> ProviderResult<Page<MessageRef>>;
     /// Metadata for the given messages (batched by the implementation).
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<MessageMeta>>;
+    /// Metadata for the given messages, keeping what had arrived when one failed
+    /// (REQ-PRV-28): each message answered for (`None`: the provider no longer has it),
+    /// and the first error. The rest is to be asked for again.
+    async fn get_messages_kept(&self, ids: &[String]) -> (Vec<(String, Option<MessageMeta>)>, Option<ProviderError>) {
+        match self.get_messages(ids).await {
+            Ok(metas) => {
+                let mut by_id: std::collections::HashMap<String, MessageMeta> = metas.into_iter().map(|m| (m.provider_message_id.clone(), m)).collect();
+                (ids.iter().map(|id| (id.clone(), by_id.remove(id))).collect(), None)
+            }
+            Err(e) => (vec![], Some(e)),
+        }
+    }
+    /// Like [`Provider::get_messages_kept`], with each message's raw source where one call
+    /// gives both. `None` in place of a source: it did not come with the row, and is to be
+    /// asked for with [`Provider::get_raw`].
+    async fn get_whole_kept(&self, ids: &[String]) -> (Vec<(String, Option<WholeMessage>)>, Option<ProviderError>) {
+        let (kept, err) = self.get_messages_kept(ids).await;
+        (kept.into_iter().map(|(id, m)| (id, m.map(|m| (m, None)))).collect(), err)
+    }
+    /// One message's metadata now. `Ok(None)` only when the provider says that this
+    /// message does not exist: Fini then removes it.
+    async fn look_up(&self, _id: &str) -> ProviderResult<Option<MessageMeta>> {
+        Err(ProviderError::Protocol("no look-up of one message".into()))
+    }
+    /// One page of the messages that have the system label `label`, Trash and Spam too.
+    async fn list_labelled(&self, _label: &str, _page_token: Option<&str>) -> ProviderResult<Page<MessageRef>> {
+        Err(ProviderError::Protocol("no listing by label".into()))
+    }
     /// The raw RFC 5322 bytes of one message, fetched on demand.
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>>;
     /// One page of message references matching a provider search `query` (`None`: all
@@ -89,6 +120,14 @@ pub trait Provider: Send + Sync {
     async fn create_draft(&self, content: &DraftContent) -> ProviderResult<Draft>;
     async fn update_draft(&self, draft_id: &str, content: &DraftContent) -> ProviderResult<Draft>;
     async fn delete_draft(&self, draft_id: &str) -> ProviderResult<()>;
+    /// Which message this draft is now, without its content. `None` only when
+    /// the provider says there is no such draft; whatever keeps it from
+    /// saying is an error. A list that lacks it is no answer: a list can be
+    /// incomplete.
+    async fn draft_now(&self, draft_id: &str) -> ProviderResult<Option<Draft>>;
+    /// This draft and its whole message as the provider has them now.
+    /// `NotFound` only when it says so about this draft.
+    async fn get_draft(&self, draft_id: &str) -> ProviderResult<(Draft, Vec<u8>)>;
 
     // ---- identities ----
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>>;

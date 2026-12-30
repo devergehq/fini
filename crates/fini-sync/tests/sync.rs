@@ -7,8 +7,8 @@ use fini_gmail::mock::{fixtures, MockGmail};
 use fini_gmail::oauth::BrowserOpener;
 use fini_gmail::{GoogleCredentials, GoogleOAuthClient};
 use fini_provider::also_in::AlsoInIndex;
-use fini_provider::model::{LabelOp, TriageVerb};
-use fini_provider::AccountId;
+use fini_provider::model::*;
+use fini_provider::{AccountId, ProviderKind, ProviderResult};
 use fini_sync::status::{BannerAction, TESTING_HINT};
 use fini_sync::store::SyncStore;
 use fini_sync::*;
@@ -199,11 +199,393 @@ async fn prv_13_history_404_runs_resumable_full_resync_with_triage_working() {
     sync.tick().await;
     let lists: Vec<_> = mock.requests().into_iter().filter(|r| r.method == "GET" && r.path.ends_with("/messages")).collect();
     assert!(lists[0].query.contains("pageToken=1000"), "resumed at page 3: {}", lists[0].query);
-    assert!(!lists.iter().any(|r| !r.query.contains("pageToken")), "did not restart from page 1");
+    // Trash and Spam are listed after all mail, by their label.
+    assert!(!lists.iter().any(|r| !r.query.contains("pageToken") && !r.query.contains("labelIds=")), "did not restart from page 1");
     assert!(!mock.labels_of("18c1a0000000a001").contains("INBOX"), "Done reached Gmail");
     assert_eq!(sync.status().state, SyncState::Ok);
     assert!(store.full_sync(&AccountId::new("pat")).is_none());
     assert!(store.cursor(&AccountId::new("pat")).is_some());
+}
+
+// ---------------- mail deleted while Fini was away (REQ-PRV-13) ----------------
+
+/// `n` messages, all synced; the calls so far are forgotten.
+async fn away(n: usize) -> (H, Vec<String>) {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_synthetic(n, "example.org");
+    let mut h = harness_with(mock, "pat", ManualClock::new(T0)).await;
+    h.sync.tick().await;
+    assert_eq!(h.store.messages(&h.account()).len(), n);
+    h.sync.take_new_mail();
+    h.mock.clear_requests();
+    (h, ids)
+}
+
+impl H {
+    /// The next sync finds the history gone, and lists all mail.
+    async fn back(&mut self) {
+        self.mock.expire_history();
+        self.clock.advance(FOCUSED_POLL_MS);
+        self.sync.tick().await;
+    }
+
+    fn held(&self, id: &str) -> bool {
+        self.store.message(&self.account(), id).is_some()
+    }
+
+    /// How often Gmail was asked for this one message.
+    fn asked(&self, id: &str) -> usize {
+        self.mock.count("GET", &format!("/messages/{id}"))
+    }
+
+    fn unlisted(&self) -> Vec<String> {
+        let b = self.store.saved_state(&self.account(), "resync/unlisted").unwrap();
+        b.map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default()
+    }
+
+    /// Fini starts again over the same store.
+    fn relaunched(&mut self) {
+        let provider = Arc::new(fini_gmail::GmailProvider::new(fini_gmail::http_client(), self.mock.endpoints(), self.creds.clone(), "pat@example.com"));
+        let auth = Arc::new(GmailAuth {
+            creds: self.creds.clone(),
+            http: fini_gmail::http_client(),
+            endpoints: self.mock.endpoints(),
+            opener: Arc::new(Browser::default()),
+            clock: self.clock.clone(),
+            login_hint: None,
+        });
+        self.sync = AccountSync::new(self.account(), "pat", provider, self.store.clone(), auth, self.clock.clone());
+        self.sync.fetch_per_cycle = u32::MAX;
+    }
+}
+
+#[tokio::test]
+async fn prv_13_mail_deleted_while_the_history_was_gone_leaves() {
+    let (mut h, ids) = away(20).await;
+    for id in &ids[..4] {
+        h.mock.external_delete(id);
+    }
+    h.back().await;
+    assert_eq!(h.sync.status().state, SyncState::Ok);
+    assert!(h.held(&ids[0]), "a list alone removes nothing");
+    let newest_first: Vec<String> = ids[..4].iter().rev().cloned().collect();
+    assert_eq!(h.unlisted(), newest_first);
+    let polls = h.run(3).await;
+    assert!(polls.is_empty(), "between two syncs");
+    assert!(ids[..4].iter().all(|id| !h.held(id)) && ids[4..].iter().all(|id| h.held(id)));
+    let mut gone = h.sync.take_removed();
+    gone.sort();
+    let mut want = ids[..4].to_vec();
+    want.sort();
+    assert_eq!(gone, want, "the app is told");
+    assert!(h.unlisted().is_empty());
+    assert!(h.sync.take_new_mail().is_empty());
+}
+
+/// Only Gmail's own "not found" for that message removes it.
+#[tokio::test]
+async fn prv_13_a_message_the_list_leaves_out_stays() {
+    let (mut h, ids) = away(10).await;
+    h.mock.with(|s| s.unlisted.insert(ids[0].clone()));
+    h.back().await;
+    h.run(5).await;
+    assert_eq!(h.asked(&ids[0]), 1);
+    assert!(h.held(&ids[0]) && h.sync.take_removed().is_empty());
+}
+
+#[tokio::test]
+async fn prv_13_an_error_removes_nothing_and_is_asked_again_after_the_next_sync() {
+    for (status, times) in [(500, 1), (403, 1), (429, 1), (400, 1)] {
+        let (mut h, ids) = away(10).await;
+        h.mock.external_delete(&ids[0]);
+        h.back().await;
+        h.mock.script(Some("GET"), &format!("/messages/{}", ids[0]), status, "{}", None, times);
+        h.run(20).await;
+        assert!(h.held(&ids[0]), "{status}: kept");
+        assert_eq!(h.asked(&ids[0]), 1, "{status}: not asked over and over");
+        assert_eq!(h.sync.status().state, SyncState::Ok, "{status}: the account is well");
+        if status == 429 {
+            // The wait after a refusal runs on tokio's clock, not on this test's.
+            tokio::time::sleep(std::time::Duration::from_millis(1_050)).await;
+        }
+        h.run(15).await;
+        assert!(!h.held(&ids[0]), "{status}: asked again");
+    }
+}
+
+#[tokio::test]
+async fn prv_13_going_offline_while_messages_are_asked_for_removes_nothing() {
+    let (mut h, ids) = away(20).await;
+    ids[..9].iter().for_each(|id| h.mock.external_delete(id));
+    h.back().await;
+    h.run(1).await;
+    assert_eq!(h.store.messages(&h.account()).len(), 17);
+    h.mock.go_offline();
+    h.run(65).await;
+    assert_eq!(h.store.messages(&h.account()).len(), 17);
+    h.mock.go_online().await;
+    h.run(65).await;
+    assert_eq!(h.store.messages(&h.account()).len(), 11);
+}
+
+/// Mail in Trash and Spam is not in Gmail's list of all mail. What Fini knows to
+/// be there costs no question; what moved there meanwhile is brought up to date.
+#[tokio::test]
+async fn prv_13_trash_and_spam_are_told_from_deleted_mail() {
+    let (mut h, ids) = away(20).await;
+    h.mock.external_modify(&ids[0], &["TRASH"], &["INBOX"]);
+    h.mock.external_modify(&ids[1], &["SPAM"], &["INBOX"]);
+    h.mock.external_modify(&ids[4], &["SPAM"], &["INBOX"]);
+    h.clock.advance(FOCUSED_POLL_MS);
+    h.sync.tick().await;
+    assert!(h.cached_labels(&ids[0]).contains(&"TRASH".to_string()));
+    // While Fini is away: one more each, and one is deleted from Trash for good.
+    h.mock.external_modify(&ids[2], &["TRASH"], &["INBOX"]);
+    h.mock.external_modify(&ids[3], &["SPAM"], &["INBOX"]);
+    h.mock.external_delete(&ids[1]);
+    h.mock.with(|s| s.modify("not-held", &["TRASH".into()], &[]));
+    h.mock.clear_requests();
+    h.back().await;
+    h.run(5).await;
+    assert_eq!((h.asked(&ids[0]), h.asked(&ids[4])), (0, 0), "known to be in Trash, and in Spam");
+    assert!(h.held(&ids[0]) && !h.held(&ids[1]));
+    for (id, label) in [(&ids[2], "TRASH"), (&ids[3], "SPAM")] {
+        let labels = h.cached_labels(id);
+        assert!(labels.contains(&label.to_string()) && !labels.contains(&"INBOX".to_string()), "{label}: {labels:?}");
+    }
+    assert_eq!(h.store.messages(&h.account()).len(), 19, "nothing was added");
+}
+
+/// Mail in Trash that Fini never held is not brought in.
+#[tokio::test]
+async fn prv_13_a_list_of_trash_adds_nothing() {
+    let (mut h, _) = away(5).await;
+    let new = h.mock.add_synthetic(1, "example.org").remove(0);
+    h.mock.external_modify(&new, &["TRASH"], &["INBOX"]);
+    h.back().await;
+    h.run(5).await;
+    assert!(!h.held(&new));
+}
+
+/// Without the list of Trash its messages are asked for one by one, and stay.
+#[tokio::test]
+async fn prv_13_a_list_of_trash_that_fails_removes_nothing() {
+    let (mut h, ids) = away(10).await;
+    h.mock.external_modify(&ids[0], &["TRASH"], &["INBOX"]);
+    h.clock.advance(FOCUSED_POLL_MS);
+    h.sync.tick().await;
+    h.mock.external_delete(&ids[1]);
+    h.mock.clear_requests();
+    h.mock.with(|s| s.label_list_fails = Some("TRASH".into()));
+    h.back().await;
+    assert_eq!(h.sync.status().state, SyncState::Ok);
+    assert_eq!(h.unlisted().len(), 2);
+    h.run(5).await;
+    assert_eq!(h.asked(&ids[0]), 1);
+    assert!(h.held(&ids[0]) && !h.held(&ids[1]));
+}
+
+#[tokio::test]
+async fn prv_13_a_quit_during_the_list_or_the_questions_forgets_nothing() {
+    let (mut h, ids) = away(1_200).await;
+    let gone: Vec<&String> = ids.iter().step_by(100).collect();
+    gone.iter().for_each(|id| h.mock.external_delete(id));
+    h.sync.pages_per_cycle = 1;
+    h.back().await;
+    assert_eq!(h.store.full_sync(&h.account()).unwrap().pages_done, 1);
+    h.relaunched();
+    h.sync.tick().await;
+    assert!(h.store.full_sync(&h.account()).is_none(), "listed to the end");
+    assert_eq!(h.unlisted().len(), gone.len(), "the pages before the quit count");
+    h.run(2).await;
+    h.relaunched();
+    h.sync.tick().await;
+    h.run(10).await;
+    assert!(gone.iter().all(|id| !h.held(id)));
+    assert_eq!(h.store.messages(&h.account()).len(), 1_200 - gone.len());
+    assert!(h.store.saved_states(&h.account(), "resync/").unwrap().is_empty(), "nothing is left behind");
+}
+
+/// New mail comes in time while old messages are still asked for, and one the
+/// history deletes meanwhile is not asked for.
+#[tokio::test]
+async fn prv_13_new_mail_and_the_history_come_first() {
+    let (mut h, ids) = away(200).await;
+    h.mock.with(|s| s.unlisted.extend(ids[..150].iter().cloned()));
+    h.back().await;
+    h.run(5).await;
+    let asked = h.unlisted().len();
+    assert_eq!(asked, 150, "saved with each sync, not with each question");
+    let last = h.unlisted().last().unwrap().clone();
+    h.mock.external_delete(&last);
+    let new = h.mock.add_synthetic(1, "example.org").remove(0);
+    let took = h.until(40, |h| h.held(&new)).await;
+    assert!(took <= 30, "{took}s");
+    assert!((1..100).contains(&h.unlisted().len()), "still asking, and a quit now goes on from here: {}", h.unlisted().len());
+    let before = h.mock.requests().len();
+    h.run(1).await;
+    assert!(h.mock.requests().len() - before <= fini_sync::engine::LOOK_UPS_PER_TICK, "a few at a time");
+    h.run(60).await;
+    assert!(h.unlisted().is_empty());
+    assert_eq!(h.asked(&last), 0);
+    assert_eq!(h.sync.take_removed(), [last]);
+}
+
+/// A label change in the history says only what changed: the message moved to
+/// Trash before that, so it is still asked for.
+#[tokio::test]
+async fn prv_13_a_label_change_meanwhile_does_not_end_the_question() {
+    let (mut h, ids) = away(60).await;
+    h.mock.with(|s| s.unlisted.extend(ids.iter().cloned()));
+    h.back().await;
+    let last = h.unlisted().last().unwrap().clone();
+    h.mock.with(|s| {
+        // Moved in the gap, without a word in the history.
+        s.messages.get_mut(&last).unwrap().labels = ["TRASH".to_string()].into_iter().collect();
+    });
+    h.mock.external_modify(&last, &["STARRED"], &[]);
+    h.run(65).await;
+    assert_eq!(h.cached_labels(&last), ["STARRED", "TRASH"]);
+}
+
+/// The history can be gone a second time while messages are still asked for.
+#[tokio::test]
+async fn prv_13_a_second_gap_while_messages_are_asked_for() {
+    let (mut h, ids) = away(100).await;
+    ids[..60].iter().for_each(|id| h.mock.external_delete(id));
+    h.back().await;
+    h.run(3).await;
+    ids[60..70].iter().for_each(|id| h.mock.external_delete(id));
+    h.back().await;
+    h.run(40).await;
+    let mut left: Vec<String> = h.store.messages(&h.account()).into_iter().map(|m| m.provider_message_id).collect();
+    left.sort();
+    let mut want = ids[70..].to_vec();
+    want.sort();
+    assert_eq!(left, want);
+    let gone = h.sync.take_removed();
+    assert_eq!((gone.len(), gone.iter().collect::<std::collections::BTreeSet<_>>().len()), (70, 70), "each is said once");
+}
+
+/// The last sync failed: the questions wait for one that works.
+#[tokio::test]
+async fn prv_13_nothing_is_asked_after_a_sync_that_failed() {
+    let (mut h, ids) = away(200).await;
+    h.mock.with(|s| s.unlisted.extend(ids.iter().cloned()));
+    h.back().await;
+    h.mock.script(Some("GET"), "/history", 500, "{}", None, 1);
+    h.until(31, |h| matches!(h.sync.status().state, SyncState::Error { .. })).await;
+    assert!(matches!(h.sync.status().state, SyncState::Error { .. }), "{:?}", h.sync.status().state);
+    assert!(!h.unlisted().is_empty(), "some are still to be asked for");
+    h.mock.clear_requests();
+    h.run(15).await;
+    assert_eq!(h.mock.requests().len(), 0);
+    h.run(120).await;
+    assert!(h.unlisted().is_empty(), "and then go on");
+}
+
+/// Notes at which priority it is asked for a message; nothing else is used.
+#[derive(Default)]
+struct Asked(std::sync::Mutex<Vec<fini_gmail::pace::Priority>>);
+
+#[async_trait::async_trait]
+impl fini_provider::Provider for Asked {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Gmail
+    }
+    async fn look_up(&self, _: &str) -> ProviderResult<Option<MessageMeta>> {
+        self.0.lock().unwrap().push(fini_gmail::pace::current_priority());
+        Ok(None)
+    }
+    async fn changes_since(&self, c: &SyncCursor) -> ProviderResult<ChangeSet> {
+        Ok(ChangeSet { changes: vec![], new_cursor: c.clone() })
+    }
+    async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>> {
+        Ok(vec![])
+    }
+    async fn list_mailboxes(&self) -> ProviderResult<Vec<Mailbox>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn list_messages(&self, _: Option<&str>) -> ProviderResult<Page<MessageRef>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn get_messages(&self, _: &[String]) -> ProviderResult<Vec<MessageMeta>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn get_raw(&self, _: &str) -> ProviderResult<Vec<u8>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn current_cursor(&self) -> ProviderResult<SyncCursor> {
+        unreachable!("this test asks for one message only")
+    }
+    fn translate(&self, _: &str, _: &TriageVerb) -> LabelOp {
+        unreachable!("this test asks for one message only")
+    }
+    async fn apply_label_ops(&self, _: &[LabelOp]) -> ProviderResult<()> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn ensure_label(&self, _: &str) -> ProviderResult<String> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn list_drafts(&self) -> ProviderResult<Vec<Draft>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn create_draft(&self, _: &DraftContent) -> ProviderResult<Draft> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn update_draft(&self, _: &str, _: &DraftContent) -> ProviderResult<Draft> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn delete_draft(&self, _: &str) -> ProviderResult<()> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn get_draft(&self, _: &str) -> ProviderResult<(Draft, Vec<u8>)> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn draft_now(&self, _: &str) -> ProviderResult<Option<Draft>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn read_state_record(&self) -> ProviderResult<Option<serde_json::Value>> {
+        unreachable!("this test asks for one message only")
+    }
+    async fn write_state_record(&self, _: &serde_json::Value) -> ProviderResult<()> {
+        unreachable!("this test asks for one message only")
+    }
+}
+
+/// Opening a message goes before these questions in the queue to Gmail.
+#[tokio::test]
+async fn prv_13_the_questions_have_the_lowest_priority() {
+    let (h, ids) = away(2).await;
+    h.store.save_state(&h.account(), "resync/unlisted", Some(&serde_json::to_vec(&ids).unwrap())).unwrap();
+    let asked = Arc::new(Asked::default());
+    let auth = Arc::new(GmailAuth {
+        creds: h.creds.clone(),
+        http: fini_gmail::http_client(),
+        endpoints: h.mock.endpoints(),
+        opener: Arc::new(Browser::default()),
+        clock: h.clock.clone(),
+        login_hint: None,
+    });
+    let mut sync = AccountSync::new(h.account(), "pat", asked.clone(), h.store.clone(), auth, h.clock.clone());
+    sync.tick().await;
+    sync.tick().await;
+    assert_eq!(*asked.0.lock().unwrap(), [fini_gmail::pace::Priority::Backfill; 2]);
+}
+
+/// A store that cannot keep what was listed: nothing is taken for deleted.
+#[tokio::test]
+async fn prv_13_pages_that_cannot_be_read_back_remove_nothing() {
+    let (mut h, ids) = away(10).await;
+    h.mock.external_delete(&ids[0]);
+    h.store.fail_state_reads(true);
+    h.back().await;
+    h.run(20).await;
+    assert_eq!(h.store.messages(&h.account()).len(), 10);
+    assert_eq!(h.mock.count_prefix("GET", "/messages/"), 0);
+    h.store.fail_state_reads(false);
+    h.run(700).await;
+    assert_eq!(h.store.messages(&h.account()).len(), 9, "the next try finds it");
 }
 
 // ---------------- REQ-PRV-28 ----------------
@@ -586,6 +968,29 @@ fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 // ---------------- REQ-PLT-16 ----------------
 
+/// Gmail takes a request and never answers, whichever of the first ones it is:
+/// that cycle ends as offline by itself, and a later one gets the mail.
+#[tokio::test]
+async fn prv_44_mail_sync_goes_on_after_a_silent_server() {
+    for path in ["/token", "/labels", "/messages"] {
+        let H { mock, clock, store, creds, .. } = harness().await;
+        let http = fini_gmail::Http::new(fini_http::Limits { silence: std::time::Duration::from_millis(300), ..Default::default() });
+        let provider = Arc::new(fini_gmail::GmailProvider::new(http.clone(), mock.endpoints(), creds.clone(), "pat@example.com"));
+        let auth = Arc::new(GmailAuth { creds, http, endpoints: mock.endpoints(), opener: Arc::new(Browser::default()), clock: clock.clone(), login_hint: None });
+        let mut sync = AccountSync::new(AccountId::new("pat"), "pat", provider, store, auth, clock.clone());
+        mock.stall(None, path, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(20), sync.tick()).await.unwrap_or_else(|_| panic!("{path}: the cycle never ended"));
+        assert_eq!(sync.status().state, SyncState::Offline, "{path}");
+        assert!(sync.inbox().is_empty(), "{path}");
+        for _ in 0..600 {
+            clock.advance(1000);
+            sync.tick().await;
+        }
+        assert_eq!(sync.status().state, SyncState::Ok, "{path}");
+        assert!(!sync.inbox().is_empty(), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn plt_16_offline_done_applies_at_once_and_replays_in_order_on_reconnect() {
     let mut h = harness().await;
@@ -743,4 +1148,127 @@ async fn prv_28_refused_label_creation_sets_change_aside_and_sync_continues() {
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(r[0].status, 400);
     assert!(r[0].message.contains("Invalid label name"), "{}", r[0].message);
+}
+
+// ---------------- labels held by name in a cached row (REQ-TRI-48) ----------------
+
+const MARK: &str = "rows/names-checked";
+const MUTED: &str = "Fini/Muted";
+
+impl H {
+    fn marked(&self) -> bool {
+        self.store.saved_state(&self.account(), MARK).unwrap().is_some()
+    }
+
+    /// (by id, by name): how the row of `id` holds `Fini/Muted`.
+    fn muted(&self, id: &str) -> (bool, bool) {
+        let (names, row) = (self.store.label_names(&self.account()), self.cached_labels(id));
+        (row.iter().any(|l| names.get(l).is_some_and(|n| n == MUTED)), row.iter().any(|l| l == MUTED))
+    }
+}
+
+fn mute(id: &str) -> LabelOp {
+    LabelOp { message_ids: vec![id.into()], add: vec![MUTED.into()], remove: vec![] }
+}
+
+/// A change waits offline over a relaunch with the label's name in the row. However it
+/// ends, no name is left: the row has the id once Gmail took the change, and neither when
+/// it refused it (D216), whether the rows were marked as checked before the change or not.
+#[tokio::test]
+async fn tri_48_a_name_in_a_row_becomes_the_id_however_its_change_ends() {
+    for marked in [true, false] {
+        for end in ["accepted", "label refused", "change refused"] {
+            let at = format!("{end}, marked before: {marked}");
+            let mut h = harness().await;
+            h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+            let ids: Vec<String> = h.sync.inbox().into_iter().map(|m| m.provider_message_id).collect();
+            assert!(h.marked(), "no row holds a name");
+            if !marked {
+                h.store.save_state(&h.account(), MARK, None).unwrap();
+            }
+            h.mock.go_offline();
+            h.sync.apply_local(vec![mute(&ids[0])]);
+            h.relaunched();
+            h.run(61).await;
+            assert_eq!((h.muted(&ids[0]), h.marked()), ((false, true), marked), "{at}: still waiting");
+
+            match end {
+                "label refused" => h.mock.script(Some("POST"), "/labels", 400, r#"{"error":{"code":400,"message":"no"}}"#, None, 1000),
+                "change refused" => h.mock.script(Some("POST"), "/messages/batchModify", 400, r#"{"error":{"code":400,"message":"no"}}"#, None, 1000),
+                _ => {}
+            }
+            h.mock.go_online().await;
+            h.run(121).await;
+            assert_eq!(h.sync.status().pending, 0, "{at}");
+            assert_eq!(h.sync.take_rejections().len(), usize::from(end != "accepted"), "{at}");
+            if end == "label refused" {
+                assert_eq!((h.muted(&ids[0]), h.marked()), ((false, false), true), "{at}: undone, so no name is left");
+                // Later the label can be made, for other mail.
+                h.mock.with(|s| s.clear_scripts());
+                h.sync.apply_local(vec![mute(&ids[1])]);
+                h.run(61).await;
+                h.relaunched();
+                h.run(61).await;
+                assert_eq!(h.muted(&ids[1]), (true, false), "{at}: the other mail");
+            }
+            assert_eq!(h.muted(&ids[0]), (end == "accepted", false), "{at}");
+            h.relaunched();
+            h.run(31).await;
+            assert!(h.marked(), "{at}: done");
+        }
+    }
+}
+
+/// Taking a change back out of what waits can leave the name it was written with.
+#[tokio::test]
+async fn tri_48_a_name_left_by_a_dropped_change_becomes_the_id() {
+    let mut h = harness().await;
+    h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+    let id = h.sync.inbox()[0].provider_message_id.clone();
+    h.sync.apply_local(vec![mute(&id)]);
+    h.run(31).await;
+    assert_eq!((h.muted(&id), h.marked()), ((true, false), true));
+    h.mock.go_offline();
+    h.sync.apply_local(vec![LabelOp { message_ids: vec![id.clone()], add: vec![], remove: vec![MUTED.into()] }]);
+    h.sync.drop_waiting(fini_core::label::is_fini_name).unwrap();
+    assert_eq!((h.muted(&id), h.marked()), ((false, true), false));
+    h.relaunched();
+    h.run(61).await;
+    assert_eq!((h.muted(&id), h.marked()), ((true, false), true));
+}
+
+/// Of two accounts, the one whose label ids are not known is looked through again at the
+/// next launch, and the other is not.
+#[tokio::test]
+async fn tri_48_rows_are_marked_as_checked_per_account_and_only_with_the_ids_known() {
+    let mut h = harness().await;
+    h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+    let (pat, other) = (h.account(), AccountId::new("other"));
+    let mut row = h.store.messages(&pat)[0].clone();
+    let id = row.provider_message_id.clone();
+    row.mailboxes.insert(MUTED).unwrap();
+    for a in [&pat, &other] {
+        h.store.put_message(a, row.clone());
+        h.store.save_state(a, MARK, None).unwrap();
+    }
+    let mut names = h.store.label_names(&pat);
+    names.insert("Label_77".into(), MUTED.into());
+    h.store.set_label_names(&pat, names.clone());
+    h.mock.go_offline();
+    let state = |h: &H, a: &AccountId| {
+        let m = h.store.message(a, &id).unwrap().mailboxes;
+        (m.contains("Label_77"), m.contains(MUTED), h.store.saved_state(a, MARK).unwrap().is_some())
+    };
+    for known in [false, true] {
+        if known {
+            h.store.set_label_names(&other, names.clone());
+        }
+        for a in [&pat, &other] {
+            h.sync.account = a.clone();
+            h.relaunched();
+            h.run(61).await;
+        }
+        assert_eq!(state(&h, &pat), (true, false, true), "{known}");
+        assert_eq!(state(&h, &other), (known, !known, known));
+    }
 }

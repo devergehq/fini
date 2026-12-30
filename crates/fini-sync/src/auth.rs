@@ -68,7 +68,7 @@ pub trait AccountAuth: Send + Sync {
 /// Gmail's `AccountAuth`: OAuth with PKCE and the loopback redirect.
 pub struct GmailAuth {
     pub creds: Arc<GoogleCredentials>,
-    pub http: reqwest::Client,
+    pub http: fini_gmail::Http,
     pub endpoints: GoogleEndpoints,
     pub opener: Arc<dyn BrowserOpener>,
     pub clock: Arc<dyn Clock>,
@@ -89,7 +89,7 @@ impl AccountAuth for GmailAuth {
         self.creds.grant_info().refresh_token_expires_in
     }
     async fn reauthenticate(&self) -> Result<(), ReauthError> {
-        let opts = AuthRequestOptions { login_hint: self.login_hint.clone(), extra_scopes: vec![] };
+        let opts = AuthRequestOptions { login_hint: self.login_hint.clone(), extra_scopes: self.creds.optional_scopes() };
         let client = self.creds.client();
         match oauth::sign_in(&self.http, &self.endpoints, &client, self.opener.as_ref(), &opts, oauth::LOOPBACK_TIMEOUT).await {
             Ok(r) => {

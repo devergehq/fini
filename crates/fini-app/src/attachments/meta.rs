@@ -9,7 +9,7 @@ use super::names::sanitise;
 use super::risk;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_store::attachments::{AttachmentRecord, AttachmentState, Disposition};
-use fini_provider::model::MessageParts;
+use fini_provider::model::{MessageParts, PartMeta};
 
 pub const LOGO_MAX: u64 = 10 * 1024;
 
@@ -43,6 +43,42 @@ pub fn from_parts(account: &AccountId, m: &MessageParts) -> Vec<AttachmentRecord
             }
         })
         .collect()
+}
+
+/// The id of a part that Fini found in a message's own source: its place among
+/// [`fini_mime::message::all_files_and_html`]. A part Gmail listed has Gmail's handle.
+const SOURCE_PART: &str = "src";
+
+/// The records of a message's parts and cloud links, from its source (REQ-ATT-01).
+pub fn from_source(account: &AccountId, message: &str, thread: &str, date_ms: i64, raw: &[u8]) -> Vec<AttachmentRecord> {
+    let headers = fini_mime::headers::parse_header_section(&raw[..fini_mime::headers::body_offset(raw)]);
+    let header = |n: &str| headers.iter().find(|h| h.name.eq_ignore_ascii_case(n)).map(|h| fini_mime::headers::decode_words(h.value.trim())).unwrap_or_default();
+    let (parts, html) = fini_mime::message::all_files_and_html(raw);
+    let part = |(k, p): (usize, &fini_mime::message::AttachmentPart)| PartMeta {
+        attachment_id: format!("{SOURCE_PART}{k}"),
+        part_id: format!("{SOURCE_PART}{k}"),
+        filename: p.file_name.clone(),
+        mime_type: p.mime_type.clone(),
+        size: p.bytes.len() as u64,
+        inline: p.inline,
+        content_id: p.content_id.clone(),
+    };
+    let m = MessageParts {
+        provider_message_id: message.into(),
+        provider_thread_id: thread.into(),
+        from: header("From"),
+        subject: header("Subject"),
+        internal_date_ms: date_ms,
+        html: html.into_iter().next(),
+        parts: parts.iter().enumerate().map(part).collect(),
+    };
+    let mut records = from_parts(account, &m);
+    for (r, p) in records.iter_mut().zip(&parts) {
+        r.sniffed_type = risk::sniff(&p.bytes).map(str::to_string);
+        r.risk = risk::assess(&r.filename, &r.declared_type, Some(&p.bytes)).level;
+    }
+    records.extend(cloud_records(account, &m));
+    records
 }
 
 /// The `cid:` references of an HTML body (lower-cased, without `cid:`).

@@ -16,6 +16,7 @@ use fini_provider::model::{
     Address, Change, ChangeSet, Draft, DraftContent, LabelOp, Mailbox as PMailbox, MailboxKind, MailboxShape, Memberships, MessageMeta,
     MessageRef, Page, SendAsAlias, SyncCursor, TriageVerb,
 };
+use fini_provider::calendar::{Brief, CalendarApi, CalendarError, CalendarEvent, CalendarInfo, Consent, Event, Guest, NewEvent, Person, Response, When};
 use fini_provider::{Provider, ProviderError, ProviderResult};
 use fini_sync::auth::{AccountAuth, ReauthError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -167,6 +168,12 @@ impl Provider for OfflineGmail {
     }
     async fn delete_draft(&self, _id: &str) -> ProviderResult<()> {
         Ok(())
+    }
+    async fn draft_now(&self, _id: &str) -> ProviderResult<Option<Draft>> {
+        Err(ProviderError::Protocol("offline: drafts are not kept".into()))
+    }
+    async fn get_draft(&self, _id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
+        Err(ProviderError::Protocol("offline: drafts are not kept".into()))
     }
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>> {
         Ok(vec![])
@@ -392,7 +399,7 @@ pub fn connect(settings: &crate::settings::Settings, mail: &OfflineMail, hub: &s
     let gmails = providers(settings, mail);
     for (id, gmail) in &gmails {
         let (id, gmail) = (id.clone(), gmail.clone());
-        let linked = crate::accounts::Linked { provider: gmail, auth: Arc::new(OfflineAuth), store: store.clone(), clock: clock.clone(), send: send_provider() };
+        let linked = crate::accounts::Linked { provider: gmail, auth: Arc::new(OfflineAuth), store: store.clone(), clock: clock.clone(), send: send_provider(), calendar: Some(Arc::new(OfflineCalendar::new(false, vec![]))) };
         if let Err(e) = crate::accounts::connect(&id, settings, hub, compose, linked) {
             eprintln!("fini: offline account {id}: {e}");
         }
@@ -406,5 +413,167 @@ pub fn remember(hub: &super::Hub, mail: &OfflineMail) {
     let mut t = hub.triage.lock().unwrap();
     for (account, sender, class) in &mail.memory {
         t.pipeline.memory.remember(&AccountId::new(account.as_str()), fini_rules::SenderKey::Address(sender.clone()), *class);
+    }
+}
+
+const PRIMARY: &str = "primary";
+
+fn utc(day: &str) -> Option<i64> {
+    format!("{day}T00:00:00Z").parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
+}
+
+/// The whole event behind a reminder.
+fn event_of(u: &fini_provider::calendar::Upcoming) -> Event {
+    let answer = if u.declined { Response::Declined } else if u.accepted { Response::Accepted } else { Response::NeedsAction };
+    let guest = |i: usize| Guest { person: Person { name: format!("Guest {i}"), address: format!("guest{i}@example.com") }, answer, organizer: false, optional: false, me: i == 0 };
+    Event {
+        id: u.id.clone(),
+        ical_uid: u.id.clone(),
+        series: None,
+        when: When::At { start_ms: u.start_ms, end_ms: u.end_ms, zone: None },
+        title: u.title.clone(),
+        location: u.location.clone(),
+        description: String::new(),
+        organizer: Person { name: u.organizer.clone(), address: String::new() },
+        mine: false,
+        guests: (0..u.guests).map(guest).collect(),
+        guests_omitted: false,
+        join: u.join.clone(),
+        link: None,
+    }
+}
+
+fn touches(e: &Event, from: i64, to: i64) -> bool {
+    match &e.when {
+        When::At { start_ms, end_ms, .. } => *end_ms > from && *start_ms < to,
+        // A date counts in UTC here.
+        When::Days { from: first, to: end } => utc(end).is_some_and(|t| t > from) && utc(first).is_some_and(|t| t < to),
+    }
+}
+
+/// An in-memory Google Calendar: events by UID, answers and additions kept in
+/// place, every call written down. It never opens a socket.
+pub struct OfflineCalendar {
+    events: Mutex<Vec<CalendarEvent>>,
+    /// Timed events of the primary calendar, as a reminder needs them.
+    pub ahead: Mutex<Vec<fini_provider::calendar::Upcoming>>,
+    /// The calendars the account reads; the primary one at first.
+    pub calendars: Mutex<Vec<CalendarInfo>>,
+    /// Whole events, by calendar.
+    pub agenda: Mutex<BTreeMap<String, Vec<Event>>>,
+    /// Calendars that answer with an error of their own.
+    pub broken: Mutex<Vec<String>>,
+    /// The reads in the background, in order: `calendars`, `near work`,
+    /// `later work`. The near events of the primary calendar are `upcoming` in
+    /// `calls`.
+    pub background: Mutex<Vec<String>>,
+    granted: std::sync::atomic::AtomicBool,
+    /// How the next request for the permission ends.
+    pub consent: Mutex<Consent>,
+    /// Every call, in order: `list u-1`, `answer e-1 yes`, `import u-1`, `consent`.
+    pub calls: Mutex<Vec<String>>,
+    /// Set to make every call fail with it.
+    pub failing: Mutex<Option<CalendarError>>,
+}
+
+impl OfflineCalendar {
+    pub fn new(granted: bool, events: Vec<CalendarEvent>) -> OfflineCalendar {
+        OfflineCalendar { events: Mutex::new(events), ahead: Mutex::default(), calendars: Mutex::new(vec![CalendarInfo { id: PRIMARY.into(), name: "Client".into(), primary: true, owned: true, shown: true }]), agenda: Mutex::default(), broken: Mutex::default(), background: Mutex::default(), granted: granted.into(), consent: Mutex::new(Consent::Granted), calls: Mutex::default(), failing: Mutex::default() }
+    }
+
+    fn call(&self, what: String) -> Result<(), CalendarError> {
+        self.calls.lock().unwrap().push(what);
+        self.answers()
+    }
+
+    fn answers(&self) -> Result<(), CalendarError> {
+        match self.failing.lock().unwrap().clone() {
+            Some(e) => Err(e),
+            None if !self.granted() => Err(CalendarError::NotGranted),
+            None => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl CalendarApi for OfflineCalendar {
+    fn granted(&self) -> bool {
+        self.granted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn request_access(&self) -> Consent {
+        self.calls.lock().unwrap().push("consent".into());
+        let c = self.consent.lock().unwrap().clone();
+        if c == Consent::Granted {
+            self.granted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        c
+    }
+    fn forget(&self) {
+        self.calls.lock().unwrap().push("forget".into());
+        self.granted.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn events_by_uid(&self, uid: &str) -> Result<Vec<CalendarEvent>, CalendarError> {
+        self.call(format!("list {uid}"))?;
+        Ok(self.events.lock().unwrap().iter().filter(|e| e.ical_uid == uid).cloned().collect())
+    }
+    async fn calendars(&self) -> Result<Vec<CalendarInfo>, CalendarError> {
+        self.background.lock().unwrap().push("calendars".into());
+        self.answers()?;
+        Ok(self.calendars.lock().unwrap().clone())
+    }
+    async fn events(&self, calendar: &str, from: i64, to: i64) -> Result<Vec<Event>, CalendarError> {
+        let near = to - from < 10 * 86_400_000;
+        if near && calendar == PRIMARY {
+            self.call("upcoming".into())?;
+        } else {
+            self.background.lock().unwrap().push(format!("{} {calendar}", if near { "near" } else { "later" }));
+            self.answers()?;
+        }
+        let range = format!("{} {calendar}", if near { "near" } else { "later" });
+        if self.broken.lock().unwrap().iter().any(|b| b == calendar || *b == range) {
+            return Err(CalendarError::Other("Google Calendar answered 404".into()));
+        }
+        let mut all = self.agenda.lock().unwrap().get(calendar).cloned().unwrap_or_default();
+        if calendar == PRIMARY {
+            all.extend(self.ahead.lock().unwrap().iter().map(event_of));
+        }
+        all.retain(|e| touches(e, from, to));
+        Ok(all)
+    }
+    async fn briefs(&self, calendar: &str, from: i64, to: i64) -> Result<Vec<Brief>, CalendarError> {
+        self.background.lock().unwrap().push(format!("month {calendar}"));
+        self.answers()?;
+        if self.broken.lock().unwrap().iter().any(|b| b == calendar || *b == format!("month {calendar}")) {
+            return Err(CalendarError::Other("Google Calendar answered 400".into()));
+        }
+        let all = self.agenda.lock().unwrap().get(calendar).cloned().unwrap_or_default();
+        Ok(all.iter().filter(|e| touches(e, from, to)).map(Brief::of).collect())
+    }
+    async fn event(&self, calendar: &str, id: &str) -> Result<Option<Event>, CalendarError> {
+        self.background.lock().unwrap().push(format!("event {calendar} {id}"));
+        self.answers()?;
+        Ok(self.agenda.lock().unwrap().get(calendar).and_then(|all| all.iter().find(|e| e.id == id).cloned()))
+    }
+    async fn answer(&self, _: &fini_core::HumanCaller, id: &str, me: &str, r: Response) -> Result<CalendarEvent, CalendarError> {
+        self.call(format!("answer {id} {me} {}", r.as_str()))?;
+        // An event of the Calendar view, or every date of its series.
+        let mut done = None;
+        for e in self.agenda.lock().unwrap().values_mut().flatten().filter(|e| e.id == id || e.series.as_deref() == Some(id)) {
+            e.guests.iter_mut().filter(|g| g.me).for_each(|g| g.answer = r);
+            done = Some(CalendarEvent { id: id.into(), ical_uid: e.ical_uid.clone(), cancelled: false, me: Some((me.into(), r)), mine: false, link: None, imported: false, original_start_ms: None });
+        }
+        if let Some(e) = done {
+            return Ok(e);
+        }
+        let mut events = self.events.lock().unwrap();
+        let e = events.iter_mut().find(|e| e.id == id).ok_or(CalendarError::Other("no such event".into()))?;
+        e.me = Some((me.into(), r));
+        Ok(e.clone())
+    }
+    async fn import(&self, _: &fini_core::HumanCaller, n: &NewEvent) -> Result<CalendarEvent, CalendarError> {
+        self.call(format!("import {} {}", n.ical_uid, n.me))?;
+        let e = CalendarEvent { id: format!("imported-{}", n.ical_uid), ical_uid: n.ical_uid.clone(), cancelled: false, me: Some((n.me.clone(), Response::NeedsAction)), mine: false, link: None, imported: true, original_start_ms: None };
+        self.events.lock().unwrap().push(e.clone());
+        Ok(e)
     }
 }

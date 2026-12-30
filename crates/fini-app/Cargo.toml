@@ -19,6 +19,11 @@ name = "sig_webkit"
 path = "tests/sig_webkit.rs"
 harness = false
 
+# macOS tells about new fonts on the main thread's run loop.
+[[test]]
+name = "fonts_changed"
+harness = false
+
 [dependencies]
 tracing = "0.1"
 fini-core = { path = "../fini-core" }
@@ -35,16 +40,20 @@ gpui.workspace = true
 gpui_platform.workspace = true
 accesskit = "0.24"
 image = { version = "0.25", default-features = false }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+jiff = "0.2"
 # search and attachments areas
 futures = "0.3"
 toml = "0.8"
 url = "2"
 sha2 = "0.10"
+getrandom = "0.4"
 base64 = "0.23.1"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 zeroize = "1"
+# .svgz attachments
+flate2 = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync"] }
 # compose (CMP): Markdown to HTML, MIME building, parsing originals.
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
@@ -54,7 +63,9 @@ async-trait = "0.1"
 
 
 [dev-dependencies]
+fini-http = { path = "../fini-http" }
 fini-core = { path = "../fini-core", features = ["test-support"] }
+fini-mime = { path = "../fini-mime", features = ["test-support"] }
 fini-send = { path = "../fini-send", features = ["test-support"] }
 fini-sync = { path = "../fini-sync", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
@@ -70,3 +81,4 @@ mail-auth = { version = "0.17", default-features = false, features = ["dns-hicko
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "0.3.0", features = ["font-kit", "test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+fini-platform = { path = "../fini-platform", features = ["test-support"] }

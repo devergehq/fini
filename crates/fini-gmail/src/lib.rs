@@ -3,6 +3,7 @@
 //! `batchModify`, drafts, send-as import and OAuth (PKCE + loopback). **No send code**
 //! (D32): sending lives only in `fini-send`.
 
+pub mod calendar;
 pub mod credentials;
 pub mod oauth;
 pub mod onboarding;
@@ -14,16 +15,13 @@ pub mod wire;
 #[cfg(feature = "test-support")]
 pub mod mock;
 
+pub use fini_http::Http;
 pub use credentials::{GoogleCredentials, GrantInfo};
 pub use oauth::{GoogleEndpoints, GoogleOAuthClient, BASE_SCOPES};
 pub use provider::GmailProvider;
 pub use revoke::revoke_grant;
 
-/// The HTTP client Fini uses for Google. TLS via rustls.
-pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Fini")
-        .build()
-        .expect("http client")
+/// The HTTP client Fini uses for Google, with the limits on silence. TLS via rustls.
+pub fn http_client() -> Http {
+    Http::new(Default::default())
 }

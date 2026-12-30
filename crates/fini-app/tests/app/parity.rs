@@ -119,6 +119,24 @@ fn run(cx: &mut TestAppContext, frame: &str) {
             cx.update(fini_app::views::settings::open);
             cx.run_until_parked();
             let handle = cx.update(|cx| fini_app::views::settings::window(cx)).expect("settings window");
+            if scene == "settings-calendar" {
+                // The frame draws the lead-time menu open.
+                handle.update(cx, |v, _, cx| { v.open_popup = Some("calendar.reminders.lead_minutes".into()); cx.notify() }).unwrap();
+            }
+            VisualTestContext::from_window(handle.into(), cx)
+        }
+        "invites" => {
+            let handle = cx.add_window(move |_, _| fini_app::design_capture::InviteBoard::new(dark));
+            VisualTestContext::from_window(handle.into(), cx)
+        }
+        "calendar-states" => {
+            let s3 = shared.clone();
+            let handle = cx.add_window(move |window, cx| fini_app::design_capture::CalendarBoard::new(&s3, window, cx));
+            VisualTestContext::from_window(handle.into(), cx)
+        }
+        "calendar-week-month" => {
+            let s3 = shared.clone();
+            let handle = cx.add_window(move |window, cx| fini_app::design_capture::WeekMonthBoard::new(&s3, window, cx));
             VisualTestContext::from_window(handle.into(), cx)
         }
         "compose" => {
@@ -232,6 +250,118 @@ fn parity_compose_reply_inline() {
 #[test]
 fn parity_settings_accounts() {
     real_text("settings-accounts");
+}
+
+#[test]
+fn parity_reader_invite_cards_light() {
+    real_text("reader-invite-cards-light");
+}
+
+#[test]
+fn parity_reader_invite_cards_dark() {
+    real_text("reader-invite-cards-dark");
+}
+
+#[test]
+fn parity_calendar_consent_light() {
+    real_text("calendar-consent-light");
+}
+
+#[test]
+fn parity_calendar_consent_dark() {
+    real_text("calendar-consent-dark");
+}
+
+
+#[test]
+fn parity_settings_calendar_light() {
+    real_text("settings-calendar-light");
+}
+
+
+#[test]
+fn parity_settings_calendar_dark() {
+    real_text("settings-calendar-dark");
+}
+
+#[test]
+fn parity_calendar_event_detail_light() {
+    real_text("calendar-event-detail-light");
+}
+
+#[test]
+fn parity_calendar_event_detail_dark() {
+    real_text("calendar-event-detail-dark");
+}
+
+#[test]
+fn parity_calendar_agenda_light() {
+    real_text("calendar-agenda-light");
+}
+
+#[test]
+fn parity_calendar_agenda_dark() {
+    real_text("calendar-agenda-dark");
+}
+
+#[test]
+fn parity_calendar_week_light() {
+    real_text("calendar-week-light");
+}
+
+#[test]
+fn parity_calendar_week_dark() {
+    real_text("calendar-week-dark");
+}
+
+#[test]
+fn parity_calendar_month_light() {
+    real_text("calendar-month-light");
+}
+
+#[test]
+fn parity_calendar_month_dark() {
+    real_text("calendar-month-dark");
+}
+
+#[test]
+fn parity_calendar_week_month_states_light() {
+    real_text("calendar-week-month-states-light");
+}
+
+#[test]
+fn parity_calendar_week_month_states_dark() {
+    real_text("calendar-week-month-states-dark");
+}
+
+#[test]
+fn parity_calendar_event_from_week_light() {
+    real_text("calendar-event-from-week-light");
+}
+
+#[test]
+fn parity_calendar_event_from_week_dark() {
+    real_text("calendar-event-from-week-dark");
+}
+
+#[test]
+fn parity_calendar_agenda_past_day_light() {
+    real_text("calendar-agenda-past-day-light");
+}
+
+#[test]
+fn parity_calendar_agenda_past_day_dark() {
+    real_text("calendar-agenda-past-day-dark");
+}
+
+#[test]
+fn parity_calendar_states_light() {
+    real_text("calendar-states-light");
+}
+
+#[test]
+fn parity_calendar_states_dark() {
+    real_text("calendar-states-dark");
 }
 
 /// Lays the frame out with the macOS text system, so every text run has

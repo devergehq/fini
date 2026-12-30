@@ -49,6 +49,7 @@ fn launch(e: &Env, mock: &MockGmail, clock: &Arc<ManualClock>, dns: Option<Share
         secrets: e.secrets.clone(),
         opener: Arc::new(NoBrowser),
         clock: clock.clone(),
+        calendar_granted: false,
     })
     .unwrap();
     let mut sync = AccountSync::new(account, "pat@example.com", provider, store.clone(), auth, clock.clone());
@@ -271,6 +272,108 @@ async fn sec_14_local_dkim_dmarc_verified_at_sync_stored_and_no_lookup_on_open_a
     assert_eq!(v.results().unwrap().dkim, Some(fini_core::security::auth::AuthResult::Pass));
 }
 
+/// Answers for slow.example only once the other message's key was asked for.
+struct WaitsForTheOther {
+    dns: Arc<LoggingDns>,
+    gave_up: AtomicUsize,
+}
+
+impl TxtSource for WaitsForTheOther {
+    fn txt(&self, name: &str) -> Option<Vec<String>> {
+        if name.ends_with("slow.example") {
+            let started = std::time::Instant::now();
+            while !self.dns.log.lock().unwrap().iter().any(|n| n == "ed1._domainkey.newsender.example") {
+                if started.elapsed().as_secs() >= 5 {
+                    self.gave_up.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.dns.txt(name)
+    }
+}
+
+/// REQ-SEC-14: messages whose sender's domain answers slowly, or cannot exist,
+/// do not hold up the one between them.
+#[tokio::test]
+async fn sec_14_a_slow_sender_domain_does_not_hold_up_other_messages() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let d = Arc::new(WaitsForTheOther { dns: dns(), gave_up: AtomicUsize::new(0) });
+    let (store, mut sync) = launch(&e, &mock, &clock, Some(d.clone()));
+    sync.tick().await;
+    let slow = "From: a@slow.example\r\nTo: pat@example.com\r\nSubject: Slow\r\n\r\nhi\r\n".to_string();
+    let long = format!("From: a@{}example.com\r\nTo: pat@example.com\r\nSubject: Long\r\n\r\nhi\r\n", "a.".repeat(20_000));
+    let good = as_delivered(&signed("Amount due: $42.00\r\n"));
+    let all = [("18c1aSLOW0000001", &slow), ("18c1aSLOW0000002", &long), ("18c1aSLOW0000003", &good), ("18c1aSLOW0000004", &long), ("18c1aSLOW0000005", &slow)];
+    mock.with(|s| {
+        for (i, (id, raw)) in all.iter().enumerate() {
+            s.insert_message(MockMessage {
+                id: id.to_string(),
+                thread_id: id.to_string(),
+                labels: ["INBOX".to_string()].into_iter().collect(),
+                raw: raw.as_bytes().to_vec(),
+                internal_date: (T0 / 1000) as i64 * 1000 + i as i64,
+                snippet: "hi".into(),
+            });
+        }
+    });
+    run(&mut sync, &clock, 31).await;
+    assert_eq!(d.gave_up.load(Ordering::SeqCst), 0, "checked one after another");
+    let a = AccountId::new("pat");
+    let result = |id: &str| SyncStore::local_auth(&*store, &a, id).unwrap_or_else(|| panic!("{id} has a result"));
+    assert_eq!(result("18c1aSLOW0000003").dmarc, Some(AuthStatus::Pass));
+    for id in ["18c1aSLOW0000001", "18c1aSLOW0000002", "18c1aSLOW0000004", "18c1aSLOW0000005"] {
+        assert_ne!(result(id).dmarc, Some(AuthStatus::Pass), "{id}");
+    }
+}
+
+/// While set, a look-up stops Fini's code.
+struct Stops {
+    dns: Arc<LoggingDns>,
+    on: std::sync::atomic::AtomicBool,
+}
+
+impl TxtSource for Stops {
+    fn txt(&self, name: &str) -> Option<Vec<String>> {
+        assert!(!self.on.load(Ordering::SeqCst), "stopped");
+        self.dns.txt(name)
+    }
+}
+
+/// REQ-SEC-14: a message whose check stops half-way is listed, and its sender is not
+/// confirmed. The same message is confirmed when the check runs to its end.
+#[tokio::test]
+async fn sec_14_a_check_that_stops_confirms_nobody() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let d = Arc::new(Stops { dns: dns(), on: false.into() });
+    let (store, mut sync) = launch(&e, &mock, &clock, Some(d.clone()));
+    sync.tick().await;
+    let a = AccountId::new("pat");
+    for (i, (id, stops)) in [("18c1aSTOP0000001", true), ("18c1aSTOP0000002", false)].into_iter().enumerate() {
+        d.on.store(stops, Ordering::SeqCst);
+        mock.with(|s| {
+            s.insert_message(MockMessage {
+                id: id.into(),
+                thread_id: id.into(),
+                labels: ["INBOX".to_string()].into(),
+                raw: as_delivered(&signed("Amount due: $42.00\r\n")).into_bytes(),
+                internal_date: (T0 / 1000) as i64 * 1000 + i as i64,
+                snippet: "Amount due".into(),
+            })
+        });
+        run(&mut sync, &clock, 31).await;
+        assert!(sync.inbox().iter().any(|m| m.provider_message_id == id), "{id} is listed");
+        let result = SyncStore::local_auth(&*store, &a, id);
+        assert_eq!(result.is_none(), stops, "{id}: {result:?}");
+        assert_eq!(result.and_then(|r| r.dmarc), (!stops).then_some(AuthStatus::Pass), "{id}");
+    }
+}
+
 // ---------------- REQ-SEC-28 ----------------
 
 /// REQ-SEC-28: "Remove account and wipe" revokes the grant at Google's revoke endpoint:
@@ -289,7 +392,7 @@ async fn sec_28_remove_google_account_revokes_grant_then_wipes() {
     assert!(!sync.inbox().is_empty());
     drop(sync);
     assert!(mock.has_grant(MOCK_CLIENT_ID));
-    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a).await.unwrap();
+    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a, false).await.unwrap();
     assert_eq!(report.revoke, Some(RevokeOutcome::Revoked));
     assert!(report.to_text().contains("Access revoked at the provider"));
     assert!(mock.requests().iter().any(|r| r.path == "/revoke" && r.method == "POST"));
@@ -318,12 +421,12 @@ async fn sec_28_revoke_failure_is_reported_and_wipe_still_runs() {
     let a = AccountId::new("pat");
     let store = Store::open(e.paths.clone(), &*e.secrets).unwrap();
     mock.go_offline();
-    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a).await.unwrap();
+    let report = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a, false).await.unwrap();
     assert!(matches!(report.revoke, Some(RevokeOutcome::Failed(_))), "{:?}", report.revoke);
     assert!(report.to_text().contains("Revoke failed"));
     assert!(e.secrets.get(&google_refresh_token_key(&a)).unwrap().is_none(), "tokens deleted anyway");
     // No token stored at all: nothing to revoke.
-    let again = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a).await.unwrap();
+    let again = remove_google_account(&store, &*e.secrets, &GoogleOrigin::Local(mock.origin()), &a, false).await.unwrap();
     assert_eq!(again.revoke, None);
 }
 
@@ -396,4 +499,90 @@ fn tri_47_saved_state_survives_reopening_the_store() {
     s.save_states(&a, vec![("p:1".into(), Some(b"1".to_vec())), ("p:2".into(), Some(b"2".to_vec())), ("k".into(), None)]).unwrap();
     assert_eq!(s.saved_states(&a, "p:"), Ok(vec![("p:1".into(), b"1".to_vec()), ("p:2".into(), b"2".to_vec())]));
     assert_eq!(s.saved_state(&a, "k"), Ok(None));
+}
+
+/// Labels can be taken out of what waits for the provider (REQ-TRI-47, D207), over the
+/// store on disk: an operation of nothing else goes away, the others keep their order,
+/// the cache says again what Gmail has, and a relaunch sends the rest.
+#[tokio::test]
+async fn tri_47_labels_taken_out_of_the_outbox_are_never_sent() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let a = AccountId::new("pat");
+    let op = |id: &str, add: &[&str], remove: &[&str]| LabelOp { message_ids: vec![id.into()], add: add.iter().map(|s| s.to_string()).collect(), remove: remove.iter().map(|s| s.to_string()).collect() };
+    let id;
+    {
+        let (store, mut sync) = launch(&e, &mock, &clock, None);
+        sync.tick().await;
+        id = sync.inbox()[0].provider_message_id.clone();
+        mock.go_offline();
+        sync.apply_local(vec![op(&id, &["Fini/Muted"], &["INBOX"]), op(&id, &["Fini/Important"], &[]), op(&id, &["INBOX"], &["Fini/Muted"]), op(&id, &["STARRED"], &[])]);
+        assert_eq!(sync.waiting_with(fini_core::label::is_fini_name).len(), 3);
+        sync.drop_waiting(fini_core::label::is_fini_name).unwrap();
+        let left: Vec<LabelOp> = SyncStore::outbox(&*store, &a).into_iter().map(|e| e.queued.op).collect();
+        assert_eq!(left, [op(&id, &[], &["INBOX"]), op(&id, &["INBOX"], &[]), op(&id, &["STARRED"], &[])]);
+        assert_eq!(sync.status().pending, 3);
+        let cached = SyncStore::message(&*store, &a, &id).unwrap().mailboxes;
+        assert!(cached.contains("INBOX") && cached.contains("STARRED") && !cached.contains("Fini/Important") && !cached.contains("Fini/Muted"), "{cached:?}");
+    }
+    let (_store, mut sync) = launch(&e, &mock, &clock, None);
+    mock.go_online().await;
+    run(&mut sync, &clock, 61).await;
+    assert_eq!(sync.status().pending, 0);
+    let at_gmail = mock.labels_of(&id);
+    assert!(at_gmail.contains("INBOX") && at_gmail.contains("STARRED"), "{at_gmail:?}");
+    assert!(!mock.requests().iter().any(|r| r.method == "POST" && r.path.ends_with("/labels")), "no Fini label is made at Gmail");
+}
+
+/// An outbox saved before 0.1.41 loads and is sent, and a refused change in it is undone
+/// as a real one (REQ-TRI-24, D216). What a mail had already is saved since, over a
+/// relaunch, and so is a refusal the user has not been told of.
+#[tokio::test]
+async fn tri_24_an_outbox_of_an_older_fini_is_sent_and_a_refusal_survives_a_relaunch() {
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let clock = ManualClock::new(T0);
+    let a = AccountId::new("pat");
+    let row = |store: &Store, id: &str, change: &dyn Fn(&mut fini_provider::model::Memberships)| {
+        let mut m = SyncStore::message(store, &a, id).unwrap();
+        change(&mut m.mailboxes);
+        SyncStore::put_message(store, &a, m);
+    };
+    let ids: Vec<String>;
+    {
+        let (store, mut sync) = launch(&e, &mock, &clock, None);
+        sync.tick().await;
+        ids = sync.inbox().iter().take(3).map(|m| m.provider_message_id.clone()).collect();
+        // The third has the star at Gmail before Fini sets it.
+        mock.external_modify(&ids[2], &["STARRED"], &[]);
+        run(&mut sync, &clock, 31).await;
+        // As 0.1.40 saved them, with the cache changed at once.
+        store.outbox_push(&a, format!(r#"{{"message_ids":["{}"],"add":["STARRED"],"remove":[]}}"#, ids[0]).as_bytes(), 0).unwrap();
+        row(&store, &ids[0], &|m| drop(m.insert("STARRED")));
+        sync.apply_local(vec![LabelOp { message_ids: vec![ids[2].clone()], add: vec!["STARRED".into()], remove: vec![] }]);
+        store.outbox_push(&a, format!(r#"{{"message_ids":["{}"],"add":[],"remove":["INBOX"]}}"#, ids[1]).as_bytes(), 0).unwrap();
+        row(&store, &ids[1], &|m| drop(m.remove("INBOX")));
+    }
+    let has = |store: &Store, id: &str, l: &str| (SyncStore::message(store, &a, id).unwrap().mailboxes.contains(l), mock.labels_of(id).contains(l));
+    {
+        let (store, mut sync) = launch(&e, &mock, &clock, None);
+        assert_eq!(sync.status().pending, 3, "none lost");
+        // All together, then each star alone.
+        mock.script(Some("POST"), "batchModify", 400, r#"{"error":{"code":400,"message":"no","status":"INVALID_ARGUMENT"}}"#, None, 3);
+        run(&mut sync, &clock, 1).await;
+        assert_eq!(sync.status().pending, 0);
+        assert_eq!(has(&store, &ids[0], "STARRED"), (false, false), "undone");
+        assert_eq!(has(&store, &ids[2], "STARRED"), (true, true), "it had the star before");
+        assert_eq!(has(&store, &ids[1], "INBOX"), (false, false), "sent");
+    } // quit before the user is told
+    {
+        let (_store, mut sync) = launch(&e, &mock, &clock, None);
+        run(&mut sync, &clock, 31).await;
+        assert_eq!(sync.status().pending, 0, "a refused change does not wait");
+        let told: Vec<_> = sync.take_rejections().into_iter().map(|r| (r.op.message_ids, r.status)).collect();
+        assert_eq!(told, [(vec![ids[0].clone()], 400), (vec![ids[2].clone()], 400)]);
+    }
+    let (_store, sync) = launch(&e, &mock, &clock, None);
+    assert!(sync.rejections().is_empty(), "said once");
 }

@@ -193,7 +193,7 @@ fn key_23_win_23_account_filter_and_token() {
     assert_eq!(m.rows().len(), 3);
     keys(&mut m, "cmd-2");
     assert_eq!(inbox_ids(&m), vec!["b"]);
-    assert_eq!(m.filter_tokens()[0].0, "● DEV ×");
+    assert_eq!(m.filter_tokens()[0].name, "DEV");
     assert_eq!(m.title(), "Important · DEV — Fini");
     keys(&mut m, "cmd-0");
     assert_eq!(m.rows().len(), 3);
@@ -223,10 +223,9 @@ fn key_25_text_undo_only_undoes_typing() {
     typed(&mut m, "hello");
     // Archive another thread with the mouse.
     let other = m.rows()[1].thread.clone();
-    m.focus = Pane::List;
-    m.click_row(1, false);
+    m.selection.insert(other.clone());
     m.run("fini.done");
-    m.focus = Pane::Compose;
+    assert!(!m.shared.borrow().mailbox.in_inbox(&other));
     keys(&mut m, "cmd-z");
     assert_eq!(m.compose.as_ref().unwrap().draft.body.text, "hell");
     assert!(!m.shared.borrow().mailbox.in_inbox(&other), "thread stays archived");
@@ -269,6 +268,8 @@ fn key_26_esc_closes_suggestions_then_composer_keeping_draft() {
 fn key_27_quote_block_toggle_remove_restore() {
     let mut m = viewer(important(2));
     m.run("fini.reply");
+    crate::arrive::arrive(&m.shared);
+    m.run("fini.compose.tick");
     let q = m.compose.as_ref().unwrap().draft.quote.clone().unwrap();
     keys(&mut m, "down");
     assert_eq!(m.context(), "QuoteBlock");
@@ -845,7 +846,7 @@ fn mnu_13_account_menus_rebuild_on_add() {
         mb.registry.add(AccountId::new("new"), fini_core::ProviderKind::Gmail, "new@x", "NEW");
         let mut e = extra.accounts[0].clone();
         e.account.id = AccountId::new("new");
-        e.short_label = "NEW".into();
+        e.name = "NEW".into();
         mb.accounts.push(e);
         mb.reindex();
     }
@@ -978,7 +979,7 @@ impl fini_app::areas::Area for SendCatcher {
 
 #[test]
 fn areas_get_commands_before_the_shell() {
-    assert_eq!(fini_app::areas::all().iter().map(|a| a.name()).collect::<Vec<_>>(), ["compose", "search", "attachments", "settings", "reader", "inbox", "help"]);
+    assert_eq!(fini_app::areas::all().iter().map(|a| a.name()).collect::<Vec<_>>(), ["compose", "search", "attachments", "settings", "reader", "inbox", "help", "calendar"]);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut m = viewer(important(2));
     // First in line: compose now handles fini.reply/send itself, so a later catcher sees nothing.

@@ -1,4 +1,4 @@
-//! The ten panes of 12 and every control in them, with the key it reads and
+//! The eleven panes of 12 and every control in them, with the key it reads and
 //! writes. The pane views draw from this table, Settings search filters it
 //! (REQ-SET-05) and Restore Defaults resets a pane's keys from it (REQ-SET-06).
 
@@ -14,6 +14,7 @@ pub enum Pane {
     Keyboard,
     Appearance,
     SignaturesCompose,
+    Calendar,
     Notifications,
     PrivacySecurity,
     Advanced,
@@ -21,7 +22,7 @@ pub enum Pane {
 
 impl Pane {
     /// REQ-SET-01's order.
-    pub const ALL: [Pane; 10] = [
+    pub const ALL: [Pane; 11] = [
         Pane::General,
         Pane::Accounts,
         Pane::InboxTriage,
@@ -29,6 +30,7 @@ impl Pane {
         Pane::Keyboard,
         Pane::Appearance,
         Pane::SignaturesCompose,
+        Pane::Calendar,
         Pane::Notifications,
         Pane::PrivacySecurity,
         Pane::Advanced,
@@ -43,6 +45,7 @@ impl Pane {
             Pane::Keyboard => "Keyboard",
             Pane::Appearance => "Appearance",
             Pane::SignaturesCompose => "Signatures & Compose",
+            Pane::Calendar => "Calendar",
             Pane::Notifications => "Notifications",
             Pane::PrivacySecurity => "Privacy & Security",
             Pane::Advanced => "Advanced",
@@ -59,6 +62,7 @@ impl Pane {
             Pane::Keyboard => "keyboard",
             Pane::Appearance => "appearance",
             Pane::SignaturesCompose => "compose",
+            Pane::Calendar => "calendar",
             Pane::Notifications => "notifications",
             Pane::PrivacySecurity => "privacy",
             Pane::Advanced => "advanced",
@@ -212,7 +216,6 @@ pub const CONTROLS: &[Control] = &[
     later(c(General, "Update channel", "general.update_channel", Segmented(&[("\"stable\"", "Stable"), ("\"beta\"", "Beta")]))),
     // 2. Accounts (per account; edited by the Accounts pane)
     x(Accounts, "Description", Text),
-    x(Accounts, "Short label", Text),
     x(Accounts, "Colour", Swatches),
     x(Accounts, "Ownership", Radio(&[("\"mine\"", "Mine"), ("\"administered\"", "I administer this Workspace"), ("\"client\"", "Client's Workspace")])),
     later(x(Accounts, "Include in unified views", Toggle)),
@@ -339,6 +342,35 @@ pub const CONTROLS: &[Control] = &[
     later(c(SignaturesCompose, "Warn about a missing attachment", "compose.warn_missing_attachment", Toggle)),
     later(h(SignaturesCompose, "Warn before sending outside the client's domain", "compose.warn_external_client", Toggle, "Only for Client's Workspace accounts.")),
     later(c(SignaturesCompose, "Suggest a link instead of attaching files above", "compose.large_file_mb", Popup(&[("10", "10 MB"), ("25", "25 MB"), ("0", "Never")]))),
+    // 7a. Calendar (D180, D182)
+    c(Calendar, "Show Calendar in the sidebar", "calendar.show_in_sidebar", Toggle),
+    c(Calendar, "Week starts on", "calendar.week_start", Popup(&[("\"monday\"", "Monday"), ("\"sunday\"", "Sunday"), ("\"saturday\"", "Saturday")])),
+    c(Calendar, "Show events you declined", "calendar.show_declined", Toggle),
+    x(Calendar, "Time zone", Info),
+    x(Calendar, "Accounts", Table),
+    x(Calendar, "Calendar permission", Table),
+    c(
+        Calendar,
+        "New invite",
+        "calendar.notify.new_invite",
+        Popup(&[("\"banner_actions\"", "Banner with Yes, Maybe, No"), ("\"banner\"", "Banner"), ("\"badge\"", "Badge only"), ("\"none\"", "None")]),
+    ),
+    c(Calendar, "Updated or cancelled invite", "calendar.notify.changed_invite", Popup(&[("\"banner\"", "Banner"), ("\"badge\"", "Badge only"), ("\"none\"", "None")])),
+    c(Calendar, "Remind me before meetings", "calendar.reminders.enabled", Toggle),
+    c(
+        Calendar,
+        "How long before",
+        "calendar.reminders.lead_minutes",
+        Popup(&[("5", "5 minutes"), ("10", "10 minutes"), ("15", "15 minutes"), ("20", "20 minutes"), ("30", "30 minutes"), ("60", "1 hour")]),
+    ),
+    c(Calendar, "Also remind when it starts", "calendar.reminders.at_start", Toggle),
+    c(
+        Calendar,
+        "Remind for",
+        "calendar.reminders.scope",
+        Popup(&[("\"accepted_or_unanswered\"", "Events I accepted or haven't answered"), ("\"accepted\"", "Only events I accepted")]),
+    ),
+    c(Calendar, "Sound", "calendar.reminders.sound", Popup(&[("\"Glass\"", "Glass"), ("\"none\"", "None")])),
     // 8. Notifications
     x(Notifications, "Allow notifications", Info),
     c(Notifications, "Critical", "notify.critical", Popup(ALERTS)),
@@ -352,7 +384,7 @@ pub const CONTROLS: &[Control] = &[
     h(Notifications, "Show message preview", "notify.preview", Popup(&[("\"always\"", "Always"), ("\"never\"", "Never")]), "To hide it only while the Mac is locked, use System Settings › Notifications."),
     c(Notifications, "Sound", "notify.sound", Popup(&[("\"Glass\"", "Glass"), ("\"Ping\"", "Ping"), ("\"Hero\"", "Hero"), ("\"none\"", "None")])),
     x(Notifications, "Per-account", Table),
-    h(Notifications, "Quiet hours", "notify.quiet_hours.enabled", Toggle, "22:00–07:00. Critical still notifies."),
+    h(Notifications, "Quiet hours", "notify.quiet_hours.enabled", Toggle, "22:00–07:00. Critical mail and meeting reminders still come."),
     // 9. Privacy & Security
     c(PrivacySecurity, "Remote content in messages", "privacy.remote_content", Radio(&[("\"ask\"", "Ask"), ("\"always\"", "Always"), ("\"never\"", "Never")])),
     later(x(PrivacySecurity, "Also load for people I have written to", Table)),
@@ -446,7 +478,6 @@ pub fn restore_pane(s: &mut Settings, pane: Pane) {
             for a in &mut s.accounts {
                 a.unified = true;
                 a.sync_enabled = true;
-                a.label = super::accounts::default_label(&a.address);
             }
         }
         Pane::InboxTriage => {
@@ -454,6 +485,7 @@ pub fn restore_pane(s: &mut Settings, pane: Pane) {
             s.inbox.screener_scope.clear();
             s.inbox.possibly_critical_keywords = d.inbox.possibly_critical_keywords;
         }
+        Pane::Calendar => s.calendar.accounts.clear(),
         Pane::Notifications => {
             s.notify.accounts.clear();
             s.notify.quiet_hours = d.notify.quiet_hours;

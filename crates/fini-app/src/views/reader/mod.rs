@@ -6,6 +6,8 @@
 //! (REQ-RDR-06, REQ-RDR-17, REQ-RDR-18). Every colour, font, size and radius
 //! comes from `crate::theme` (REQ-APP-01).
 
+mod find;
+pub mod invite;
 mod select;
 pub mod strips;
 
@@ -22,9 +24,12 @@ use accesskit::Role;
 use gpui::prelude::*;
 use gpui::{canvas, div, px, AnyElement, Hsla, Bounds, ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, Window};
 use fini_core::ids::{MessageId, ThreadId};
+use fini_core::security::phishing::{Auth, SenderNotice};
 use fini_mime::metadata::Method;
+use fini_store::attachments::Risk;
 use fini_mime::raw::RawMode;
 use fini_render::darkmode::DarkToggle;
+use crate::views::question;
 use fini_render::export::BROWSER_WARNING;
 use fini_render::links::LinkAction;
 use fini_render::reader::Body;
@@ -37,22 +42,38 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Premultiplied RGBA → the BGRA GPUI images hold.
+/// For each alpha, 255/alpha in 65536ths: a premultiplied colour times this is
+/// the colour itself.
+const OWN_COLOUR: [u32; 256] = {
+    let mut k = [0; 256];
+    let mut a = 1;
+    while a < 256 {
+        k[a] = (255u32 * 65536).div_ceil(a as u32);
+        a += 1;
+    }
+    k
+};
+
+/// Premultiplied RGBA → the BGRA GPUI images hold. The window multiplies by
+/// alpha itself, so each pixel gets its own colour back. Without a branch, so
+/// that a strip costs the same whatever is in it.
 pub fn to_render_image(b: &Bitmap) -> Arc<RenderImage> {
     let mut px = b.rgba.clone();
     for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
+        let k = OWN_COLOUR[p[3] as usize];
+        let own = |c: u8| ((c as u32 * k + 32768) >> 16).min(255) as u8;
+        (p[0], p[1], p[2]) = (own(p[2]), own(p[1]), own(p[0]));
     }
     let buf = image::RgbaImage::from_raw(b.width, b.height, px).unwrap_or_else(|| image::RgbaImage::new(1, 1));
     Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
 }
 
-fn text(t: &Theme, s: impl Into<SharedString>, colour: &str, font: &str) -> gpui::Div {
+pub(crate) fn text(t: &Theme, s: impl Into<SharedString>, colour: &str, font: &str) -> gpui::Div {
     let f = t.font(font);
     div().font_family(f.family).font_weight(gpui::FontWeight(f.weight as f32)).text_size(px(f.size)).line_height(px(f.line)).text_color(t.hsla(colour)).child(s.into())
 }
 
-fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: String) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: String) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || selector.clone())
@@ -71,7 +92,7 @@ fn button(t: &Theme, id: impl Into<gpui::ElementId>, selector: String, label: St
 fn apply(this: &mut MainView, e: Effect, window: &mut Window, cx: &mut Context<MainView>) {
     match e {
         Effect::OpenUrl(u) => cx.open_url(&u),
-        Effect::Compose(m) => this.run("fini.compose", Some(&m), window, cx),
+        Effect::Compose(m) => this.run("fini.mailto", Some(&m), window, cx),
         Effect::Redraw => cx.notify(),
         Effect::None => {}
     }
@@ -96,6 +117,10 @@ fn mark_read(w: &WindowModel, ids: &[String]) -> bool {
     }
 }
 
+/// A drawing given up on runs on for a while (`RENDER_DEADLINE` is 2 s), so
+/// a conversation counts as drawn this long after its first frame.
+const OPENED_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Draw the reading pane.
 pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) -> AnyElement {
     let t = w.shared.borrow().theme();
@@ -103,6 +128,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     let thread = w.focused_thread();
     let messages = thread.as_ref().map(|id| w.shared.borrow().mailbox.thread_messages(id).into_iter().cloned().collect()).unwrap_or_default();
     let now = Instant::now();
+    let broken;
     ensure_quit_hook(cx);
     crate::reader::set_ink(t.reader_ink());
     // Banner choices to keep: settings takes them, and its store writes the file (REQ-SET-22).
@@ -123,8 +149,21 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         if opened && s.raw.is_none() && crate::reader::shared().borrow().raw_on_open {
             s.toggle_raw();
         }
+        crate::reader::sender::refresh(&mut s, &w.shared);
         marked.extend(s.tick(now));
         s.set_dark(dark);
+        s.take_pictures(now);
+        // The launch's first conversation, whole: its sources are there, and
+        // the pictures are painted with this frame.
+        let whole = !s.cards.is_empty() && !s.cards.iter().any(|c| c.missing && c.state == CardState::Expanded);
+        let opening = whole.then(|| crate::reader::shared().borrow_mut().opening.take()).flatten();
+        if let Some(dir) = opening {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(OPENED_AFTER).await;
+                crate::state::session::opened(&dir);
+            })
+            .detach();
+        }
         if mark_read(w, &marked) {
             cx.notify();
         }
@@ -146,7 +185,17 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             };
             s.set_toggle(i, want);
         }
+        // What was typed in the Find bar since.
+        if let (true, Some(id)) = (s.find.as_ref().is_some_and(|f| f.query != w.find.text), &thread) {
+            s.find_open(id.clone(), Some(&w.find.text));
+        }
+        s.find_settle();
+        let zone = crate::reader::invite::desk().borrow().zone();
+        s.work_out(&zone);
+        broken = s.broken();
+        find::read_on(&area.state, &mut s, cx);
     }
+    look_for_pictures(&area.state, cx);
 
     // Layout from the inbox design frame ("Reading Pane", D134): the
     // message scrolls in a 28/40-padded column; the metadata panel (H) docks
@@ -198,7 +247,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             // The thread-reading frame: the newest message's from-row under
             // the subject, the summary, the earlier messages, then its body.
             let lift = n > 0 && area.state.borrow().cards[n - 1].state == CardState::Expanded;
-            let from_row = lift.then(|| card(area, n - 1, &t, dark, clock, (body_max, html_w), Part::Header, cx));
+            let from_row = lift.then(|| card(area, w, n - 1, &t, dark, clock, (body_max, html_w), Part::Header, cx));
             col = col.child(message_header(w, tid, &t, from_row));
             let summary = w.shared.borrow().mailbox.summaries.get(tid).cloned();
             if let Some(sm) = summary {
@@ -211,12 +260,12 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
             if earlier > 0 {
                 let mut stack = div().id("thread-stack").debug_selector(|| "thread-stack".into()).flex().flex_col().gap(px(8.));
                 for i in 0..earlier {
-                    stack = stack.child(card(area, i, &t, dark, clock, (body_max, html_w), Part::Whole, cx));
+                    stack = stack.child(card(area, w, i, &t, dark, clock, (body_max, html_w), Part::Whole, cx));
                 }
                 col = col.child(stack);
             }
             if lift {
-                col = col.child(card(area, n - 1, &t, dark, clock, (body_max, html_w), Part::Body, cx));
+                col = col.child(card(area, w, n - 1, &t, dark, clock, (body_max, html_w), Part::Body, cx));
             }
             // The full-width thread's reply prompt; the inbox frame's
             // reading pane draws none (D140).
@@ -228,6 +277,13 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
                 panel = Some(metadata_panel(area, &t, w, class, cx));
             }
         }
+    }
+    if area.state.borrow().broken() != broken {
+        // One could not be fitted to its column: draw once more, with the line that says so.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
     if inline_compose {
         if let Some(e) = w.areas.iter().find_map(|a| a.render(Slot::Compose, w, cx)) {
@@ -263,7 +319,22 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
     .top_0()
     .left_0()
     .size_full();
-    let mut root = div()
+    // What lies over the message lies under Find's bar.
+    let mut below = div().relative().flex_1().min_h_0().flex().flex_col().child(find::leave_field(col, w, cx));
+    if let Some(p) = panel {
+        below = below.child(p);
+    }
+    if let Some(d) = crate::views::attachments::sheet::sheet(w, &t, cx) {
+        below = below.child(d);
+    }
+    // One question at a time, and only one that is drawn has the keys.
+    if question::over(w).is_none() {
+        area.asking.set(true);
+        if let Some(d) = confirm_sheet(area, &t, w, cx).or_else(|| export_sheet(area, &t, w, cx)) {
+            below = below.child(d);
+        }
+    }
+    div()
         .id("reader")
         .debug_selector(|| "reader".into())
         .role(Role::Document)
@@ -273,17 +344,37 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         .flex()
         .flex_col()
         .child(measure)
-        .child(col);
-    if let Some(p) = panel {
-        root = root.child(p);
+        .children(find::bar(area, w, &t, cx))
+        .child(below)
+        .into_any_element()
+}
+
+/// While messages on screen wait for remote pictures, draw again whenever a
+/// group of them is there.
+fn look_for_pictures(state: &Rc<std::cell::RefCell<crate::reader::state::ReaderState>>, cx: &mut Context<MainView>) {
+    {
+        let mut s = state.borrow_mut();
+        if s.looking || !s.waits_for_pictures() {
+            return;
+        }
+        s.looking = true;
     }
-    if let Some(d) = confirm_sheet(area, &t, cx) {
-        root = root.child(d);
-    }
-    if let Some(d) = export_sheet(area, &t, cx) {
-        root = root.child(d);
-    }
-    root.into_any_element()
+    let state = Rc::downgrade(state);
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(crate::reader::pictures::LOOK).await;
+            let Some(state) = state.upgrade() else { return };
+            let waits = state.borrow().waits_for_pictures();
+            if waits && state.borrow().pictures_due(Instant::now()) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+            if !waits {
+                state.borrow_mut().looking = false;
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Laid over a card the reader was sent to: once the card's place is known, the
@@ -312,6 +403,9 @@ fn bring_to_top(st: std::rc::Rc<std::cell::RefCell<crate::reader::state::ReaderS
 /// What the reader says when a message's source could not be fetched.
 const LOAD_FAILED: &str = "This message could not be loaded";
 
+/// What it says when the source is here and can't be shown (REQ-RDR-41).
+pub const SHOW_FAILED: &str = "Fini couldn't show this message.";
+
 /// Whether the search result `t` could not be fetched, from any account.
 fn result_failed(t: &ThreadId) -> bool {
     let sh = crate::reader::shared();
@@ -331,7 +425,7 @@ fn notice(t: &Theme, selector: String, line: String, failed: bool) -> gpui::Stat
 }
 
 /// Text in the design's own type: Inter, or JetBrains Mono for header values.
-fn tx(s: impl Into<SharedString>, size: f32, line: f32, weight: f32, colour: Hsla, mono: bool) -> gpui::Div {
+pub(crate) fn tx(s: impl Into<SharedString>, size: f32, line: f32, weight: f32, colour: Hsla, mono: bool) -> gpui::Div {
     div()
         .font_family(if mono { "JetBrains Mono" } else { "Inter" })
         .text_size(px(size))
@@ -378,7 +472,7 @@ fn message_header(w: &WindowModel, tid: &ThreadId, t: &Theme, from_row: Option<A
                 div()
                     .id("reader-account-chip")
                     .debug_selector(|| "reader-account-chip".into())
-                    .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(email.clone())).into())
+                    .tooltip(crate::views::main::a11y::tooltip(t, email))
                     .child(chip(t, dot.into_any_element(), name))
                     .into_any_element()
             }
@@ -468,7 +562,7 @@ fn reply_prompt(w: &WindowModel, t: &Theme, to: String, cx: &mut Context<MainVie
 }
 
 /// "412 KB", as the attachment card shows a size.
-fn size_label(b: usize) -> String {
+pub(crate) fn size_label(b: usize) -> String {
     if b >= 1024 * 1024 {
         format!("{:.1} MB", b as f64 / 1_048_576.0)
     } else if b >= 1024 {
@@ -496,7 +590,7 @@ fn ensure_quit_hook(cx: &mut Context<MainView>) {
 
 #[allow(clippy::too_many_arguments)]
 /// `widths` is (text body max, HTML column width or 0 before the first measure).
-fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), widths: (f32, f32), part: Part, cx: &mut Context<MainView>) -> AnyElement {
+fn card(area: &ReaderArea, w: &WindowModel, i: usize, t: &Theme, dark: bool, clock: (i64, i32), widths: (f32, f32), part: Part, cx: &mut Context<MainView>) -> AnyElement {
     let (body_max, html_w) = widths;
     let st = area.state.clone();
     let mut s = area.state.borrow_mut();
@@ -546,7 +640,16 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     // In a narrow pane each line stays one line and ellipsises; the To list
     // gives way before the time does. The full text is in the label and the
     // column's tooltip.
-    let full = if to.is_empty() { format!("{name_line}\n{time}") } else { format!("{name_line}\nto {to} · {time}") };
+    let mut full = if to.is_empty() { format!("{name_line}\n{time}") } else { format!("{name_line}\nto {to} · {time}") };
+    // One line about the sender at most: amber or plain here, red above the
+    // body (D192).
+    let (red, amber) = match c.notice.clone() {
+        Some(n) if n.is_red() => (Some(n.text()), None),
+        n => (None, n),
+    };
+    if let Some(n) = &amber {
+        full = format!("{full}\n{}", n.text());
+    }
     let mut to_line = div().font_family("Inter").text_size(px(12.)).line_height(px(15.)).font_weight(gpui::FontWeight(400.)).text_color(t.hsla("text.tertiary")).flex().flex_row().min_w_0().overflow_hidden().whitespace_nowrap();
     if !to.is_empty() {
         to_line = to_line.child(div().min_w_0().truncate().debug_selector(move || format!("reader-to-list-{i}")).child(format!("to {to}"))).child(div().flex_none().child(" · "));
@@ -557,7 +660,7 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     let st_fold = st.clone();
     let mut column = div()
         .id(("reader-from-column", i))
-        .tooltip(move |_, cx| cx.new(|_| crate::views::main::a11y::Tooltip(full.clone())).into())
+        .tooltip(crate::views::main::a11y::tooltip(t, full))
         .flex_1()
         .min_w_0()
         .flex()
@@ -565,25 +668,29 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         .gap(px(2.))
         .child(tx(name_line, 13., 16., 500., t.hsla("text.primary"), false).truncate().probe(format!("reader-from-name-{i}")))
         .child(to_line.probe(format!("reader-to-{i}")));
-    if c.reply_to_mismatch {
+    if let Some(n) = amber {
         // Its own line under the to-line, inside the text column, so it never
         // squeezes the addresses beside it.
-        let rt = c.parsed.header("Reply-To").map(|h| h.value.clone()).unwrap_or_default();
-        let l = format!("Reply-To: {rt}");
+        let l = n.text();
+        let (sel, says) = match &n {
+            // The address alone is drawn: a long name must not push it out of sight.
+            SenderNotice::ReplyToElsewhere { .. } => ("reply-to-mismatch", format!("Reply goes to another domain: {}", c.parsed.header("Reply-To").map_or("", |h| &h.value))),
+            SenderNotice::ServiceReplyTo { .. } => ("reply-to-service", l.clone()),
+            _ => ("sender-notice", l.clone()),
+        };
+        let plain = n.is_plain();
         column = column.child(
             div()
-                .id(("reply-to-mismatch", i))
-                .debug_selector(move || format!("reply-to-mismatch-{i}"))
-                .role(Role::Alert)
-                .aria_label(format!("Reply goes to another domain: {rt}"))
+                .id((sel, i))
+                .debug_selector(move || format!("{sel}-{i}"))
+                .role(if plain { Role::Label } else { Role::Alert })
+                .aria_label(says)
                 .mt(px(2.))
                 .self_start()
                 .max_w_full()
                 .min_w_0()
-                .px(px(SPACING[1]))
-                .rounded(px(RADIUS_CHIP))
-                .bg(t.hsla("bg.warning.tint"))
-                .child(text(t, l, "warning.text", "font.ui").truncate()),
+                .when(!plain, |d| d.px(px(SPACING[1])).rounded(px(RADIUS_CHIP)).bg(t.hsla("bg.warning.tint")))
+                .child(text(t, l, if plain { "text.secondary" } else { "warning.text" }, "font.ui").truncate()),
         );
     }
     let header = div()
@@ -635,18 +742,10 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
             cx.notify();
         })));
     }
-    // The strip from the raw source in memory, in the order the area holds
-    // it, so chip k here is chip k of the attachments area (REQ-ATT-39).
     let thread_id = s_thread.clone().unwrap_or_else(|| ThreadId::new(""));
-    let atts = c
-        .chips
-        .get_or_insert_with(|| {
-            crate::attachments::meta::from_raw(&c.account, &c.id, &thread_id, "", c.date_ms, &c.parsed.raw)
-                .into_iter()
-                .map(|(r, _)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r)))
-                .collect()
-        })
-        .clone();
+    let atts = c.chips.clone().unwrap_or_default();
+    let unconfirmed = c.facts.as_ref().is_some_and(|f| f.auth == Auth::Fail);
+    let in_screener = c.in_screener;
     let msg_id = c.id.clone();
     // Flat on the pane as the frame draws one message; in a longer thread
     // the focused message carries a focus-ring rule at its left.
@@ -661,6 +760,20 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
         .when(i == 0 && part == Part::Whole, |d| d.mt(px(-8.)))
         .when(multi && i == focus && part == Part::Whole, |d| d.pl(px(FOCUS_RING_INDENT - 2.)).border_l_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
         .when(part == Part::Whole, |d| d.child(header));
+    if let Some(l) = red {
+        let bg = crate::theme::tokens::COMPOSITES.iter().find(|c| c.0 == "banner.critical").map_or("bg.critical.tint", |c| c.2);
+        card = card.child(
+            div()
+                .id(("sender-banner", i))
+                .debug_selector(move || format!("sender-banner-{i}"))
+                .role(Role::Alert)
+                .aria_label(l.clone())
+                .p(px(SPACING[2]))
+                .rounded(px(RADIUS_CHIP))
+                .bg(t.hsla(bg))
+                .child(text(t, l, "critical.text", "font.ui")),
+        );
+    }
     if has_actions {
         card = card.child(actions);
     }
@@ -706,26 +819,45 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
     if c.missing && crate::reader::shared().borrow().remote.bodies.has_failed(&(c.account.clone(), c.id.clone())) {
         card = card.child(notice(t, format!("reader-load-failed-{i}"), LOAD_FAILED.into(), true));
     }
+    if c.broken {
+        let link = w.shared.borrow().mailbox.account(&c.account).and_then(|a| crate::views::main::copy::gmail_link(&a.account, &thread_id));
+        let line = if link.is_some() { format!("{SHOW_FAILED} It is still in Gmail.") } else { SHOW_FAILED.to_string() };
+        let open = link.map(|url| div().flex().flex_row().child(button(t, ("open-in-gmail", i), format!("open-in-gmail-{i}"), "Open in Gmail".into()).on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))));
+        card = card.child(notice(t, format!("reader-show-failed-{i}"), line, true).flex().flex_col().gap(px(SPACING[1])).children(open));
+    }
     let body_text = c.body_text();
+    let invite = invite::for_message(&mut s, i, &w.shared, t, cx);
     // In a thread every card keeps room for the focus ring's indent, so
     // moving focus never lays an email out again.
     let html_w = if multi && html_w > 0.0 { html_w - FOCUS_RING_INDENT } else { html_w };
     let body = body_view(&mut s, i, t, area, body_text, (body_max, html_w), cx);
     let file_note = s.file_note.clone().filter(|n| n.message == msg_id);
     drop(s);
-    let mut body_col = div().flex().flex_col().gap(px(14.)).child(body);
+    let mut body_col = div().flex().flex_col().gap(px(14.)).children(invite).child(body);
     if !atts.is_empty() {
         let mut row = div().flex().flex_wrap().gap(px(8.));
-        for (k, (name, size, invite)) in atts.into_iter().enumerate() {
+        for (k, (name, size, invite, risk)) in atts.into_iter().enumerate() {
             let size = size_label(size as usize);
-            let icon = if invite { "calendar" } else { "file-text" };
+            // What the file is, raised for its message (REQ-ATT-12, REQ-ATT-38).
+            let risk = crate::attachments::risk::raised(&risk, unconfirmed, in_screener);
+            let why = risk.tooltip();
+            let mark = match risk.level {
+                Risk::Dangerous => Some(("critical.text", "bg.critical.tint")),
+                Risk::Caution => Some(("warning.text", "bg.warning.tint")),
+                Risk::None => None,
+            };
+            let icon = if mark.is_some() { "triangle-alert" } else if invite { "calendar" } else { "file-text" };
             let (t1, m1, t2, m2) = (thread_id.clone(), msg_id.clone(), thread_id.clone(), msg_id.clone());
+            let full = name.clone();
             row = row.child(
                 div()
                     .id(("attachment", i * 100 + k))
                     .debug_selector(move || format!("attachment-{i}-{k}"))
                     .role(Role::Button)
-                    .aria_label(format!("{name}, {size}"))
+                    .aria_label(if mark.is_some() { format!("{name}, {size}, {why}") } else { format!("{name}, {size}") })
+                    .when_some(mark, |d, (_, bg)| d.bg(t.hsla(bg)))
+                    .tooltip(crate::views::main::a11y::tooltip(t, if mark.is_some() { format!("{full}\n{why}") } else { full }))
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -737,9 +869,9 @@ fn card(area: &ReaderArea, i: usize, t: &Theme, dark: bool, clock: (i64, i32), w
                     .border_1()
                     .border_color(t.hsla("border.subtle"))
                     .cursor_pointer()
-                    .child(crate::icons::icon(icon, 16., t.hsla("text.secondary")))
-                    .child(tx(name, 12., 15., 400., t.hsla("text.primary"), false))
-                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false))
+                    .child(div().flex_none().when(mark.is_some(), |d| d.debug_selector(move || format!("attachment-risk-{i}-{k}"))).child(crate::icons::icon(icon, 16., t.hsla(mark.map_or("text.secondary", |m| m.0)))))
+                    .child(crate::views::attachments::chip_name(tx(name, 12., 15., 400., t.hsla(mark.map_or("text.primary", |m| m.0)), false)).probe(format!("attachment-name-{i}-{k}")))
+                    .child(tx(size, 12., 15., 400., t.hsla("text.tertiary"), false).flex_none().probe(format!("attachment-size-{i}-{k}")))
                     // A click opens the file, through the risk check (REQ-ATT-12,
                     // REQ-ATT-39); the chip keeps focus, so Space is Quick Look
                     // and Enter opens again (D166).
@@ -827,6 +959,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             let st = area.state.clone();
             let picture = strips::layer(&st, i, rows, scale / zoom);
             let layer = select::layer(&st, s, i, zoom, bounds.clone(), t, cx);
+            let found = s.find.is_some().then(|| find::layer(&st, i, zoom, sideways, t));
             let (hv, hv_out) = (area.state.clone(), area.state.clone());
             // The cursor says what is under it (REQ-RDR-36): a pointing hand
             // only over a link, an I-beam over text, an arrow elsewhere.
@@ -842,6 +975,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                 .h(px(h_px))
                 .cursor(cursor)
                 .child(picture)
+                .children(found)
                 .child(layer)
                 // A hit test per move on the render thread; no layout or paint.
                 // Drawn again only when what is under the mouse changes.
@@ -868,8 +1002,8 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
             if sideways { sideways_scroll(i, t, body.into_any_element(), html_w, w_px, scroll_x, cx) } else { body.into_any_element() }
         }
         Some(Body::Simplified(_)) => {
-            let hl = s.highlights(&body_text);
-            base.max_w(px(body_max)).child(crate::views::main::label_hl(t, body_text, hl, "text.primary", "font.reader.body")).into_any_element()
+            let label = text_with_hits(s, area, i, None, t, body_text, "text.primary");
+            base.max_w(px(body_max)).child(label).into_any_element()
         }
         Some(Body::Plain(blocks)) => {
             // A text body is one paragraph per line: lines sit flush and a
@@ -880,8 +1014,7 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
                     d = d.child(selectable(&*s, area, i, j, div().h(px(14.)).into_any_element(), t, cx));
                     continue;
                 }
-                let hl = s.highlights(&p);
-                let para = crate::views::main::label_hl(t, p, hl, if depth > 0 { "text.secondary" } else { "text.primary" }, "font.reader.body");
+                let para = text_with_hits(s, area, i, Some(j), t, p, if depth > 0 { "text.secondary" } else { "text.primary" });
                 let para = if depth > 0 { para.pl(px(SPACING[3] * depth as f32)).border_l_2().border_color(t.hsla("border.subtle")) } else { para };
                 d = d.child(selectable(&*s, area, i, j, para.into_any_element(), t, cx));
             }
@@ -889,6 +1022,17 @@ fn body_view(s: &mut ReaderState, i: usize, t: &Theme, area: &ReaderArea, body_t
         }
         None => base.max_w(px(body_max)).into_any_element(),
     }
+}
+
+/// Text of a body, with what Find found in it tinted, or else the words of the
+/// search it was opened from (REQ-SRC-12).
+fn text_with_hits(s: &ReaderState, area: &ReaderArea, i: usize, para: Option<usize>, t: &Theme, text: String, token: &str) -> gpui::Div {
+    let hits = s.find_in_text(i, para, &text);
+    if hits.is_empty() {
+        let hl = s.highlights(&text);
+        return crate::views::main::label_hl(t, text, hl, token, "font.reader.body");
+    }
+    find::text(&area.state, s.find_bringing(), t, text, hits, token, "font.reader.body")
 }
 
 /// An HTML body `body_w` pt wide in a column only `col_w` pt wide (REQ-RDR-35,
@@ -1488,7 +1632,18 @@ fn raw_view(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> AnyElem
         .into_any_element()
 }
 
-fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
+/// Answer the reader's question.
+pub fn answer(this: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<MainView>) {
+    let Some(state) = crate::areas::area_ref::<ReaderArea>(&this.model).map(|r| r.state.clone()) else { return };
+    let e = match id {
+        "link-confirm-open" | "link-confirm-cancel" => state.borrow_mut().resolve_confirm(id == "link-confirm-open"),
+        "export-open" | "export-cancel" => state.borrow_mut().accept_export_warning(id == "export-open"),
+        _ => return,
+    };
+    apply(this, e, window, cx);
+}
+
+pub(crate) fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_string())
@@ -1507,13 +1662,12 @@ fn sheet(t: &Theme, id: &'static str) -> gpui::Stateful<gpui::Div> {
         .border_color(t.hsla("border.strong"))
 }
 
-fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn confirm_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let (real, shown) = match &area.state.borrow().confirm {
         Some(LinkAction::Confirm { real_host, shown, .. }) => (real_host.clone(), shown.clone()),
         _ => return None,
     };
     let msg = format!("This link goes to {real}, not {shown}.");
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "link-confirm")
             .aria_label(msg.clone())
@@ -1523,22 +1677,15 @@ fn confirm_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Op
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().resolve_confirm(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().resolve_confirm(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "link-confirm-open", button(t, "link-confirm-open", "link-confirm-open".into(), format!("Open {real}")).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-open", window, cx)))))
+                    .child(question::ringed(t, w, "link-confirm-cancel", button(t, "link-confirm-cancel", "link-confirm-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "link-confirm-cancel", window, cx))))),
             )
             .into_any_element(),
     )
 }
 
-fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Option<AnyElement> {
+fn export_sheet(area: &ReaderArea, t: &Theme, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     area.state.borrow().export_warning?;
-    let (a, b) = (area.state.clone(), area.state.clone());
     Some(
         sheet(t, "export-warning")
             .aria_label(BROWSER_WARNING)
@@ -1548,15 +1695,32 @@ fn export_sheet(area: &ReaderArea, t: &Theme, cx: &mut Context<MainView>) -> Opt
                     .flex()
                     .flex_row()
                     .gap(px(SPACING[2]))
-                    .child(button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = a.borrow_mut().accept_export_warning(true);
-                        apply(this, e, window, cx);
-                    })))
-                    .child(button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let e = b.borrow_mut().accept_export_warning(false);
-                        apply(this, e, window, cx);
-                    }))),
+                    .child(question::ringed(t, w, "export-open", button(t, "export-open", "export-open".into(), "Open in browser".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-open", window, cx)))))
+                    .child(question::ringed(t, w, "export-cancel", button(t, "export-cancel", "export-cancel".into(), "Cancel".into()).on_click(cx.listener(|this, _: &ClickEvent, window, cx| question::press(this, "export-cancel", window, cx))))),
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a window makes of each pixel is what the drawing meant; whole and
+    /// clear pixels are handed on as they are.
+    #[test]
+    fn a_drawings_pixels_reach_the_window_with_their_own_colour() {
+        for a in 0..=255u32 {
+            let rgba: Vec<u8> = (0..=255u32).flat_map(|c| [(c * a + 127) / 255, 0, (255 * a + 127) / 255, a].map(|v| v as u8)).collect();
+            let img = to_render_image(&Bitmap { width: 256, height: 1, rgba: rgba.clone() });
+            for (p, was) in img.as_bytes(0).unwrap().chunks_exact(4).zip(rgba.chunks_exact(4)) {
+                assert_eq!(p[3], was[3]);
+                for (got, meant) in [(p[2], was[0]), (p[1], was[1]), (p[0], was[2])] {
+                    // The window multiplies by the pixel's own alpha.
+                    assert!((got as f32 * a as f32 / 255.0 - meant as f32).abs() <= 0.51, "alpha {a}: {got} for {meant}");
+                    assert!((a > 0 && a < 255) || got == meant, "alpha {a}: {got} for {meant}");
+                }
+            }
+        }
+    }
 }

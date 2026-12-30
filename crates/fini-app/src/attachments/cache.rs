@@ -4,6 +4,7 @@
 //! (REQ-ATT-03).
 
 use super::risk::{self, sniff};
+use crate::search::source::{ErrorKind, SearchError};
 use fini_store::attachments::{AttachmentRecord, AttachmentState, Risk};
 use fini_store::{BlobKind, Store, StoreError};
 use sha2::{Digest, Sha256};
@@ -137,15 +138,41 @@ pub async fn background(src: &dyn super::download::AttachmentSource, cache: &Cac
     out
 }
 
-/// Sync-time attachment work for one message: record every attachment's
+/// The records `f` makes of one message. If it stops on it, that message has none, and the
+/// mail after it goes on (D220).
+fn made(account: &fini_core::ids::AccountId, f: impl FnOnce() -> Vec<AttachmentRecord>) -> Vec<AttachmentRecord> {
+    fini_core::guard::caught_now(f).unwrap_or_else(|place| {
+        tracing::warn!(account = %account.as_str(), %place, "attachments: a message's files could not be listed");
+        vec![]
+    })
+}
+
+/// Sync-time attachment work for a message whose source is here (REQ-ATT-01, REQ-ATT-20):
+/// record its attachments and cloud links. Nothing is downloaded, and no file is copied:
+/// each is cut from the source when it is used. Records made from Gmail's list, by Fini
+/// 0.1.30 and earlier, stay, with the files cached for them.
+pub fn from_source(cache: &Cache, account: &fini_core::ids::AccountId, message: &str, raw: &[u8]) -> Result<(), StoreError> {
+    let id = fini_core::ids::MessageId::new(message);
+    if !cache.store.attachments_for_message(account, &id)?.is_empty() {
+        return Ok(());
+    }
+    let Some(m) = cache.store.message(account, &id)? else { return Ok(()) };
+    let records = made(account, || super::meta::from_source(account, message, m.thread_id.as_str(), m.date_ms, raw));
+    records.iter().try_for_each(|r| cache.store.upsert_attachment(r))
+}
+
+/// The same for a message outside the inbox that Fini has no source of: record every attachment's
 /// metadata from the message structure (REQ-ATT-01) and its cloud links
 /// (REQ-ATT-20), then download what the background policy allows (REQ-ATT-02).
-pub async fn on_sync(src: &dyn super::download::AttachmentSource, cache: &Cache, account: &fini_core::ids::AccountId, message: &str, now_ms: i64) -> Result<Vec<AttachmentRecord>, String> {
-    let m = src.message_parts(message).await.map_err(|e| e.reason)?;
-    let mut records = super::meta::from_parts(account, &m);
-    records.extend(super::meta::cloud_records(account, &m));
+pub async fn on_sync(src: &dyn super::download::AttachmentSource, cache: &Cache, account: &fini_core::ids::AccountId, message: &str, now_ms: i64) -> Result<Vec<AttachmentRecord>, SearchError> {
+    let m = src.message_parts(message).await?;
+    let mut records = made(account, || {
+        let mut records = super::meta::from_parts(account, &m);
+        records.extend(super::meta::cloud_records(account, &m));
+        records
+    });
     for r in &records {
-        cache.store.upsert_attachment(r).map_err(|e| e.to_string())?;
+        cache.store.upsert_attachment(r).map_err(|e| SearchError { kind: ErrorKind::Other, reason: e.to_string() })?;
     }
     background(src, cache, &mut records, now_ms).await;
     Ok(records)

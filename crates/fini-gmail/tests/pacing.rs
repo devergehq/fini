@@ -3,7 +3,7 @@
 //! and quota units. No network, no real credentials.
 
 use fini_gmail::mock::{fixtures, MockGmail};
-use fini_gmail::pace::{units_for, with_priority, Pacer, Priority, DEFAULT_UNITS_PER_SEC, GMAIL_QUOTA_UNITS_PER_SEC};
+use fini_gmail::pace::{with_priority, Pacer, Priority, GMAIL_QUOTA_UNITS_PER_MIN};
 use fini_gmail::provider::plan_batch_modify;
 use fini_gmail::{http_client, GmailProvider, GoogleCredentials, GoogleOAuthClient};
 use fini_core::secret::MemorySecretStore;
@@ -26,73 +26,83 @@ fn provider(mock: &Arc<MockGmail>) -> GmailProvider {
     GmailProvider::new(http_client(), mock.endpoints(), creds, "pat@example.com")
 }
 
-/// Quota units of the Gmail API calls the mock saw (token requests are not Gmail calls).
-fn api_calls(mock: &MockGmail) -> Vec<(tokio::time::Instant, u32)> {
-    mock.requests()
-        .into_iter()
-        .filter_map(|r| r.path.strip_prefix("/gmail/v1/users/me/").map(|p| (r.at, units_for(&r.method, p))))
-        .collect()
-}
-
 #[test]
-fn prv_39_production_budget_is_60_percent_of_quota() {
-    assert_eq!(DEFAULT_UNITS_PER_SEC, 150);
-    assert_eq!(fini_gmail::GoogleEndpoints::default().units_per_sec, 150);
-    assert_eq!(GMAIL_QUOTA_UNITS_PER_SEC, 250);
+fn prv_39_google_gets_the_quota_of_may_2026() {
+    assert_eq!(GMAIL_QUOTA_UNITS_PER_MIN, 6_000);
+    assert_eq!(fini_gmail::GoogleEndpoints::default().units_per_min, 6_000);
 }
 
-/// The pacer keeps the account under Gmail's quota: 100 `messages.get` (500 units) at the
-/// production budget take the time the budget says, and no second ever carries more
-/// than Gmail's 250 units.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prv_39_pacer_keeps_quota_units_under_budget() {
+/// What Fini counts for its requests is what the mock charges by its own list: each
+/// request goes by its format.
+#[tokio::test]
+async fn prv_39_every_request_is_counted_at_its_cost() {
     let mock = MockGmail::start_empty().await;
-    let ids = mock.add_synthetic(100, "example.org");
-    let p = provider(&mock).with_pacer(Arc::new(Pacer::new(DEFAULT_UNITS_PER_SEC)));
-    mock.clear_requests();
-    let t0 = Instant::now();
-    let metas = p.get_messages(&ids).await.unwrap();
-    let took = t0.elapsed().as_secs_f64();
-    assert_eq!(metas.len(), 100);
-    // 500 units, 75 of them from the bucket's burst: ≥ 425 / 150 s.
-    assert!(took >= 2.7, "500 units in {took:.2}s: faster than 150 units/s");
-    let calls = api_calls(&mock);
-    let units: u32 = calls.iter().map(|(_, u)| *u).sum();
-    assert_eq!(units, 500);
-    // Every sliding one-second window stays under Gmail's quota.
-    for (i, (start, _)) in calls.iter().enumerate() {
-        let window: u32 = calls[i..].iter().take_while(|(t, _)| t.duration_since(*start) < Duration::from_secs(1)).map(|(_, u)| *u).sum();
-        assert!(window <= GMAIL_QUOTA_UNITS_PER_SEC, "{window} units in one second");
-    }
-    // Counted for the sync log (REQ-PRV-39).
-    let usage = p.api_usage().unwrap();
-    assert_eq!((usage.calls, usage.units), (100, 500));
+    mock.with(|s| s.quota_per_min = Some(GMAIL_QUOTA_UNITS_PER_MIN));
+    let ids = mock.add_synthetic(3, "example.org");
+    let p = provider(&mock).with_pacer(Arc::new(Pacer::new(GMAIL_QUOTA_UNITS_PER_MIN)));
+    let units = || p.api_usage().unwrap().units;
+    p.get_messages(&ids).await.unwrap();
+    assert_eq!(units(), 60, "metadata: 20 each");
+    p.get_raw(&ids[0]).await.unwrap();
+    assert_eq!(units(), 120, "raw: 60");
+    p.message_parts(&ids[0]).await.unwrap();
+    assert_eq!(units(), 180, "full: 60");
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let _ = p.fetch_attachment(&ids[0], "a1", 0, &|_| {}, &never).await;
+    assert_eq!(units(), 200, "an attachment: 20");
+    let cursor = p.current_cursor().await.unwrap();
+    p.changes_since(&cursor).await.unwrap();
+    p.list_messages(None).await.unwrap();
+    let d = p.create_draft(&fini_provider::model::DraftContent { rfc822: b"Subject: a\r\n\r\nb".to_vec(), thread_id: None }).await.unwrap();
+    p.get_draft(&d.provider_draft_id).await.unwrap();
+    assert_eq!(units(), mock.units_spent(), "as the mock counts");
 }
 
-/// Backfill never starves interactive work: while a backfill saturates the budget, a
-/// message the user opens is fetched at once.
+/// A backfill has used up its share: a message the user opens is still fetched at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prv_39_backfill_never_starves_an_interactive_fetch() {
     let mock = MockGmail::start_empty().await;
     let ids = mock.add_synthetic(300, "example.org");
-    let p = Arc::new(provider(&mock).with_pacer(Arc::new(Pacer::new(500))));
-    let bp = p.clone();
-    let backfill_ids = ids[1..].to_vec();
-    let backfill = tokio::spawn(async move {
-        let t0 = Instant::now();
-        with_priority(Priority::Backfill, bp.get_messages(&backfill_ids)).await.unwrap();
-        t0.elapsed()
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let p = Arc::new(provider(&mock).with_pacer(Arc::new(Pacer::new(1_200))));
+    let (bp, old) = (p.clone(), ids[1..].to_vec());
+    let backfill = tokio::spawn(with_priority(Priority::Backfill, async move { bp.get_messages(&old).await }));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(p.api_usage().unwrap().units >= 600, "the backfill is at work");
     let t0 = Instant::now();
-    let raw = p.get_raw(&ids[0]).await.unwrap();
-    let waited = t0.elapsed();
-    assert!(!raw.is_empty());
-    let backfill_took = backfill.await.unwrap();
-    // 1,495 backfill units at 500/s take ~3 s; the interactive fetch waited for at most
-    // the refill of its own 5 units plus the backfill's call in flight.
-    assert!(backfill_took >= Duration::from_secs(2), "{backfill_took:?}");
-    assert!(waited < Duration::from_millis(500), "interactive fetch waited {waited:?} behind the backfill");
+    assert!(!p.get_raw(&ids[0]).await.unwrap().is_empty());
+    assert!(t0.elapsed() < Duration::from_millis(500), "waited {:?} behind the backfill", t0.elapsed());
+    assert!(!backfill.is_finished());
+    backfill.abort();
+}
+
+/// Gmail refuses in the middle of a page: what it had answered is kept, and only the rest
+/// is left to ask for.
+#[tokio::test]
+async fn prv_28_answers_before_a_refusal_are_kept() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_synthetic(30, "example.org");
+    mock.with(|s| s.quota_per_min = Some(200));
+    let p = provider(&mock);
+    let (kept, err) = with_priority(Priority::Sync, p.get_messages_kept(&ids)).await;
+    assert_eq!(kept.len(), 10, "200 units are ten messages");
+    assert!(kept.iter().all(|(id, m)| m.as_ref().is_some_and(|m| m.provider_message_id == *id)));
+    assert!(matches!(err, Some(ProviderError::RateLimited { .. })), "{err:?}");
+    let asked = mock.requests().iter().filter(|r| r.path.contains("/messages/")).count();
+    assert!(asked <= 18, "{asked} asked: those on their way finish, no more are sent");
+}
+
+/// An attachment Gmail refuses for its quota makes the account wait like any other call.
+#[tokio::test]
+async fn prv_39_a_refused_attachment_holds_the_account() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_synthetic(1, "example.org");
+    let p = provider(&mock);
+    mock.script(Some("GET"), "attachments", 429, fixtures::ERROR_429, Some(30), 1);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let e = p.fetch_attachment(&ids[0], "a1", 0, &|_| {}, &never).await.unwrap_err();
+    assert!(matches!(e, fini_provider::model::AttachmentFetchError::Interrupted(_)), "{e:?}");
+    let next = with_priority(Priority::Sync, p.get_raw(&ids[0])).await.unwrap_err();
+    assert!(matches!(next, ProviderError::RateLimited { retry_after_ms: Some(ms) } if ms > 25_000), "{next:?}");
 }
 
 /// A 429 with Retry-After stops every call of the account for that long.

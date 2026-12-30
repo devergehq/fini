@@ -81,7 +81,7 @@ fn tri_03_sidebar_account_filter_limits_views_and_survives_relaunch() {
         assert!(acc.iter().all(|a| a == "dev"), "{v:?}: {acc:?}");
     }
     m.go(View::Inbox);
-    assert_eq!(m.filter_tokens()[0].0, "● DEV ×");
+    assert_eq!(m.filter_tokens()[0].name, "DEV");
 
     // Quit: the session is written; relaunch: read back into a new model.
     let dir = std::env::temp_dir().join(format!("fini-tri03-{}", std::process::id()));
@@ -92,7 +92,7 @@ fn tri_03_sidebar_account_filter_limits_views_and_survives_relaunch() {
     let _ = std::fs::remove_dir_all(&dir);
     let r = WindowModel::restore(shared.clone(), &back.windows[0]);
     assert_eq!(r.filter, vec![AccountId::new("dev")], "same filter active after relaunch");
-    assert_eq!(r.filter_tokens()[0].0, "● DEV ×", "shown in the toolbar");
+    assert_eq!(r.filter_tokens()[0].name, "DEV", "shown in the toolbar");
     assert_eq!(r.title(), "Inbox · DEV — Fini");
     assert!(accounts_of(&r).iter().all(|a| a == "dev"));
     // ⌘0 clears it, and that clearing persists too.
@@ -130,10 +130,10 @@ fn item(account: &str, thread: &str, from: &str, subject: &str, date: i64) -> Ma
 /// live `fini_triage::Triage` behind the hub.
 fn counts_hub() -> Arc<Hub> {
     let mut t = Triage::with_defaults();
-    for (id, short, name) in [("me", "ME", "Personal"), ("dev", "DEV", "Deverge")] {
+    for (id, name) in [("me", "Personal"), ("dev", "Deverge")] {
         let mut account = Account::new(AccountId::new(id), format!("{id}@example.com"), ProviderKind::Gmail, Ownership::Mine);
         account.display_name = name.into();
-        let info = AccountInfo::new(account, short, "#3b82f6");
+        let info = AccountInfo::new(account, name, "#3b82f6");
         t.add_account(info);
     }
     for i in 0..2 {
@@ -212,6 +212,61 @@ fn tri_28_sidebar_counts_from_live_hub_and_done_updates_in_one_frame(cx: &mut Te
     fini_app::reader::configure(|s| s.mark_read = fini_render::readstate::MarkRead::default());
 }
 
+/// One account with 47 conversations in the inbox, 4 of them read: 1
+/// critical, 1 important and 2 of the 45 other ones.
+pub fn one_account_some_read() -> SharedRef {
+    let mut t = Triage::with_defaults();
+    let mut account = Account::new(AccountId::new("me"), "me@example.com".to_string(), ProviderKind::Gmail, Ownership::Mine);
+    account.display_name = "Personal".into();
+    t.add_account(AccountInfo::new(account, "Personal", "#3b82f6"));
+    let mut add = |id: String, from: &str, subject: &str, reason: Option<&str>, read: bool, n: i64| {
+        let mut it = item("me", &id, from, subject, NOW - n);
+        if let Some(r) = reason {
+            it = it.with_header("X-GitHub-Reason", r);
+        }
+        it.auth = AuthResults::dkim_pass(from.split_once('@').unwrap().1);
+        if read {
+            it.message.labels.remove(&Label::Unread);
+        }
+        t.ingest(it, NOW);
+    };
+    add("c".into(), "no-reply@accounts.google.com", "Security alert: new sign-in", None, true, 0);
+    add("i".into(), "notifications@github.com", "Review requested", Some("review_requested"), true, 1);
+    for i in 0..45 {
+        add(format!("o{i}"), "notifications@github.com", "Run failed: CI", Some("ci_activity"), i < 2, 10 + i);
+    }
+    let hub = Hub::new(t);
+    runtime::install(hub.clone());
+    let shared = shared_with(Mailbox::default());
+    mirror(&hub, &mut shared.borrow_mut().mailbox);
+    shared.borrow_mut().now_ms = NOW;
+    shared
+}
+
+/// "All accounts" counts unread conversations, as each account's row does:
+/// with one account both rows say the same. The number itself, as drawn, is
+/// `pixels_all_accounts_and_the_only_account_draw_the_same_number`.
+#[gpui::test]
+fn tri_28_all_accounts_is_the_sum_of_the_accounts(cx: &mut TestAppContext) {
+    let shared = one_account_some_read();
+    let s2 = shared.clone();
+    cx.update(|cx| app::init(cx, s2));
+    let (view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(shared, WindowKind::Viewer), None, window, cx));
+    vcx.simulate_resize(size(px(1300.), px(800.)));
+    vcx.run_until_parked();
+    vcx.simulate_accessibility_activation();
+    vcx.run_until_parked();
+    let tree = vcx.update(|w, _| w.debug_a11y_tree_json()).expect("a11y tree");
+    let footer = view.update(vcx, |v, _| v.footer_counts());
+    vcx.update(|w, _| w.remove_window());
+    vcx.run_until_parked();
+    runtime::uninstall();
+    assert!(tree.contains("\"Personal, 43 unread\""), "the account");
+    assert!(tree.contains("\"All accounts, 43 unread\""), "all accounts");
+    // The footer says what the list holds, read or not.
+    assert_eq!(footer, "1 important · 45 other");
+}
+
 /// Counting goes through every thread, so the first frame after a change does
 /// it once, for the counts and the Critical figure together, and the frames
 /// after it not at all.
@@ -288,8 +343,8 @@ fn prv_10_ctrl_tab_cycles_sidebar_list_reader_banner() {
 }
 
 /// The sidebar's account rows carry the account's name, as the sidebar frame
-/// draws them ("Personal", "Deverge", "Client"), not the short label, and a
-/// row still filters to its own account, even when two share a name (D158).
+/// draws them ("Personal", "Deverge", "Client"; D158), and its address while two
+/// share a name (D215). A row filters to its own account.
 #[test]
 fn win_sidebar_account_rows_show_the_account_name() {
     use fini_app::state::fixture::Builder;
@@ -298,10 +353,15 @@ fn win_sidebar_account_rows_show_the_account_name() {
         .account("dev", "DEV", "patrick.dorival@deverge.com.au")
         .account("me2", "ME2", "pat.two@gmail.com")
         .build();
-    for a in &mut mb.accounts {
-        a.account.display_name = a.account.email.clone();
+    // The names Settings shows them by: what onboarding stored before D158 (the
+    // address) is no name, so two of them would both be "Personal" (D215).
+    let mut settings = fini_app::settings::Settings::default();
+    for a in &mb.accounts {
+        settings.add_account(a.id().as_str(), fini_core::ProviderKind::Gmail, &a.account.email, &a.account.email, fini_core::Ownership::Mine);
     }
-    mb.accounts[1].account.display_name = "Deverge".into();
+    for (a, (_, name)) in mb.accounts.iter_mut().zip(settings.shown_names()) {
+        a.name = name;
+    }
     let s: fini_app::views::main::model::SharedRef = std::rc::Rc::new(std::cell::RefCell::new(fini_app::views::main::model::Shared::new(
         mb,
         fini_app::keymap::Keymap::defaults(fini_app::keymap::Platform::Mac, fini_app::keymap::Preset::Fini),
@@ -310,7 +370,7 @@ fn win_sidebar_account_rows_show_the_account_name() {
     let rows = w.sidebar();
     let accounts: Vec<(usize, String)> = rows.iter().enumerate().filter(|(i, _)| w.sidebar_account(*i).is_some()).map(|(i, (l, _))| (i, l.clone())).collect();
     let names: Vec<&str> = accounts.iter().map(|(_, l)| l.as_str()).collect();
-    assert_eq!(names, ["Personal", "Deverge", "Personal"]);
+    assert_eq!(names, ["pat@gmail.com", "Deverge", "pat.two@gmail.com"]);
     let ids: Vec<String> = accounts.iter().map(|(i, _)| w.sidebar_account(*i).unwrap().to_string()).collect();
     assert_eq!(ids, ["me", "dev", "me2"], "each row is its own account");
     w.click_sidebar(accounts[2].0);

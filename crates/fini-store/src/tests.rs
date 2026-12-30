@@ -195,7 +195,8 @@ fn store_applies_and_reverts_triage_deltas() {
 
 /// REQ-SEC-06: a cached PDF attachment and the raw source are sealed: the
 /// PDF does not start `%PDF`, and no cache file contains the Message-ID or
-/// subject, nor names the account.
+/// subject, nor names the account. The app keeps raw source in a second cache:
+/// fini-app's `sec_06_…` test has both.
 #[test]
 fn sec_06_blob_cache_encrypted_pdf_and_raw_source() {
     let (e, s) = seeded();
@@ -206,16 +207,25 @@ fn sec_06_blob_cache_encrypted_pdf_and_raw_source() {
     let pdf_path = s.blobs().put(&a, &m, &BlobKind::Attachment("2".into()), &pdf).unwrap();
     s.blobs().put(&a, &m, &BlobKind::RawSource, &raw).unwrap();
     s.blobs().put(&a, &m, &BlobKind::RenderedHtml, format!("<h1>{SUBJECT}</h1>").as_bytes()).unwrap();
+    s.blobs().put(&a, &m, &BlobKind::Body, format!("{SUBJECT}: hello").as_bytes()).unwrap();
+    let files = files_under(&e.paths.cache_dir);
+    assert_eq!(files.len(), 4, "one for each kind: {files:?}");
     assert_ne!(&std::fs::read(&pdf_path).unwrap()[..4], b"%PDF");
-    for needle in [mid.as_bytes(), SUBJECT.as_bytes(), b"m1.unique-msgid"] {
+    for needle in [mid.as_bytes(), SUBJECT.as_bytes(), b"m1.unique-msgid", b"%PDF", b"hello"] {
         assert_eq!(any_file_contains(&[&e.paths.cache_dir], needle), None);
     }
-    for f in files_under(&e.paths.cache_dir) {
-        let p = f.to_string_lossy();
+    for f in &files {
+        // Below the cache folder only: the folder it is in may have any name.
+        let p = f.strip_prefix(&e.paths.cache_dir).unwrap().to_string_lossy();
         assert!(!p.contains("acct-p") && !p.contains("m1"), "{p}");
     }
-    // Round trip, and tampering is detected.
-    assert_eq!(&**s.blobs().get(&a, &m, &BlobKind::Attachment("2".into())).unwrap().unwrap(), &pdf[..]);
+    // Only the key from this root opens them.
+    let other = BlobCache::new(s.blobs().root().into(), StoreKeys { names: s.keys.names, ..StoreKeys::derive(&[9u8; 32]) }).unwrap();
+    for (kind, plain) in [(BlobKind::Attachment("2".into()), &pdf), (BlobKind::RawSource, &raw)] {
+        assert_eq!(&**s.blobs().get(&a, &m, &kind).unwrap().unwrap(), &plain[..]);
+        assert!(matches!(other.get(&a, &m, &kind), Err(StoreError::Crypto)));
+    }
+    // Tampering is detected.
     let mut bytes = std::fs::read(&pdf_path).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
@@ -537,6 +547,24 @@ fn plt_16_outbox_and_sync_state_survive_relaunch() {
     assert!(s.get_state(&a, "cursor").unwrap().is_none());
 }
 
+/// Entries of the outbox can be changed in their place or taken out (REQ-TRI-47,
+/// D207): the order stays, and another account's entries are not touched.
+#[test]
+fn tri_47_outbox_entries_are_rewritten_in_their_place() {
+    let e = env();
+    let (a, b): (AccountId, AccountId) = ("a".into(), "b".into());
+    let left = |s: &Store, id: &AccountId| s.outbox(id).unwrap().into_iter().map(|(_, p)| String::from_utf8(p).unwrap()).collect::<Vec<_>>();
+    {
+        let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
+        let seqs: Vec<u64> = ["1", "2", "3"].iter().map(|p| s.outbox_push(&a, p.as_bytes(), 1).unwrap()).collect();
+        let other = s.outbox_push(&b, b"x", 1).unwrap();
+        s.outbox_rewrite(&a, vec![(seqs[0], Some(b"one".to_vec())), (seqs[1], None), (other, None)]).unwrap();
+        assert_eq!(left(&s, &a), ["one", "3"]);
+    }
+    let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
+    assert_eq!((left(&s, &a), left(&s, &b)), (vec!["one".to_string(), "3".to_string()], vec!["x".to_string()]));
+}
+
 /// fini-sendd's path: it takes writer.lock itself, then opens the store
 /// on that lock; the queue yields due sends and records results.
 #[test]
@@ -669,4 +697,49 @@ fn plt_16_synced_message_upsert_keeps_body_index_and_delete_cleans_up() {
     assert!(s.delete_message(&"acct-new".into(), &"n1".into()).unwrap());
     assert!(s.message(&"acct-new".into(), &"n1".into()).unwrap().is_none());
     assert!(s.search("quokka", &[], 10).unwrap().is_empty());
+}
+
+// ------------------------------------------------- what a message leaves behind
+
+/// REQ-PRV-12: a message deleted at the provider takes its cached files along,
+/// also those found only through its attachment rows. Nobody else's go.
+#[test]
+fn prv_12_a_deleted_message_takes_its_cached_files() {
+    let (_e, s) = seeded();
+    s.upsert_account(&gmail("acct-d", "d@example.com")).unwrap();
+    s.upsert_message(&msg("acct-p", "m2", "Other"), "x", "").unwrap();
+    s.upsert_message(&msg("acct-d", "m1", "Same id"), "x", "").unwrap();
+    let (p, d): (AccountId, AccountId) = ("acct-p".into(), "acct-d".into());
+    let part = || BlobKind::Attachment("0.7".into());
+    for (a, m) in [(&p, "m1"), (&p, "m2"), (&d, "m1")] {
+        s.upsert_attachment(&crate::attachments::AttachmentRecord { account: a.clone(), ..att(&format!("{a}-{m}"), m, "0.7", 10) }).unwrap();
+        for k in [BlobKind::Body, BlobKind::RenderedHtml, part()] {
+            s.blobs().put(a, &m.into(), &k, b"bytes").unwrap();
+        }
+    }
+    assert!(s.delete_message(&p, &"m1".into()).unwrap());
+    for k in [BlobKind::Body, BlobKind::RenderedHtml, part()] {
+        assert!(!s.blobs().contains(&p, &"m1".into(), &k), "{k:?} is still here");
+        assert!(s.blobs().contains(&p, &"m2".into(), &k), "{k:?} of another message");
+        assert!(s.blobs().contains(&d, &"m1".into(), &k), "{k:?} of another account");
+    }
+    assert!(!s.delete_message(&p, &"m1".into()).unwrap(), "gone already");
+}
+
+/// A message is known by its row or by sync's own record, in any account.
+#[test]
+fn sec_29_message_ids_are_those_of_every_account() {
+    let (_e, s) = seeded();
+    s.upsert_account(&gmail("acct-d", "d@example.com")).unwrap();
+    s.upsert_message(&msg("acct-d", "d1", "Row"), "x", "").unwrap();
+    // No accounts row: one whose removal was cut short, or only synced.
+    s.put_state(&"acct-z".into(), "sync.msg:z1", b"{}").unwrap();
+    s.put_state(&"acct-z".into(), "sync.cursor", b"1").unwrap();
+    s.put_state(&"acct-z".into(), "sync.msh", b"1").unwrap();
+    let set = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(s.all_message_ids("sync.msg:").unwrap(), set(&["m1", "d1", "z1"]));
+    assert_eq!(s.message_ids(&"acct-z".into(), "sync.msg:").unwrap(), set(&["z1"]));
+    assert_eq!(s.held_ids(["m1", "z1", "gone", "cursor"], "sync.msg:").unwrap(), set(&["m1", "z1"]));
+    s.writer().call(|c| Ok(c.execute_batch("ALTER TABLE messages RENAME TO elsewhere")?)).unwrap();
+    assert!(s.all_message_ids("sync.msg:").is_err() && s.held_ids(["z1"], "sync.msg:").is_err(), "a failed read is no answer");
 }

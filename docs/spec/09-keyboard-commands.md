@@ -32,6 +32,7 @@ Related: triage semantics in `03-inbox-triage.md` (TRI), compose behaviour in `0
 | `AgentDrafts` | `List` | no | the Agent Drafts queue is shown in the list |
 | `AgentDraftEdit` | `Global` | yes | an agent draft is being edited in place in the queue (`I`); it is not a composer and has no Send binding |
 | `AttachmentLibrary` | `List` | no | the attachment library view (ATT) is shown in the list |
+| `Calendar` | `Mail` | no | the Calendar view is shown (WIN REQ-WIN-28) |
 | `Reader` | `Mail` | no | the reading pane has focus |
 | `AttachmentStrip` | `Reader` | no | an attachment chip in a message card has focus (ATT) |
 | `Banner` | `Global` | no | an account banner (for example "sign-in expired") has keyboard focus |
@@ -40,6 +41,7 @@ Related: triage semantics in `03-inbox-triage.md` (TRI), compose behaviour in `0
 | `Autocomplete` | `ComposeText` | yes | the recipient suggestion list is open |
 | `QuoteBlock` | `Compose` | no | the collapsed quote block in a composer has focus (CMP REQ-CMP-20) |
 | `SearchText` | `Global` | yes | the search box has focus |
+| `FindText` | `Global` | yes | the field of the reader's Find bar has focus (SRC REQ-SRC-13) |
 | `TextInput` | `Global` | yes | any other editable field (settings, label picker, dialogs) |
 | `Palette` | `Global` | yes | the command palette is open (its query field has focus) |
 | `Overlay` | `Global` | no | the shortcut overlay is open |
@@ -184,6 +186,13 @@ One row per keystroke. **W** is the Windows rule: `=` the Windows key is the mec
 | AttachmentLibrary | `fini.attachment.save` | Save the selection | `cmd-s` | `ctrl-s` | = | ATT |
 | AttachmentLibrary | `fini.attachment.copy` | Copy the selected files to the pasteboard | `cmd-c` | `ctrl-c` | = | ATT |
 | AttachmentLibrary | `fini.attachment.show_duplicates` | List the messages a de-duplicated file appears in | `i` | `i` | = | ATT |
+| Calendar | `fini.calendar.today` | Today | `t` | `t` | = | WIN |
+| Calendar | `fini.calendar.previous_day` | Previous day | `left` | `left` | = | WIN |
+| Calendar | `fini.calendar.next_day` | Next day | `right` | `right` | = | WIN |
+| Calendar | `fini.calendar.open` | Open event | `enter` | `enter` | = | WIN |
+| Calendar | `fini.calendar.yes` | Yes | `y` | `y` | = | WIN |
+| Calendar | `fini.calendar.maybe` | Maybe | `m` | `m` | = | WIN |
+| Calendar | `fini.calendar.no` | No | `n` | `n` | = | WIN |
 | Reader | `fini.next_message` | Next message in thread | `n` | `n` | = | SH |
 | Reader | `fini.previous_message` | Previous message in thread | `p` | `p` | = | SH |
 | Reader | `fini.page_down` | Scroll down a page | `space` | `space` | = | macOS |
@@ -254,6 +263,15 @@ One row per keystroke. **W** is the Windows rule: `=` the Windows key is the mec
 | SearchText | `text.undo` | Undo typing | `cmd-z` | `ctrl-z` | = | macOS, D77 |
 | SearchText | `text.redo` | Redo typing | `cmd-shift-z` | `ctrl-shift-z` | = | macOS, D77 |
 | SearchText | `text.redo` | Redo typing (Windows convention) | — | `ctrl-y` | × | Win |
+| FindText | `fini.find_next` | Next match | `enter` | `enter` | = | macOS |
+| FindText | `fini.find_previous` | Previous match | `shift-enter` | `shift-enter` | = | macOS |
+| FindText | `fini.back` | Close the Find bar | `escape` | `escape` | = | macOS |
+| FindText | `fini.find` | Select what is typed | `cmd-f` | `ctrl-f` | = | macOS |
+| FindText | `fini.find_next` | Next match | `cmd-g` | `ctrl-g` | = | macOS |
+| FindText | `fini.find_previous` | Previous match | `cmd-shift-g` | `ctrl-shift-g` | = | macOS |
+| FindText | `text.undo` | Undo typing | `cmd-z` | `ctrl-z` | = | macOS, D77 |
+| FindText | `text.redo` | Redo typing | `cmd-shift-z` | `ctrl-shift-z` | = | macOS, D77 |
+| FindText | `text.redo` | Redo typing (Windows convention) | — | `ctrl-y` | × | Win |
 | TextInput | `text.undo` | Undo typing | `cmd-z` | `ctrl-z` | = | macOS, D77 |
 | TextInput | `text.redo` | Redo typing | `cmd-shift-z` | `ctrl-shift-z` | = | macOS, D77 |
 | TextInput | `text.redo` | Redo typing (Windows convention) | — | `ctrl-y` | × | Win |
@@ -311,6 +329,11 @@ An inner context may rebind a key its parent also binds only if the pair is list
 | SearchText | `ctrl-z` | Windows | `text.undo` | `fini.undo` | D77 |
 | SearchText | `ctrl-shift-z` | Windows | `text.redo` | `fini.redo` | D77 |
 | SearchText | `ctrl-y` | Windows | `text.redo` | `fini.redo` | D77 |
+| FindText | `cmd-z` | macOS | `text.undo` | `fini.undo` | D77 |
+| FindText | `cmd-shift-z` | macOS | `text.redo` | `fini.redo` | D77 |
+| FindText | `ctrl-z` | Windows | `text.undo` | `fini.undo` | D77 |
+| FindText | `ctrl-shift-z` | Windows | `text.redo` | `fini.redo` | D77 |
+| FindText | `ctrl-y` | Windows | `text.redo` | `fini.redo` | D77 |
 | TextInput | `cmd-z` | macOS | `text.undo` | `fini.undo` | D77 |
 | TextInput | `cmd-shift-z` | macOS | `text.redo` | `fini.redo` | D77 |
 | TextInput | `ctrl-z` | Windows | `text.undo` | `fini.undo` | D77 |

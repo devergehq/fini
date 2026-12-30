@@ -22,6 +22,7 @@ use fini_core::account::{Account, Ownership, ProviderKind};
 use fini_core::class::MailClass;
 use fini_core::ids::{AccountId, MessageId};
 use fini_core::label::Label;
+use fini_core::{LabelDelta, TriageAction};
 use fini_mime::localauth::TxtSource;
 use fini_platform::badge::BadgeController;
 use fini_provider::model::{
@@ -34,11 +35,15 @@ use fini_sync::auth::{AccountAuth, ReauthError};
 use fini_sync::{ManualClock, MemorySyncStore, SyncState};
 use fini_triage::{AccountInfo, BadgeSource, Triage};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "app/arrive.rs"]
+mod arrive;
+
 
 /// `usr_08` measures one frame's wall-clock time. Run in parallel with this binary's
 /// other tests on a 3-core CI runner it measured their scheduling (20 ms, PR #33), so it
@@ -84,6 +89,8 @@ struct FakeGmail {
     s: Mutex<GmailState>,
     latency_ms: AtomicUsize,
     revoked: AtomicBool,
+    /// No network.
+    offline: AtomicBool,
     gets: AtomicUsize,
     /// Source fetches: how long each takes, how many ran at once, in what order,
     /// and how many messages the inbox already held when each one started.
@@ -93,11 +100,45 @@ struct FakeGmail {
     raw_order: Mutex<Vec<String>>,
     raw_probe: Mutex<Option<Arc<Hub>>>,
     raw_model_sizes: Mutex<Vec<usize>>,
+    /// How many more times a source is refused with a 429.
+    raw_refuse: Mutex<HashMap<String, usize>>,
+    /// While set, only this source comes; the others keep the caller waiting.
+    raw_only: Mutex<Option<String>>,
     /// Every label operation Gmail accepted, in order.
     accepted: Mutex<Vec<LabelOp>>,
+    /// While set, asking for changes panics, with a message that holds mail.
+    panics: AtomicBool,
+    /// Rows of these come with their ids, labels and date only.
+    bare: Mutex<BTreeSet<String>>,
+    /// The sources of these fail.
+    raw_fails: Mutex<BTreeSet<String>>,
+    /// When changes were asked for.
+    asked: AtomicUsize,
+    /// While not empty, a batch of several operations is refused as a whole, and each
+    /// operation sent alone gets the next of these.
+    answers: Mutex<VecDeque<Answer>>,
+    /// Done once, while Gmail is at work on the next operations.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    /// The connection drops.
+    Drop,
 }
 
 impl FakeGmail {
+    /// Deleted for good in Gmail, from Trash or on another device.
+    fn erase(&self, id: &str) {
+        let mut s = self.s.lock().unwrap();
+        s.messages.remove(id).expect("a message");
+        s.hid += 1;
+        let h = s.hid;
+        s.history.push((h, Change::MessageDeleted { provider_message_id: id.into() }));
+    }
+
     fn name_of(&self, id: &str) -> String {
         self.s.lock().unwrap().labels.get(id).cloned().unwrap_or_else(|| id.to_string())
     }
@@ -130,6 +171,9 @@ impl FakeGmail {
     }
 
     fn check(&self) -> ProviderResult<()> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(ProviderError::Offline("no network".into()));
+        }
         if self.revoked.load(Ordering::SeqCst) {
             return Err(ProviderError::Auth(AuthFailure::InvalidGrant { code: "invalid_grant".into() }));
         }
@@ -179,15 +223,47 @@ impl Provider for FakeGmail {
             next_page_token: None,
         })
     }
+    async fn list_messages_matching(&self, q: Option<&str>, t: Option<&str>, _size: u32) -> ProviderResult<Page<MessageRef>> {
+        let mut page = self.list_messages(t).await?;
+        let s = self.s.lock().unwrap();
+        page.items.retain(|r| {
+            let m = &s.messages[&r.provider_message_id];
+            q.unwrap_or("").split_whitespace().all(|w| match w {
+                "in:inbox" => m.labels.contains("INBOX"),
+                "newer_than:90d" => m.date > T0 as i64 - 90 * 86_400_000,
+                _ => panic!("{w}"),
+            })
+        });
+        Ok(page)
+    }
     async fn get_messages(&self, ids: &[String]) -> ProviderResult<Vec<MessageMeta>> {
         self.check()?;
         self.gets.fetch_add(ids.len(), Ordering::SeqCst);
         let s = self.s.lock().unwrap();
-        Ok(ids.iter().filter_map(|id| s.messages.get(id).map(|m| self.meta(id, m))).collect())
+        let bare = self.bare.lock().unwrap();
+        let row = |id: &String| {
+            let mut m = self.meta(id, s.messages.get(id)?);
+            if bare.contains(id) {
+                (m.from, m.subject, m.snippet, m.rfc822_message_id) = (None, None, String::new(), None);
+                (m.to, m.delivered_to) = (vec![], vec![]);
+            }
+            Some(m)
+        };
+        Ok(ids.iter().filter_map(row).collect())
     }
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
         self.check()?;
         self.raw_order.lock().unwrap().push(id.to_string());
+        if let Some(n) = self.raw_refuse.lock().unwrap().get_mut(id).filter(|n| **n > 0) {
+            *n -= 1;
+            return Err(ProviderError::RateLimited { retry_after_ms: Some(10) });
+        }
+        if self.raw_fails.lock().unwrap().contains(id) {
+            return Err(ProviderError::Http { status: 500, message: "backendError".into() });
+        }
+        while self.raw_only.lock().unwrap().as_deref().is_some_and(|only| only != id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         if let Some(hub) = self.raw_probe.lock().unwrap().clone() {
             let n = hub.triage.lock().unwrap().inbox.message_count();
             self.raw_model_sizes.lock().unwrap().push(n);
@@ -206,6 +282,8 @@ impl Provider for FakeGmail {
         Ok(SyncCursor(self.s.lock().unwrap().hid.to_string()))
     }
     async fn changes_since(&self, c: &SyncCursor) -> ProviderResult<ChangeSet> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panics.load(Ordering::SeqCst), "{SECRET}");
         self.check()?;
         let from: u64 = c.0.parse().unwrap_or(0);
         let s = self.s.lock().unwrap();
@@ -223,12 +301,28 @@ impl Provider for FakeGmail {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
         self.check()?;
+        if let Some(f) = self.meanwhile.lock().unwrap().take() {
+            f();
+        }
+        let refused = || Err(ProviderError::Http { status: 403, message: "insufficientPermissions".into() });
+        let next = {
+            let mut a = self.answers.lock().unwrap();
+            if ops.len() == 1 { a.pop_front() } else { a.front().map(|_| Answer::No) }
+        };
+        match next {
+            Some(Answer::No) => return refused(),
+            Some(Answer::Drop) => return Err(ProviderError::Offline("no network".into())),
+            Some(Answer::Yes) | None => {}
+        }
         let mut s = self.s.lock().unwrap();
         for op in ops {
             let names: Vec<String> = op.add.iter().chain(&op.remove).map(|l| s.labels.get(l).cloned().unwrap_or_else(|| l.clone())).collect();
             if names.iter().any(|n| s.refuse.contains(n)) {
                 return Err(ProviderError::Http { status: 403, message: "insufficientPermissions".into() });
             }
+        }
+        if ops.iter().flat_map(|op| &op.message_ids).any(|id| !s.messages.contains_key(id)) {
+            return Err(ProviderError::NotFound);
         }
         for op in ops {
             for id in &op.message_ids {
@@ -270,6 +364,12 @@ impl Provider for FakeGmail {
     }
     async fn delete_draft(&self, _id: &str) -> ProviderResult<()> {
         Ok(())
+    }
+    async fn draft_now(&self, _id: &str) -> ProviderResult<Option<Draft>> {
+        Err(ProviderError::Protocol("drafts not mocked".into()))
+    }
+    async fn get_draft(&self, _id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
+        Err(ProviderError::Protocol("drafts not mocked".into()))
     }
     async fn list_send_as(&self) -> ProviderResult<Vec<SendAsAlias>> {
         self.check()?;
@@ -461,6 +561,18 @@ impl World {
         self.rt.block_on(self.integ.tick(now));
     }
 
+    /// Ticks until every account's first sync is finished: a tick fetches a few messages.
+    fn tick_until_synced(&mut self) {
+        use fini_sync::SyncStore as _;
+        for _ in 0..100 {
+            self.tick();
+            if self.accts.iter().all(|a| a.store.full_sync(&a.id).is_none() && a.store.cursor(&a.id).is_some()) {
+                return;
+            }
+        }
+        panic!("the first sync never finished");
+    }
+
     fn clock_ms(&self) -> i64 {
         use fini_sync::auth::Clock;
         self.clock.now_ms() as i64
@@ -529,7 +641,7 @@ fn integration_tri_02_usr_02_mock_gmail_through_sync_rules_triage_into_the_inbox
 
     // A fresh launch opens to one list (the unified inbox) with mail from all three accounts.
     let (rows, ws) = view.update(vcx, |v, _| (lines(&v.model), v.model.clone_rows_and_accounts()));
-    let shown: BTreeSet<String> = rows.iter().filter_map(|l| if let Line::Row(r) = l { Some(r.account_short.clone()) } else { None }).collect();
+    let shown: BTreeSet<String> = rows.iter().filter_map(|l| if let Line::Row(r) = l { Some(r.account_name.clone()) } else { None }).collect();
     assert_eq!(shown, ["ACME", "DEV", "ME"].into_iter().map(String::from).collect(), "{rows:?}");
     // Every row: a colour marker and the short name matching Settings › Accounts.
     for l in &rows {
@@ -541,7 +653,7 @@ fn integration_tri_02_usr_02_mock_gmail_through_sync_rules_triage_into_the_inbox
                 continue;
             }
             let reg = ws.iter().find(|(id, _, _)| *id == r.account).expect("account in registry");
-            assert_eq!(r.account_short, reg.1, "short name");
+            assert_eq!(r.account_name, reg.1, "short name");
             assert_eq!(r.account_color, reg.2, "colour");
             let i = r.index;
             assert!(vcx.debug_bounds(Box::leak(format!("account-marker-{i}").into_boxed_str())).is_some(), "marker drawn for row {i}");
@@ -709,7 +821,7 @@ fn usr_01_two_hundred_mixed_messages_each_one_class_and_counts_sum_to_total() {
     for i in 0..200 {
         world.deliver("dev", &format!("m{i}"), MailClass::ALL[i % 4]);
     }
-    world.tick();
+    world.tick_until_synced();
     let hub = world.hub();
     let w = viewer(&hub);
     let mb_total = {
@@ -830,7 +942,7 @@ fn usr_08_done_reflects_within_one_frame_with_500ms_latency(cx: &mut TestAppCont
     for i in 0..50 {
         world.deliver("dev", &format!("m{i}"), MailClass::Important);
     }
-    world.tick();
+    world.tick_until_synced();
     world.gmail("dev").latency_ms.store(500, Ordering::SeqCst);
     let hub = world.hub();
     let (view, vcx) = window(cx, &hub);
@@ -1147,9 +1259,9 @@ fn tri_02_every_row_shows_its_account_marker_and_short_name() {
     assert_eq!(rows.len(), 6);
     for r in rows {
         let reg = s.mailbox.registry.get(&r.account).expect("in Settings › Accounts");
-        assert_eq!(r.account_short, reg.display_name);
+        assert_eq!(r.account_name, reg.display_name);
         assert_eq!(r.account_color, (reg.colour.number() - 1) as usize);
-        assert!(r.aria().contains(&r.account_short), "AccessKit label names the account");
+        assert!(r.aria().contains(&r.account_name), "AccessKit label names the account");
     }
     drop(s);
     integration::runtime::uninstall();
@@ -1237,11 +1349,11 @@ fn integration_new_mail_posts_notifications_per_class_policy() {
     let posted = world.notes.0.lock().unwrap().clone();
     assert_eq!(posted.len(), 2, "{posted:?}");
     let c = posted.iter().find(|n| n.thread.thread.as_str() == "th-c").unwrap();
-    assert!(c.sound);
+    assert!(c.sound.is_some());
     assert_eq!(c.account, "DEV");
     assert!(c.subject.contains("Security alert"));
     let i = posted.iter().find(|n| n.thread.thread.as_str() == "th-i").unwrap();
-    assert!(!i.sound);
+    assert!(i.sound.is_none());
     integration::runtime::uninstall();
 }
 
@@ -1312,11 +1424,20 @@ fn tri_42_platform_notification_names_mail_and_click_opens_thread(cx: &mut TestA
     let posted = fake.state.lock().unwrap().posted.clone();
     assert_eq!(posted.len(), 2, "{posted:?}");
     let crit = posted.iter().find(|n| n.body.contains("Security alert c1")).expect("critical posted");
-    assert!(crit.sound, "critical: banner + sound");
+    assert_eq!(crit.sound, Some(fini_platform::Sound::Named("Glass".into())), "critical: banner + sound");
     assert_eq!(crit.title, "Google");
     assert_eq!(crit.subtitle.as_deref(), Some("DEV"));
     let imp = posted.iter().find(|n| n.body.contains("Important i1")).expect("important posted");
-    assert!(!imp.sound, "important: banner only");
+    assert_eq!(imp.sound, None, "important: banner only");
+    // Settings › Notifications › Sound names what the next one plays.
+    let mut s = fini_app::settings::Settings::default();
+    for (id, name, sound) in [("c2", "Ping", Some(fini_platform::Sound::Named("Ping".into()))), ("c3", "none", None)] {
+        s.notify.sound = name.into();
+        integration::runtime::apply_settings(&w.hub(), &s);
+        w.deliver("dev", id, MailClass::Critical);
+        w.tick();
+        assert_eq!(fake.state.lock().unwrap().posted.last().unwrap().sound, sound, "{name}");
+    }
     // Click the critical one with a window open on another view.
     let hub = w.hub();
     let (view, vcx) = window(cx, &hub);
@@ -1381,9 +1502,7 @@ fn win_15_prv_40_each_source_fetched_once_a_few_at_a_time() {
     let hub = world.hub();
     let g = world.gmail("dev");
     g.raw_latency_ms.store(2, Ordering::SeqCst);
-    for _ in 0..8 {
-        world.tick();
-    }
+    world.tick_until_synced();
     let g = world.gmail("dev");
     let order = g.raw_order.lock().unwrap().clone();
     let unique: BTreeSet<&String> = order.iter().collect();
@@ -1400,6 +1519,243 @@ fn win_15_prv_40_each_source_fetched_once_a_few_at_a_time() {
     integration::runtime::uninstall();
 }
 
+/// Gmail is too busy to give the source of new mail: the message is not classified
+/// without it, for good, but comes in with it a little later, once and as what it is.
+#[test]
+fn prv_28_new_mail_waits_for_a_refused_source() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "first", MailClass::Marketing);
+    world.tick_until_synced();
+    let hub = world.hub();
+    world.gmail("dev").raw_refuse.lock().unwrap().insert("alert".into(), 1);
+    world.deliver("dev", "alert", MailClass::Critical);
+    world.tick();
+    let class = || {
+        let k = fini_triage::MessageKey { account: AccountId::new("dev"), message: fini_core::ids::MessageId::new("alert") };
+        hub.triage.lock().unwrap().inbox.message(&k).map(|m| fini_core::class::class_of(&m.labels))
+    };
+    assert_eq!(class(), None, "in the inbox without its source");
+    assert!(world.notes.0.lock().unwrap().is_empty());
+    for _ in 0..3 {
+        world.tick();
+    }
+    assert_eq!(class(), Some(Some(MailClass::Critical)));
+    assert_eq!(world.notes.0.lock().unwrap().len(), 1, "it is still new mail");
+    let asked = world.gmail("dev").raw_order.lock().unwrap().iter().filter(|id| *id == "alert").count();
+    assert_eq!(asked, 2, "refused once, then fetched once");
+    integration::runtime::uninstall();
+}
+
+/// A sync pass is in the middle of its sources: a message the user opens is fetched
+/// beside it, not after it (REQ-PRV-39).
+#[test]
+fn prv_39_an_opened_message_does_not_wait_for_the_sync_pass() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    for i in 0..20 {
+        world.deliver("dev", &format!("m{i}"), MailClass::Important);
+    }
+    world.deliver("dev", "opened", MailClass::Important);
+    let gmail = world.accts[0].gmail.clone();
+    gmail.s.lock().unwrap().messages.get_mut("opened").unwrap().labels.remove("INBOX");
+    *gmail.raw_only.lock().unwrap() = Some("opened".into());
+    let hub = world.hub();
+    let within = |what: &str, done: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let sync = integration::runtime::start(std::mem::replace(&mut world.integ, Integration::new(Triage::with_defaults())));
+    within("the pass never asked for a source", &|| !gmail.raw_order.lock().unwrap().is_empty());
+    let key = (fini_core::ids::AccountId::new("dev"), fini_core::ids::MessageId::new("opened"));
+    hub.request(integration::Cmd::FetchBodies(vec![key.clone()]));
+    within("the opened message waits for the pass", &|| hub.bodies_arrived.lock().unwrap().contains(&key));
+    assert!(gmail.raw_only.lock().unwrap().is_some(), "the pass is still waiting");
+    sync.abort();
+}
+
+/// An opened message Gmail refuses is asked for again, and only when that goes on does
+/// the reader hear that it did not come.
+#[test]
+fn prv_28_an_opened_message_is_asked_for_again_after_a_refusal() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    for id in ["twice", "always"] {
+        world.deliver("dev", id, MailClass::Important);
+    }
+    let g = world.gmail("dev");
+    g.raw_refuse.lock().unwrap().extend([("twice".to_string(), 2), ("always".to_string(), 99)]);
+    let key = |id: &str| (fini_core::ids::AccountId::new("dev"), fini_core::ids::MessageId::new(id));
+    world.rt.block_on(world.integ.fetch_bodies(vec![key("twice"), key("always")]));
+    let hub = world.hub();
+    assert_eq!(*hub.bodies_arrived.lock().unwrap(), [key("twice")]);
+    let failed: Vec<_> = hub.bodies_failed.lock().unwrap().iter().map(|f| f.1.clone()).collect();
+    assert_eq!(failed, [key("always").1]);
+    let order = world.gmail("dev").raw_order.lock().unwrap().clone();
+    let asked = |id: &str| order.iter().filter(|x| *x == id).count();
+    assert_eq!((asked("twice"), asked("always")), (3, 5));
+}
+
+/// Attachment records Gmail was too busy for are asked for again, until they came.
+#[test]
+fn prv_28_attachment_records_are_asked_for_again_after_a_refusal() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    let asked = Arc::new(Mutex::new(vec![]));
+    let log = asked.clone();
+    *world.hub().sync_hook.lock().unwrap() = Some(Arc::new(move |m| {
+        let mut log = log.lock().unwrap();
+        log.push(m.message.clone());
+        let ok = m.message != "busy" || log.iter().filter(|x| *x == "busy").count() == 3;
+        Box::pin(async move { ok })
+    }));
+    world.deliver("dev", "busy", MailClass::Important);
+    world.deliver("dev", "fine", MailClass::Important);
+    for _ in 0..8 {
+        world.tick();
+    }
+    let asked = asked.lock().unwrap();
+    let times = |id: &str| asked.iter().filter(|x| *x == id).count();
+    assert_eq!((times("busy"), times("fine")), (3, 1));
+}
+
+/// Mail of the inbox older than 90 days, as a first sync finds it: a Google alert, which
+/// only its signature makes Critical, and `n` others.
+fn with_old_mail(n: usize) -> World {
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.next_date = T0 as i64 - 200 * 86_400_000;
+    world.deliver("dev", "alert", MailClass::Critical);
+    for i in 0..n {
+        world.deliver("dev", &format!("old{i:02}"), MailClass::Marketing);
+    }
+    world
+}
+
+impl World {
+    fn class_in_fini(&self, id: &str) -> Option<MailClass> {
+        let k = fini_triage::MessageKey { account: AccountId::new("dev"), message: fini_core::ids::MessageId::new(id) };
+        self.hub().triage.lock().unwrap().inbox.message(&k).and_then(|m| fini_core::class::class_of(&m.labels))
+    }
+    fn sources_asked(&self, id: &str) -> usize {
+        self.gmail("dev").raw_order.lock().unwrap().iter().filter(|x| *x == id).count()
+    }
+    fn to_come(&self) -> usize {
+        self.integ.accounts[&fini_core::ids::AccountId::new("dev")].sync.sources_to_come()
+    }
+    /// Ticks until the alert is in the inbox, still without its source.
+    fn tick_until_alert(&mut self) -> MailClass {
+        self.gmail("dev").raw_refuse.lock().unwrap().insert("alert".into(), 1);
+        for _ in 0..20 {
+            self.tick();
+            if let Some(c) = self.class_in_fini("alert") {
+                assert_eq!(self.to_come(), 1);
+                return c;
+            }
+        }
+        panic!("the alert never came");
+    }
+}
+
+/// Older inbox mail shows before its source is there. When the source comes, the class
+/// is corrected in Fini, in Gmail and in the Dock's number, the files get their records,
+/// and nobody hears of it; it is asked for once.
+#[test]
+fn prv_42_a_source_that_comes_later_corrects_the_class_silently() {
+    let _shared = timing_shared();
+    let mut world = with_old_mail(0);
+    let recorded = Arc::new(Mutex::new(vec![]));
+    let log = recorded.clone();
+    *world.hub().sync_hook.lock().unwrap() = Some(Arc::new(move |m| {
+        log.lock().unwrap().push(m.message.clone());
+        Box::pin(async { true })
+    }));
+    let was = world.tick_until_alert();
+    assert_ne!(was, MailClass::Critical);
+    assert!(recorded.lock().unwrap().is_empty(), "nothing to read files from yet");
+    let critical = |w: &World| badge_inputs(&w.hub().triage.lock().unwrap()).1.critical;
+    assert_eq!(critical(&world), 0);
+    for _ in 0..6 {
+        world.tick();
+    }
+    assert_eq!(world.class_in_fini("alert"), Some(MailClass::Critical));
+    assert_eq!(critical(&world), 1);
+    let names = world.gmail("dev").label_names("alert");
+    assert!(names.contains("Fini/Critical") && names.iter().filter(|n| n.starts_with("Fini/")).count() == 1, "{names:?}");
+    assert_eq!(*recorded.lock().unwrap(), ["alert"]);
+    assert_eq!(world.to_come(), 0);
+    assert_eq!(world.sources_asked("alert"), 2, "refused once, then fetched once");
+    assert!(world.notes.0.lock().unwrap().is_empty());
+    let hub = world.hub();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.toast.is_none());
+    assert_eq!(t.undo_len(), 0);
+}
+
+/// A quit at any point before the class is stored: after the next start the class is
+/// corrected all the same, and a source that was here is not paid for again.
+#[test]
+fn prv_42_a_late_class_survives_a_quit() {
+    let _shared = timing_shared();
+    // After the alert came in; after its source was fetched, before its class was out.
+    for ticks in [0, 1] {
+        let mut world = with_old_mail(0);
+        world.tick_until_alert();
+        for _ in 0..ticks {
+            world.tick();
+        }
+        assert_eq!(world.class_in_fini("alert") == Some(MailClass::Critical), ticks == 1);
+        assert_eq!(world.to_come(), 1, "the mark stays until the class is out");
+        assert!(!world.gmail("dev").label_names("alert").contains("Fini/Critical"));
+        world.relaunch();
+        for _ in 0..6 {
+            world.tick();
+        }
+        assert_eq!(world.class_in_fini("alert"), Some(MailClass::Critical), "after {ticks} ticks");
+        assert!(world.gmail("dev").label_names("alert").contains("Fini/Critical"));
+        assert_eq!((world.to_come(), world.sources_asked("alert")), (0, 2));
+        assert!(world.notes.0.lock().unwrap().is_empty());
+    }
+}
+
+/// Mail that waited for a refused source when Fini quit, and came in without it at the
+/// next start, is classified again when the source comes.
+#[test]
+fn prv_42_recent_mail_waiting_at_a_quit_is_corrected_too() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.gmail("dev").raw_refuse.lock().unwrap().insert("alert".into(), 1);
+    world.deliver("dev", "alert", MailClass::Critical);
+    world.tick();
+    assert_eq!(world.class_in_fini("alert"), None, "it waits for its source");
+    assert_eq!(world.to_come(), 1);
+    world.relaunch();
+    for _ in 0..8 {
+        world.tick();
+    }
+    assert_eq!(world.class_in_fini("alert"), Some(MailClass::Critical));
+    assert_eq!(world.to_come(), 0);
+}
+
+/// Done before its turn: the mail stays Done and its source is never asked for.
+#[test]
+fn prv_42_mail_done_before_its_source_came_stays_done() {
+    let _shared = timing_shared();
+    let mut world = with_old_mail(0);
+    world.tick_until_alert();
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new("th-alert") };
+    let now = world.clock_ms();
+    world.hub().triage.lock().unwrap().act(fini_core::TriageAction::Done, &[k], now);
+    for _ in 0..6 {
+        world.tick();
+    }
+    let names = world.gmail("dev").label_names("alert");
+    assert!(!names.contains("INBOX") && !names.contains("Fini/Critical"), "{names:?}");
+    assert_eq!((world.to_come(), world.sources_asked("alert")), (0, 1), "asked for again after Done");
+}
+
 /// A second launch over a populated store builds the inbox from the store: no
 /// `messages.get` of any format, no label writes, no notifications, and every message
 /// keeps the class it was given on arrival even though the sender memory that decided
@@ -1412,9 +1768,8 @@ fn prv_41_relaunch_over_populated_store_makes_no_message_calls_and_keeps_classes
     for i in 0..40 {
         world.deliver("dev", &format!("r{i:02}"), classes[i % 4]);
     }
-    for _ in 0..4 {
-        world.tick();
-    }
+    world.tick_until_synced();
+    world.tick(); // the last classes are written to Gmail
     let before: BTreeMap<String, Option<MailClass>> = {
         let hub = world.hub();
         let t = hub.triage.lock().unwrap();
@@ -1797,7 +2152,7 @@ fn rdr_29_opened_message_stays_read_through_a_stale_sync_and_is_sent_once(cx: &m
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.op.message_ids.iter().any(|m| m == "a") && e.op.remove.iter().any(|l| l == "UNREAD")).count()
+        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.remove.iter().any(|l| l == "UNREAD")).count()
     };
     assert_eq!(queued, 1, "exactly one modify queued for the opened message");
     world.tick();
@@ -1908,6 +2263,80 @@ fn prv_26_accounts_listed_in_settings_order_not_id_order() {
     integration::runtime::uninstall();
 }
 
+/// Does VoiceOver hear the sidebar row whose label starts with `name` as selected?
+fn row_selected(vcx: &mut VisualTestContext, name: &str) -> bool {
+    fn find(v: &serde_json::Value, name: &str) -> Option<bool> {
+        match v {
+            serde_json::Value::Object(m) => {
+                let is = |k: &str, f: &dyn Fn(&str) -> bool| m.get(k).and_then(|x| x.as_str()).is_some_and(f);
+                if is("role", &|r| r == "Link") && is("label", &|l| l.starts_with(name)) {
+                    return Some(m.iter().any(|(k, x)| k.contains("elected") && x.as_bool() == Some(true)));
+                }
+                m.values().find_map(|x| find(x, name))
+            }
+            serde_json::Value::Array(a) => a.iter().find_map(|x| find(x, name)),
+            _ => None,
+        }
+    }
+    vcx.simulate_accessibility_activation();
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    let json = vcx.update(|w, _| w.debug_a11y_tree_json()).expect("a11y tree");
+    find(&serde_json::from_str(&json).unwrap(), name).unwrap_or_else(|| panic!("no row {name}"))
+}
+
+/// A click anywhere on an account's row, its name too, shows only that account
+/// and marks the row; the triangle alone opens and closes its folders
+/// (REQ-TRI-03, REQ-WIN-22). "All accounts" goes back.
+#[gpui::test]
+fn win_22_an_account_row_filters_and_only_its_triangle_folds(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("me", "ME"), ("dev", "DEV")]);
+    world.deliver("me", "a", MailClass::Important);
+    world.deliver("dev", "b", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    let (view, vcx) = window(cx, &hub);
+    let at = |vcx: &mut VisualTestContext, sel: &'static str| vcx.debug_bounds(sel).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
+    let click = |vcx: &mut VisualTestContext, p: gpui::Point<gpui::Pixels>| {
+        vcx.simulate_click(p, gpui::Modifiers::none());
+        vcx.run_until_parked();
+    };
+    let state = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| (v.model.filter.iter().map(|a| a.to_string()).collect::<Vec<_>>(), v.model.expanded_accounts.len(), row_ids(&v.model)));
+    let all = state(vcx);
+    assert_eq!((all.0.len(), all.1, all.2.len()), (0, 0, 2));
+    assert!(!row_selected(vcx, "DEV"));
+
+    // The name's centre, the dot, and the empty space before the count.
+    let (row, name) = (at(vcx, "sidebar-item-dev"), at(vcx, "sidebar-label-dev"));
+    let mid = row.center().y;
+    for p in [name.center(), gpui::point(row.left() + px(12.), mid), gpui::point(row.right() - px(40.), mid)] {
+        click(vcx, p);
+        assert_eq!(state(vcx), (vec!["dev".to_string()], 0, vec!["th-b".to_string()]), "{p:?}");
+        assert!(row_selected(vcx, "DEV") && !row_selected(vcx, "ME"));
+        // A second click keeps the account.
+        click(vcx, p);
+        assert_eq!(state(vcx).0, ["dev"], "{p:?} again");
+        let back = at(vcx, "sidebar-all-accounts").center();
+        click(vcx, back);
+        assert_eq!(state(vcx), all);
+        assert!(!row_selected(vcx, "DEV"));
+    }
+
+    // The triangle: the folders, and no filter.
+    let i = view.read_with(vcx, |v, _| (0..v.model.sidebar().len()).find(|&i| v.model.sidebar_account(i) == Some(AccountId::new("dev")))).unwrap();
+    let triangle: &'static str = Box::leak(format!("sidebar-disclosure-{i}").into_boxed_str());
+    for open in [1, 0] {
+        let b = at(vcx, triangle);
+        assert!(b.left() >= name.right() && b.right() <= row.right(), "after the name, in the row: {b:?}");
+        click(vcx, b.center());
+        assert_eq!(state(vcx), (vec![], open, all.2.clone()));
+    }
+    vcx.update(|w, _| w.remove_window());
+    vcx.run_until_parked();
+    integration::runtime::uninstall();
+}
+
 /// Operations Gmail accepted for message `id` that add `label`.
 fn ops_adding(g: &FakeGmail, id: &str, label: &str) -> usize {
     g.accepted.lock().unwrap().iter().filter(|o| o.message_ids.iter().any(|m| m == id) && o.add.iter().any(|l| l == label)).count()
@@ -1952,7 +2381,7 @@ fn tri_trash_reaches_gmail_and_a_stale_sync_does_not_resurrect_it() {
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.op.message_ids.iter().any(|m| m == "a") && e.op.add.iter().any(|l| l == "TRASH")).count()
+        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.add.iter().any(|l| l == "TRASH")).count()
     };
     assert_eq!(queued, 1, "one trash queued for Gmail");
     world.tick();
@@ -2114,6 +2543,7 @@ fn cmp_30_send_and_done_archives_the_thread_in_gmail() {
     put_cursor_on(&mut w, "th-a");
     assert!(w.run("fini.open"));
     assert!(w.run("fini.reply"));
+    arrive::arrive(&w.shared);
     if let Some(h) = w.compose.as_mut() {
         h.draft.focus = fini_app::state::compose::ComposeFocus::Body;
     }
@@ -2336,6 +2766,27 @@ fn tri_49_allowed_tab_lists_senders_and_moves_or_blocks_them_on_the_live_hub() {
     integration::runtime::uninstall();
 }
 
+/// An invite tells the UI loop whether to keep quiet: its sender waits in the
+/// Screener, or is blocked (D185).
+#[test]
+fn set_28_an_arriving_invite_says_whether_to_keep_quiet() {
+    let _shared = timing_shared();
+    let mut world = World::with(&[("dev", "DEV")], |a| a.account.screener_on = true);
+    world.tick();
+    let hub = world.hub();
+    hub.wants_invites.store(true, Ordering::SeqCst);
+    hub.triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("known@senders.example".into()), MailClass::Important);
+    hub.triage.lock().unwrap().screen_out(&AccountId::new("dev"), &SenderKey::Address("blocked@elsewhere.example".into()), 0);
+    for (id, from) in [("s", "stranger@elsewhere.example"), ("k", "known@senders.example"), ("b", "blocked@elsewhere.example")] {
+        world.next_date += 1000;
+        let raw = format!("From: Sam <{from}>\r\nTo: {ME}\r\nSubject: Lunch\r\nMessage-ID: <{id}@mock.example>\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
+        world.gmail("dev").deliver(id, ("Sam", from), "Lunch", "", Some(raw), world.next_date);
+    }
+    world.tick();
+    let got: BTreeMap<String, bool> = hub.invites_arrived.lock().unwrap().iter().map(|a| (a.thread.as_str().to_string(), a.quiet)).collect();
+    assert_eq!(got.into_values().collect::<Vec<_>>(), [true, false, true], "th-b is blocked, th-k is known, th-s is a stranger");
+}
+
 // ───────────────────────── triage state across a relaunch (REQ-TRI-47, D187) ─────────────────────────
 
 /// A message from `email` arrives on "me" and syncs in; the second pass hands
@@ -2344,6 +2795,15 @@ fn arrive(world: &mut World, id: &str, email: &str) {
     world.next_date += 1000;
     let d = world.next_date;
     world.gmail("me").deliver(id, ("Someone", email), &format!("Hello {id}"), "", None, d);
+    world.tick();
+    world.tick();
+}
+
+/// The same, through the mailing list `news.studio.example`.
+fn via_list(world: &mut World, id: &str, email: &str) {
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver(id, ("Someone", email), &format!("Hello {id}"), "List-Id: Studio <news.studio.example>\r\n", None, d);
     world.tick();
     world.tick();
 }
@@ -2396,6 +2856,269 @@ fn tri_47_block_allow_and_always_for_this_sender_survive_a_relaunch() {
     assert_eq!(listed_in(&hub, "th-a2"), vec![View::Other, View::Notifications], "the allowed sender keeps their lane");
     assert_eq!(listed_in(&hub, "th-s2"), vec![View::Other, View::Marketing], "always for this sender still holds");
     integration::runtime::uninstall();
+}
+
+/// The labels the saved row of message `id` holds, as they are written there.
+fn saved_row(world: &World, id: &str) -> Vec<String> {
+    use fini_sync::SyncStore;
+    world.accts[0].store.message(&AccountId::new("me"), id).unwrap().mailboxes.iter().map(|l| l.to_string()).collect()
+}
+
+/// More syncs than a change made here is laid over what Gmail reports.
+fn past_the_echo(world: &mut World) {
+    for _ in 0..=integration::engine::STALE_ECHO_SYNCS + 1 {
+        world.tick();
+    }
+}
+
+/// The first block on an account creates Gmail's label. A relaunch, Allow, the end of
+/// the time for stale echoes and another relaunch: the mail stays in the inbox.
+#[test]
+fn tri_48_allow_after_the_first_block_ever_holds() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    assert!(!world.gmail("me").s.lock().unwrap().labels.values().any(|n| n == "Fini/Screened Out"), "no such label yet");
+    decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+    past_the_echo(&mut world);
+    assert_eq!(listed_in(&world.hub(), "th-b1"), vec![View::ScreenedOut]);
+    world.relaunch();
+    world.tick();
+
+    let hub = world.hub();
+    on_selected(&hub, View::ScreenedOut, &["th-b1"], "fini.screener.allow");
+    let inbox = vec![View::Inbox, View::Important];
+    assert_eq!(listed_in(&hub, "th-b1"), inbox, "at once");
+    past_the_echo(&mut world);
+    assert_eq!(listed_in(&world.hub(), "th-b1"), inbox, "after the echo time");
+    world.relaunch();
+    world.tick();
+    assert_eq!(listed_in(&world.hub(), "th-b1"), inbox, "after a relaunch");
+    integration::runtime::uninstall();
+}
+
+/// Allow on a mail that came through a list, from the window: the address on that mail
+/// is unblocked with it, and another blocked address on the list is not.
+#[test]
+fn tri_48_allow_on_list_mail_unblocks_the_address_on_it_and_no_other() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for (id, who) in [("a", "ann@x.example"), ("b", "bob@x.example")] {
+        arrive(&mut world, id, who);
+        decide(&world.hub(), &format!("th-{id}"), &["fini.screener.block"]);
+        via_list(&mut world, &format!("{id}l"), who);
+        assert_eq!(listed_in(&world.hub(), &format!("th-{id}l")), vec![View::ScreenedOut]);
+    }
+    let hub = world.hub();
+    on_selected(&hub, View::ScreenedOut, &["th-al"], "fini.screener.allow");
+    via_list(&mut world, "al2", "ann@x.example");
+    via_list(&mut world, "bl2", "bob@x.example");
+    let hub = world.hub();
+    let blocked = |id: &str| listed_in(&hub, &format!("th-{id}")) == vec![View::ScreenedOut];
+    assert_eq!(["a", "al", "al2", "b", "bl", "bl2"].map(blocked), [false, false, false, true, true, true]);
+    integration::runtime::uninstall();
+}
+
+/// "me" with the Screener on, where Ann is allowed to the Inbox by her direct mail.
+fn ann_in_the_inbox() -> World {
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "d1", "ann@x.example");
+    decide(&world.hub(), "th-d1", &["fini.screener.allow"]);
+    world
+}
+
+/// Ann has a lane; "Always for this sender" on her mail through a list gives the list
+/// one. It holds for the list's next mail, also after a relaunch, and not for her direct
+/// mail; after an undo her own lane counts again (D217).
+#[test]
+fn tri_15_always_on_list_mail_holds_for_the_lists_next_mail() {
+    let _shared = timing_shared();
+    let mut world = ann_in_the_inbox();
+    let always_marketing = |world: &World, thread: &str| {
+        let mut w = viewer(&world.hub());
+        w.go(View::Important);
+        put_cursor_on(&mut w, thread);
+        w.run("fini.classify.marketing");
+        w.go(View::Marketing);
+        put_cursor_on(&mut w, thread);
+        w.run("fini.classify.sender");
+    };
+    via_list(&mut world, "l1", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l1"), IMPORTANT, "by her address");
+    always_marketing(&world, "th-l1");
+    via_list(&mut world, "l2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l2"), MARKETING, "the list's next mail");
+
+    undo(&world);
+    via_list(&mut world, "l3", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l3"), IMPORTANT, "undone: her address again");
+
+    always_marketing(&world, "th-l3");
+    world.tick();
+    world.relaunch();
+    world.tick();
+    via_list(&mut world, "l4", "ann@x.example");
+    arrive(&mut world, "d2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l4"), MARKETING, "after a relaunch");
+    assert_eq!(listed_in(&world.hub(), "th-d2"), IMPORTANT, "her direct mail");
+    integration::runtime::uninstall();
+}
+
+/// The same for a lane the list gets by Allow in Blocked, and by Move in Allowed (D217).
+#[test]
+fn tri_48_tri_49_a_lane_given_to_a_list_holds_for_its_next_mail() {
+    let _shared = timing_shared();
+    let mut world = ann_in_the_inbox();
+    via_list(&mut world, "l1", "ann@x.example");
+    on_selected(&world.hub(), View::Important, &["th-l1"], "fini.screener.block");
+    via_list(&mut world, "l2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l2"), [View::ScreenedOut], "a blocked list, though her address is allowed");
+
+    on_selected(&world.hub(), View::ScreenedOut, &["th-l2"], "fini.screener.allow_marketing");
+    via_list(&mut world, "l3", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l3"), MARKETING, "allowed to Marketing");
+
+    let mut w = viewer(&world.hub());
+    w.go(View::Allowed);
+    put_cursor_on(&mut w, "list:news.studio.example");
+    keys(&mut w, "p");
+    via_list(&mut world, "l4", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l4"), [View::Other, View::Notifications], "moved to Notifications");
+    arrive(&mut world, "d2", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-d2"), IMPORTANT, "her direct mail");
+
+    // Her address blocked: the list's lane does not let her in (D213).
+    on_selected(&world.hub(), View::Important, &["th-d2"], "fini.screener.block");
+    via_list(&mut world, "l5", "ann@x.example");
+    assert_eq!(listed_in(&world.hub(), "th-l5"), [View::ScreenedOut], "a blocked address on a list with a lane");
+    integration::runtime::uninstall();
+}
+
+/// Mail that shows before its source goes by the address, for its List-Id is not known
+/// yet. When the source comes it moves to the list's lane (REQ-PRV-42, D217).
+#[test]
+fn prv_42_a_source_that_comes_later_brings_the_lists_lane() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    {
+        let hub = world.hub();
+        let mut t = hub.triage.lock().unwrap();
+        t.pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("ann@x.example".into()), MailClass::Important);
+        t.pipeline.memory.remember(&AccountId::new("dev"), SenderKey::ListId("news.studio.example".into()), MailClass::Marketing);
+    }
+    let old = T0 as i64 - 200 * 86_400_000;
+    world.gmail("dev").deliver("l1", ("Ann", "ann@x.example"), "Hello", "List-Id: Studio <news.studio.example>\r\n", None, old);
+    world.gmail("dev").raw_refuse.lock().unwrap().insert("l1".into(), 1);
+    for _ in 0..20 {
+        world.tick();
+        if world.class_in_fini("l1").is_some() {
+            break;
+        }
+    }
+    assert_eq!((world.class_in_fini("l1"), world.to_come()), (Some(MailClass::Important), 1), "without its source");
+    for _ in 0..6 {
+        world.tick();
+    }
+    assert_eq!((world.class_in_fini("l1"), world.to_come()), (Some(MailClass::Marketing), 0));
+    assert!(world.gmail("dev").label_names("l1").contains("Fini/Marketing"));
+}
+
+/// Once Gmail gave the label its id, the row has the id and not the name. Rows an
+/// earlier version saved with the name are put right at the first launch, and only then:
+/// it reads every row.
+#[test]
+fn tri_48_rows_hold_the_labels_id_once_gmail_gave_one() {
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "b1", "blocked@x.example");
+    decide(&world.hub(), "th-b1", &["fini.screener.block"]);
+    world.tick();
+    let me = AccountId::new("me");
+    let name = "Fini/Screened Out".to_string();
+    let id = world.accts[0].store.label_names(&me).into_iter().find(|(_, n)| *n == name).unwrap().0;
+    let has = |world: &World| (saved_row(world, "b1").contains(&id), saved_row(world, "b1").contains(&name));
+    assert_eq!(has(&world), (true, false));
+
+    let store = world.accts[0].store.clone();
+    let mark = "rows/names-checked";
+    let by_name = || {
+        let mut row = store.message(&me, "b1").unwrap();
+        row.mailboxes.remove(&id);
+        row.mailboxes.insert(name.clone()).unwrap();
+        store.put_message(&me, row);
+    };
+    // A store of 0.1.36: the row by name, and no mark.
+    by_name();
+    store.save_states(&me, vec![(mark.into(), None)]).unwrap();
+    assert_eq!(has(&world), (false, true));
+    world.relaunch();
+    world.tick();
+    assert_eq!(has(&world), (true, false));
+    assert!(store.saved_state(&me, mark).unwrap().is_some());
+    // With the mark the rows are not read again.
+    by_name();
+    world.relaunch();
+    world.tick();
+    assert_eq!(has(&world), (false, true));
+    assert_eq!(listed_in(&world.hub(), "th-b1"), vec![View::ScreenedOut], "still blocked");
+    integration::runtime::uninstall();
+}
+
+/// `Fini/Screened Out` taken off in Gmail or on another Mac: the mail leaves Blocked
+/// here too, now and after a relaunch, and goes where its class label puts it. Also
+/// where the row still has the label by its name.
+#[test]
+fn tri_48_a_block_label_taken_off_elsewhere_leaves_blocked_here() {
+    use fini_sync::SyncStore;
+    let _shared = timing_shared();
+    for by_name in [false, true] {
+        let mut world = screened_world(|_| {});
+        // Never let in: classed Notification. Let in first, blocked later: Important.
+        arrive(&mut world, "n1", "blocked@x.example");
+        decide(&world.hub(), "th-n1", &["fini.screener.block"]);
+        arrive(&mut world, "i1", "once.allowed@x.example");
+        decide(&world.hub(), "th-i1", &["fini.screener.allow"]);
+        world.tick();
+        on_selected(&world.hub(), View::Inbox, &["th-i1"], "fini.screener.block");
+        past_the_echo(&mut world);
+        let me = AccountId::new("me");
+        let out = "Fini/Screened Out".to_string();
+        let store = world.accts[0].store.clone();
+        let name_of = |l: &String| store.label_names(&me).get(l).cloned().unwrap_or_else(|| l.clone());
+        for (id, class) in [("n1", "Fini/Notification"), ("i1", "Fini/Important")] {
+            assert_eq!(listed_in(&world.hub(), &format!("th-{id}")), vec![View::ScreenedOut]);
+            let classes: Vec<_> = saved_row(&world, id).iter().map(name_of).filter(|n| ["Fini/Critical", "Fini/Important", "Fini/Notification", "Fini/Marketing"].contains(&n.as_str())).collect();
+            assert_eq!(classes, [class], "{id}");
+            if by_name {
+                let lid = store.label_names(&me).into_iter().find(|(_, n)| *n == out).unwrap().0;
+                let mut row = store.message(&me, id).unwrap();
+                assert!(row.mailboxes.remove(&lid));
+                row.mailboxes.insert(out.clone()).unwrap();
+                store.put_message(&me, row);
+            }
+            {
+                let g = world.gmail("me");
+                let mut s = g.s.lock().unwrap();
+                s.hid += 1;
+                let h = s.hid;
+                s.messages.get_mut(id).unwrap().labels.insert("INBOX".into());
+                s.history.push((h, Change::LabelsAdded { provider_message_id: id.into(), mailbox_ids: vec!["INBOX".into()] }));
+            }
+            echo_label_removed(world.gmail("me"), id, &out);
+        }
+        world.tick();
+        for relaunched in [false, true] {
+            if relaunched {
+                world.relaunch();
+                world.tick();
+            }
+            let hub = world.hub();
+            assert_eq!(listed_in(&hub, "th-n1"), vec![View::Other, View::Notifications], "by name {by_name}, relaunched {relaunched}");
+            assert_eq!(listed_in(&hub, "th-i1"), vec![View::Inbox, View::Important], "by name {by_name}, relaunched {relaunched}");
+        }
+        integration::runtime::uninstall();
+    }
 }
 
 /// The bytes saved for "me" under `key`.
@@ -2834,15 +3557,17 @@ fn each_kind_of_change_updates_an_idle_window_once(cx: &mut TestAppContext) {
     }) });
     kind("a message's own fields", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.message_mut(&k).unwrap().subject = "Changed".into()) });
     kind("a possibly-critical mark", { let k = extra.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.markers_mut(&k).unwrap().clear()) });
+    kind("a deleted message", { let k = extra.clone(); Box::new(move |h| { h.triage.lock().unwrap().inbox.remove_message(&k); }) });
     kind("a thread's class", { let k = thread.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.thread_mut(&k).unwrap().class_override = Some(MailClass::Marketing)) });
     kind("an allowed sender", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().screener.account_mut(&a).screened_in.insert(SenderKey::Address("new@a.example".into())); }) });
     kind("sender memory", { let a = dev.clone(); Box::new(move |h| { h.triage.lock().unwrap().pipeline.memory.remember(&a, SenderKey::Address("new@a.example".into()), MailClass::Marketing); }) });
     kind("an account's name", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().account.display_name = "Renamed".into()) });
-    kind("an account's label", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().short_name = "REN".into()) });
+    kind("an account's label", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().name = "REN".into()) });
     kind("an account that needs sign-in", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().health = AccountHealth::AuthNeeded) });
     kind("an account that has synced", { let a = dev.clone(); Box::new(move |h| h.triage.lock().unwrap().inbox.account_mut(&a).unwrap().last_sync_ms = None) });
     let status = |f: fn(&mut fini_sync::AccountStatus)| -> Change { let a = dev.clone(); Box::new(move |h| f(h.status.lock().unwrap().get_mut(&a).unwrap())) };
     kind("a sync error", status(|s| s.state = fini_sync::SyncState::Error { reason: "500 no".into() }));
+    kind("a sync that stopped inside Fini", status(|s| s.state = fini_sync::SyncState::Stopped { address: "dev@fini.example".into() }));
     kind("offline", status(|s| s.state = fini_sync::SyncState::Offline));
     kind("first sync's progress", status(|s| s.first_sync = Some((1, 2))));
     kind("more of first sync's progress", status(|s| s.first_sync = Some((2, 2))));
@@ -3074,6 +3799,8 @@ impl Win {
     fn reply_and_send(&mut self, thread: &str) {
         self.on(thread, "fini.open");
         self.run("fini.reply");
+        let shared = self.with(|v, _, _| v.model.shared.clone());
+        arrive::arrive(&shared);
         self.with(|v, _, _| {
             v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
             v.model.edit(Some("Thanks"));
@@ -3303,6 +4030,7 @@ fn win_10_send_and_done_closes_the_thread_window(cx: &mut TestAppContext) {
     let thread = Win::open(cx, WindowModel::thread_window(s.shared.clone(), "th-b".into()), Some(main));
     thread.handle.update(cx, |v, w, cx| {
         v.run("fini.reply", None, w, cx);
+        arrive::arrive(&v.model.shared);
         v.model.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
         v.model.edit(Some("Thanks, all done"));
         v.run("fini.send_and_done", None, w, cx);
@@ -3664,6 +4392,7 @@ fn cmp_30_send_and_done_on_a_done_thread_claims_no_done() {
     WindowModel::thread_window(shared.clone(), "th-a".into()).run("fini.done");
     let mut w = WindowModel::thread_window(shared.clone(), "th-a".into());
     w.run("fini.reply");
+    arrive::arrive(&w.shared);
     w.compose.as_mut().unwrap().draft.focus = fini_app::state::compose::ComposeFocus::Body;
     w.edit(Some("One more thing"));
     w.run("fini.send_and_done");
@@ -3965,6 +4694,10 @@ fn undo_after_relaunch(cx: &mut TestAppContext, click: bool) {
         snapshot: Default::default(),
         attempts: 0,
         next_try_ms: T0 as i64 + 20_000,
+        draft_gone: false,
+        send_anyway: false,
+        seen: Default::default(),
+        unsure_since_ms: None,
     };
     let mut s = Stage::relaunched(cx, MemoryStore(Rc::new(RefCell::new(vec![left]))));
     assert!(s.main.toast().unwrap().starts_with("Sending in 1"), "the countdown goes on");
@@ -4059,7 +4792,7 @@ impl World {
         self.tick();
         let mut n = std::mem::take(&mut *self.notes.0.lock().unwrap());
         assert!(n.len() < 2, "{n:?}");
-        n.pop().map(|n| (n.subject, n.sound))
+        n.pop().map(|n| (n.subject, n.sound.is_some()))
     }
     /// Sleep until the next tick is at `hour`:`min` UTC.
     fn sleep_until(&mut self, hour: i64, min: i64) {
@@ -4179,12 +4912,12 @@ fn set_15_no_preview_hides_the_mail_and_the_click_still_opens_it(cx: &mut TestAp
         assert_eq!((n.title.as_str(), n.subtitle.as_deref(), n.body), ("Important", Some("DEV"), format!("Important i-{stored}")));
     }
     idle.set("notify.preview", "never".into());
-    for (id, class, sound) in [("c1", MailClass::Critical, true), ("i1", MailClass::Important, false)] {
+    for (id, class, sound) in [("c1", MailClass::Critical, Some(fini_platform::Sound::Named("Glass".into()))), ("i1", MailClass::Important, None)] {
         let n = posted(&mut w, id, class);
         // The id is not shown; it says which thread the click opens.
         let want = thread_of_notification(&n.id).unwrap();
         assert_eq!(want.thread.as_str(), format!("th-{id}"));
-        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound });
+        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound, actions: vec![] });
         idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
         assert!(fake.click_notification(&n.id));
         idle.pass();
@@ -4313,4 +5046,1878 @@ fn set_04_an_edited_settings_file_takes_effect_without_a_relaunch(cx: &mut TestA
     s.wait(15_000);
     assert_eq!(s.held(), 1, "held for 30 s");
     s.end();
+}
+
+// ───────────────────── mail deleted for good in Gmail ─────────────────────
+
+/// Its row, the counts, the Dock badge, search and its notification go with
+/// the message, and nothing else does.
+#[test]
+fn mail_deleted_for_good_leaves_with_the_next_sync() {
+    use fini_app::search::engine::LocalData as _;
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    for id in ["a", "b", "c"] {
+        world.deliver("dev", id, MailClass::Important);
+    }
+    world.tick();
+    world.tick(); // their classes are in Gmail
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Important);
+    let before = badge_inputs(&hub.triage.lock().unwrap()).1.important;
+    assert_eq!((row_ids(&w).len(), before, world.notes.0.lock().unwrap().len()), (3, 3, 3));
+    world.gmail("dev").erase("b");
+    world.tick();
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert_eq!(row_ids(&w).len(), 2);
+    assert!(!row_ids(&w).iter().any(|t| t.contains('b')), "{:?}", row_ids(&w));
+    assert_eq!(badge_inputs(&hub.triage.lock().unwrap()).1.important, 2);
+    assert!(world.notes.0.lock().unwrap().iter().all(|n| n.subject != "Important b"), "its notification is withdrawn");
+    assert_eq!(world.notes.0.lock().unwrap().len(), 2);
+    let found = fini_app::integration::search::TriageLocal { hub: hub.clone() }.synced_since(0);
+    assert!(!found.iter().any(|(h, _)| format!("{h:?}").contains("Important b")));
+    assert!(found.iter().any(|(h, _)| format!("{h:?}").contains("Important c")));
+}
+
+/// Three messages in one conversation, the newest last.
+fn conversation(world: &mut World) {
+    for (i, id) in ["t1", "t2", "t3"].into_iter().enumerate() {
+        world.deliver_text("dev", id, &format!("Plans {i}"), &format!("Text {i}"));
+        world.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().thread = "talk".into();
+    }
+    world.deliver("dev", "z", MailClass::Important);
+    world.tick();
+    world.tick();
+}
+
+/// With messages left the row stays, and shows what is left; the cursor and
+/// the open conversation do not move.
+#[test]
+fn one_message_of_several_deleted_for_good_leaves_the_rest() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    conversation(&mut world);
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Important);
+    put_cursor_on(&mut w, "talk");
+    let row = |w: &WindowModel| w.shared.borrow().mailbox.thread(&fini_core::ids::ThreadId::new("talk")).map(|t| (t.subject.clone(), t.messages.len()));
+    assert_eq!(row(&w), Some(("Plans 2".into(), 3)));
+    for (gone, left) in [("t3", ("Plans 1".to_string(), 2)), ("t1", ("Plans 1".to_string(), 1))] {
+        world.gmail("dev").erase(gone);
+        world.tick();
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        assert_eq!(row(&w), Some(left));
+        assert_eq!(w.focused_thread().unwrap().as_str(), "talk", "no jump");
+        assert!(w.shared.borrow().mailbox.messages.get(&MessageId::new(gone)).is_none());
+    }
+    // Unread mail is left: a click on its notification still leads there.
+    assert!(world.notes.0.lock().unwrap().iter().any(|n| n.thread.thread.as_str() == "talk"));
+    w.run("fini.thread.toggle_read");
+    world.gmail("dev").erase("t2");
+    world.tick();
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert_eq!(row(&w), None);
+    assert!(world.notes.0.lock().unwrap().iter().all(|n| n.thread.thread.as_str() != "talk"));
+}
+
+/// The open conversation is deleted elsewhere: the next one opens as after
+/// Done, also at the end of the list.
+#[test]
+fn an_open_conversation_deleted_for_good_opens_the_next_as_done_does() {
+    let _shared = timing_shared();
+    let open_then = |at: usize, done: bool| {
+        let mut world = World::connected();
+        for id in ["a", "b", "c", "d"] {
+            world.deliver("dev", id, MailClass::Important);
+        }
+        world.tick();
+        world.tick();
+        let hub = world.hub();
+        let mut w = viewer(&hub);
+        w.go(View::Important);
+        let rows = row_ids(&w);
+        put_cursor_on(&mut w, &rows[at]);
+        if done {
+            w.run("fini.done");
+        } else {
+            let s = world.gmail("dev").s.lock().unwrap();
+            let id = s.messages.iter().find(|(_, m)| m.thread == rows[at]).unwrap().0.clone();
+            drop(s);
+            world.gmail("dev").erase(&id);
+        }
+        world.tick();
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        assert_eq!(row_ids(&w).len(), 3);
+        w.focused_thread().map(|t| rows.iter().position(|r| *r == t.as_str()).unwrap())
+    };
+    for at in 0..4 {
+        assert_eq!(open_then(at, false), open_then(at, true), "row {at} of 4");
+    }
+}
+
+/// Undo of a Done, and a change still on its way, to mail that is gone:
+/// nothing comes back, nothing is said, and nothing is tried for ever.
+#[test]
+fn a_change_to_mail_deleted_for_good_is_let_go() {
+    let _shared = timing_shared();
+    for undo in [true, false] {
+        let mut world = World::connected();
+        world.deliver("dev", "a", MailClass::Important);
+        world.deliver("dev", "b", MailClass::Important);
+        world.tick();
+        world.tick();
+        let hub = world.hub();
+        let mut w = viewer(&hub);
+        w.go(View::Important);
+        let b = world.gmail("dev").s.lock().unwrap().messages["b"].thread.clone();
+        put_cursor_on(&mut w, &b);
+        w.run("fini.done");
+        if undo {
+            world.tick();
+        }
+        world.gmail("dev").erase("b");
+        world.tick();
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        if undo {
+            w.run("fini.undo");
+        }
+        for _ in 0..3 {
+            world.tick();
+        }
+        mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+        assert_eq!(row_ids(&w).len(), 1, "undo {undo}");
+        assert!(w.shared.borrow().mailbox.thread(&fini_core::ids::ThreadId::new(b)).is_none(), "undo {undo}");
+        assert!(hub.triage.lock().unwrap().banners.is_empty(), "undo {undo}: {:?}", hub.triage.lock().unwrap().banners);
+        assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0, "undo {undo}");
+    }
+}
+
+/// Only what Gmail names goes: a store that has lost its mail, or that is
+/// being filled again, empties no window.
+#[test]
+fn a_store_without_its_mail_removes_nothing_from_the_window() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(View::Important);
+    let id = AccountId::new("dev");
+    for m in world.accts[0].store.messages(&id) {
+        world.accts[0].store.remove_message(&id, &m.provider_message_id);
+    }
+    world.tick();
+    mirror(&hub, &mut w.shared.borrow_mut().mailbox);
+    assert_eq!(row_ids(&w).len(), 1);
+}
+
+/// The last mail of a sender who waits in the Screener.
+#[test]
+fn a_waiting_sender_leaves_the_screener_with_their_last_mail() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "s1", "new@people.example");
+    let hub = world.hub();
+    let waiting = || hub.triage.lock().unwrap().inbox.sidebar_counts(&fini_triage::AccountFilter::All).screener_senders;
+    let n = waiting();
+    assert!(n > 0);
+    world.gmail("me").erase("s1");
+    world.tick();
+    assert_eq!(waiting(), n - 1);
+}
+
+/// Gone before Fini has told Gmail its class: that is not a refused change.
+#[test]
+fn new_mail_deleted_for_good_at_once_leaves_no_trace() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.tick();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    assert!(!world.gmail("dev").label_names("a").iter().any(|l| l.starts_with("fini/")), "its class is on its way");
+    world.gmail("dev").erase("a");
+    world.tick();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.banners.is_empty(), "{:?}", t.banners);
+    assert!(!t.inbox.messages().any(|(k, _)| k.message.as_str() == "a"));
+    drop(t);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+}
+
+/// A snoozed conversation deleted meanwhile does not come back when it is due.
+#[test]
+fn a_snooze_ends_quietly_when_its_mail_is_deleted_for_good() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    let hub = world.hub();
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: "th-a".into() };
+    let until_ms = world.clock_ms() + 600_000;
+    hub.triage.lock().unwrap().act(fini_core::triage::TriageAction::Snooze { until_ms }, std::slice::from_ref(&k), until_ms - 600_000);
+    world.tick();
+    world.gmail("dev").erase("a");
+    world.tick();
+    world.clock.advance(600_000);
+    world.tick();
+    world.tick();
+    let t = hub.triage.lock().unwrap();
+    assert!(t.inbox.thread(&k).is_none());
+    assert!(t.banners.is_empty(), "{:?}", t.banners);
+    drop(t);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+}
+
+/// Gmail's support can restore deleted mail, under the id it had.
+#[test]
+fn mail_that_was_deleted_and_restored_is_listed_again() {
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    world.gmail("dev").erase("a");
+    world.tick();
+    let hub = world.hub();
+    let held = || hub.triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == "a");
+    assert!(!held());
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    assert!(held());
+}
+
+/// A full Trash is emptied: macOS is asked once per conversation, and not
+/// while the window waits for the mail.
+#[test]
+fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
+    use fini_app::integration::engine::Notifier;
+    use fini_triage::{NotificationRequest, ThreadKey};
+    #[derive(Clone, Default)]
+    struct Watching(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<(String, bool)>>>);
+    impl Notifier for Watching {
+        fn post(&mut self, _: &NotificationRequest) {}
+        fn withdraw(&mut self, k: &ThreadKey) {
+            let free = self.0.lock().unwrap().as_ref().unwrap().triage.try_lock().is_ok();
+            self.1.lock().unwrap().push((k.thread.to_string(), free));
+        }
+    }
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    let seen = Watching::default();
+    let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(seen.clone()));
+    let a = &world.accts[0];
+    integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+    world.integ = integ;
+    *seen.0.lock().unwrap() = Some(world.hub());
+    conversation(&mut world);
+    for id in ["t1", "t2", "t3", "z"] {
+        world.gmail("dev").erase(id);
+    }
+    world.tick();
+    assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
+}
+
+// ───────────────────────── where an account's labels are kept, changed in Settings (REQ-TRI-47, D207) ─────────────────────────
+
+/// Settings with "me" owned as `o`, its Screener on.
+fn settings_owned(o: Ownership) -> fini_app::settings::Settings {
+    let mut s = fini_app::settings::Settings::default();
+    s.add_account("me", ProviderKind::Gmail, "me@fini.example", "Me", o);
+    s.set_screener("me", true);
+    s
+}
+
+impl World {
+    /// Settings › Accounts › Ownership, on "me".
+    fn own(&mut self, o: Ownership) {
+        let s = settings_owned(o);
+        integration::runtime::apply_settings(&self.hub(), &s);
+        self.accts[0].info.account = s.core_account("me").unwrap();
+    }
+    /// The same change, with Fini gone before anything else ran.
+    fn own_and_die(&mut self, o: Ownership) {
+        self.accts[0].info.account = settings_owned(o).core_account("me").unwrap();
+        self.restart();
+    }
+    fn restart(&mut self) {
+        self.relaunch();
+        self.tick();
+        self.tick();
+    }
+    /// Until a change Gmail reports is no longer taken for an echo of Fini's own.
+    fn settle(&mut self) {
+        for _ in 0..=integration::engine::STALE_ECHO_SYNCS {
+            self.tick();
+        }
+    }
+    /// Another device changes a message's labels, by name.
+    fn elsewhere(&self, id: &str, add: &[&str], remove: &[&str]) {
+        let g = self.gmail("me");
+        let lid = |n: &&str| if n.contains('/') { self.rt.block_on(g.ensure_label(n)).unwrap() } else { n.to_string() };
+        let (add, remove): (Vec<String>, Vec<String>) = (add.iter().map(lid).collect(), remove.iter().map(lid).collect());
+        let mut s = g.s.lock().unwrap();
+        s.hid += 1;
+        let h = s.hid;
+        let m = s.messages.get_mut(id).unwrap();
+        m.labels.retain(|l| !remove.contains(l));
+        m.labels.extend(add.iter().cloned());
+        s.history.push((h, Change::LabelsAdded { provider_message_id: id.into(), mailbox_ids: add }));
+        s.history.push((h, Change::LabelsRemoved { provider_message_id: id.into(), mailbox_ids: remove }));
+    }
+    /// The `Fini/*` labels Gmail has on a message.
+    fn fini_at_gmail(&self, id: &str) -> Vec<String> {
+        self.gmail("me").label_names(id).into_iter().filter(|l| l.starts_with("Fini/")).collect()
+    }
+    /// How many `Fini/*` labels Gmail was asked to add or remove so far.
+    fn fini_asked(&self) -> usize {
+        let g = self.gmail("me");
+        let ops = g.accepted.lock().unwrap().clone();
+        ops.iter().flat_map(|op| op.add.iter().chain(&op.remove)).filter(|l| g.name_of(l).starts_with("Fini/")).count()
+    }
+    fn label_rows(&self) -> Vec<String> {
+        all_saved(self).into_keys().filter_map(|k| k.strip_prefix("triage.labels:").map(String::from)).collect()
+    }
+    fn lists(&self, id: &str) -> Vec<View> {
+        listed_in(&self.hub(), &format!("th-{id}"))
+    }
+}
+
+const NOTIFICATIONS: [View; 2] = [View::Other, View::Notifications];
+const IMPORTANT: [View; 2] = [View::Inbox, View::Important];
+const MARKETING: [View; 2] = [View::Other, View::Marketing];
+
+fn mute(world: &World, id: &str, from: View) {
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    w.go(from);
+    put_cursor_on(&mut w, &format!("th-{id}"));
+    w.run("fini.mute");
+}
+
+fn undo(world: &World) {
+    viewer(&world.hub()).run("fini.undo");
+}
+
+/// Local only to On this account: the labels saved here go to Gmail once and are
+/// dropped here, and what is decided after that, on this Mac or another device,
+/// holds at every launch.
+#[test]
+fn tri_47_labels_kept_here_go_to_the_account_once_and_newer_decisions_hold() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    arrive(&mut world, "m1", "muted@x.example");
+    decide(&world.hub(), "th-m1", &["fini.screener.allow"]);
+    mute(&world, "m1", View::Important);
+    world.tick();
+    assert_eq!(world.fini_asked(), 0, "nothing while it is Local only");
+    world.own(Ownership::Mine);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    assert_eq!(world.fini_at_gmail("m1"), ["Fini/Important", "Fini/Muted"], "a mute goes along");
+    assert_eq!(world.label_rows(), Vec::<String>::new(), "Gmail has them now");
+    let asked = world.fini_asked();
+
+    decide(&world.hub(), "th-l2", &["fini.screener.allow"]);
+    world.settle();
+    world.elsewhere("l1", &["Fini/Important"], &["Fini/Notification"]);
+    world.tick();
+    for launch in 0..3 {
+        assert_eq!(world.lists("l1"), IMPORTANT, "another device's class, launch {launch}");
+        assert_eq!(world.lists("l2"), IMPORTANT, "let in here, launch {launch}");
+        assert_eq!(world.lists("l3"), [View::Screener], "nobody let this one in, launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_asked(), asked + 3, "the one decision made here, and nothing twice");
+    integration::runtime::uninstall();
+}
+
+/// Fini is cut off half way through: the labels are in the outbox, and the saved ones
+/// are not dropped yet. The next launch does the rest, a mute included.
+#[test]
+fn tri_47_a_hand_over_cut_off_half_way_is_finished_at_the_next_launch() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    mute(&world, "l1", View::Notifications);
+    world.tick();
+    let (me, saved) = (AccountId::new("me"), all_saved(&world));
+    world.gmail("me").offline.store(true, Ordering::SeqCst);
+    world.own(Ownership::Mine);
+    world.tick();
+    let waiting = world.integ.outbox_len(&me);
+    assert!(waiting > 0 && world.label_rows().is_empty());
+    for (k, v) in saved.iter().filter(|(k, _)| k.starts_with("triage.labels:")) {
+        world.accts[0].store.save_state(&me, k, Some(v)).unwrap();
+    }
+    world.restart();
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    assert_eq!(world.integ.outbox_len(&me), waiting, "nothing is lost, and nothing queued twice");
+    world.gmail("me").offline.store(false, Ordering::SeqCst);
+    world.settle();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Muted", "Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    integration::runtime::uninstall();
+}
+
+/// The account was Local only, was not for a while, and is not again: what was
+/// decided last is on this Mac, and takes the place of Gmail's older labels.
+#[test]
+fn tri_47_labels_kept_here_replace_the_older_ones_at_the_account() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"]);
+    world.own(Ownership::Client);
+    world.tick();
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"], "they stay as they were");
+    world.own(Ownership::Mine);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    integration::runtime::uninstall();
+}
+
+/// Records left on this Mac by an earlier switch may be older than what was decided
+/// since: Gmail's labels win, and the records go. A class Gmail has nothing for is
+/// handed over.
+#[test]
+fn tri_47_records_of_an_earlier_switch_do_not_undo_what_was_decided_since() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    world.tick();
+    world.elsewhere("l1", &["Fini/Important"], &[]);
+    world.elsewhere("l3", &["Fini/Marketing"], &[]);
+    world.own_and_die(Ownership::Mine);
+    for launch in 0..2 {
+        assert_eq!(world.lists("l1"), IMPORTANT, "launch {launch}");
+        assert_eq!(world.lists("l3"), MARKETING, "not back in the Screener, launch {launch}");
+        assert_eq!(world.lists("l2"), [View::Screener], "nobody let this one in, launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screener"]);
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    integration::runtime::uninstall();
+}
+
+/// A decision can end without a label: a mute undone, a sender let in. A record left
+/// by an earlier switch does not bring such a mark back, so no mail is hidden by it:
+/// the conversation's next message is in the inbox.
+#[test]
+fn tri_47_a_record_of_an_earlier_switch_hides_no_mail() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    decide(&world.hub(), "th-l2", &["fini.screener.allow_notifications"]);
+    mute(&world, "l1", View::Notifications);
+    world.tick();
+    // The later decisions, as they reached Gmail: they left no Fini label.
+    world.elsewhere("l1", &["INBOX"], &[]);
+    use fini_sync::SyncStore as _;
+    let old = |id: &str, b: &[u8]| world.accts[0].store.save_state(&AccountId::new("me"), &format!("triage.labels:{id}"), Some(b)).unwrap();
+    old("l2", br#"["Fini/Notification","Fini/Screener"]"#);
+    old("l3", br#"["Fini/Notification","Fini/Screener","Fini/Done","Fini/Snoozed","Fini/Screened Out"]"#);
+    world.own_and_die(Ownership::Mine);
+    for launch in 0..2 {
+        assert_eq!(world.lists("l1"), NOTIFICATIONS, "unmuted, launch {launch}");
+        assert_eq!(world.lists("l2"), NOTIFICATIONS, "let in, launch {launch}");
+        assert_eq!(world.lists("l3"), [View::Screener], "still to decide, launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification"], "its class only");
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("l3"), ["Fini/Notification", "Fini/Screener"]);
+
+    world.next_date += 1000;
+    let d = world.next_date;
+    world.gmail("me").deliver("l9", ("Someone", "l1@x.example"), "Re: Hello l1", "", None, d);
+    world.gmail("me").s.lock().unwrap().messages.get_mut("l9").unwrap().thread = "th-l1".into();
+    world.tick();
+    assert!(world.gmail("me").label_names("l9").contains("INBOX"), "the next message is not muted");
+    integration::runtime::uninstall();
+}
+
+/// The same when the store could not be read at the launch: the mail came first, with
+/// Gmail's labels, and keeps them.
+#[test]
+fn tri_47_a_record_read_late_does_not_replace_the_labels_at_the_account() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    world.tick();
+    world.elsewhere("l1", &["Fini/Important"], &[]);
+    world.accts[0].store.fail_state_reads(true);
+    world.own_and_die(Ownership::Mine);
+    assert_eq!(world.lists("l1"), IMPORTANT);
+    world.accts[0].store.fail_state_reads(false);
+    for launch in 0..2 {
+        world.tick();
+        world.tick();
+        assert_eq!(world.lists("l1"), IMPORTANT, "launch {launch}");
+        assert_eq!(world.label_rows(), Vec::<String>::new());
+        world.restart();
+    }
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    integration::runtime::uninstall();
+}
+
+/// A snooze whose time is still saved, and a sender still blocked, are certain: their
+/// marks go to the account, and their mail stays in its list.
+#[test]
+fn tri_47_a_record_still_true_is_handed_over_after_an_earlier_switch() {
+    let _shared = timing_shared();
+    let mut world = local_only_world();
+    decide(&world.hub(), "th-l2", &["fini.screener.block"]);
+    {
+        let hub = world.hub();
+        let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new("th-l1") };
+        let far = world.clock_ms() + 30 * 86_400_000;
+        hub.triage.lock().unwrap().snooze(&k, fini_triage::SnoozePreset::Custom(far), 0);
+        hub.save_triage();
+    }
+    world.tick();
+    world.own_and_die(Ownership::Mine);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Snoozed"]);
+    assert_eq!(world.fini_at_gmail("l2"), ["Fini/Notification", "Fini/Screened Out"]);
+    assert_eq!(world.lists("l2"), [View::ScreenedOut]);
+    integration::runtime::uninstall();
+}
+
+/// On this account to Local only: what is decided from then on is only here, and
+/// holds at the next launch over the older labels that stay at Gmail.
+#[test]
+fn tri_47_decisions_of_an_account_made_local_only_hold_over_its_older_labels() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    for id in ["l1", "l2"] {
+        arrive(&mut world, id, &format!("{id}@x.example"));
+    }
+    world.own(Ownership::Client);
+    let asked = world.fini_asked();
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    for launch in 0..3 {
+        assert_eq!(world.lists("l1"), IMPORTANT, "launch {launch}");
+        assert_eq!(world.lists("l2"), [View::Screener], "launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_asked(), asked, "no Fini label is sent");
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"], "those it had stay");
+    integration::runtime::uninstall();
+}
+
+/// Changes that waited when the account became Local only: their Fini labels are kept
+/// here, what is left of them goes to Gmail in its order, and Undo still works. The
+/// same when Fini was gone before it could do that.
+#[test]
+fn tri_47_changes_that_waited_go_without_fini_labels_once_local_only() {
+    let _shared = timing_shared();
+    // Where the changes wait at the switch: in triage's queue, or in the outbox on disk.
+    for (synced, crash) in [(false, false), (true, false), (true, true)] {
+        let mut world = screened_world(|_| {});
+        for id in ["l1", "l2"] {
+            arrive(&mut world, id, &format!("{id}@x.example"));
+        }
+        decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+        world.tick();
+        let asked = world.fini_asked();
+        world.gmail("me").offline.store(true, Ordering::SeqCst);
+        mute(&world, "l1", View::Important); // Fini/Muted on, INBOX off
+        decide(&world.hub(), "th-l2", &["fini.screener.allow"]); // Fini labels only
+        let me = AccountId::new("me");
+        if synced {
+            world.tick();
+            assert_eq!(world.integ.outbox_len(&me), 3, "a mute, a yes and its class");
+        }
+        match crash {
+            false => world.own(Ownership::Client),
+            true => world.own_and_die(Ownership::Client),
+        }
+        world.tick();
+        let at = format!("synced {synced}, crash {crash}");
+        assert_eq!(world.integ.outbox_len(&me), 1, "only what is not Fini's still waits: {at}");
+        world.gmail("me").offline.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            world.tick();
+        }
+        assert_eq!(world.fini_asked(), asked, "no Fini label is sent: {at}");
+        assert!(!world.gmail("me").label_names("l1").contains("INBOX"), "the mute still archives: {at}");
+        assert_eq!(world.lists("l2"), IMPORTANT, "{at}");
+        assert_eq!(world.lists("l1"), Vec::<View>::new(), "{at}");
+        if !crash {
+            // Undo: the yes, then the mute.
+            undo(&world);
+            undo(&world);
+            world.tick();
+            assert_eq!(world.lists("l2"), [View::Screener], "{at}");
+            assert_eq!(world.lists("l1"), IMPORTANT, "{at}");
+            assert!(world.gmail("me").label_names("l1").contains("INBOX"), "{at}");
+            assert_eq!(world.fini_asked(), asked, "Undo sends none either: {at}");
+        }
+        let (l1, l2) = (world.lists("l1"), world.lists("l2"));
+        world.restart();
+        assert_eq!((world.lists("l1"), world.lists("l2")), (l1, l2), "the same after a launch: {at}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Undo of something done before the switch follows where labels are kept now.
+#[test]
+fn tri_47_undo_across_the_switch_follows_where_labels_are_kept_now() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    world.own(Ownership::Client);
+    let asked = world.fini_asked();
+    undo(&world);
+    world.tick();
+    assert_eq!(world.lists("l1"), [View::Screener]);
+    assert_eq!(world.fini_asked(), asked, "Local only now: Undo sends no Fini label");
+    world.restart();
+    assert_eq!(world.lists("l1"), [View::Screener], "it is saved here");
+
+    // The other way: done while Local only, undone after.
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.own(Ownership::Mine);
+    undo(&world);
+    world.tick();
+    assert_eq!(world.lists("l1"), [View::Screener]);
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Notification", "Fini/Screener"]);
+    world.restart();
+    assert_eq!(world.lists("l1"), [View::Screener]);
+    integration::runtime::uninstall();
+}
+
+/// While the saved labels cannot be written, nothing with a Fini label is sent for an
+/// account made Local only; it goes on by itself once they can.
+#[test]
+fn tri_47_nothing_is_sent_until_the_labels_that_waited_are_saved() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    world.gmail("me").offline.store(true, Ordering::SeqCst);
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    let asked = world.fini_asked();
+    world.accts[0].store.fail_state_reads(true);
+    world.gmail("me").offline.store(false, Ordering::SeqCst);
+    world.own_and_die(Ownership::Client);
+    world.tick();
+    assert_eq!(world.fini_asked(), asked);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("me")), 2, "still waiting");
+    world.accts[0].store.fail_state_reads(false);
+    world.tick();
+    world.tick();
+    assert_eq!(world.fini_asked(), asked);
+    assert_eq!(world.integ.outbox_len(&AccountId::new("me")), 0);
+    world.restart();
+    assert_eq!(world.lists("l1"), IMPORTANT);
+    integration::runtime::uninstall();
+}
+
+/// 5,000 saved records go to Gmail in a few requests, behind what the user did, and
+/// the window never waits for them: triage's lock is free in between.
+#[test]
+fn tri_47_five_thousand_records_take_a_few_requests_behind_the_users_own() {
+    use fini_provider::Provider as _;
+    use fini_sync::SyncStore as _;
+    let _alone = timing_exclusive();
+    const N: usize = 5_000;
+    let mut world = local_only_world();
+    let (me, store) = (AccountId::new("me"), world.accts[0].store.clone());
+    let ids: Vec<String> = (0..N).map(|i| format!("r{i:04}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        world.gmail("me").deliver(id, ("Someone", &format!("{id}@x.example")), id, "", None, T0 as i64 - i as i64 * 1000);
+    }
+    world.gmail("me").s.lock().unwrap().history.clear();
+    let classes = ["Fini/Important", "Fini/Notification", "Fini/Marketing"];
+    for (i, m) in world.rt.block_on(world.gmail("me").get_messages(&ids)).unwrap().into_iter().enumerate() {
+        store.save_state(&me, &format!("triage.labels:{}", m.provider_message_id), Some(format!("[\"{}\"]", classes[i % 3]).as_bytes())).unwrap();
+        store.put_message(&me, m);
+    }
+    world.restart();
+    assert_eq!(world.label_rows().len(), N + 3, "loaded, and still Local only");
+    world.gmail("me").accepted.lock().unwrap().clear();
+    let gets = world.gmail("me").gets.load(Ordering::SeqCst);
+
+    world.own(Ownership::Mine);
+    decide(&world.hub(), "th-l2", &["fini.screener.allow"]);
+    // The window, which needs triage's lock for every key: how long it waits at most.
+    let (hub, stop) = (world.hub(), Arc::new(AtomicBool::new(false)));
+    let window = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let mut longest = Duration::ZERO;
+            while !stop.load(Ordering::SeqCst) {
+                let t = std::time::Instant::now();
+                drop(hub.triage.lock().unwrap());
+                longest = longest.max(t.elapsed());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            longest
+        }
+    });
+    let started = std::time::Instant::now();
+    world.tick();
+    let took = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let longest = window.join().unwrap();
+    let ops = world.gmail("me").accepted.lock().unwrap().clone();
+    eprintln!("{N} records: {} operations, the pass took {took:?}, the window waited {longest:?} at most", ops.len());
+    assert_eq!(world.label_rows(), Vec::<String>::new());
+    assert_eq!(world.fini_at_gmail("r0001"), ["Fini/Notification"]);
+    assert_eq!(world.fini_at_gmail("r4999"), ["Fini/Notification"]);
+    assert!(ops[0].message_ids == ["l2"], "the user's own change goes first: {:?}", ops[0]);
+    assert!(ops.len() <= 20, "{} operations", ops.len());
+    world.tick();
+    world.tick();
+    assert_eq!(world.gmail("me").accepted.lock().unwrap().len(), ops.len(), "once");
+    assert_eq!(world.gmail("me").gets.load(Ordering::SeqCst), gets, "and no message is fetched for it");
+    assert!(longest < Duration::from_millis(250), "the window waited {longest:?}");
+    integration::runtime::uninstall();
+}
+
+// ───────────────────────── a panic in one account's part of a pass ─────────────────────────
+
+/// What the test's panic says: a subject and an address, which no log may hold.
+const SECRET: &str = "Offer for Quentin from quentin@secret.example";
+const STOPPED: &str = "Fini couldn't sync dev@fini.example. It will try again by itself.";
+
+/// Two accounts with mail, synced. `dev`'s part of a pass comes first.
+fn two_accounts(tweak: impl Fn(&mut AccountInfo)) -> World {
+    let mut w = World::with(&[("dev", "DEV"), ("me", "ME")], tweak);
+    for (a, id) in [("dev", "d0"), ("dev", "d1"), ("me", "m0")] {
+        w.deliver(a, id, MailClass::Important);
+    }
+    w.tick_until_synced();
+    w.tick();
+    w
+}
+
+impl World {
+    /// `ms` pass and the integration ticks.
+    fn step(&mut self, ms: u64) {
+        self.clock.advance(ms);
+        let now = self.clock_ms();
+        self.rt.block_on(self.integ.tick(now));
+    }
+
+    fn holds(&self, account: &str) -> Vec<String> {
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let mut ids: Vec<String> = t.inbox.messages().filter(|(k, _)| k.account.as_str() == account).map(|(k, _)| k.message.as_str().to_string()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn state(&self, account: &str) -> SyncState {
+        self.hub().status.lock().unwrap()[&AccountId::new(account)].state.clone()
+    }
+
+    fn banners(&self) -> Vec<String> {
+        let texts = viewer(&self.hub()).banners().into_iter().map(|b| b.text).collect();
+        integration::runtime::uninstall();
+        texts
+    }
+}
+
+/// One account's pass panics, again and again: the other account syncs in the same pass
+/// and in the next, and the account that stopped says so and syncs again once it can.
+#[test]
+fn plt_18_a_panic_in_one_account_leaves_the_others_syncing() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    assert_eq!((w.holds("dev"), w.holds("me")), (vec!["d0".into(), "d1".into()], vec!["m0".into()]));
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    for n in 1..4 {
+        w.deliver("dev", &format!("late{n}"), MailClass::Important);
+        w.deliver("me", &format!("m{n}"), MailClass::Important);
+        w.tick();
+        assert_eq!(w.holds("me").len(), 1 + n, "the other account, pass {n}");
+        assert_eq!(w.holds("dev"), ["d0", "d1"], "its own mail stays");
+    }
+    assert_eq!((w.state("dev"), w.state("me")), (SyncState::Stopped { address: "dev@fini.example".into() }, SyncState::Ok));
+    assert_eq!(w.banners(), [STOPPED]);
+    let status = w.hub().status.lock().unwrap()[&AccountId::new("dev")].clone();
+    assert!(status.last_ok_ms.is_some(), "it has synced before");
+    assert_eq!(fini_app::views::activity::state_text(&status, 0).0, STOPPED);
+    assert_eq!(status.state.descriptor("Deverge").tooltip, STOPPED);
+
+    w.gmail("dev").panics.store(false, Ordering::SeqCst);
+    w.tick();
+    assert_eq!(w.holds("dev"), ["d0", "d1", "late1", "late2", "late3"]);
+    assert_eq!((w.state("dev"), w.banners()), (SyncState::Ok, vec![]));
+}
+
+/// It is left alone for longer after each panic, but not when the user asks for a sync.
+/// Once it has worked for a while, it starts from the shortest wait again.
+#[test]
+fn plt_18_an_account_that_panics_waits_longer_each_time() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let asked = |w: &World| w.gmail("dev").asked.load(Ordering::SeqCst);
+    // The seconds between one try and the next.
+    let gaps = |w: &mut World, seconds: usize| {
+        let (mut gaps, mut since) = (vec![], 0);
+        for _ in 0..seconds {
+            let before = asked(w);
+            w.step(1_000);
+            since += 1;
+            if asked(w) > before {
+                gaps.push(since);
+                since = 0;
+            }
+        }
+        gaps
+    };
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.tick();
+    assert_eq!(gaps(&mut w, 1_300), [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300], "five minutes at most");
+
+    let before = asked(&w);
+    w.hub().request(integration::Cmd::PollNow);
+    w.step(1_000);
+    assert_eq!(asked(&w), before + 1, "the user asked");
+
+    w.gmail("dev").panics.store(false, Ordering::SeqCst);
+    w.hub().request(integration::Cmd::PollNow);
+    w.step(1_000);
+    assert_eq!(w.state("dev"), SyncState::Ok);
+    for _ in 0..12 {
+        w.tick();
+    }
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.tick();
+    assert_eq!(gaps(&mut w, 8), [1, 2, 4], "it worked in between");
+}
+
+/// The log says which account and where in the code, and nothing of the panic's own words.
+#[test]
+fn plt_23_the_log_has_the_place_of_a_panic_and_no_mail() {
+    let _alone = timing_exclusive();
+    let dir = tempfile::tempdir().unwrap();
+    let ring = fini_platform::log::ActivityRing::new(500);
+    let sub = fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir.path()).unwrap(), ring.clone());
+    tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        let mut w = two_accounts(|_| {});
+        w.gmail("dev").panics.store(true, Ordering::SeqCst);
+        w.tick();
+    });
+    let file: String = std::fs::read_dir(dir.path()).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let line = file.lines().find(|l| l.contains("sync: stopped with a panic")).unwrap_or_else(|| panic!("{file}"));
+    assert!(line.contains("account=dev") && line.contains("tests/inbox.rs:"), "{line}");
+    for word in ["Quentin", "Offer", "secret.example", "dev@"] {
+        assert!(!file.contains(word), "{word} is in the log");
+        assert!(ring.lines().iter().all(|l| !l.text.contains(word)), "{word} is in Sync Activity");
+    }
+}
+
+/// Panics once, when the source of `id` is read while triage's lock is held.
+struct PanicsUnderTheLock {
+    inner: Arc<fini_sync::MemoryRawCache>,
+    hub: Arc<Hub>,
+    id: &'static str,
+    done: AtomicBool,
+}
+
+impl fini_sync::RawCache for PanicsUnderTheLock {
+    fn get(&self, account: &fini_provider::AccountId, id: &str) -> Option<Vec<u8>> {
+        if id == self.id && !self.done.load(Ordering::SeqCst) {
+            if self.hub.triage.try_lock().is_err() {
+                self.done.store(true, Ordering::SeqCst);
+                panic!("{SECRET}");
+            }
+        }
+        self.inner.get(account, id)
+    }
+    fn put(&self, account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
+        self.inner.put(account, id, raw)
+    }
+    fn remove(&self, account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        self.inner.remove(account, id)
+    }
+    fn contains(&self, account: &fini_provider::AccountId, id: &str) -> bool {
+        self.inner.contains(account, id)
+    }
+}
+
+/// A panic in the middle of new mail, with triage's lock held: the window still reads the
+/// model, the account's mail is loaded again and whole, new mail is still new (screened,
+/// and announced once), and what the user decided is kept.
+#[test]
+fn plt_18_an_account_caught_half_way_is_loaded_again() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|i| {
+        i.account.screener_on = true;
+        i.account.state_storage = fini_core::StateStorage::LocalOnly;
+    });
+    let (hub, dev) = (w.hub(), AccountId::new("dev"));
+    let old = fini_triage::ThreadKey { account: dev.clone(), thread: fini_core::ids::ThreadId::new("th-d0") };
+    let now = w.clock_ms();
+    {
+        let mut t = hub.triage.lock().unwrap();
+        t.reclassify(&old, MailClass::Marketing, false, now);
+        // Its label is on this Mac only.
+        let muted = fini_triage::ThreadKey { account: dev.clone(), thread: fini_core::ids::ThreadId::new("th-d1") };
+        t.act(fini_core::TriageAction::Mute, &[muted], now);
+        t.screener.account_mut(&dev).screened_in.insert(SenderKey::Address("friend@a.example".into()));
+    }
+    w.tick();
+    w.notes.0.lock().unwrap().clear();
+    let raw = Arc::new(PanicsUnderTheLock { inner: w.raw.clone(), hub: hub.clone(), id: "stranger", done: AtomicBool::new(false) });
+    hub.raw.install(raw.clone());
+    w.deliver("dev", "known", MailClass::Important);
+    let at = w.next_date + 500;
+    w.gmail("dev").deliver("stranger", ("Stranger", "who@strangers.example"), "Hello", "", None, at);
+    let decided = hub.triage.lock().unwrap().snapshot_account(&dev).to_bytes();
+    w.tick();
+    assert!(raw.done.load(Ordering::SeqCst), "it panicked under the lock");
+
+    assert_eq!(w.holds("dev"), ["d0", "d1", "known", "stranger"]);
+    assert_eq!(w.holds("me"), ["m0"]);
+    let labels = |id: &str| {
+        let t = hub.triage.lock().unwrap();
+        t.inbox.message(&fini_triage::MessageKey { account: dev.clone(), message: MessageId::new(id) }).unwrap().labels.clone()
+    };
+    assert!(labels("stranger").contains(&Label::Screener), "still new: {:?}", labels("stranger"));
+    assert!(labels("d0").contains(&Label::Class(MailClass::Marketing)), "{:?}", labels("d0"));
+    assert!(labels("d1").contains(&Label::Muted), "a label kept on this Mac: {:?}", labels("d1"));
+    {
+        let t = hub.triage.lock().unwrap();
+        assert_eq!(t.inbox.thread(&old).unwrap().class_override, Some(MailClass::Marketing));
+        assert_eq!(String::from_utf8(t.snapshot_account(&dev).to_bytes()), String::from_utf8(decided), "what the user decided");
+    }
+    let told: Vec<String> = w.notes.0.lock().unwrap().iter().map(|n| n.thread.thread.as_str().to_string()).collect();
+    assert_eq!(told.iter().filter(|t| *t == "th-known").count(), 1, "{told:?}");
+    w.step(1_000);
+    assert_eq!((w.state("dev"), w.banners()), (SyncState::Ok, vec![]));
+    // The labels kept on this Mac are still what a relaunch finds.
+    w.relaunch();
+    w.tick();
+    let hub = w.hub();
+    let t = hub.triage.lock().unwrap();
+    let labels = |id: &str| t.inbox.message(&fini_triage::MessageKey { account: dev.clone(), message: MessageId::new(id) }).unwrap().labels.clone();
+    assert!(labels("d0").contains(&Label::Class(MailClass::Marketing)));
+    assert!(labels("d1").contains(&Label::Muted));
+}
+
+/// A change its account cannot take waits, and is sent when it can. The other account's
+/// change does not wait for it.
+#[test]
+fn plt_18_a_change_that_panics_waits_and_holds_up_no_other_account() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let hub = w.hub();
+    let thread = |a: &str, id: &str| fini_triage::ThreadKey { account: AccountId::new(a), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    w.accts[0].store.panic_in(Some("enqueue"));
+    let now = w.clock_ms();
+    for k in [thread("dev", "d0"), thread("me", "m0")] {
+        hub.triage.lock().unwrap().act(fini_core::TriageAction::ToggleStar, &[k], now);
+    }
+    w.tick();
+    let starred = |w: &World, a: &str, id: &str| w.gmail(a).label_names(id).contains("STARRED");
+    assert!(starred(&w, "me", "m0"), "the other account's change");
+    assert!(matches!(w.state("dev"), SyncState::Stopped { .. }), "{:?}", w.state("dev"));
+    w.accts[0].store.panic_in(None);
+    w.tick();
+    w.tick();
+    assert!(starred(&w, "dev", "d0"));
+    let stars = w.gmail("dev").accepted.lock().unwrap().iter().filter(|op| op.add.iter().any(|l| l == "STARRED")).count();
+    assert_eq!(stars, 1, "once");
+    assert_eq!(w.state("dev"), SyncState::Ok);
+}
+
+/// One account's store panics as its decisions are written: the other's are written, and
+/// its own once it can.
+#[test]
+fn plt_18_a_panic_while_saving_loses_no_decision() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let hub = w.hub();
+    for a in ["dev", "me"] {
+        let mut t = hub.triage.lock().unwrap();
+        t.screener.account_mut(&AccountId::new(a)).screened_in.insert(SenderKey::Address("friend@a.example".into()));
+        t.mark_unsaved(&AccountId::new(a));
+    }
+    let saved = |w: &World, n: usize| {
+        use fini_sync::SyncStore as _;
+        let a = &w.accts[n];
+        a.store.saved_state(&a.id, integration::saved::STATE_KEY).unwrap().is_some_and(|b| String::from_utf8_lossy(&b).contains("friend@a.example"))
+    };
+    w.accts[0].store.panic_in(Some("save_states"));
+    w.tick();
+    assert_eq!((saved(&w, 0), saved(&w, 1)), (false, true));
+    w.accts[0].store.panic_in(None);
+    w.tick();
+    assert!(saved(&w, 0));
+}
+
+/// An account that waits after a panic can still be removed.
+#[test]
+fn plt_18_an_account_that_panicked_can_be_removed() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.tick();
+    w.hub().disconnect(AccountId::new("dev"));
+    w.step(100);
+    assert!(w.hub().removed.lock().unwrap().contains(&AccountId::new("dev")));
+    assert_eq!((w.holds("dev").len(), w.holds("me").len()), (0, 1));
+    w.tick();
+    assert!(!w.hub().status.lock().unwrap().contains_key(&AccountId::new("dev")));
+}
+
+/// A panic outside any account's part, here as an account is added: the loop goes on.
+#[test]
+fn plt_18_the_loop_goes_on_after_a_pass_that_panics() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let hub = w.hub();
+    let store = Arc::new(MemorySyncStore::new());
+    store.panic_in(Some("saved_state"));
+    let gmail = w.accts[1].gmail.clone();
+    let new = integration::engine::NewAccount { info: account("bad", "BAD"), provider: gmail.clone(), store, auth: w.accts[1].auth.clone(), clock: w.clock.clone() };
+    hub.adds.lock().unwrap().push(new);
+    w.clock.advance(31_000);
+    w.deliver("me", "after", MailClass::Important);
+    let sync = integration::runtime::start(std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults())));
+    let t0 = Instant::now();
+    let there = || hub.triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == "after");
+    while !there() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the loop stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!sync.is_finished());
+    sync.abort();
+}
+
+// ---- One name per account (D215) -----------------------------------------
+
+/// Two accounts with one name: every place shows their addresses, and a click
+/// on the second row is the second account. A new name brings both names back.
+#[test]
+fn set_07_equal_names_reach_the_windows_as_addresses() {
+    let mut world = World::new(&[("one", "Personal"), ("two", "Personal")]);
+    world.tick();
+    for a in ["one", "two"] {
+        world.deliver(a, &format!("m-{a}"), MailClass::Important);
+    }
+    let mut settings = fini_app::settings::Settings::default();
+    for id in ["one", "two"] {
+        settings.add_account(id, ProviderKind::Gmail, &format!("{id}@fini.example"), "Personal", Ownership::Mine);
+    }
+    let hub = world.hub();
+    integration::runtime::apply_settings(&hub, &settings);
+    world.tick();
+    let mut w = viewer(&hub);
+    let second = (0..w.sidebar().len()).filter(|&i| w.sidebar_account(i).is_some()).nth(1).unwrap();
+    assert_eq!(w.sidebar()[second].0, "two@fini.example");
+    w.click_sidebar(second);
+    assert_eq!(w.filter, [AccountId::new("two")]);
+    assert_eq!(w.filter_tokens()[0].name, "two@fini.example");
+    let mut said: Vec<String> = world.notes.0.lock().unwrap().iter().map(|n| n.account.clone()).collect();
+    said.sort();
+    assert_eq!(said, ["one@fini.example", "two@fini.example"], "notifications");
+    // Search: by the name they share, and by the address.
+    let backend = integration::search::HubBackend::new(hub.clone());
+    let found = |v: &str| fini_app::search::live::Backend::accounts(&backend).iter().filter(|(a, _)| a.matches(v)).map(|(a, _)| a.id.to_string()).collect::<Vec<_>>();
+    assert_eq!((found("personal").len(), found("two@fini.example")), (2, vec!["two".to_string()]));
+
+    settings.account_mut("two").unwrap().name = "Second".into();
+    integration::runtime::apply_settings(&hub, &settings);
+    let names: Vec<String> = viewer(&hub).shared.borrow().mailbox.accounts.iter().map(|a| a.name()).collect();
+    assert_eq!(names, ["Personal", "Second"]);
+}
+
+/// The heading over the saved searches is not the account that has its name.
+#[test]
+fn win_22_an_account_named_searches_is_not_the_heading() {
+    let world = World::new(&[("one", "Searches")]);
+    let w = viewer(&world.hub());
+    w.shared.borrow_mut().mailbox.saved_searches.push("from:ana".into());
+    let rows = w.sidebar();
+    let named: Vec<Option<AccountId>> = (0..rows.len()).filter(|&i| rows[i].0 == "Searches").map(|i| w.sidebar_account(i)).collect();
+    assert_eq!(named, [None, Some(AccountId::new("one"))]);
+}
+
+// ───────────────────────── changes Gmail refuses (REQ-TRI-24, D216) ─────────────────────────
+
+impl World {
+    /// One account, "me", with its first sync finished and nothing waiting.
+    fn quiet(ids: &[&str]) -> World {
+        let mut world = World::new(&[("me", "ME")]);
+        ids.iter().for_each(|id| world.deliver("me", id, MailClass::Important));
+        world.tick_until_synced();
+        world.tick();
+        assert_eq!(world.waits(), 0, "set-up: nothing waits");
+        world
+    }
+    fn waits(&self) -> usize {
+        self.integ.outbox_len(&AccountId::new("me"))
+    }
+    fn refuse(&self, label: &str) {
+        self.gmail("me").s.lock().unwrap().refuse.insert(label.into());
+    }
+    /// The user acts on the thread of `id`, and the change goes into the outbox.
+    fn act(&mut self, id: &str, action: TriageAction) {
+        act(&self.hub(), id, action);
+        self.integ.flush(self.clock_ms());
+    }
+    /// One change of one label goes into the outbox, also when the mail is so already.
+    fn change(&mut self, ids: &[&str], label: Label, on: bool) {
+        {
+            let hub = self.hub();
+            let mut t = hub.triage.lock().unwrap();
+            let me = AccountId::new("me");
+            let set = |yes: bool| if yes { BTreeSet::from([label.clone()]) } else { BTreeSet::new() };
+            let of = |id: &&str| (me.clone(), LabelDelta { message: fini_core::ids::MessageId::new(*id), add: set(on), remove: set(!on) });
+            let deltas: Vec<_> = ids.iter().map(of).collect();
+            deltas.iter().for_each(|(a, d)| t.inbox.apply_delta(a, d));
+            t.queue.enqueue("Test", deltas.clone(), deltas, HashMap::new());
+        }
+        self.integ.flush(self.clock_ms());
+    }
+    /// Whether a label is on a mail: in the window's model, in the cache, at Gmail. `None`:
+    /// the mail is not in the window.
+    fn has(&self, id: &str, label: Label) -> (Option<bool>, bool, bool) {
+        let me = AccountId::new("me");
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let shown = t.inbox.message(&fini_triage::MessageKey { account: me.clone(), message: fini_core::ids::MessageId::new(id) }).map(|m| m.labels.contains(&label));
+        (shown, self.integ.cached_labels(&me, id).contains(&label), self.gmail("me").label_names(id).contains(&label.name()))
+    }
+    fn said(&self) -> Vec<String> {
+        self.hub().triage.lock().unwrap().banners.clone()
+    }
+}
+
+fn act(hub: &Hub, id: &str, action: TriageAction) {
+    let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    hub.triage.lock().unwrap().act(action, &[k], 0);
+}
+
+const ON: (Option<bool>, bool, bool) = (Some(true), true, true);
+const OFF: (Option<bool>, bool, bool) = (Some(false), false, false);
+
+/// A change that waited over a quit and is refused at the launch is undone and said, and
+/// the mail is there; one that Gmail takes stays.
+#[test]
+fn tri_24_a_change_refused_after_a_relaunch_is_undone_and_said() {
+    let _shared = timing_shared();
+    for refused in [true, false] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        assert_eq!(world.waits(), 1, "set-up: the star waits");
+        if refused {
+            world.refuse("STARRED");
+        }
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.waits(), 0, "set-up: Gmail answered");
+        let w = viewer(&world.hub());
+        let th = fini_core::ids::ThreadId::new("th-a");
+        assert!(w.shared.borrow().mailbox.in_inbox(&th), "refused {refused}: the mail is in the window");
+        assert_eq!(w.shared.borrow().mailbox.is_starred(&th), !refused);
+        let said: Vec<String> = w.banners().into_iter().map(|b| b.text).filter(|b| b.contains("refused")).collect();
+        let want = ["Couldn't apply Star to 1 thread: the server refused it (403)".to_string()];
+        assert_eq!(said, want[..usize::from(refused)]);
+        for _ in 0..5 {
+            assert_eq!(world.has("a", Label::Starred), if refused { OFF } else { ON }, "refused {refused}");
+            world.tick();
+        }
+        assert_eq!(world.said().len(), usize::from(refused), "said once");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Of two changes to one mail the refused one is undone, not the newest.
+#[test]
+fn tri_24_the_refused_change_is_undone_not_the_newest() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::ToggleStar);
+    world.act("a", TriageAction::Done);
+    assert_eq!(world.waits(), 2, "set-up: both wait");
+    world.refuse("STARRED");
+    world.tick();
+    assert_eq!((world.has("a", Label::Starred), world.has("a", Label::Inbox)), (OFF, OFF));
+    assert_eq!(world.said(), ["Couldn't apply Star to 1 thread: the server refused it (403)"]);
+    integration::runtime::uninstall();
+}
+
+/// Every order of three changes to one label, on mail that has it and mail that does not,
+/// with every answer Gmail can give, also when the connection drops part of the way, with
+/// and without a relaunch before: at once Fini shows what Gmail has with the changes that
+/// still wait, and in the end what Gmail has. Each refusal is said once.
+#[test]
+fn tri_24_after_any_refusal_fini_shows_what_gmail_has_and_what_waits() {
+    let _shared = timing_shared();
+    use Answer::{Drop, No, Yes};
+    let mut answers: Vec<Vec<Answer>> = vec![vec![]];
+    let mut open = answers.clone();
+    for _ in 0..3 {
+        open = open.iter().flat_map(|a| [Yes, No].map(|x| [a.clone(), vec![x]].concat())).collect();
+        answers.extend(open.iter().cloned());
+    }
+    let mut wrong = vec![];
+    for had in [false, true] {
+        for order in 0..8u8 {
+            let changes: Vec<bool> = (0..3).map(|i| order >> i & 1 == 1).collect();
+            for relaunch in [false, true] {
+                for (got, later) in answers.iter().flat_map(|a| [(a, Yes), (a, No)]).filter(|(a, later)| a.contains(&No) && (*later == Yes || a.len() < 3)) {
+                    let mut world = World::quiet(&["a"]);
+                    if had {
+                        world.elsewhere("a", &["STARRED"], &[]);
+                        world.tick();
+                    }
+                    changes.iter().for_each(|on| world.change(&["a"], Label::Starred, *on));
+                    if relaunch {
+                        world.relaunch();
+                    }
+                    let mut script: VecDeque<Answer> = got.iter().copied().collect();
+                    if got.len() < 3 {
+                        script.push_back(Drop);
+                    }
+                    *world.gmail("me").answers.lock().unwrap() = script;
+                    world.tick();
+                    let at_gmail = got.iter().zip(&changes).filter(|(a, _)| **a == Yes).map(|(_, on)| *on).last().unwrap_or(had);
+                    let now = changes[got.len()..].last().copied().unwrap_or(at_gmail);
+                    let refused = got.iter().filter(|a| **a == No).count();
+                    let first = (world.has("a", Label::Starred), world.waits(), world.said().len());
+                    if later == No {
+                        world.refuse("STARRED");
+                    }
+                    for _ in 0..6 {
+                        world.tick();
+                    }
+                    let last = (world.has("a", Label::Starred), world.waits(), world.said().len());
+                    let (end, all) = if later == Yes { (now, refused) } else { (at_gmail, refused + 3 - got.len()) };
+                    let want = (((Some(now), now, at_gmail), 3 - got.len(), refused), ((Some(end), end, end), 0, all));
+                    if (first, last) != want {
+                        wrong.push(format!("had {had}, {changes:?}, relaunch {relaunch}, {got:?}, then {later:?}: {:?}, not {want:?}", (first, last)));
+                    }
+                }
+            }
+        }
+    }
+    integration::runtime::uninstall();
+    assert!(wrong.is_empty(), "{} wrong, such as {:#?}", wrong.len(), &wrong[..wrong.len().min(8)]);
+}
+
+/// A change Gmail took some syncs ago does not come back with a refusal of the same one.
+#[test]
+fn tri_24_an_older_equal_change_is_not_mistaken_for_the_refused_one() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    for _ in 0..2 {
+        world.act("a", TriageAction::ToggleStar);
+        world.tick();
+    }
+    world.refuse("STARRED");
+    world.act("a", TriageAction::ToggleStar);
+    for _ in 0..6 {
+        world.tick();
+        assert_eq!(world.has("a", Label::Starred), OFF);
+    }
+    assert_eq!(world.said().len(), 1);
+    integration::runtime::uninstall();
+}
+
+/// The same star, set on the phone before Gmail refuses Fini's, stays.
+#[test]
+fn tri_24_a_change_made_elsewhere_survives_the_undo() {
+    let _shared = timing_shared();
+    for relaunch in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        world.elsewhere("a", &["STARRED"], &[]);
+        world.refuse("STARRED");
+        if relaunch {
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!(world.has("a", Label::Starred), ON, "relaunch {relaunch}");
+        assert_eq!(world.said().len(), 1);
+    }
+    integration::runtime::uninstall();
+}
+
+/// A change that waited over a relaunch and is accepted holds against a late report of the
+/// labels before it, as one made since the launch does.
+#[test]
+fn tri_24_a_late_report_does_not_undo_a_change_that_waited_over_a_relaunch() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::ToggleStar);
+    world.relaunch();
+    world.tick();
+    {
+        let mut s = world.gmail("me").s.lock().unwrap();
+        s.hid += 1;
+        let h = s.hid;
+        s.history.push((h, Change::LabelsRemoved { provider_message_id: "a".into(), mailbox_ids: vec!["STARRED".into()] }));
+    }
+    world.tick();
+    assert_eq!(world.has("a", Label::Starred).0, Some(true));
+    integration::runtime::uninstall();
+}
+
+/// While one mail's change keeps waiting, the refusal of another's is undone and said, once.
+#[test]
+fn tri_24_a_refusal_does_not_wait_for_other_mail() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a", "b", "c"]);
+    world.act("a", TriageAction::ToggleStar);
+    world.act("b", TriageAction::Done);
+    world.act("c", TriageAction::Done);
+    let answers = |world: &World, a: &[Answer]| *world.gmail("me").answers.lock().unwrap() = a.iter().copied().collect();
+    answers(&world, &[Answer::No, Answer::Yes, Answer::Drop]);
+    world.tick();
+    for pass in 0..3 {
+        assert_eq!((world.has("a", Label::Starred), world.has("b", Label::Inbox), world.waits()), (OFF, OFF, 1), "pass {pass}");
+        assert_eq!(world.has("c", Label::Inbox), (Some(false), false, true), "pass {pass}: still waits, and shows");
+        assert_eq!(world.said().len(), 1, "pass {pass}: said once");
+        answers(&world, &[Answer::Drop; 9]);
+        world.tick();
+        world.tick();
+    }
+    integration::runtime::uninstall();
+}
+
+/// Fini is gone between Gmail's answer and the end of the undo, or before it is said. The
+/// next launch does both, once, and what Gmail took of the same mail holds.
+#[test]
+fn tri_24_a_crash_around_a_refusal_loses_nothing() {
+    let _shared = timing_shared();
+    for (at, reading) in [("the answer is not saved", false), ("the user is not told", true)] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::Done);
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::ToggleStar);
+        *world.gmail("me").answers.lock().unwrap() = [Answer::No, Answer::Yes, Answer::No, Answer::No].into();
+        match reading {
+            true => world.gmail("me").panics.store(true, Ordering::SeqCst),
+            false => world.accts[0].store.panic_in(Some("rewrite_outbox")),
+        }
+        world.tick();
+        world.gmail("me").panics.store(false, Ordering::SeqCst);
+        world.accts[0].store.panic_in(None);
+        if !reading {
+            // Asked again after the launch, and answered the same.
+            *world.gmail("me").answers.lock().unwrap() = [Answer::No, Answer::Yes, Answer::No, Answer::No].into();
+        }
+        assert_eq!(world.said().len(), 0, "set-up: {at}");
+        world.relaunch();
+        for _ in 0..6 {
+            world.tick();
+            assert_eq!((world.has("a", Label::Starred), world.has("a", Label::Inbox)), (OFF, OFF), "{at}");
+            assert_eq!((world.said().len(), world.waits()), (3, 0), "{at}: each said once");
+        }
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.said().len(), 0, "{at}: not again at the next launch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// The user was told, but the refused changes cannot be taken out of the outbox for some
+/// passes: each is said once, also when the account is connected again meanwhile, and they
+/// go as soon as it can be saved.
+#[test]
+fn tri_24_a_refusal_is_said_once_while_the_outbox_cannot_be_saved() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    for (panics, again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let at = format!("panics {panics}, connected again {again}");
+        let mut world = World::quiet(&["a", "b"]);
+        world.refuse("STARRED");
+        world.act("a", TriageAction::ToggleStar);
+        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).len();
+        // The answer is saved; what comes after is not.
+        world.accts[0].store.fail_outbox_saves(Some(1), panics);
+        for pass in 0..5 {
+            world.tick();
+            assert_eq!((world.said().len(), saved(&world)), (1, 1), "{at}, pass {pass}: said, and still saved");
+            if again && pass == 2 {
+                let a = &world.accts[0];
+                world.integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), world.clock.clone());
+            }
+        }
+        world.accts[0].store.fail_outbox_saves(None, false);
+        // After five panics in a row the account waits a while.
+        for _ in 0..4 {
+            world.tick();
+        }
+        assert_eq!((world.said().len(), saved(&world)), (1, 0), "{at}: taken out, and not said again");
+        assert_eq!(world.has("a", Label::Starred), OFF, "{at}");
+        // The next refusal is said as usual.
+        world.act("b", TriageAction::ToggleStar);
+        world.tick();
+        assert_eq!((world.said().len(), saved(&world)), (2, 0), "{at}: the next one");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Gmail's answers cannot be saved for some passes: nothing is said and nothing is lost,
+/// what the user changes meanwhile included. Once they can be, each refusal is said once.
+#[test]
+fn tri_24_answers_that_cannot_be_saved_are_asked_for_again() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    for panics in [false, true] {
+        let mut world = World::quiet(&["a", "b"]);
+        world.refuse("STARRED");
+        world.act("a", TriageAction::ToggleStar);
+        world.act("a", TriageAction::Done);
+        world.act("b", TriageAction::ToggleStar);
+        world.accts[0].store.fail_outbox_saves(Some(0), panics);
+        for pass in 0..4 {
+            world.tick();
+            if pass == 1 {
+                world.act("b", TriageAction::Done);
+            }
+            let seen = (world.has("a", Label::Starred).0, world.has("a", Label::Inbox).0, world.has("b", Label::Starred).0);
+            println!("panics {panics}, pass {pass}: a starred, a in the inbox, b starred {seen:?}, {:?}", world.state("me"));
+            assert_eq!((world.said().len(), world.waits()), (0, if pass == 0 { 3 } else { 4 }), "panics {panics}, pass {pass}: all wait");
+        }
+        world.accts[0].store.fail_outbox_saves(None, false);
+        for _ in 0..12 {
+            world.tick();
+        }
+        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).len()), (2, 0), "panics {panics}: each said once");
+        for id in ["a", "b"] {
+            assert_eq!((world.has(id, Label::Starred), world.has(id, Label::Inbox)), (OFF, OFF), "panics {panics}: {id}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// What the user changes while Gmail refuses an older change stays in the window, and
+/// reaches Gmail.
+#[test]
+fn tri_24_a_newer_change_made_during_the_undo_holds() {
+    let _shared = timing_shared();
+    for relaunch in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::ToggleStar);
+        if relaunch {
+            // Loaded before Gmail is asked: offline at first.
+            world.gmail("me").offline.store(true, Ordering::SeqCst);
+            world.relaunch();
+            world.tick();
+            world.gmail("me").offline.store(false, Ordering::SeqCst);
+        }
+        *world.gmail("me").answers.lock().unwrap() = [Answer::No, Answer::No].into();
+        let hub = world.hub();
+        *world.gmail("me").meanwhile.lock().unwrap() = Some(Box::new(move || {
+            act(&hub, "a", TriageAction::ToggleStar);
+            act(&hub, "a", TriageAction::ToggleStar);
+        }));
+        world.tick();
+        assert!(world.gmail("me").meanwhile.lock().unwrap().is_none(), "set-up: the user was busy meanwhile");
+        assert_eq!(world.has("a", Label::Starred).0, Some(true), "relaunch {relaunch}: the newer star shows");
+        assert_eq!(world.said().len(), 1, "relaunch {relaunch}");
+        for _ in 0..6 {
+            world.tick();
+            assert_eq!(world.has("a", Label::Starred), ON, "relaunch {relaunch}");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// One refused change of several mails, one of them deleted at Gmail meanwhile: the others
+/// are undone and counted, also at a launch, before any is loaded.
+#[test]
+fn tri_24_a_refused_change_of_several_mails_leaves_a_deleted_one_out() {
+    let _shared = timing_shared();
+    for relaunch in [false, true] {
+        let mut world = World::quiet(&["a", "b", "c"]);
+        world.elsewhere("c", &["STARRED"], &[]);
+        world.tick();
+        world.change(&["a", "b", "c"], Label::Starred, true);
+        world.gmail("me").erase("b");
+        if relaunch {
+            world.relaunch();
+        }
+        world.tick();
+        world.tick();
+        assert_eq!(world.has("a", Label::Starred), OFF, "relaunch {relaunch}");
+        assert_eq!(world.has("b", Label::Starred), (None, false, false), "relaunch {relaunch}");
+        assert_eq!(world.has("c", Label::Starred), ON, "relaunch {relaunch}: it had the star before");
+        assert_eq!(world.said(), ["Couldn't apply Star to 2 threads: the server refused it (404)"], "relaunch {relaunch}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// An account made Local only with changes waiting, over a relaunch: Fini's own labels are
+/// kept here and not sent, and a refusal of the rest is undone.
+#[test]
+fn tri_24_a_refusal_after_the_switch_to_local_only_keeps_finis_labels() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    let asked = world.fini_asked();
+    world.act("l1", TriageAction::Reclassify(MailClass::Marketing));
+    world.act("l1", TriageAction::ToggleStar);
+    assert_eq!(world.waits(), 2, "set-up: a class and a star wait");
+    world.refuse("STARRED");
+    world.own_and_die(Ownership::Client);
+    for launch in 0..2 {
+        assert_eq!(world.lists("l1"), MARKETING, "launch {launch}");
+        assert_eq!(world.has("l1", Label::Starred), OFF, "launch {launch}");
+        assert_eq!(world.said().len(), 1 - launch, "launch {launch}");
+        world.restart();
+    }
+    assert_eq!(world.fini_asked(), asked, "no Fini label is sent");
+    integration::runtime::uninstall();
+}
+
+/// The notice of a refused class does not say that the class was undone.
+#[test]
+fn tri_24_the_notice_of_a_refused_class_says_what_is_true() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.refuse("Fini/Marketing");
+    world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+    world.tick();
+    assert_eq!(world.said(), ["Couldn't apply the change to 1 thread: the server refused it (403)"]);
+    integration::runtime::uninstall();
+}
+
+// ───────────────────────── a message Fini cannot read ─────────────────────────
+
+const STRANGER: (&str, &str) = ("Stranger", "who@strangers.example");
+
+impl World {
+    /// Mail for "dev" that stops Fini's code at `step` each time it is read.
+    fn odd(&mut self, id: &str, step: &str, from: (&str, &str)) {
+        self.next_date += 1000;
+        let raw = format!("From: {} <{}>\r\nTo: {ME}\r\nSubject: Quentin's Offer\r\n\r\nhello fini-test-fault:{step};\r\n", from.0, from.1);
+        self.gmail("dev").deliver(id, from, "Quentin's Offer", "", Some(raw), self.next_date);
+    }
+    /// A later Fini can read it: its source no longer stops anything.
+    fn mend(&self, id: &str) {
+        let mut s = self.gmail("dev").s.lock().unwrap();
+        let m = s.messages.get_mut(id).unwrap();
+        m.raw = String::from_utf8(m.raw.clone()).unwrap().replace("fini-test-fault", "nothing").into_bytes();
+        if fini_sync::RawCache::contains(&*self.raw, &AccountId::new("dev"), id) {
+            fini_sync::RawCache::put(&*self.raw, &AccountId::new("dev"), id, &m.raw);
+        }
+    }
+    fn again(&mut self) {
+        self.relaunch();
+        for _ in 0..4 {
+            self.tick();
+        }
+    }
+    fn unsorted(&self, id: &str) -> bool {
+        self.hub().triage.lock().unwrap().inbox.unsorted(&AccountId::new("dev"), &fini_core::ids::MessageId::new(id))
+    }
+    fn fini_labels(&self, id: &str) -> Vec<String> {
+        self.gmail("dev").label_names(id).into_iter().filter(|l| l.starts_with("Fini/")).collect()
+    }
+    fn views(&self, id: &str) -> Vec<View> {
+        let v = listed_in(&self.hub(), &format!("th-{id}"));
+        integration::runtime::uninstall();
+        v
+    }
+    /// The details panel's line on where the message shows.
+    fn panel(&self, id: &str) -> String {
+        let _shown = viewer(&self.hub());
+        let line = fini_app::reader::classified_as(&fini_core::ids::MessageId::new(id), None).unwrap();
+        integration::runtime::uninstall();
+        line
+    }
+    fn told(&self, id: &str) -> usize {
+        self.notes.0.lock().unwrap().iter().filter(|n| n.thread.thread.as_str() == format!("th-{id}")).count()
+    }
+}
+
+/// A message Fini cannot read or sort is listed with what its row says, beside the
+/// others, also after a relaunch.
+#[test]
+fn tri_50_a_message_fini_cannot_read_is_listed_beside_the_rest() {
+    let _shared = timing_shared();
+    for step in ["parse", "sort", "parts", "headers"] {
+        let mut w = two_accounts(|_| {});
+        // Headers are read again only where the row has no sender.
+        if step == "headers" {
+            w.gmail("dev").bare.lock().unwrap().extend(["bad".to_string(), "bad2".to_string()]);
+        }
+        for n in 0..60 {
+            w.deliver("dev", &format!("old{n:02}"), MailClass::Important);
+        }
+        w.tick();
+        w.odd("bad", step, STRANGER);
+        w.odd("bad2", step, STRANGER);
+        w.deliver("dev", "after", MailClass::Important);
+        w.deliver("me", "m1", MailClass::Important);
+        w.tick();
+        // The changes this made go to Gmail.
+        w.tick();
+        for when in ["at once", "after a relaunch"] {
+            assert_eq!((w.holds("dev").len(), w.holds("me").len()), (65, 2), "{step}, {when}");
+            assert_eq!((w.state("dev"), w.banners()), (SyncState::Ok, vec![]), "{step}, {when}");
+            // Files that cannot be listed are no reason not to sort it.
+            let sorted = step == "parts";
+            assert_eq!(w.unsorted("bad"), !sorted, "{step}, {when}");
+            assert_eq!(w.fini_labels("bad").len(), usize::from(sorted), "{step}, {when}");
+            if !sorted {
+                assert_eq!(w.views("bad"), [View::Inbox, View::Important], "{step}, {when}");
+                let hub = w.hub();
+                assert!(hub.triage.lock().unwrap().inbox.possibly_critical(&fini_triage::ThreadKey::new("dev", "th-bad")));
+                assert_eq!(w.panel("bad"), "Shown in Important · Fini couldn't sort this message");
+            }
+            w.again();
+        }
+    }
+}
+
+/// It is announced once, as Important mail, and not again when Fini can read it: then it
+/// goes to its own lane, and Gmail gets its class.
+#[test]
+fn tri_50_a_message_read_later_is_announced_once_and_takes_its_lane() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    w.odd("bad", "parse", ("Shop", "news@shop.example"));
+    w.tick();
+    assert_eq!(w.told("bad"), 1);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!(w.told("bad"), 1);
+    w.mend("bad");
+    w.relaunch();
+    w.hub().triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address("news@shop.example".into()), MailClass::Marketing);
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert!(!w.unsorted("bad"));
+    assert_eq!((w.views("bad"), w.told("bad")), (vec![View::Other, View::Marketing], 0));
+    assert_eq!(w.fini_labels("bad"), ["Fini/Marketing"]);
+}
+
+/// The Screener and a block go by the address, which the row has.
+#[test]
+fn tri_50_the_screener_and_a_block_hold_for_a_message_fini_cannot_read() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|i| i.account.screener_on = true);
+    let dev = AccountId::new("dev");
+    let spam = SenderKey::Address("spam@x.example".into());
+    w.hub().triage.lock().unwrap().screener.account_mut(&dev).set_decision(spam, Some(fini_triage::Decision::Out));
+    w.hub().triage.lock().unwrap().mark_unsaved(&dev);
+    w.odd("bad", "parse", STRANGER);
+    w.odd("out", "parse", ("Spam", "spam@x.example"));
+    let at = w.next_date + 500;
+    w.gmail("dev").deliver("stranger", ("Other", "other@strangers.example"), "Hello", "", None, at);
+    w.tick();
+    w.tick();
+    for when in ["at once", "after a relaunch", "once it can be read"] {
+        assert_eq!(w.views("bad"), [View::Screener], "{when}");
+        assert_eq!(w.views("stranger"), [View::Screener], "{when}");
+        assert_eq!(w.views("out"), [View::ScreenedOut], "{when}");
+        if when == "at once" {
+            assert_eq!(w.fini_labels("bad"), ["Fini/Screener"]);
+            assert_eq!(w.fini_labels("out"), ["Fini/Screened Out"]);
+            assert_eq!(w.told("bad"), 1, "possibly critical mail in the Screener is announced");
+            assert_eq!(w.panel("bad"), "Shown in the Screener · Fini couldn't sort this message");
+            // Read there, and nothing decided: its sender is still new.
+            let delta = LabelDelta { message: fini_core::ids::MessageId::new("bad"), add: [].into(), remove: [Label::Unread].into() };
+            {
+                let hub = w.hub();
+                let mut t = hub.triage.lock().unwrap();
+                t.inbox.apply_delta(&dev, &delta);
+                t.queue.enqueue("Test", vec![(dev.clone(), delta.clone())], vec![(dev.clone(), delta)], HashMap::new());
+            }
+            w.tick();
+            w.tick();
+            assert!(!w.gmail("dev").label_names("bad").contains("UNREAD"));
+        } else {
+            w.mend("bad");
+        }
+        w.again();
+    }
+    assert!(w.fini_labels("bad").len() == 2 && !w.unsorted("bad"), "{:?}", w.fini_labels("bad"));
+}
+
+/// A row that came with neither sender nor source: each launch asks for the source, it is
+/// sorted when it comes, and the row gets what it lacked.
+#[test]
+fn prv_42_a_row_without_a_sender_is_filled_when_its_source_comes() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    for of in [&w.gmail("dev").bare, &w.gmail("dev").raw_fails] {
+        of.lock().unwrap().insert("bad".into());
+    }
+    w.odd("bad", "nothing", ("Quentin", "quentin@secret.example"));
+    for _ in 0..12 {
+        w.tick();
+    }
+    let given_up = w.sources_asked("bad");
+    assert!(w.unsorted("bad") && w.fini_labels("bad").is_empty() && w.to_come() == 0, "given up in this launch");
+    w.tick();
+    assert_eq!(w.sources_asked("bad"), given_up);
+    w.again();
+    assert!(w.sources_asked("bad") > given_up && w.to_come() == 1, "the next launch asks again");
+    w.gmail("dev").raw_fails.lock().unwrap().clear();
+    for _ in 0..4 {
+        w.tick();
+    }
+    let sender = |w: &World| {
+        let hub = w.hub();
+        let t = hub.triage.lock().unwrap();
+        let m = t.inbox.message(&fini_triage::MessageKey { account: AccountId::new("dev"), message: fini_core::ids::MessageId::new("bad") }).unwrap();
+        (m.from.email.clone(), m.subject.clone())
+    };
+    let whole = ("quentin@secret.example".to_string(), "Quentin's Offer".to_string());
+    assert_eq!((sender(&w), w.unsorted("bad"), w.to_come()), (whole.clone(), false, 0));
+    assert_eq!(w.told("bad"), 0, "not new any more");
+    let asked = w.sources_asked("bad");
+    w.again();
+    assert_eq!((sender(&w), w.sources_asked("bad")), (whole, asked), "the row is stored, and the source is not asked for again");
+}
+
+/// Old mail without a class is not mail whose source is missing: a launch asks for none.
+/// Inbox mail that can be sorted asks at most once, when it gets its class (REQ-PRV-42).
+#[test]
+fn prv_41_old_mail_without_a_class_asks_for_no_source() {
+    use fini_sync::SyncStore as _;
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    let dev = AccountId::new("dev");
+    for n in 0..80 {
+        let mut row = w.accts[0].store.message(&dev, "d0").unwrap();
+        row.provider_message_id = format!("arch{n}");
+        row.provider_thread_id = format!("th-arch{n}");
+        row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["CATEGORY_UPDATES".to_string()]).unwrap();
+        (row.from, row.subject) = if n % 2 == 0 { (None, None) } else { (row.from, row.subject) };
+        w.accts[0].store.put_message(&dev, row);
+    }
+    let asked = w.gmail("dev").raw_order.lock().unwrap().len();
+    for _ in 0..2 {
+        w.again();
+        assert_eq!(w.holds("dev").len(), 82);
+        assert_eq!((w.gmail("dev").raw_order.lock().unwrap().len(), w.to_come()), (asked, 0));
+    }
+    // Inbox mail whose class was taken off: "d0" has its source here, "d1" has not.
+    for id in ["d0", "d1"] {
+        let mut row = w.accts[0].store.message(&dev, id).unwrap();
+        row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["INBOX".to_string()]).unwrap();
+        w.accts[0].store.put_message(&dev, row);
+        w.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().labels = ["INBOX".to_string()].into();
+    }
+    fini_sync::RawCache::remove(&*w.raw, &dev, "d1").unwrap();
+    let before = (w.sources_asked("d0"), w.sources_asked("d1"));
+    for _ in 0..3 {
+        w.again();
+        assert_eq!((w.sources_asked("d0"), w.sources_asked("d1"), w.to_come()), (before.0, before.1 + 1, 0));
+        assert!(!w.unsorted("d0") && !w.unsorted("d1"));
+    }
+}
+
+/// A Local-only account's labels are nowhere but on this Mac.
+#[test]
+fn tri_47_local_only_labels_outlive_a_message_fini_cannot_read() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|i| i.account.state_storage = fini_core::StateStorage::LocalOnly);
+    let dev = AccountId::new("dev");
+    let k = fini_triage::ThreadKey::new("dev", "th-d0");
+    w.hub().triage.lock().unwrap().act(fini_core::TriageAction::Mute, &[k], 0);
+    w.tick();
+    let labels = |w: &World| w.hub().triage.lock().unwrap().inbox.message(&fini_triage::MessageKey { account: dev.clone(), message: fini_core::ids::MessageId::new("d0") }).unwrap().labels.clone();
+    let before = labels(&w);
+    assert!(before.contains(&Label::Muted) && fini_core::class::class_of(&before).is_some());
+    let clean = fini_sync::RawCache::get(&*w.raw, &dev, "d0").unwrap();
+    for (when, raw) in [("stopped", [&clean[..], b"fini-test-fault:parse;"].concat()), ("stopped again", [&clean[..], b"fini-test-fault:sort;"].concat()), ("read", clean.clone())] {
+        fini_sync::RawCache::put(&*w.raw, &dev, "d0", &raw);
+        w.again();
+        assert_eq!((labels(&w), w.unsorted("d0")), (before.clone(), when != "read"), "{when}");
+    }
+    assert!(w.fini_labels("d0").is_empty());
+}
+
+/// A fault of the store is not a fault of the message (D214): nothing is listed as if
+/// it could not be read.
+#[test]
+fn plt_18_a_store_that_stops_makes_no_message_unreadable() {
+    let _shared = timing_shared();
+    let mut w = two_accounts(|_| {});
+    w.accts[0].store.panic_in(Some("local_auth"));
+    w.relaunch();
+    w.tick();
+    assert!(matches!(w.state("dev"), SyncState::Stopped { .. }));
+    assert_eq!((w.holds("dev").len(), w.holds("me").len()), (0, 1));
+    w.accts[0].store.panic_in(None);
+    for _ in 0..4 {
+        w.tick();
+    }
+    assert_eq!((w.holds("dev"), w.unsorted("d0")), (vec!["d0".into(), "d1".into()], false));
+}
+
+/// The log says which account and where in the code, and nothing of the message.
+#[test]
+fn plt_23_the_log_has_the_place_and_nothing_of_a_message_fini_cannot_read() {
+    let _alone = timing_exclusive();
+    let dir = tempfile::tempdir().unwrap();
+    let ring = fini_platform::log::ActivityRing::new(500);
+    let sub = fini_platform::log::subscriber_with(fini_platform::log::RotatingRedactedWriter::new(dir.path()).unwrap(), ring.clone());
+    tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        let mut w = two_accounts(|_| {});
+        for step in ["parse", "sort", "parts"] {
+            w.odd(&format!("bad-{step}"), step, ("Quentin", "quentin@secret.example"));
+        }
+        w.tick();
+    });
+    let file: String = std::fs::read_dir(dir.path()).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let lines: Vec<&str> = file.lines().filter(|l| l.contains("could not be read")).collect();
+    assert!(lines.len() == 3 && lines.iter().all(|l| l.contains("account=dev") && l.contains("fault.rs:")), "{file}");
+    for word in ["Quentin", "Offer", "secret.example", "dev@", "bad-"] {
+        assert!(lines.iter().all(|l| !l.contains(word)), "{word} is in the log");
+        assert!(ring.lines().iter().filter(|l| l.text.contains("could not be read")).all(|l| !l.text.contains(word)), "{word} is in Sync Activity");
+    }
+}
+
+/// A source that comes late and cannot be read or sorted leaves the class the message
+/// got without it, and is not asked for again.
+#[test]
+fn prv_42_a_late_source_fini_cannot_read_leaves_the_class() {
+    let _shared = timing_shared();
+    for step in ["parse", "sort"] {
+        // The source of old mail comes after its row.
+        let mut w = with_old_mail(0);
+        w.gmail("dev").raw_refuse.lock().unwrap().insert("bad".into(), 1);
+        w.odd("bad", step, STRANGER);
+        for _ in 0..20 {
+            if w.class_in_fini("bad").is_none() {
+                w.tick();
+            }
+        }
+        let class = w.class_in_fini("bad");
+        assert!(class.is_some() && w.to_come() > 0, "{step}: sorted by its row");
+        // What Fini learns of the sender meanwhile is for the next mail.
+        w.hub().triage.lock().unwrap().pipeline.memory.remember(&AccountId::new("dev"), SenderKey::Address(STRANGER.1.into()), MailClass::Marketing);
+        assert_ne!(class, Some(MailClass::Marketing));
+        for _ in 0..5 {
+            w.tick();
+        }
+        assert_eq!((w.class_in_fini("bad"), w.unsorted("bad"), w.to_come()), (class, false, 0), "{step}");
+        assert_eq!((w.holds("dev").len(), w.state("dev")), (2, SyncState::Ok), "{step}");
+        let asked = w.sources_asked("bad");
+        w.again();
+        assert_eq!((w.class_in_fini("bad"), w.sources_asked("bad")), (class, asked), "{step}: after a relaunch");
+    }
 }

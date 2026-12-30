@@ -11,11 +11,12 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// One stored image as the message carries it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SigPart {
     /// The file name (`<hash>.<ext>`), as in `fini-sig:<name>`.
     pub name: String,
     pub mime: String,
+    #[serde(with = "super::kept::b64")]
     pub bytes: Vec<u8>,
 }
 
@@ -91,6 +92,18 @@ impl SigImages {
         Some(SigPart { name: name.into(), mime: mime.into(), bytes })
     }
 
+    /// Delete a stored image. Any name but one [`SigImages::put`] gives is
+    /// refused; an image that is not there is deleted already.
+    pub fn delete(&self, name: &str) -> std::io::Result<()> {
+        if !is_name(name) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        match std::fs::remove_file(self.dir.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// The signature as Fini stores it: sanitised (D175), with every raster
     /// `data:` image moved to a file and referred to as `fini-sig:`.
     pub fn store_html(&self, html: &str) -> String {
@@ -117,6 +130,12 @@ impl SigImages {
     pub fn parts(&self, html: &str) -> Vec<SigPart> {
         refs(html).into_iter().filter_map(|n| self.get(&n)).collect()
     }
+}
+
+/// Whether [`SigImages::put`] names files like this: 20 hex digits and the type.
+pub fn is_name(name: &str) -> bool {
+    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    name.split_once('.').is_some_and(|(hash, ext)| hash.len() == 20 && hash.bytes().all(hex) && matches!(ext, "png" | "jpg" | "gif" | "webp"))
 }
 
 /// The `fini-sig:` names a signature refers to, once each, in order.

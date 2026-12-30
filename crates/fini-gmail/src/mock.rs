@@ -82,11 +82,17 @@ struct Scripted {
     remaining: usize,
     /// Close the connection instead of answering.
     hang_up: bool,
+    /// Keep the connection open and never answer.
+    stall: bool,
 }
 
 /// Marks a response the mock does not send: it closes the connection.
 #[derive(Clone)]
 struct HangUp;
+
+/// Marks a request the mock never answers.
+#[derive(Clone)]
+struct Stall;
 
 #[derive(Clone, Debug)]
 struct AuthCode {
@@ -112,8 +118,21 @@ pub struct MockState {
     /// refresh token → client_id
     refresh_tokens: HashMap<String, String>,
     access_tokens: BTreeSet<String>,
+    /// token (refresh or access) → the scopes it was granted
+    token_scopes: HashMap<String, String>,
+    /// What the user leaves ticked on the consent page; all that was asked when unset.
+    pub consent_scope: Option<String>,
     /// The Google account the user picks on the consent page (the ID token's `email`).
     pub consent_email: Option<String>,
+    /// The primary calendar's events, as the API returns them.
+    pub events: Vec<serde_json::Value>,
+    /// The account's calendar list as the API returns it; its own calendar and
+    /// a colleague's, not ticked, when unset.
+    pub calendar_list: Option<Vec<serde_json::Value>>,
+    /// The events of the other calendars, by calendar id.
+    pub other_events: HashMap<String, Vec<serde_json::Value>>,
+    /// Calendar lists end their page after this many items.
+    pub calendar_page: Option<usize>,
     codes: HashMap<String, AuthCode>,
     authorize_error: Option<String>,
     refresh_token_expires_in: Option<u64>,
@@ -122,6 +141,16 @@ pub struct MockState {
     counter: u64,
     /// "Now" for `newer_than:` searches; the system clock when unset.
     pub now_ms: Option<i64>,
+    /// Messages that `messages.list` leaves out, though each answers by its id.
+    pub unlisted: BTreeSet<String>,
+    /// `messages.list` of this label answers 500.
+    pub label_list_fails: Option<String>,
+    /// Refuse calls above this many quota units in any 60 seconds of tokio time, as Gmail
+    /// does. A refused call is not counted.
+    pub quota_per_min: Option<u32>,
+    spent: VecDeque<(tokio::time::Instant, u32)>,
+    /// The list of drafts is behind: it has none, though each draft answers.
+    pub drafts_list_lags: bool,
 }
 
 /// The few Gmail search operators Fini sends (`in:inbox`, `newer_than:Nd`, `from:address`), all ANDed.
@@ -159,6 +188,15 @@ impl MockState {
         id
     }
 
+    /// Gone for good, and told in the history as Gmail does.
+    fn delete_message(&mut self, id: &str) {
+        if self.messages.contains_key(id) {
+            let r = self.msg_ref(id);
+            self.messages.remove(id);
+            self.push_history(History { messages: vec![r.clone()], messages_deleted: vec![HistoryMessage { message: r }], ..Default::default() });
+        }
+    }
+
     fn msg_ref(&self, id: &str) -> Message {
         let m = &self.messages[id];
         Message { id: m.id.clone(), thread_id: m.thread_id.clone(), label_ids: m.labels.iter().cloned().collect(), ..Default::default() }
@@ -185,6 +223,37 @@ impl MockState {
             });
         }
         true
+    }
+
+    /// Whether this call goes over the quota; one that does not is counted. The costs are
+    /// written out here on purpose: a wrong entry in `pace::units_for` must show.
+    fn charge(&mut self, method: &str, path: &str, format: Option<&str>) -> bool {
+        let (Some(quota), Some(rest)) = (self.quota_per_min, path.strip_prefix("/gmail/v1/users/me/")) else { return false };
+        let now = tokio::time::Instant::now();
+        while self.spent.front().is_some_and(|(t, _)| now.duration_since(*t).as_secs() >= 60) {
+            self.spent.pop_front();
+        }
+        let light = matches!(format, Some("metadata" | "minimal"));
+        let cost = match rest.split('/').collect::<Vec<_>>()[..] {
+            ["messages", _] | ["drafts", _] if method == "GET" => if light { 20 } else { 60 },
+            ["threads", _] if method == "GET" => if light { 40 } else { 120 },
+            ["messages", _, "attachments", _] | ["messages", _, "trash"] => 20,
+            ["messages", "batchModify"] => 50,
+            ["history"] => 2,
+            ["profile"] => 1,
+            ["drafts"] if method == "POST" => 10,
+            _ => 5,
+        };
+        if self.spent.iter().map(|(_, u)| u).sum::<u32>() + cost > quota {
+            return true;
+        }
+        self.spent.push_back((now, cost));
+        false
+    }
+
+    /// Forget the answers set with `script` and `hang_up`.
+    pub fn clear_scripts(&mut self) {
+        self.scripted.clear();
     }
 
     pub fn insert_message(&mut self, m: MockMessage) {
@@ -272,6 +341,9 @@ impl MockGmail {
                                 return Err(std::io::Error::other("the mock is offline"));
                             }
                             let r = handle(state, req).await;
+                            if r.extensions().get::<Stall>().is_some() {
+                                std::future::pending::<()>().await;
+                            }
                             match r.extensions().get::<HangUp>() {
                                 Some(_) => Err(std::io::Error::other("the mock hangs up")),
                                 None => Ok(r),
@@ -362,6 +434,14 @@ impl MockGmail {
         })
     }
 
+    /// The same with the calendar granted too.
+    pub fn issue_calendar_token(&self, client_id: &str) -> String {
+        let rt = self.issue_refresh_token(client_id);
+        let scope = [&crate::oauth::BASE_SCOPES[..], &crate::oauth::CALENDAR_SCOPES[..]].concat().join(" ");
+        self.with(|s| s.token_scopes.insert(rt.clone(), scope));
+        rt
+    }
+
     /// Whether `client_id` still has a live grant: Fini's entry on the Google account's
     /// third-party access page.
     pub fn has_grant(&self, client_id: &str) -> bool {
@@ -388,6 +468,7 @@ impl MockGmail {
                 retry_after_secs,
                 remaining: times,
                 hang_up: false,
+                stall: false,
             })
         });
     }
@@ -397,6 +478,18 @@ impl MockGmail {
     pub fn hang_up(&self, method: Option<&str>, path_contains: &str, times: usize) {
         self.script(method, path_contains, 200, "", None, times);
         self.with(|s| s.scripted.back_mut().expect("just scripted").hang_up = true);
+    }
+
+    /// Takes the next `times` requests whose path contains `path_contains` and
+    /// never answers them. The requests are logged.
+    pub fn stall(&self, method: Option<&str>, path_contains: &str, times: usize) {
+        self.script(method, path_contains, 200, "", None, times);
+        self.with(|s| s.scripted.back_mut().expect("just scripted").stall = true);
+    }
+
+    /// Delete a message for good, as from Trash on another device.
+    pub fn external_delete(&self, id: &str) {
+        self.with(|s| s.delete_message(id));
     }
 
     /// Gmail web adds a label to a message.
@@ -470,6 +563,11 @@ impl MockGmail {
         self.with(|s| s.messages.get(id).map(|m| m.labels.clone()).unwrap_or_default())
     }
 
+    /// Quota units charged in the last minute, with `quota_per_min` set.
+    pub fn units_spent(&self) -> u32 {
+        self.with(|s| s.spent.iter().map(|(_, u)| u).sum())
+    }
+
     pub fn requests(&self) -> Vec<LoggedRequest> {
         self.with(|s| s.requests.clone())
     }
@@ -531,6 +629,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
     let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
 
     let mut s = state.lock().unwrap();
+    let over = s.charge(&method, &path, q.get("format").map(String::as_str));
     s.requests.push(LoggedRequest {
         method: method.clone(),
         path: path.clone(),
@@ -540,6 +639,10 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         client_id: form.get("client_id").cloned(),
         body: String::from_utf8_lossy(&body).into_owned(),
     });
+
+    if over {
+        return json(429, fixtures::ERROR_429);
+    }
 
     // Scripted responses first.
     if let Some(i) = s
@@ -555,6 +658,9 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         let mut r = json(sc.status, sc.body);
         if sc.hang_up {
             r.extensions_mut().insert(HangUp);
+        }
+        if sc.stall {
+            r.extensions_mut().insert(Stall);
         }
         if let Some(ra) = sc.retry_after_secs {
             r.headers_mut().insert("retry-after", ra.to_string().parse().expect("hv"));
@@ -627,11 +733,14 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 // Google returns one when `openid` was asked for, naming the account when `email` was.
                 let asked = |x: &str| ac.scope.split_whitespace().any(|s| s == x);
                 let id_token = s.consent_email.as_ref().filter(|_| asked("openid") && asked("email")).map(|e| format!("h.{}.s", URL_SAFE_NO_PAD.encode(serde_json::json!({ "email": e }).to_string())));
+                let scope = s.consent_scope.clone().unwrap_or(ac.scope);
+                s.token_scopes.insert(rt.clone(), scope.clone());
+                s.token_scopes.insert(at.clone(), scope.clone());
                 return ok(&TokenResponse {
                     access_token: at,
                     expires_in: 3599,
                     refresh_token: Some(rt),
-                    scope: Some(ac.scope),
+                    scope: Some(scope),
                     token_type: Some("Bearer".into()),
                     id_token,
                     refresh_token_expires_in: expires,
@@ -643,11 +752,13 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                     return json(400, fixtures::token_error("invalid_grant"));
                 }
                 let at = s.issue_access_token();
+                let scope = s.token_scopes.get(&rt).cloned().unwrap_or_else(|| crate::oauth::BASE_SCOPES.join(" "));
+                s.token_scopes.insert(at.clone(), scope.clone());
                 return ok(&TokenResponse {
                     access_token: at,
                     expires_in: 3599,
                     refresh_token: None,
-                    scope: Some("https://www.googleapis.com/auth/gmail.modify openid email".into()),
+                    scope: Some(scope),
                     token_type: Some("Bearer".into()),
                     id_token: None,
                     refresh_token_expires_in: expires,
@@ -655,6 +766,67 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             }
             _ => return json(400, "{\"error\":\"unsupported_grant_type\"}"),
         }
+    }
+
+    // The user's own calendars, and one a colleague shares.
+    if path == "/calendar/v3/users/me/calendarList" {
+        let token = auth.strip_prefix("Bearer ").unwrap_or("");
+        if !s.token_scopes.get(token).is_some_and(|sc| crate::oauth::has_scope(sc, crate::oauth::CALENDAR_SCOPES[1])) {
+            return json(403, r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#);
+        }
+        let all = s.calendar_list.clone().unwrap_or_else(|| vec![serde_json::json!({"id": "primary", "primary": true, "selected": true, "accessRole": "owner"}), serde_json::json!({"id": "colleague@example.com", "accessRole": "reader"})]);
+        return ok(&calendar_page(all, s.calendar_page, &q));
+    }
+
+    if let Some((calendar, rest)) = path.strip_prefix("/calendar/v3/calendars/").and_then(|p| p.split_once("/events")) {
+        let calendar = calendar.replace("%23", "#").replace("%40", "@");
+        let token = auth.strip_prefix("Bearer ").unwrap_or("");
+        if !s.access_tokens.contains(token) {
+            return json(401, fixtures::ERROR_401);
+        }
+        if !s.token_scopes.get(token).is_some_and(|sc| crate::oauth::has_scope(sc, crate::oauth::CALENDAR_EVENTS)) {
+            return json(403, r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#);
+        }
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        return match (method.as_str(), rest) {
+            ("GET", "") => {
+                let Some(held) = (if calendar == "primary" { Some(&s.events) } else { s.other_events.get(&calendar) }) else { return json(404, fixtures::ERROR_404) };
+                let items: Vec<_> = held.iter().filter(|e| q.get("iCalUID").is_none_or(|u| e["iCalUID"] == u.as_str()) && in_range(e, &q)).map(calendar_view).collect();
+                let page = calendar_page(items, s.calendar_page, &q);
+                ok(&q.get("fields").map_or(page.clone(), |f| partial(&page, &mut f.chars().peekable())))
+            }
+            ("GET", id) => {
+                let held = if calendar == "primary" { Some(&s.events) } else { s.other_events.get(&calendar) };
+                match held.into_iter().flatten().find(|e| e["id"] == id.trim_start_matches('/')) {
+                    Some(e) => ok(&calendar_view(e)),
+                    None => json(404, fixtures::ERROR_404),
+                }
+            }
+            _ if calendar != "primary" => json(403, fixtures::ERROR_404),
+            ("POST", "/import") => {
+                let mut e = sent;
+                e["id"] = s.next("imported").into();
+                // Google marks the calendar owner's own row.
+                e["attendees"][0]["self"] = true.into();
+                s.events.push(e.clone());
+                ok(&e)
+            }
+            ("PATCH", id) => {
+                let Some(e) = s.events.iter_mut().find(|e| e["id"] == id.trim_start_matches('/')) else { return json(404, fixtures::ERROR_404) };
+                // With `attendeesOmitted` only the rows given change; without it the array is replaced.
+                if sent["attendeesOmitted"] == true {
+                    for given in sent["attendees"].as_array().into_iter().flatten() {
+                        for row in e["attendees"].as_array_mut().into_iter().flatten().filter(|r| r["email"] == given["email"]) {
+                            row["responseStatus"] = given["responseStatus"].clone();
+                        }
+                    }
+                } else {
+                    e["attendees"] = sent["attendees"].clone();
+                }
+                ok(&calendar_view(e))
+            }
+            _ => json(404, fixtures::ERROR_404),
+        };
     }
 
     let Some(rest) = path.strip_prefix("/gmail/v1/users/me/") else {
@@ -705,12 +877,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
         }
         ("GET", ["messages"]) => {
             let label = q.get("labelIds").cloned();
+            if label.is_some() && label == s.label_list_fails {
+                return json(500, "{}");
+            }
             let max: usize = q.get("maxResults").and_then(|v| v.parse().ok()).unwrap_or(100);
             let start: usize = q.get("pageToken").and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut all: Vec<&MockMessage> = s
                 .messages
                 .values()
-                .filter(|m| !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| q.get("includeSpamTrash").is_some_and(|v| v == "true") || !m.labels.contains("TRASH") && !m.labels.contains("SPAM"))
+                .filter(|m| !s.unlisted.contains(&m.id))
                 .filter(|m| label.as_ref().is_none_or(|l| m.labels.contains(l)))
                 .filter(|m| q.get("q").is_none_or(|query| matches_query(m, query, s.now_ms)))
                 .collect();
@@ -802,12 +978,16 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             let drafts = s
                 .drafts
                 .iter()
+                .filter(|_| !s.drafts_list_lags)
                 .map(|(d, mid)| Draft { id: d.clone(), message: s.msg_ref(mid) })
                 .collect();
             ok(&ListDraftsResponse { drafts, next_page_token: None })
         }
         ("POST", ["drafts"]) | ("PUT", ["drafts", _]) => {
             let d: Draft = serde_json::from_value(jbody()).expect("draft body");
+            if !d.message.thread_id.is_empty() && !s.messages.values().any(|m| m.thread_id == d.message.thread_id) {
+                return json(404, fixtures::ERROR_404);
+            }
             let raw = decode(d.message.raw.as_deref().unwrap_or(""));
             let draft_id = if let ["drafts", id] = parts.as_slice() {
                 if !s.drafts.contains_key(*id) {
@@ -818,7 +998,7 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
                 s.next("r-")
             };
             if let Some(old) = s.drafts.get(&draft_id).cloned() {
-                s.messages.remove(&old);
+                s.delete_message(&old);
             }
             let mid = s.next("19f0");
             let thread = if d.message.thread_id.is_empty() { mid.clone() } else { d.message.thread_id.clone() };
@@ -833,9 +1013,19 @@ async fn handle(state: Arc<Mutex<MockState>>, req: Request<Incoming>) -> Respons
             s.drafts.insert(draft_id.clone(), mid.clone());
             ok(&Draft { id: draft_id, message: s.msg_ref(&mid) })
         }
+        ("GET", ["drafts", id]) => match s.drafts.get(*id) {
+            Some(mid) => {
+                let mut message = s.msg_ref(mid);
+                if q.get("format").map(String::as_str) == Some("raw") {
+                    message.raw = Some(URL_SAFE_NO_PAD.encode(&s.messages[mid].raw));
+                }
+                ok(&Draft { id: id.to_string(), message })
+            }
+            None => json(404, fixtures::ERROR_404),
+        },
         ("DELETE", ["drafts", id]) => match s.drafts.remove(*id) {
             Some(mid) => {
-                s.messages.remove(&mid);
+                s.delete_message(&mid);
                 json(204, "")
             }
             None => json(404, fixtures::ERROR_404),
@@ -856,6 +1046,67 @@ pub fn raw_of(mock: &MockGmail, id: &str) -> Option<Vec<u8>> {
 /// Status code helper for tests.
 pub fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).expect("status")
+}
+
+/// An event as Google sends it: with `attendeesOmitted` on it (a long guest
+/// list, or one the organiser hides) only the asker's own row is there.
+fn calendar_view(e: &serde_json::Value) -> serde_json::Value {
+    let mut e = e.clone();
+    if e["attendeesOmitted"] == true {
+        if let Some(rows) = e["attendees"].as_array_mut() {
+            rows.retain(|r| r["self"] == true);
+        }
+    }
+    e
+}
+
+/// The parts of `v` that a `fields` parameter names: `a,b(c,d)`.
+fn partial(v: &serde_json::Value, mask: &mut std::iter::Peekable<std::str::Chars>) -> serde_json::Value {
+    let mut out = serde_json::json!({});
+    loop {
+        let mut name = String::new();
+        while let Some(c) = mask.next_if(|c| !",()".contains(*c)) {
+            name.push(c);
+        }
+        let got = match (mask.next_if_eq(&'('), &v[&name]) {
+            (None, got) => got.clone(),
+            (Some(_), serde_json::Value::Array(all)) => {
+                let inner = mask.clone();
+                partial(&serde_json::Value::Null, mask);
+                all.iter().map(|x| partial(x, &mut inner.clone())).collect()
+            }
+            (Some(_), one) => match partial(one, mask) {
+                _ if one.is_null() => one.clone(),
+                got => got,
+            },
+        };
+        if !got.is_null() {
+            out[&name] = got;
+        }
+        if mask.next() != Some(',') {
+            return out;
+        }
+    }
+}
+
+/// Whether an event overlaps `timeMin..timeMax`; a day counts in UTC.
+fn in_range(e: &serde_json::Value, q: &HashMap<String, String>) -> bool {
+    let at = |k: &str| match e[k]["date"].as_str() {
+        Some(d) => crate::calendar::rfc3339_ms(&format!("{d}T00:00:00Z")),
+        None => e[k]["dateTime"].as_str().and_then(crate::calendar::rfc3339_ms),
+    };
+    let bound = |k: &str| q.get(k).and_then(|t| crate::calendar::rfc3339_ms(t));
+    bound("timeMin").is_none_or(|min| at("end").is_some_and(|t| t > min)) && bound("timeMax").is_none_or(|max| at("start").is_some_and(|t| t < max))
+}
+
+fn calendar_page(all: Vec<serde_json::Value>, size: Option<usize>, q: &HashMap<String, String>) -> serde_json::Value {
+    let from = q.get("pageToken").and_then(|t| t.parse::<usize>().ok()).unwrap_or(0);
+    let size = size.unwrap_or(all.len().max(1));
+    let mut page = serde_json::json!({ "items": all.iter().skip(from).take(size).collect::<Vec<_>>() });
+    if from + size < all.len() {
+        page["nextPageToken"] = (from + size).to_string().into();
+    }
+    page
 }
 
 #[cfg(test)]

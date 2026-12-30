@@ -117,15 +117,32 @@ impl ScreenerBook {
         out.into_values().collect()
     }
 
-    /// On the screened-in list, or screened in by decision.
-    pub fn is_screened_in(&self, a: &AccountId, it: &MailItem) -> bool {
-        let Some(s) = self.account(a) else { return false };
-        sender_keys(it).iter().any(|k| s.screened_in.contains(k) || matches!(s.decision(k), Some(Decision::In { .. })))
+    /// What was decided about mail whose sender goes by `keys`: a block on any of
+    /// them wins, else the first decision in their order. The one rule for every
+    /// reader: a list the user blocked stays blocked when an allowed address
+    /// writes to it, and a blocked address stays blocked on an allowed list.
+    pub fn decide(&self, a: &AccountId, keys: &[SenderKey]) -> Option<(SenderKey, Decision)> {
+        let s = self.account(a)?;
+        let mut made = keys.iter().filter_map(|k| s.decision(k).map(|d| (k.clone(), d)));
+        let first = made.next()?;
+        if first.1 == Decision::Out {
+            return Some(first);
+        }
+        Some(made.find(|(_, d)| *d == Decision::Out).unwrap_or(first))
     }
 
+    /// Screened in by decision, or on the screened-in list and not blocked.
+    pub fn is_screened_in(&self, a: &AccountId, it: &MailItem) -> bool {
+        let keys = sender_keys(it);
+        match self.decide(a, &keys) {
+            Some((_, d)) => d != Decision::Out,
+            None => self.account(a).is_some_and(|s| keys.iter().any(|k| s.screened_in.contains(k))),
+        }
+    }
+
+    /// [`ScreenerBook::decide`] for a message.
     pub fn decision_for(&self, a: &AccountId, it: &MailItem) -> Option<(SenderKey, Decision)> {
-        let s = self.account(a)?;
-        sender_keys(it).into_iter().find_map(|k| s.decision(&k).map(|d| (k, d)))
+        self.decide(a, &sender_keys(it))
     }
 
     /// Not screened in and no prior decision. (The pipeline adds "not

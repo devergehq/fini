@@ -7,10 +7,10 @@ use super::original::{Attachment, Original};
 use super::quote::Quote;
 use fini_core::ids::{AccountId, ThreadId};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ComposerId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     New,
     Reply,
@@ -19,7 +19,7 @@ pub enum Kind {
 }
 
 /// The signature block for this message (05 D3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SigState {
     Block,
     Removed,
@@ -27,8 +27,45 @@ pub enum SigState {
     Converted,
 }
 
+/// The part of the body that came from a link (REQ-CMP-50). It is somebody
+/// else's text: its Markdown and HTML are sent as the characters themselves.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AsWritten {
+    /// The body `start..end` (bytes) belongs to.
+    body: String,
+    start: usize,
+    end: usize,
+}
+
+impl AsWritten {
+    pub fn all(body: &str) -> Option<AsWritten> {
+        (!body.is_empty()).then(|| AsWritten { body: body.to_string(), start: 0, end: body.len() })
+    }
+
+    /// The same part in `now`, an edited copy of the body. An edit beside it
+    /// stays outside; one that touches it belongs to it.
+    pub fn range(&self, now: &str) -> std::ops::Range<usize> {
+        let (old, start, end) = (&self.body, self.start, self.end);
+        if old == now {
+            return start..end;
+        }
+        let same = |a: &mut dyn Iterator<Item = (char, char)>| a.take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum::<usize>();
+        let head = same(&mut old.chars().zip(now.chars()));
+        let tail = same(&mut old[head..].chars().rev().zip(now[head..].chars().rev()));
+        // `head..old_to` was replaced by `head..now_to`.
+        let (old_to, now_to) = (old.len() - tail, now.len() - tail);
+        if head >= end {
+            start..end
+        } else if old_to <= start {
+            now.len() - (old.len() - start)..now.len() - (old.len() - end)
+        } else {
+            start.min(head)..if end > old_to { now.len() - (old.len() - end) } else { now_to }
+        }
+    }
+}
+
 /// Which header field the shell's single field buffer is editing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Field {
     To,
     Cc,
@@ -37,14 +74,20 @@ pub enum Field {
 }
 
 /// Both versions of a draft changed (REQ-CMP-10).
-#[derive(Clone, Debug, PartialEq)]
+/// The other device's version of a draft that changed here too, whole.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Conflict {
+    pub account: AccountId,
+    pub draft: String,
+    pub message: String,
+    pub thread: Option<String>,
+    /// Its text, for the banner.
     pub other_body: String,
-    pub other_subject: String,
-    pub other_to: String,
+    #[serde(with = "super::kept::b64")]
+    pub raw: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Composer {
     pub id: ComposerId,
     pub kind: Kind,
@@ -59,6 +102,8 @@ pub struct Composer {
     pub show_bcc: bool,
     pub field: Field,
     pub body: String,
+    #[serde(default)]
+    pub as_written: Option<AsWritten>,
     /// Char offset in the body.
     pub cursor: usize,
     /// Selected body range (chars), for `Cmd-B` and friends.
@@ -86,6 +131,17 @@ pub struct Composer {
     pub references: Vec<String>,
     pub message_id: String,
     pub draft_id: Option<String>,
+    /// A save found the draft gone from the provider: Send asks first, also
+    /// once a new draft holds the text (REQ-CMP-54).
+    #[serde(default)]
+    pub draft_gone: bool,
+    /// The Gmail message this text is based on: a save writes over no other.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Fingerprints of texts a save may have delivered with no answer: such
+    /// a draft in Gmail is Fini's own.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
     /// Content revision, and the revision the provider draft holds.
     pub rev: u64,
     pub saved_rev: u64,
@@ -102,9 +158,35 @@ pub struct Composer {
     /// an edit answers it.
     pub refused: Option<(u64, String)>,
     pub conflict: Option<Conflict>,
+    /// "Email my answer" (REQ-ATT-41): the iTIP `REPLY` this message carries.
+    /// Such a message is never shown in a composer; undoing it drops it.
+    pub calendar_reply: Option<String>,
+    /// The draft came with formatting Markdown cannot keep, and the person
+    /// has not said yet that it may go: nothing is saved (REQ-CMP-55).
+    pub formatted: Option<Box<Formatted>>,
+    /// The message it answers or forwards, while its source is not here.
+    #[serde(default)]
+    pub awaits: Option<super::whole::Awaited>,
+}
+
+/// A draft as it was opened, for Cancel and for undoing a discard.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Formatted {
+    pub opened: Composer,
+    #[serde(with = "super::kept::b64")]
+    pub raw: Vec<u8>,
+    /// Put back after a discard, and not in Gmail yet: `raw` is still to be
+    /// saved, whatever the answer about an edit will be.
+    #[serde(default)]
+    pub unsaved: bool,
 }
 
 impl Composer {
+    /// The draft as it was opened, if Gmail does not have it.
+    pub fn unsaved_raw(&self) -> Option<&Vec<u8>> {
+        self.formatted.as_ref().filter(|f| f.unsaved).map(|f| &f.raw)
+    }
+
     /// A Message-ID for mail from `from`, unique for `n` at `now_ms`.
     pub fn new_message_id(from: &str, now_ms: i64, n: &str) -> String {
         let domain = from.split('@').nth(1).unwrap_or("fini.local");
@@ -127,6 +209,7 @@ impl Composer {
             show_bcc: false,
             field: Field::To,
             body: String::new(),
+            as_written: None,
             cursor: 0,
             selection: None,
             signature_html: None,
@@ -146,6 +229,9 @@ impl Composer {
             references: vec![],
             message_id,
             draft_id: None,
+            draft_gone: false,
+            base: None,
+            unanswered: vec![],
             rev: 0,
             saved_rev: 0,
             saving: false,
@@ -155,6 +241,9 @@ impl Composer {
             confirm_pending: None,
             refused: None,
             conflict: None,
+            calendar_reply: None,
+            formatted: None,
+            awaits: None,
         }
     }
 
@@ -202,6 +291,15 @@ impl Composer {
         [Field::To, Field::Cc, Field::Bcc].iter().any(|f| self.tokens(*f).iter().any(|t| t.is_valid()))
     }
 
+    /// The body as Markdown, with text from a link kept as written.
+    pub fn markdown(&self) -> std::borrow::Cow<'_, str> {
+        let b = &self.body;
+        match self.as_written.as_ref().map(|a| a.range(b)) {
+            Some(r) => format!("{}{}{}", &b[..r.start], super::markdown::as_written(&b[r.clone()]), &b[r.end..]).into(),
+            None => b.into(),
+        }
+    }
+
     /// The quote that is actually sent (none once removed).
     pub fn live_quote(&self) -> Option<&Quote> {
         self.quote.as_ref().filter(|_| !self.quote_removed)
@@ -228,12 +326,21 @@ impl Composer {
     }
 
     pub fn dirty(&self) -> bool {
-        self.rev != self.saved_rev
+        self.rev != self.saved_rev || self.unsaved_raw().is_some()
+    }
+
+    /// An edit waits for the answer about the draft's formatting.
+    pub fn asks(&self) -> bool {
+        self.formatted.is_some() && self.rev != self.saved_rev
     }
 
     /// The compose window's draft status: "Saving…" while a save is out,
-    /// else "Draft saved 9:52" once the provider holds one (D144).
+    /// else "Draft saved 9:52" once the provider holds one (D144). Nothing
+    /// while an edit waits for an answer: it is saved nowhere (REQ-CMP-55).
     pub fn save_status(&self, tz_min: i32) -> Option<String> {
+        if self.asks() {
+            return None;
+        }
         if self.saving {
             return Some("Saving…".into());
         }
@@ -245,6 +352,10 @@ impl Composer {
     }
 
     pub fn touch(&mut self, now_ms: i64) {
+        if let Some(a) = self.as_written.take() {
+            let r = a.range(&self.body);
+            self.as_written = (!r.is_empty()).then(|| AsWritten { body: self.body.clone(), start: r.start, end: r.end });
+        }
         self.rev += 1;
         self.edited_at_ms = Some(now_ms);
     }

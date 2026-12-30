@@ -73,6 +73,12 @@ pub fn settings(scene: &str, dark: bool) -> crate::settings::Settings {
         x if x.starts_with("add-") => settings_pane(&mut s, "accounts"),
         _ => {}
     }
+    if scene == "settings-calendar" {
+        // As drawn: two accounts connected, the third not asked yet.
+        for a in &mut s.accounts {
+            a.calendar_access = a.id != "client";
+        }
+    }
     s
 }
 
@@ -182,6 +188,13 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
                     .as_bytes()
                     .to_vec(),
             );
+            v.push(l);
+        }
+        "consent" | "consent-waiting" | "consent-declined" => {
+            // The consent frame's pending answer: Quarterly numbers review on Client.
+            let f = &INVITES[0];
+            let mut l = letter("client", "t-invite", f.from, f.subject, 0, Important, m);
+            l.raw = Some(f.raw());
             v.push(l);
         }
         "invite" => {
@@ -294,15 +307,31 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
 /// mail synced through the offline provider, the hub installed, its model
 /// mirrored. The integration lives for the rest of the thread.
 pub fn shared(scene: &str, dark: bool) -> SharedRef {
+    shared_holding(scene, dark, &mail(scene))
+}
+
+fn shared_holding(scene: &str, dark: bool, mail: &OfflineMail) -> SharedRef {
     use crate::keymap::{Keymap, Platform, Preset};
     use crate::views::main::model::Shared;
     let mut s = Shared::new(crate::state::mailbox::Mailbox::empty(), Keymap::defaults(Platform::Mac, Preset::Fini));
     s.settings = settings(scene, dark);
     s.now_ms = NOW;
     s.tz_offset_min = TZ;
+    crate::reader::invite::desk().borrow_mut().set_zone(melbourne());
     let shared: SharedRef = std::rc::Rc::new(std::cell::RefCell::new(s));
-    sync_offline(&shared, &mail(scene));
+    sync_offline(&shared, mail);
     shared
+}
+
+/// The app with fixture invite `n` in Client's mail as thread `t-invite`,
+/// for tests that click its card.
+pub fn shared_with_invite(n: usize) -> SharedRef {
+    let mut m = mail("inbox");
+    let f = &INVITES[n];
+    let mut l = letter("client", "t-invite", f.from, f.subject, 0, MailClass::Important, &mut m);
+    l.raw = Some(f.raw());
+    m.letters.push(l);
+    shared_holding("inbox", false, &m)
 }
 
 thread_local! {
@@ -373,6 +402,222 @@ pub fn harbour_raw() -> Vec<u8> {
 /// remote logo), delivered as Harbour Legal's message through the offline
 /// provider, for capturing how the reader draws HTML mail.
 /// A single-part HTML message's raw source (the dogfood-reader scene).
+/// A made-up invite of the invite card frames, as it would arrive.
+pub struct InviteFixture {
+    /// The panel's name in the frame, lower case.
+    pub name: &'static str,
+    pub account: &'static str,
+    pub from: (&'static str, &'static str),
+    pub subject: &'static str,
+    /// The event's lines, with `{me}` for the invited address.
+    pub event: &'static str,
+    pub cancel: bool,
+    pub to: &'static str,
+    pub guests: usize,
+}
+
+pub const INVITES: [InviteFixture; 6] = [
+    InviteFixture {
+        name: "new",
+        account: "client",
+        from: ("Ava Lindqvist", "ava@northwind.example"),
+        subject: "Invitation: Quarterly numbers review",
+        event: "UID:quarterly\r\nSUMMARY:Quarterly numbers review\r\nDTSTART;TZID=Australia/Melbourne:20261222T150000\r\nDTEND;TZID=Australia/Melbourne:20261222T153000\r\nLOCATION:https://teams.microsoft.com/l/meetup-join/fixture",
+        cancel: false,
+        to: "patrick@client.example",
+        guests: 5,
+    },
+    InviteFixture {
+        name: "updated",
+        account: "deverge",
+        from: ("Theo Marsh", "theo@deverge.example"),
+        subject: "Updated invitation: Team dinner",
+        event: "UID:dinner\r\nSEQUENCE:1\r\nSUMMARY:Team dinner\r\nDTSTART;TZID=Australia/Melbourne:20261224T183000\r\nDTEND;TZID=Australia/Melbourne:20261224T210000\r\nLOCATION:Lygon St",
+        cancel: false,
+        to: "patrick@deverge.example",
+        guests: 8,
+    },
+    InviteFixture {
+        name: "cancelled",
+        account: "client",
+        from: ("Lena Okoye", "lena@harbourview.example"),
+        subject: "Cancelled: Contract walkthrough",
+        event: "UID:contract\r\nSEQUENCE:1\r\nSUMMARY:Contract walkthrough\r\nDTSTART;TZID=Australia/Melbourne:20261223T140000\r\nDTEND;TZID=Australia/Melbourne:20261223T150000\r\nLOCATION:https://zoom.us/j/123456789",
+        cancel: true,
+        to: "patrick@client.example",
+        guests: 2,
+    },
+    InviteFixture {
+        name: "consent",
+        account: "personal",
+        from: ("Priya Natarajan", "priya@fieldnotes.example"),
+        subject: "Invitation: Roadmap planning",
+        event: "UID:roadmap\r\nSUMMARY:Roadmap planning\r\nDTSTART;TZID=Australia/Melbourne:20261229T100000\r\nDTEND;TZID=Australia/Melbourne:20261229T113000\r\nX-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij",
+        cancel: false,
+        to: "patrick@personal.example",
+        guests: 4,
+    },
+    InviteFixture {
+        name: "missing",
+        account: "deverge",
+        from: ("Omar Haddad", "omar@suppliers.example"),
+        subject: "Vendor onboarding",
+        event: "UID:vendor\r\nSUMMARY:Vendor onboarding\r\nDTSTART;TZID=Australia/Melbourne:20261230T090000\r\nDTEND;TZID=Australia/Melbourne:20261230T094500\r\nLOCATION:https://teams.microsoft.com/l/meetup-join/fixture",
+        cancel: false,
+        to: "billing@deverge.example",
+        guests: 3,
+    },
+    InviteFixture {
+        name: "answered",
+        account: "deverge",
+        from: ("Kenji Abe", "kenji@studio-abe.example"),
+        subject: "Invitation: Design review: onboarding",
+        event: "UID:review\r\nSUMMARY:Design review: onboarding\r\nDTSTART;TZID=Australia/Melbourne:20261222T103000\r\nDTEND;TZID=Australia/Melbourne:20261222T113000\r\nX-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij",
+        cancel: false,
+        to: "patrick@deverge.example",
+        guests: 6,
+    },
+];
+
+impl InviteFixture {
+    pub fn raw(&self) -> Vec<u8> {
+        let method = if self.cancel { "CANCEL" } else { "REQUEST" };
+        let guests: String = (1..self.guests).map(|n| format!("ATTENDEE;CN=Guest {n}:mailto:guest{n}@example.com\r\n")).collect();
+        format!(
+            "From: {0} <{1}>\r\nTo: {2}\r\nSubject: {3}\r\nDate: Fri, 11 Dec 2026 09:41:00 +1100\r\nMessage-ID: <{4}@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{0} has invited you to a meeting.\r\n--a\r\nContent-Type: text/calendar; charset=utf-8; method={method}\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\n{5}\r\nORGANIZER;CN={0}:mailto:{1}\r\nATTENDEE;CN=Patrick:mailto:{2}\r\n{guests}END:VEVENT\r\nEND:VCALENDAR\r\n--a--\r\n",
+            self.from.0, self.from.1, self.to, self.subject, self.name, self.event
+        )
+        .into_bytes()
+    }
+
+    pub fn invite(&self) -> std::rc::Rc<fini_mime::invite::Invite> {
+        crate::reader::invite::of_message(&fini_mime::ParsedMessage::parse(&self.raw()), &melbourne()).expect("an invite")
+    }
+}
+
+/// The frames' time zone.
+pub fn melbourne() -> jiff::tz::TimeZone {
+    jiff::tz::TimeZone::get("Australia/Melbourne").expect("bundled or system zone")
+}
+
+/// The consent frame: Yes was clicked on an account without the permission.
+/// `step` is `-waiting` or `-declined` for what follows Continue to Google.
+fn ask_consent(model: &mut WindowModel, step: &str) {
+    use crate::reader::invite::{desk, Act, Key};
+    let (account, i) = (fini_core::ids::AccountId::new("client"), INVITES[0].invite());
+    let who = crate::views::reader::invite::accounts(&model.shared, &account);
+    desk().borrow_mut().click(&Key::new(&account, &i), &i, &who, Act::Answer(fini_mime::invite::Answer::Yes));
+    if let Some(s) = desk().borrow_mut().sheet.as_mut() {
+        s.step = match step {
+            "-waiting" => crate::reader::invite::Step::Waiting,
+            "-declined" => crate::reader::invite::Step::Declined,
+            _ => s.step,
+        };
+    }
+    crate::views::reader::invite::show_sheet(model, true);
+}
+
+/// The "Invite Card States" frame: the app's own cards ([`views::reader::invite::card`]),
+/// each brought to its state through the desk, on the frame's board.
+pub struct InviteBoard {
+    theme: crate::theme::Theme,
+    cards: Vec<(usize, crate::reader::invite::Face)>,
+    accounts: Vec<crate::reader::invite::Who>,
+}
+
+impl InviteBoard {
+    pub fn new(dark: bool) -> InviteBoard {
+        use crate::reader::invite::{face, Desk, Done, Facts, Key, Lookup, Who};
+        use fini_mime::invite::{Answer, When};
+        use fini_provider::calendar::{CalendarEvent, Response};
+        let zone = melbourne();
+        let s = settings("inbox", dark);
+        let mut sh = crate::views::main::model::Shared::new(crate::state::mailbox::Mailbox::empty(), crate::keymap::Keymap::defaults(crate::keymap::Platform::Mac, crate::keymap::Preset::Fini));
+        sh.settings = s.clone();
+        // Personal has not given the permission.
+        let all: Vec<Who> = s.accounts.iter().map(|a| Who { id: a.account_id(), label: a.name.clone(), address: a.address.clone(), colour: a.color, granted: a.id != "personal" }).collect();
+        let at = |t: &str| t.parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+        // Mon 21 Dec, and the morning of the 22nd for the answered card.
+        let (monday, tuesday) = (at("2026-12-21T00:00:00Z"), at("2026-12-21T23:05:00Z"));
+        let mut desk = Desk::default();
+        let cards = INVITES
+            .iter()
+            .enumerate()
+            .map(|(n, f)| {
+                let i = f.invite();
+                let account = fini_core::ids::AccountId::new(f.account);
+                let key = Key::new(&account, &i);
+                let event = |r| CalendarEvent { id: f.name.into(), ical_uid: i.uid.clone(), cancelled: false, me: Some((f.to.into(), r)), mine: false, link: None, imported: false, original_start_ms: None };
+                let mut done = |d| desk.done(d, |_| String::new(), monday);
+                let mut earlier = None;
+                match f.name {
+                    "new" => done(Done::Lookup { key: key.clone(), found: Lookup::Found(event(Response::NeedsAction)) }),
+                    "updated" => {
+                        let (s, e) = (at("2026-12-24T08:00:00Z"), at("2026-12-24T10:30:00Z"));
+                        earlier = Some((When::At { ms: s, zone: None }, Some(When::At { ms: e, zone: None })));
+                        done(Done::Answered { key: key.clone(), answer: Answer::Yes, start: s.to_string(), result: Ok(event(Response::Accepted)) });
+                        done(Done::Lookup { key: key.clone(), found: Lookup::Found(event(Response::NeedsAction)) });
+                    }
+                    "cancelled" | "missing" => done(Done::Lookup { key: key.clone(), found: Lookup::Missing }),
+                    "answered" => done(Done::Answered { key: key.clone(), answer: Answer::Yes, start: String::new(), result: Ok(event(Response::Accepted)) }),
+                    _ => {}
+                }
+                let mut accounts = all.clone();
+                accounts.sort_by_key(|w| w.id != account);
+                let now_ms = if f.name == "answered" { tuesday } else { monday };
+                let face = face(desk.entry(&key), &Facts { invite: &i, accounts: &accounts, sent_to: f.to, earlier, now_ms, zone: &zone, email: None });
+                (n, face)
+            })
+            .collect();
+        InviteBoard { theme: sh.theme(), cards, accounts: all }
+    }
+}
+
+impl gpui::Render for InviteBoard {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::views::reader::tx;
+        use gpui::{div, px, IntoElement, ParentElement, Styled};
+        let t = self.theme.clone();
+        let faint = t.hsla("text.tertiary");
+        let put = |x: f32, y: f32, e: gpui::AnyElement| div().absolute().left(px(x)).top(px(y)).child(e).into_any_element();
+        let mut out = vec![
+            put(48., 48., tx("Invite card in the reader", 20., 24., 600., t.hsla("text.primary"), false).into_any_element()),
+            put(48., 78., tx("Above the body of any message with a text/calendar part. Answers go to Google Calendar, never as a silent email. Fixture data.", 13., 16., 400., t.hsla("text.secondary"), false).into_any_element()),
+        ];
+        let labels = ["NEW INVITE", "UPDATED", "CANCELLED", "FIRST ANSWER ON THIS ACCOUNT", "NOT IN YOUR CALENDAR", "ANSWERED"];
+        for (n, face) in &self.cards {
+            let f = &INVITES[*n];
+            let (x, y) = ([48., 732.][n % 2], [118., 460., 802.][n / 2]);
+            let h = if f.name == "missing" { 333. } else { 318. };
+            let colour = self.accounts.iter().find(|a| a.id.as_str() == f.account).map_or(1, |a| a.colour);
+            let stripe = crate::views::reader::invite::account_colour(&t, colour);
+            let card = crate::views::reader::invite::card(&t, &format!("invite-{}", f.name), face, stripe, &self.accounts, cx, |_, _, _, _| {});
+            let line = |w: f32| div().w(px(w)).h(px(8.)).rounded(px(4.)).bg(t.hsla("bg.row.hover"));
+            out.push(put(
+                x,
+                y,
+                div()
+                    .w(px(660.))
+                    .h(px(h))
+                    .rounded(px(10.))
+                    .bg(t.hsla("bg.window"))
+                    .border_1()
+                    .border_color(t.hsla("border.subtle"))
+                    .p(px(23.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(tx(labels[*n], 11., 13., 600., faint, false))
+                    .child(div().flex().flex_col().gap(px(2.)).child(tx(f.subject, 15., 18., 600., t.hsla("text.primary"), false)).child(tx(format!("{} <{}>", f.from.0, f.from.1), 12., 15., 400., faint, false)))
+                    .child(card)
+                    .child(div().flex().flex_col().gap(px(6.)).child(line(612.)).child(line(420.)))
+                    .into_any_element(),
+            ));
+        }
+        div().relative().size_full().bg(t.hsla("bg.sidebar")).children(out)
+    }
+}
+
 /// A Teams-style invite: HTML with a join link, an unnamed `text/calendar`
 /// part when `calendar`, then `extra` parts. Made up; no real invite.
 fn invite_raw(from: (&str, &str), subject: &str, calendar: bool, extra: &str) -> Vec<u8> {
@@ -417,7 +662,7 @@ pub fn search_results(model: &mut WindowModel) {
     let (accounts, hits): (Vec<_>, Vec<Hit>) = {
         let s = model.shared.borrow();
         let mb = &s.mailbox;
-        let accounts = mb.accounts.iter().map(|a| (a.account.id.clone(), a.short_label.clone())).collect();
+        let accounts = mb.accounts.iter().map(|a| (a.account.id.clone(), a.name())).collect();
         let hits = ids
             .iter()
             .filter_map(|id| mb.threads.iter().find(|t| t.id.as_str() == *id))
@@ -579,7 +824,7 @@ pub fn empty_list(model: &mut WindowModel, state: &str) {
     let mut s = model.shared.borrow_mut();
     s.mailbox.threads.retain(|t| !gone.contains(&t.id));
     s.mailbox.touch();
-    let id_of = |s: &crate::views::main::model::Shared, short: &str| s.mailbox.accounts.iter().find(|a| a.short_label == short || a.account.display_name == short).map(|a| a.id().clone());
+    let id_of = |s: &crate::views::main::model::Shared, short: &str| s.mailbox.accounts.iter().find(|a| a.name == short || a.account.display_name == short).map(|a| a.id().clone());
     match state {
         "loading" => {
             if let Some(a) = s.mailbox.accounts.iter_mut().find(|a| a.account.display_name == "Deverge") {
@@ -663,7 +908,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         "html-mail" | "html-reading" => "t-digest",
         "reader-header" => "t-run-failed",
         "reader-table" => "t-gh-table",
-        "invite" => "t-invite",
+        "invite" | "consent" | "consent-waiting" | "consent-declined" => "t-invite",
         _ => "t-harbour",
     };
     if matches!(scene, "reading" | "reply" | "html-reading") {
@@ -673,8 +918,42 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
         model.stacked_open = true;
         model.focus = crate::views::main::model::Pane::Reader;
     }
-    if matches!(scene, "html-mail" | "reader-header" | "reader-table" | "invite") {
+    if matches!(scene, "html-mail" | "reader-header" | "reader-table" | "invite" | "consent" | "consent-waiting" | "consent-declined") {
         model.cursor = model.rows().iter().position(|r| r.thread.as_str() == open).unwrap_or(0);
+    }
+    if let Some(step) = scene.strip_prefix("consent") {
+        ask_consent(&mut model, step);
+    }
+    if scene.starts_with("calendar") {
+        show_calendar(&model.shared, if scene.starts_with("calendar-month") { calendar_month() } else { calendar_agendas() });
+        model.view = crate::state::mailbox::View::Calendar;
+    }
+    if scene == "calendar-detail" {
+        open_event(&mut model);
+    }
+    if matches!(scene, "calendar-week" | "calendar-from-week" | "calendar-past-day") {
+        use crate::calendar::area::{CalendarArea, Mode};
+        crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| {
+            // The frame of a day that has passed comes from Month.
+            a.turn(w, if scene == "calendar-past-day" { Mode::Month } else { Mode::Week });
+            let past = jiff::civil::date(2026, 12, 17);
+            let day = a.page(w).and_then(|p| p.book.days.iter().position(|d| d.date == past));
+            if let Some(day) = day.filter(|_| scene == "calendar-past-day") {
+                a.open_day(w, day);
+            }
+        });
+    }
+    if scene == "calendar-from-week" {
+        open_event(&mut model);
+    }
+    if scene.starts_with("calendar-month") {
+        use crate::calendar::area::{CalendarArea, Mode};
+        crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| {
+            a.turn(w, Mode::Month);
+            if let Some(p) = a.page(w).filter(|_| scene == "calendar-month-card") {
+                a.open_card(w, p.today);
+            }
+        });
     }
     if scene == "search" {
         search_results(&mut model);
@@ -710,7 +989,7 @@ pub fn scene_model(shared: SharedRef, scene: &str) -> WindowModel {
 pub fn prepare_reader(scene: &str) -> bool {
     let raw = scene == "raw";
     // The html-mail scenes show the body with no metadata panel over it.
-    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table" | "invite");
+    let html = matches!(scene, "html-mail" | "html-reading" | "reader-header" | "reader-table" | "invite" | "consent" | "consent-waiting" | "consent-declined");
     crate::reader::configure(|s| if raw { s.raw_on_open = true } else if !html { s.metadata_on_open = true });
     raw || html
 }
@@ -821,4 +1100,277 @@ fn capture_after(cx: &mut App, req: CaptureRequest, metadata: bool) {
         });
     })
     .detach();
+}
+
+/// 10:05 on Tuesday 22 December 2026 in Melbourne: the calendar frames' time.
+pub const CALENDAR_NOW: i64 = 1_797_894_300_000;
+
+/// The events the calendar frames draw, by account.
+pub fn calendar_agendas() -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
+    agendas(false)
+}
+
+/// The same with all of the frame "Calendar — Month": the frames of Agenda have
+/// no more days than theirs.
+pub fn calendar_month() -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
+    agendas(true)
+}
+
+fn agendas(whole: bool) -> Vec<(&'static str, crate::calendar::agenda::Agenda)> {
+    use crate::calendar::agenda::{Agenda, Outcome, Part, Range, Read};
+    use fini_provider::calendar::{CalendarInfo, Event, Guest, Person, Response, When};
+    use Response::*;
+    // `22`, or `01-03` in another month than December.
+    let full = |s: &str| match s.split_once('-') {
+        Some((month, day)) => format!("{}-{month}-{day}", if month == "01" { 2027 } else { 2026 }),
+        None => format!("2026-12-{s}"),
+    };
+    let at = |s: &str| format!("{}:00+11:00", full(s)).parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+    let guest = |name: &str, answer, organizer, me| Guest { person: Person { name: name.into(), address: format!("{}@example.test", name.to_lowercase().replace(' ', ".")) }, answer, organizer, optional: false, me };
+    // (title, from, to, place, join, organiser and the user's answer, guests)
+    type Row<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<(&'a str, Response)>, usize);
+    let event = |(title, from, to, place, join, by, guests): Row| Event {
+        id: format!("{title} {from}"),
+        ical_uid: format!("{title}@example.test"),
+        series: None,
+        when: match from.contains('T') {
+            false => When::Days { from: full(from), to: full(to) },
+            true => When::At { start_ms: at(from), end_ms: at(to), zone: None },
+        },
+        title: title.into(),
+        location: place.into(),
+        description: String::new(),
+        organizer: by.map_or(Person::default(), |(n, _)| guest(n, Accepted, true, false).person),
+        mine: by.is_none(),
+        guests: match by {
+            Some((n, answer)) => vec![guest(n, Accepted, true, false), guest("Patrick", answer, false, true)],
+            None => (0..guests).map(|n| guest(&format!("Guest {n}"), Accepted, false, n == 0)).collect(),
+        },
+        guests_omitted: false,
+        join: (!join.is_empty()).then(|| (join.into(), "https://meet.example.test/room".into())),
+        link: None,
+    };
+    let calendar = |id: &str, primary: bool| CalendarInfo { id: id.into(), name: id.into(), primary, owned: primary, shown: true };
+    // The days before today are of a month, as Week and Month read them.
+    // `more`: what only the frame of the month has, `ahead` within Agenda's days.
+    let agenda = |own: &[Row], team: &[Row], past: &[Row], more: &[Row], ahead: &[Row]| {
+        let (more, ahead) = if whole { (more, ahead) } else { (&[][..], &[][..]) };
+        let (own, past) = ([own, ahead].concat(), [past, more].concat());
+        let part = |id: &str, rows: &[Row]| Part::new(Range::Near, id, Read { read_ms: CALENDAR_NOW - 7 * 60_000, to_ms: i64::MAX, events: std::sync::Arc::new(rows.iter().map(|r| event(*r)).map(|mut e| { if e.title.starts_with("Design review") { design_review(&mut e) } e }).collect()) }, None);
+        let mut a = Agenda::default();
+        a.take(Outcome { calendars: Some(vec![calendar("primary", true), calendar("team", false)]), reads: vec![part("primary", &own), part("team", team)], failed: None }, CALENDAR_NOW);
+        let months = [(12, "2026-12-01", "2027-01-01"), (11, "2026-11-01", "2026-12-01")];
+        for ((nr, from, to), id) in months.into_iter().take(if whole { 2 } else { 1 }).flat_map(|m| [(m, "primary"), (m, "team")]) {
+            use crate::calendar::months::{Came, Month};
+            let edge = |s: &str| s.parse::<jiff::Timestamp>().expect("a time").as_millisecond();
+            let events = std::sync::Arc::new(past.iter().filter(|r| id == "primary" && r.1.starts_with("11-") == (nr == 11)).map(|r| fini_provider::calendar::Brief::of(&event(*r))).collect());
+            let month = Month { read_ms: CALENDAR_NOW, from_ms: edge(&format!("{from}T00:00:00+11:00")), to_ms: edge(&format!("{to}T00:00:00+11:00")), events };
+            a.months.take(Came { key: (jiff::civil::date(2026, nr, 1), id.into()), month: Some(month), at: CALENDAR_NOW });
+        }
+        a
+    };
+    vec![
+        ("personal", agenda(&[("Lunch with Mia", "22T13:00", "22T14:00", "Brunswick St", "", None, 0), ("Dentist", "22T16:30", "22T17:00", "Carlton Dental", "", None, 0)], &[], &[("Gym with Ana", "21T17:30", "21T18:30", "", "", None, 0)], &[
+                ("Book club", "01T18:00", "01T19:00", "", "", None, 0),
+                ("Lunch with Mia", "03T13:00", "03T14:00", "", "", None, 0),
+                ("Brunch, Ana", "06T10:30", "06T11:30", "", "", None, 0),
+                ("Physio", "09T17:00", "09T17:30", "", "", None, 0),
+                ("Mia's birthday", "12", "13", "", "", None, 0),
+            ], &[
+                ("New Year's Eve", "31T20:00", "31T23:00", "", "", None, 0),
+                ("New Year's Day", "01-01", "01-02", "", "", None, 0),
+                ("Beach, Ana", "01-03T11:00", "01-03T13:00", "", "", None, 0),
+            ])),
+        (
+            "deverge",
+            agenda(
+                &[
+                    ("Standup", "22T09:00", "22T09:30", "", "Google Meet", None, 6),
+                    ("Design review: onboarding", "22T10:30", "22T11:30", "", "Google Meet", Some(("Kenji Abe", Accepted)), 0),
+                    ("Standup", "23T09:00", "23T09:30", "", "Google Meet", None, 0),
+                    ("Team dinner", "24T19:00", "24T21:30", "Lygon St", "", Some(("Theo Marsh", NeedsAction)), 0),
+                ],
+                &[("Sam Ortiz — annual leave", "22", "23", "", "", None, 0), ("Office closed", "24", "25", "", "", None, 0)],
+                &[
+                    ("Standup", "17T09:00", "17T09:30", "", "Google Meet", None, 6),
+                    ("Team lunch", "17T12:30", "17T13:30", "Lygon St", "", None, 0),
+                    ("Standup", "21T09:00", "21T09:30", "", "Google Meet", None, 6),
+                    ("Sprint planning", "21T10:00", "21T11:00", "", "", None, 0),
+                ],
+                &[
+                    ("Standup", "11-30T09:00", "11-30T09:30", "", "", None, 0),
+                    ("Standup", "01T09:00", "01T09:30", "", "", None, 0),
+                    ("Standup", "02T09:00", "02T09:30", "", "", None, 0),
+                    ("Standup", "03T09:00", "03T09:30", "", "", None, 0),
+                    ("Demo", "04T15:00", "04T16:00", "", "", None, 0),
+                    ("Standup", "07T09:00", "07T09:30", "", "", None, 0),
+                    ("Sprint planning", "07T10:00", "07T11:00", "", "", None, 0),
+                    ("Standup", "08T09:00", "08T09:30", "", "", None, 0),
+                    ("Standup", "09T09:00", "09T09:30", "", "", None, 0),
+                    ("Standup", "10T09:00", "10T09:30", "", "", None, 0),
+                    ("Hiring sync", "10T14:00", "10T14:30", "", "", None, 0),
+                    ("Standup", "14T09:00", "14T09:30", "", "", None, 0),
+                    ("Retro", "14T10:00", "14T11:00", "", "", None, 0),
+                    ("Standup", "15T09:00", "15T09:30", "", "", None, 0),
+                    ("Standup", "16T09:00", "16T09:30", "", "", None, 0),
+                ],
+                &[("Year-end numbers", "30T10:00", "30T11:00", "", "", None, 0)],
+            ),
+        ),
+        (
+            "client",
+            agenda(
+                &[
+                    ("Northwind weekly sync", "22T11:00", "22T11:45", "", "Teams meeting", None, 0),
+                    ("Quarterly numbers review", "22T15:00", "22T15:30", "", "Teams meeting", Some(("Ava Lindqvist", NeedsAction)), 0),
+                    ("Contract walkthrough", "23T14:00", "23T15:00", "", "Zoom", Some(("Lena Okoye", Tentative)), 0),
+                ],
+                &[],
+                &[],
+                &[
+                    ("Budget call", "11-30T14:00", "11-30T14:30", "", "", None, 0),
+                    ("Northwind kickoff", "03T11:00", "03T12:00", "", "", None, 0),
+                    ("Northwind weekly", "08T11:00", "08T11:45", "", "", None, 0),
+                    ("Contract terms", "10T16:00", "10T17:00", "", "", None, 0),
+                    ("Northwind weekly", "15T11:00", "15T11:45", "", "", None, 0),
+                    ("Quarter close", "18T10:00", "18T11:00", "", "", None, 0),
+                ],
+                &[],
+            ),
+        ),
+    ]
+}
+
+/// The frame "Calendar — Event Detail": the next event, open.
+fn open_event(m: &mut crate::views::main::model::WindowModel) {
+    use crate::calendar::{answers, detail};
+    use fini_mime::invite::Answer;
+    m.run("fini.calendar.open");
+    let account = fini_core::AccountId::new("deverge");
+    let uid = "Design review: onboarding@example.test";
+    let key = crate::reader::invite::Key { account: account.clone(), uid: uid.into(), instance: String::new() };
+    answers::forget(&account);
+    crate::reader::invite::desk().borrow_mut().entry(&key).remembered.set(Answer::Yes, CALENDAR_NOW - 24 * 60 * 60_000, true);
+    detail::take_wanted();
+    detail::looked((account, uid.into()), Some(fini_core::ids::ThreadId::new("invite")));
+}
+
+/// The frames' event with all that the detail shows.
+fn design_review(e: &mut fini_provider::calendar::Event) {
+    use fini_provider::calendar::{Guest, Person, Response::*, When};
+    let person = |name: &str, address: &str| Person { name: name.into(), address: address.into() };
+    let kenji = person("Kenji Abe", "kenji@studio-abe.example");
+    let guest = |person: Person, answer, me: bool| Guest { organizer: person.name == "Kenji Abe", person, answer, optional: false, me };
+    let other = |name: &str, answer| guest(person(name, &format!("{}@example.test", name.to_lowercase().replace(' ', "."))), answer, false);
+    e.guests = vec![guest(kenji.clone(), Accepted, false), guest(person("Patrick", "patrick@example.test"), Accepted, true), other("Sam Ortiz", Declined), other("Lena Okoye", Tentative), other("Priya Natarajan", Accepted), other("Theo Marsh", NeedsAction)];
+    e.organizer = kenji;
+    e.location = "Level 3, 12 Example Lane, Fitzroy".into();
+    e.join = Some(("Google Meet".into(), "https://meet.google.com/abc-defg-hij".into()));
+    e.description = "Walk through the new onboarding flow end to end: sign-up, first sync, the empty inbox. Bring questions on the consent screens. Notes doc is linked in the invite.".into();
+    if let When::At { zone, .. } = &mut e.when {
+        *zone = Some("Asia/Tokyo".into());
+    }
+}
+
+/// Put `agendas` on screen as the calendar loop does, at the frames' time.
+pub fn show_calendar(shared: &SharedRef, agendas: Vec<(&'static str, crate::calendar::agenda::Agenda)>) {
+    use crate::calendar::{book, live};
+    let mut s = shared.borrow_mut();
+    (s.now_ms, s.live_clock) = (CALENDAR_NOW, false);
+    for a in &mut s.settings.accounts {
+        a.calendar_access = true;
+    }
+    crate::reader::invite::desk().borrow_mut().set_zone(melbourne());
+    let of = |a: &fini_core::AccountId| agendas.iter().find(|(id, _)| *id == a.as_str()).map(|(_, x)| x.clone());
+    let with = live::accounts(&s.settings).into_iter().map(|a| (a.clone(), of(&a.id).unwrap_or_default())).collect();
+    let (with, today, declined): (Vec<_>, _, _) = (with, book::date(CALENDAR_NOW, &melbourne()), s.settings.calendar.show_declined);
+    live::publish_wide(Some(std::sync::Arc::new(book::Book::wide(with.clone(), melbourne(), today, declined, live::week_start(&s.settings)))));
+    live::publish(std::sync::Arc::new(book::Book::new(with, melbourne(), today, declined)));
+    live::set_status(live::states(&s.settings, |a| of(a)?.read_at(), |_| 0, |_| None, |_| Default::default()));
+}
+
+/// The frame "Calendar — Week and Month States": Week and Month in a narrow
+/// window, and a full day's card, at the frame's places.
+pub struct WeekMonthBoard {
+    week: gpui::Entity<crate::views::main::MainView>,
+    month: gpui::Entity<crate::views::main::MainView>,
+}
+
+impl WeekMonthBoard {
+    pub fn new(shared: &SharedRef, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> WeekMonthBoard {
+        use crate::calendar::area::{CalendarArea, Mode};
+        use gpui::AppContext;
+        let mut of = |mode: Mode| {
+            let mut model = scene_model(shared.clone(), "calendar-month");
+            crate::areas::with_area(&mut model, |a: &mut CalendarArea, w| a.turn(w, mode));
+            cx.new(|cx| crate::views::main::MainView::new(model, None, window, cx))
+        };
+        WeekMonthBoard { week: of(Mode::Week), month: of(Mode::Month) }
+    }
+}
+
+impl gpui::Render for WeekMonthBoard {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::views::{calendar, probe::Probe, reader::tx};
+        use gpui::{div, px, IntoElement, ParentElement, Styled};
+        let t = self.month.read(cx).model.shared.borrow().theme();
+        let line = t.hsla("border.subtle");
+        let mut out = vec![];
+        for (view, x) in [(&self.week, 48.), (&self.month, 532.)] {
+            let pane = view.update(cx, |v, cx| calendar::pane(v, &t, 460., cx));
+            let bar = div().h(px(39.)).flex_none().bg(t.hsla("bg.sidebar")).border_b_1().border_color(line).pl(px(70.)).flex().items_center();
+            let bar = bar.child(tx("  Calendar", 13., 16., 600., t.hsla("text.primary"), false));
+            let window = div().absolute().left(px(x)).top(px(96.)).w(px(460.)).h(px(742.)).overflow_hidden().rounded(px(10.)).border_1().border_color(line).bg(t.hsla("bg.window")).flex().flex_col();
+            out.push(window.child(bar).child(div().flex_1().min_h_0().child(pane)).into_any_element());
+        }
+        let card = self.month.update(cx, |v, cx| calendar::month::todays_card(v, cx));
+        out.push(div().absolute().left(px(1032.)).top(px(96.)).children(card).into_any_element());
+        let title = tx("Week and Month: narrow window, and a full day", 20., 24., 600., t.hsla("text.primary"), false).probe("cal-board-title");
+        div().relative().size_full().bg(t.hsla("bg.window")).child(div().absolute().left(px(48.)).top(px(44.)).child(title)).children(out)
+    }
+}
+
+/// The frame "Calendar — States": the view's own panels and its narrow pane,
+/// at the frame's places.
+pub struct CalendarBoard {
+    main: gpui::Entity<crate::views::main::MainView>,
+}
+
+impl CalendarBoard {
+    pub fn new(shared: &SharedRef, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> CalendarBoard {
+        use gpui::AppContext;
+        let shared = shared.clone();
+        CalendarBoard { main: cx.new(|cx| crate::views::main::MainView::new(scene_model(shared, "calendar"), None, window, cx)) }
+    }
+}
+
+impl gpui::Render for CalendarBoard {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::calendar::area::Panel;
+        use crate::views::{calendar, probe::Probe, reader::tx};
+        use gpui::{div, px, InteractiveElement, IntoElement, ParentElement, Styled};
+        let t = self.main.read(cx).model.shared.borrow().theme();
+        let names = |n: &[&str]| n.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let panels = [
+            Panel::Empty { names: names(&["Personal", "Deverge", "Client"]) },
+            Panel::Loading { name: "Deverge".into(), fetched: 42, others: true },
+            Panel::Offline { as_of: Some(CALENDAR_NOW - 7 * 60_000), waiting: 1, attempt: Default::default() },
+            Panel::Connect { account: fini_core::AccountId::new("client"), name: "Client".into(), connected: names(&["Personal", "Deverge"]) },
+        ];
+        let line = t.hsla("border.subtle");
+        let put = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).overflow_hidden().rounded(px(10.)).border_1().border_color(line);
+        let (panels, pane) = self.main.update(cx, |v, cx| (panels.map(|p| calendar::panel(&t, &p, CALENDAR_NOW, cx)), calendar::pane(v, &t, 460., cx)));
+        let mut out = vec![];
+        for (n, p) in panels.into_iter().enumerate() {
+            // Each kind of panel by itself, for the selectors.
+            let sel = ["empty", "loading", "offline", "connect"][n];
+            let at = put([48., 490.][n % 2], [96., 479.][n / 2], 418., 359.);
+            out.push(at.bg(t.hsla("bg.sidebar")).debug_selector(move || format!("cal-state-{sel}")).child(p).into_any_element());
+        }
+        let bar = div().h(px(39.)).flex_none().bg(t.hsla("bg.sidebar")).border_b_1().border_color(line).pl(px(70.)).flex().items_center();
+        let bar = bar.child(tx("  Calendar", 13., 16., 600., t.hsla("text.primary"), false));
+        out.push(put(932., 96., 460., 742.).bg(t.hsla("bg.window")).flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(pane)).into_any_element());
+        let title = tx("Calendar states", 20., 24., 600., t.hsla("text.primary"), false).probe("cal-states-title");
+        div().relative().size_full().bg(t.hsla("bg.window")).child(div().absolute().left(px(48.)).top(px(48.)).child(title)).children(out)
+    }
 }

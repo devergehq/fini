@@ -7,12 +7,15 @@
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use crate::pictures::{Pictures, Place};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct LocalNet {
     cids: HashMap<String, Vec<u8>>,
     fetched: Mutex<HashMap<usize, Vec<u8>>>,
+    /// Still to come, by id: where from, and its URL there.
+    coming: Mutex<HashMap<usize, (Arc<Pictures>, String)>>,
     log: Mutex<Vec<String>>,
 }
 
@@ -24,6 +27,21 @@ impl LocalNet {
     /// Make a fetched resource available to the renderer.
     pub fn provide(&self, id: usize, bytes: Vec<u8>) {
         self.fetched.lock().unwrap().insert(id, bytes);
+    }
+
+    /// A resource that lands in the document once it has been fetched.
+    pub fn expect(&self, id: usize, from: Arc<Pictures>, url: String) {
+        self.coming.lock().unwrap().insert(id, (from, url));
+    }
+
+    fn coming(&self, url: &str) -> Option<(Arc<Pictures>, String)> {
+        let id: usize = url.strip_prefix("fini-blocked:")?.parse().ok()?;
+        self.coming.lock().unwrap().get(&id).cloned()
+    }
+
+    /// What became of a `fini-blocked:` URL that was to come.
+    pub fn place(&self, url: &str) -> Option<Place> {
+        self.coming(url).map(|(from, u)| from.place(&u))
     }
 
     /// Every URL the renderer asked for, in order.
@@ -78,6 +96,9 @@ impl NetProvider for LocalNet {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
         self.log.lock().unwrap().push(url.clone());
+        if let Some((from, u)) = self.coming(&url) {
+            return from.when_here(&u, url, handler);
+        }
         match self.resolve(&url) {
             Some(bytes) => handler.bytes(url, Bytes::from(bytes)),
             None => handler.error(url, "blocked by Fini".into()),

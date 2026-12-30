@@ -16,11 +16,7 @@ use std::time::Instant;
 
 /// Offered, and nothing happens yet. Each waits for the pull request that
 /// builds it; the test fails when one starts to work and is still listed.
-const NOT_YET: &[(&str, &str)] = &[
-    ("fini.find", "own PR, find in the open conversation"),
-    ("fini.find_next", "own PR, find in the open conversation"),
-    ("fini.find_previous", "own PR, find in the open conversation"),
-];
+const NOT_YET: &[(&str, &str)] = &[];
 
 /// Works, but not where this test can see it. The reason names what it needs.
 const NEEDS_MORE: &[(&str, &str)] = &[
@@ -30,6 +26,8 @@ const NEEDS_MORE: &[(&str, &str)] = &[
     ("fini.collapse_all", "as next_message"),
     ("fini.page_down", "as next_message"),
     ("fini.page_up", "as next_message"),
+    ("fini.find_next", "needs an open Find with matches in a conversation drawn in the reader: tests/app/find.rs"),
+    ("fini.find_previous", "as find_next"),
     ("fini.attachment.next", "moves between files, and these messages have one: tests/app/attachments.rs"),
     ("fini.attachment.previous", "as next"),
     ("fini.attachment.open", "is handed to the desktop, which this test cannot watch: tests/app/attachments.rs"),
@@ -75,6 +73,8 @@ fn open(kind: &str, shared: SharedRef) -> WindowModel {
         }
         "inline" => {
             m.run("fini.reply_all");
+            crate::arrive::arrive(&m.shared);
+            m.run("fini.compose.tick");
         }
         "search" => m.go(View::Search("agreement".into())),
         "drafts" => {

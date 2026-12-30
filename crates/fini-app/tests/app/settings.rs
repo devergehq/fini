@@ -53,11 +53,11 @@ fn two_accounts() -> Settings {
 // ---------------------------------------------------------------- SET-01
 
 #[test]
-fn set_01_ten_panes_in_order() {
+fn set_01_eleven_panes_in_order() {
     let titles: Vec<&str> = Pane::ALL.iter().map(|p| p.title()).collect();
     assert_eq!(
         titles,
-        ["General", "Accounts", "Inbox & Triage", "Agents & MCP", "Keyboard", "Appearance", "Signatures & Compose", "Notifications", "Privacy & Security", "Advanced"]
+        ["General", "Accounts", "Inbox & Triage", "Agents & MCP", "Keyboard", "Appearance", "Signatures & Compose", "Calendar", "Notifications", "Privacy & Security", "Advanced"]
     );
     for p in Pane::ALL {
         assert!(schema::controls(p).count() > 0, "{p:?} has controls");
@@ -264,12 +264,11 @@ fn set_07_send_as_orchid_and_imap_alias() {
     // IMAP: an alias added by hand is selectable in From.
     s.add_alias("i", "billing@imap.example", "Billing").unwrap();
     assert!(s.account("i").unwrap().from_addresses().contains(&"billing@imap.example".to_string()));
-    // Position, description, short label, ownership, unified, sync, Screener, default From.
+    // Position, description, ownership, unified, sync, Screener, default From.
     s.move_account("i", 1).unwrap();
     assert_eq!(s.accounts[0].id, "i");
     s.account_mut("i").unwrap().default_from = Some("billing@imap.example".into());
     assert_eq!(s.account("i").unwrap().default_from(), "billing@imap.example");
-    assert_eq!(s.account("g").unwrap().label, "EXA");
     s.set_screener("g", false);
     assert!(!s.screener_on("g"));
 }
@@ -709,11 +708,10 @@ fn agt_25_preview_lists_matching_cached_mail_and_changes_nothing() {
 }
 
 /// The account's name (Description) is the full label the design's sidebar
-/// shows ("Personal", "Deverge", "Client"); the 2–4 character short label stays
-/// for tight places (D158).
+/// shows ("Personal", "Deverge", "Client"; D158), and the only name it has (D215).
 #[test]
-fn set_07_account_name_defaults_and_shows_in_the_sidebar_short_label_stays_short() {
-    use fini_app::settings::accounts::{account_name, default_name, valid_label};
+fn set_07_account_name_defaults_and_shows_in_the_sidebar() {
+    use fini_app::settings::accounts::{account_name, default_name};
     assert_eq!(default_name("pat@gmail.com"), "Personal");
     assert_eq!(default_name("patrick.dorival@deverge.com.au"), "Deverge");
     assert_eq!(default_name("pat@acme.example"), "Acme");
@@ -729,9 +727,6 @@ fn set_07_account_name_defaults_and_shows_in_the_sidebar_short_label_stays_short
     assert_eq!(s.core_account("g").unwrap().display_name, "Personal", "triage and the window get the name");
     s.account_mut("g").unwrap().name = "Home".into();
     assert_eq!(s.core_account("g").unwrap().display_name, "Home", "a name typed in Settings wins");
-    // The short label keeps its 2–4 rule; the name has none.
-    assert!(valid_label("DEV") && !valid_label("Deverge"));
-    assert_eq!(s.account("g").unwrap().label, "ME");
 }
 
 // ───────────────────────── REQ-SET-26 (D167) ─────────────────────────
@@ -783,6 +778,9 @@ fn set_26_remote_content_ask_always_never_persists() {
 /// that reads it there. The Settings window and the model do not count.
 const READ_BY: &[(&str, &str, &str)] = &[
     ("general.badge", "integration/runtime.rs", "s.triage_settings()"),
+    ("calendar.show_in_sidebar", "calendar/live.rs", "s.calendar.show_in_sidebar"),
+    ("calendar.week_start", "calendar/live.rs", "s.calendar.week_start"),
+    ("calendar.show_declined", "integration/runtime.rs", "settings.calendar.show_declined"),
     ("general.sync_interval_secs", "integration/runtime.rs", "s.general.poll_interval_ms()"),
     ("general.downloads_dir", "views/reader/mod.rs", "settings.general.downloads_dir"),
     ("general.auto_update", "update.rs", "settings.general.auto_update"),
@@ -803,20 +801,28 @@ const READ_BY: &[(&str, &str, &str)] = &[
     ("notify.possibly_critical_screener", "integration/runtime.rs", "s.triage_settings()"),
     ("notify.preview", "integration/runtime.rs", "s.triage_settings()"),
     ("notify.quiet_hours.enabled", "integration/runtime.rs", "s.triage_settings()"),
+    ("notify.sound", "integration/runtime.rs", "s.triage_settings()"),
+    ("calendar.notify.new_invite", "calendar.rs", "s.calendar.notify.new_invite"),
+    ("calendar.notify.changed_invite", "calendar.rs", "s.calendar.notify.changed_invite"),
+    ("calendar.reminders.enabled", "calendar.rs", "s.calendar.reminders.enabled"),
+    ("calendar.reminders.lead_minutes", "calendar.rs", "r.lead_minutes"),
+    ("calendar.reminders.at_start", "calendar.rs", "r.at_start"),
+    ("calendar.reminders.scope", "calendar.rs", "r.scope"),
+    ("calendar.reminders.sound", "calendar.rs", "s.calendar.reminders.sound"),
     ("privacy.remote_content", "reader/mod.rs", "s.remote_mode()"),
 ];
 
 /// Not greyed, and nothing reads them: each says why.
 const NOT_READ: &[(&str, &str)] = &[
-    ("notify.sound", "the calendar pull request plays the chosen sound"),
     ("privacy.block_trackers", "fixed: trackers are blocked in every mode (D167), and its switch does not move"),
 ];
 
 /// Live rows without a key: the pane edits them, or they only tell something.
 const LIVE_ROWS: &[&str] = &[
-    "Default mail app", "Description", "Short label", "Colour", "Ownership", "Send-as addresses", "Name", "Screen first-time senders", "OAuth client", "Status",
+    "Default mail app", "Description", "Colour", "Ownership", "Send-as addresses", "Name", "Screen first-time senders", "OAuth client", "Status",
     "Re-authenticate…", "Full Resync…", "Revoke Access and Remove…", "Screener", "Possibly-critical keywords", "Shortcuts", "Conflicts", "Restore Preset Shortcuts",
     "Signatures", "Allow notifications", "Per-account", "Remote content exceptions", "Encrypt local mail cache", "Usage analytics", "Data folder", "Settings file",
+    "Time zone", "Accounts", "Calendar permission",
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -869,4 +875,105 @@ fn set_03_every_control_is_read_or_greyed() {
         assert!(schema::control(k).is_some(), "{k} is not a control");
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ---- signatures go with their account (D203) -------------------------------
+
+/// Two accounts, `a` and `b`, that both send from `team@example.com`.
+fn two_with_a_shared_alias() -> Settings {
+    use fini_provider::model::SendAsAlias;
+    let from = |email: &str, sig: &str| SendAsAlias { email: email.into(), display_name: None, reply_to: None, signature_html: Some(sig.into()), is_primary: false, is_default: false, verified: true };
+    let mut s = Settings::default();
+    s.add_account("a", ProviderKind::Gmail, "a@example.com", "A", Ownership::Mine);
+    s.add_account("b", ProviderKind::Gmail, "b@example.com", "B", Ownership::Mine);
+    s.apply_send_as("a", &[from("a@example.com", "Ann"), from("a2@example.com", "Ann two"), from("empty@example.com", ""), from("team@example.com", "The team")]);
+    s.apply_send_as("b", &[from("b@example.com", "Bob"), from("Team@example.com", "Not taken: it has one")]);
+    s
+}
+
+fn rows(s: &Settings) -> Vec<(&str, &str, &str)> {
+    s.compose.signatures.iter().map(|r| (r.account.as_str(), r.address.as_str(), r.html.as_str())).collect()
+}
+
+#[test]
+fn sec_29_signatures_go_with_the_account_but_not_one_another_account_sends_from() {
+    // The one that wrote the shared row first is removed, then the other.
+    let mut s = two_with_a_shared_alias();
+    s.remove_account("a").unwrap();
+    assert_eq!(rows(&s), [("b", "team@example.com", "The team"), ("b", "b@example.com", "Bob")]);
+    s.remove_account("b").unwrap();
+    assert_eq!(rows(&s), []);
+    // The other way round.
+    let mut s = two_with_a_shared_alias();
+    s.remove_account("b").unwrap();
+    assert_eq!(rows(&s), [("a", "a@example.com", "Ann"), ("a", "a2@example.com", "Ann two"), ("a", "empty@example.com", ""), ("a", "team@example.com", "The team")]);
+    // A row last edited for an account that no longer sends from the address,
+    // and one of an address its account no longer has.
+    let mut s = two_with_a_shared_alias();
+    s.compose.signatures.iter_mut().find(|r| r.address == "a2@example.com").unwrap().account = "b".into();
+    s.account_mut("a").unwrap().send_as.retain(|x| x.address != "empty@example.com");
+    s.remove_account("a").unwrap();
+    assert_eq!(rows(&s), [("b", "team@example.com", "The team"), ("b", "b@example.com", "Bob")]);
+}
+
+#[test]
+fn sec_29_the_question_counts_the_signatures_that_go() {
+    let mut s = two_with_a_shared_alias();
+    // Not the empty one, and not the one that stays with b.
+    assert_eq!(s.signatures_line("a").unwrap(), "Its 2 signatures will be deleted too.");
+    assert_eq!(s.signatures_line("b").unwrap(), "Its signature will be deleted too.");
+    s.set_signature("b", "b@example.com", "").unwrap();
+    assert_eq!(s.signatures_line("b"), None);
+    s.remove_account("a").unwrap();
+    assert_eq!(s.signatures_line("b").unwrap(), "Its signature will be deleted too.", "the shared one goes with the last account");
+    assert_eq!(s.signatures_line("a"), None);
+}
+
+#[test]
+fn sec_29_an_account_added_again_starts_from_gmails_signature() {
+    let mut s = two_with_a_shared_alias();
+    s.remove_account("a").unwrap();
+    let list = fini_provider::model::SendAsAlias { email: "a@example.com".into(), display_name: None, reply_to: None, signature_html: Some("Ann, new in Gmail".into()), is_primary: true, is_default: true, verified: true };
+    s.add_account("a9", ProviderKind::Gmail, "a@example.com", "A", Ownership::Mine);
+    assert!(s.apply_send_as("a9", &[list]));
+    assert_eq!(s.signature_for("a@example.com").unwrap(), "Ann, new in Gmail");
+}
+
+// ───────────────────────── One name per account (D215) ─────────────────────────
+
+/// Two accounts with the same name both show their address, until one of the
+/// names changes or its account goes.
+#[test]
+fn set_07_two_accounts_with_one_name_show_their_addresses() {
+    let mut s = Settings::default();
+    s.add_account("a", ProviderKind::Gmail, "jo@gmail.com", "Personal", Ownership::Mine);
+    s.add_account("b", ProviderKind::Gmail, "jo@work.example", "Work", Ownership::Mine);
+    let shown = |s: &Settings| s.shown_names().into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&s), ["Personal", "Work"]);
+    // No Description: the default name, and that is taken.
+    s.add_account("c", ProviderKind::Gmail, "jo.two@gmail.com", " ", Ownership::Mine);
+    assert_eq!(shown(&s), ["jo@gmail.com", "Work", "jo.two@gmail.com"]);
+    s.account_mut("c").unwrap().name = " personal ".into();
+    assert_eq!(shown(&s), ["jo@gmail.com", "Work", "jo.two@gmail.com"], "case and spaces make no other name");
+    assert_eq!(s.account("a").unwrap().shown_name(), "Personal", "its own name is kept");
+    s.account_mut("c").unwrap().name = "Second".into();
+    assert_eq!(shown(&s), ["Personal", "Work", "Second"]);
+    s.account_mut("c").unwrap().name = "Personal".into();
+    s.remove_account("c");
+    assert_eq!(shown(&s), ["Personal", "Work"]);
+}
+
+/// A settings file with a short label loads and keeps it; a new account gets
+/// none; it goes with its account.
+#[test]
+fn set_07_an_old_short_label_is_kept_and_goes_with_its_account() {
+    let mut s = Settings::parse(r#"{"accounts":[{"id":"a","address":"jo@work.example","name":"Work","label":"JOB"}]}"#).unwrap();
+    s.add_account("b", ProviderKind::Gmail, "jo@gmail.com", "Personal", Ownership::Mine);
+    let file = |s: &Settings| serde_json::to_value(s).unwrap()["accounts"].clone();
+    assert_eq!(file(&s)[0]["label"], "JOB");
+    assert!(file(&s)[1].get("label").is_none());
+    schema::restore_pane(&mut s, Pane::Accounts);
+    assert_eq!(file(&s)[0]["label"], "JOB", "Reset leaves it");
+    s.remove_account("a");
+    assert!(!serde_json::to_string(&s).unwrap().contains("JOB"));
 }

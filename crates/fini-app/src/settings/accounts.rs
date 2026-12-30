@@ -5,7 +5,7 @@
 //! sidebar, the account switcher, `⌘1`…`⌘9` and the default From read, so
 //! Settings and those surfaces can never disagree.
 
-use super::model::{AccountSettings, Alias, SignatureRow};
+use super::model::{AccountSettings, Alias, Leaving, SignatureRow};
 use super::Settings;
 use fini_core::account::Ownership;
 use fini_provider::accounts::{AccountRegistry, PaletteColour};
@@ -30,18 +30,7 @@ pub fn kind_parse(s: &str) -> ProviderKind {
     }
 }
 
-/// 12's default short label: `ME` for gmail.com, otherwise the first three
-/// letters of the domain, upper-case (`DEV`).
-pub fn default_label(address: &str) -> String {
-    let domain = fini_core::account::domain_of(address).to_ascii_lowercase();
-    if domain == "gmail.com" || domain == "googlemail.com" {
-        return "ME".into();
-    }
-    domain.chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect::<String>().to_ascii_uppercase()
-}
-
-/// The default account name, the full label the sidebar and the reader's
-/// account chip show (D158): `Personal` for consumer webmail, otherwise the
+/// The default account name (D158): `Personal` for consumer webmail, otherwise the
 /// domain's first part with a capital (`deverge.com.au` → `Deverge`).
 pub fn default_name(address: &str) -> String {
     let domain = fini_core::account::domain_of(address).to_ascii_lowercase();
@@ -66,11 +55,6 @@ pub fn account_name(name: &str, address: &str) -> String {
     } else {
         n.to_string()
     }
-}
-
-/// The 2–4 character rule for the short label.
-pub fn valid_label(l: &str) -> bool {
-    (2..=4).contains(&l.chars().count())
 }
 
 impl AccountSettings {
@@ -113,6 +97,10 @@ impl AccountSettings {
         v
     }
 
+    fn sends_from(&self, address: &str) -> bool {
+        self.from_addresses().iter().any(|x| x.eq_ignore_ascii_case(address.trim()))
+    }
+
     /// The name `address` is sent under (D183): the one typed in Settings,
     /// else the provider's; `None` when there is neither. Never the
     /// account's own label ("Deverge").
@@ -125,6 +113,19 @@ impl AccountSettings {
     pub fn default_from(&self) -> String {
         self.default_from.clone().filter(|f| self.from_addresses().contains(f)).unwrap_or_else(|| self.address.clone())
     }
+}
+
+/// Kept for `a`, or for an address it sends from.
+fn is_signature_of(a: &AccountSettings, r: &SignatureRow) -> bool {
+    r.account == a.id || a.sends_from(&r.address)
+}
+
+/// The stored pictures these signatures show, once each.
+pub fn pictures_of(rows: &[SignatureRow]) -> Vec<String> {
+    let mut out: Vec<String> = rows.iter().flat_map(|r| crate::compose::sig_images::refs(&r.html)).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 impl Settings {
@@ -163,7 +164,7 @@ impl Settings {
     }
 
     /// A newly connected account goes last, with the first unused colour
-    /// (REQ-PRV-26) and 12's default label and description.
+    /// (REQ-PRV-26).
     pub fn add_account(&mut self, id: &str, kind: ProviderKind, address: &str, name: &str, ownership: Ownership) -> &AccountSettings {
         let mut r = self.registry();
         let colour = r.add(AccountId::new(id), kind, address, name).colour.number();
@@ -172,7 +173,6 @@ impl Settings {
             kind: kind_str(kind).into(),
             address: address.into(),
             name: name.into(),
-            label: default_label(address),
             color: colour,
             ownership: ownership.as_str().into(),
             ..AccountSettings::default()
@@ -181,9 +181,40 @@ impl Settings {
     }
 
     /// Remove Account: the row goes; the rest keep their order and colours.
+    /// `removing` has it until all that Fini kept for it is gone. Its
+    /// signatures go too (D203), except one of an address that another
+    /// account sends from: that account has it from now on.
     pub fn remove_account(&mut self, id: &str) -> Option<AccountSettings> {
         let i = self.accounts.iter().position(|a| a.id == id)?;
-        Some(self.accounts.remove(i))
+        self.calendar.accounts.remove(id);
+        let a = self.accounts.remove(i);
+        let mut gone = vec![];
+        for mut r in std::mem::take(&mut self.compose.signatures) {
+            if !is_signature_of(&a, &r) {
+                self.compose.signatures.push(r);
+            } else if let Some(other) = self.accounts.iter().find(|o| o.sends_from(&r.address)) {
+                r.account = other.id.clone();
+                self.compose.signatures.push(r);
+            } else {
+                gone.push(r);
+            }
+        }
+        let pictures = pictures_of(&gone).into_iter().filter(|n| crate::compose::sig_images::is_name(n)).collect();
+        self.removing.push(Leaving { id: a.id.clone(), address: a.address.clone(), pictures, ..Default::default() });
+        Some(a)
+    }
+
+    /// What the question before a removal says about the signatures that go
+    /// with the account (D203); `None` when none with content does.
+    pub fn signatures_line(&self, id: &str) -> Option<String> {
+        let a = self.account(id)?;
+        let stays = |r: &SignatureRow| self.accounts.iter().any(|o| o.id != id && o.sends_from(&r.address));
+        let n = self.compose.signatures.iter().filter(|r| is_signature_of(a, r) && !stays(r) && !crate::compose::signature::is_empty(Some(&r.html))).count();
+        match n {
+            0 => None,
+            1 => Some("Its signature will be deleted too.".into()),
+            n => Some(format!("Its {n} signatures will be deleted too.")),
+        }
     }
 
     /// The drag in the accounts table: move `id` to 1-based `position`.
@@ -362,6 +393,21 @@ impl Settings {
     /// The colour token the sidebar dot and row marker draw for an account.
     pub fn account_colour_token(&self, id: &str) -> Option<&'static str> {
         self.account(id).and_then(|a| PaletteColour::new(a.color)).map(|c| c.token())
+    }
+
+    /// The name each account is shown by, in position order: its own name
+    /// (D158), or its address as long as another account has the same name
+    /// (D215). The one place that decides it.
+    pub fn shown_names(&self) -> Vec<(AccountId, String)> {
+        let own: Vec<String> = self.accounts.iter().map(|a| a.shown_name()).collect();
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        let name = |a: &AccountSettings, n: &String| if own.iter().filter(|o| same(o, n)).count() > 1 { a.address.clone() } else { n.clone() };
+        self.accounts.iter().zip(&own).map(|(a, n)| (a.account_id(), name(a, n))).collect()
+    }
+
+    /// [`shown_names`](Self::shown_names) for one account; empty if there is none.
+    pub fn shown_name_of(&self, id: &str) -> String {
+        self.shown_names().into_iter().find(|(a, _)| a.as_str() == id).map(|(_, n)| n).unwrap_or_default()
     }
 
     /// A `fini_core::Account` carrying this account's settings (the triage

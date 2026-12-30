@@ -342,7 +342,9 @@ async fn prv_28_rate_limit_responses_map_to_rate_limited() {
     let op = p.translate("18c1a0000000a001", &TriageVerb::Done);
     assert_eq!(p.apply_label_ops(&[op.clone()]).await, Err(ProviderError::RateLimited { retry_after_ms: Some(2000) }));
     mock.script(Some("POST"), "batchModify", 403, fixtures::ERROR_403_RATE, None, 1);
-    assert_eq!(p.apply_label_ops(&[op]).await, Err(ProviderError::RateLimited { retry_after_ms: None }));
+    // No `Retry-After`: the error says how long the account waits by itself.
+    let e = p.apply_label_ops(&[op]).await.unwrap_err();
+    assert!(matches!(e, ProviderError::RateLimited { retry_after_ms: Some(ms) } if ms <= 2_000), "{e:?}");
 }
 
 // ---------------- history.list ----------------
@@ -379,6 +381,40 @@ async fn drafts_create_update_list_delete() {
     assert!(p.get_raw(&d2.provider_message_id).await.unwrap().ends_with(b"two"));
     p.delete_draft(&d.provider_draft_id).await.unwrap();
     assert!(p.list_drafts().await.unwrap().is_empty());
+}
+
+/// REQ-CMP-54: only Gmail's own "no such draft" is a no.
+#[tokio::test]
+async fn draft_now_is_none_only_when_gmail_says_so() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let d = p.create_draft(&DraftContent { rfc822: b"To: a@example.org\r\nSubject: d\r\n\r\none".to_vec(), thread_id: None }).await.unwrap();
+    let id = d.provider_draft_id.as_str();
+    assert_eq!(p.draft_now(id).await, Ok(Some(d.clone())), "which message it is");
+    let asked = mock.requests().into_iter().rfind(|r| r.path.contains("/drafts/")).unwrap();
+    assert!(asked.query.contains("format=minimal"), "asks for no content: {}", asked.query);
+    p.delete_draft(id).await.unwrap();
+    assert_eq!(p.draft_now(id).await, Ok(None));
+    for status in [401, 403, 429, 500, 503] {
+        mock.with(|s| s.clear_scripts());
+        mock.script(Some("GET"), "/drafts/", status, "{}", Some(0), 100);
+        assert!(p.draft_now(id).await.is_err(), "{status} is not a no");
+    }
+}
+
+/// REQ-CMP-47: one call brings the draft and its whole message.
+#[tokio::test]
+async fn get_draft_is_the_draft_as_gmail_has_it_now() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let content = |s: &str| DraftContent { rfc822: format!("To: a@example.org\r\nSubject: d\r\n\r\n{s}").into_bytes(), thread_id: None };
+    let d = p.create_draft(&content("one")).await.unwrap();
+    let id = d.provider_draft_id.as_str();
+    assert_eq!(p.get_draft(id).await, Ok((d.clone(), content("one").rfc822)));
+    let d2 = p.update_draft(id, &content("two \u{e9}")).await.unwrap();
+    assert_eq!(p.get_draft(id).await, Ok((d2, content("two \u{e9}").rfc822)));
+    p.delete_draft(id).await.unwrap();
+    assert_eq!(p.get_draft(id).await, Err(ProviderError::NotFound));
 }
 
 // ---------------- REQ-PRV-23 / REQ-PRV-24 ----------------
@@ -824,7 +860,7 @@ async fn a_write_whose_connection_closes_is_sent_exactly_once() {
 async fn other_failures_of_a_read_are_offline_at_once() {
     let mock = MockGmail::start().await;
     mock.register_client(CLIENT_ID, SECRET);
-    let quick = reqwest::Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+    let quick = fini_gmail::Http::new(fini_http::Limits { silence: Duration::from_millis(300), ..Default::default() });
     let broken = b"HTTP/1.1 200 OK\r\ncontent-length: 50\r\n\r\n{\"id\"";
     let long = Duration::from_secs(60);
     for (what, scheme, http, server) in [
@@ -841,4 +877,93 @@ async fn other_failures_of_a_read_are_offline_at_once() {
         assert!(matches!(r, Err(ProviderError::Offline(_))), "{what}: {r:?}");
         assert_eq!(server.1.load(std::sync::atomic::Ordering::SeqCst), 1, "{what}");
     }
+}
+
+// ---------------- REQ-PRV-40: a message in one call ----------------
+
+/// The row of a message fetched whole is the row its metadata gives, for the mock's mail
+/// and for headers in RFC 2047 words, which Gmail decodes in its metadata.
+#[tokio::test]
+async fn prv_40_a_whole_message_gives_the_same_row_as_its_metadata() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let ids: Vec<String> = mock.with(|s| s.messages.keys().cloned().collect());
+    let (rows, err) = p.get_messages_kept(&ids).await;
+    assert_eq!((rows.len(), err), (ids.len(), None));
+    mock.clear_requests();
+    let (whole, err) = p.get_whole_kept(&ids).await;
+    assert_eq!(err, None);
+    assert_eq!(mock.requests().len(), ids.len(), "one call for each message");
+    for ((id, row), (id2, got)) in rows.into_iter().zip(whole) {
+        let (meta, raw) = got.unwrap();
+        assert_eq!((id.clone(), row.unwrap()), (id2, meta));
+        assert_eq!(raw, fini_gmail::mock::raw_of(&mock, &id));
+    }
+    let raw = "From: =?utf-8?Q?Zo=C3=AB_Q=2C_Ltd?= <zoe@example.org>\r\nto: \"Pat, P\" <pat@example.com>,\r\n =?utf-8?B?w4RubmE=?= <anna@example.org>\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\n =?utf-8?Q?_au_lait?=\r\nDelivered-To: a@example.com\r\nDelivered-To: b@example.com\r\nMessage-ID: <w@example.org>\r\n\r\nSubject: not this\r\n";
+    mock.with(|s| {
+        s.insert_message(fini_gmail::mock::MockMessage {
+            id: "words".into(),
+            thread_id: "t".into(),
+            labels: ["INBOX".to_string()].into(),
+            raw: raw.into(),
+            internal_date: 5,
+            snippet: "not this".into(),
+        })
+    });
+    let (mut whole, _) = p.get_whole_kept(&["words".into(), "gone".into()]).await;
+    assert_eq!(whole.pop().unwrap(), ("gone".into(), None));
+    let (m, _) = whole.pop().unwrap().1.unwrap();
+    let addr = |n: &str, e: &str| Address { name: Some(n.into()), email: e.into() };
+    assert_eq!(m.from, Some(addr("Zo\u{eb} Q, Ltd", "zoe@example.org")));
+    assert_eq!(m.to, [addr("Pat, P", "pat@example.com"), addr("\u{c4}nna", "anna@example.org")]);
+    assert_eq!(m.subject.as_deref(), Some("Caf\u{e9} au lait"));
+    assert_eq!(m.delivered_to, ["a@example.com", "b@example.com"]);
+    assert_eq!((m.rfc822_message_id.as_deref(), m.provider_thread_id.as_str(), m.internal_date_ms), (Some("<w@example.org>"), "t", 5));
+    assert!(m.mailboxes.contains("INBOX"));
+}
+
+/// One message whose headers stop Fini's code comes with what Gmail made of them, and the
+/// others are whole. A row that lacks its sender takes it from the source, and nothing
+/// that Gmail told is changed (D220).
+#[tokio::test]
+async fn prv_40_a_message_that_cannot_be_read_leaves_the_row() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_mailbox(3, 3, 1_790_000_000_000);
+    let (p, _) = provider(&mock).await;
+    let clean = fini_gmail::mock::raw_of(&mock, &ids[1]).unwrap();
+    let odd = [&clean[..], b"fini-test-fault:headers;"].concat();
+    mock.with(|s| s.messages.get_mut(&ids[1]).unwrap().raw = String::from_utf8(odd).unwrap().into());
+    let (got, err) = p.get_whole_kept(&ids).await;
+    assert_eq!(err, None);
+    let sources: Vec<bool> = got.iter().map(|(_, m)| m.as_ref().unwrap().1.is_some()).collect();
+    assert_eq!(sources, [true, false, true]);
+    let row = got[1].1.clone().unwrap().0;
+    assert_eq!(row.subject.as_deref(), Some("Mail 1"));
+
+    use fini_gmail::provider::fill_from_source;
+    assert_eq!(fill_from_source(&row, &clean), None, "nothing is missing");
+    let bare = fini_provider::model::MessageMeta { from: None, subject: None, ..row.clone() };
+    let full = fill_from_source(&bare, &clean).unwrap();
+    assert_eq!((&full.from, &full.subject), (&row.from, &row.subject));
+    let named = fini_provider::model::MessageMeta { subject: Some("As Gmail told".into()), ..bare };
+    assert_eq!(fill_from_source(&named, &clean).unwrap().subject.as_deref(), Some("As Gmail told"));
+}
+
+/// One message whose source will not come does not hold up the others: its row comes
+/// without it. A refusal stops the rest and keeps what came.
+#[tokio::test]
+async fn prv_40_a_source_that_fails_leaves_the_row() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_mailbox(3, 3, 1_790_000_000_000);
+    let (p, _) = provider(&mock).await;
+    mock.script(Some("GET"), &format!("messages/{}", ids[1]), 400, "{}", None, 1);
+    let (got, err) = p.get_whole_kept(&ids).await;
+    assert_eq!(err, None);
+    let sources: Vec<bool> = got.iter().map(|(_, m)| m.as_ref().unwrap().1.is_some()).collect();
+    assert_eq!(sources, [true, false, true]);
+    assert_eq!(got[1].1.as_ref().unwrap().0.subject.as_deref(), Some("Mail 1"));
+    mock.script(Some("GET"), &format!("messages/{}", ids[2]), 429, fixtures::ERROR_429, None, 1);
+    let (got, err) = p.get_whole_kept(&ids).await;
+    assert!(matches!(err, Some(ProviderError::RateLimited { .. })));
+    assert_eq!(got.len(), 2);
 }

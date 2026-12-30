@@ -1,6 +1,7 @@
 //! Each account's triage state in its store (REQ-TRI-47, D187): Screener
 //! decisions, "Always for this sender", thread classes, snooze times and a
-//! Local-only account's `Fini/*` labels. Read when the account is added,
+//! Local-only account's `Fini/*` labels, until the account gets them (D207).
+//! Read when the account is added,
 //! before its mail loads; written as soon as a decision is made, so a crash
 //! right after it loses nothing.
 
@@ -78,7 +79,7 @@ impl SavedState {
             tracing::info!(account = %account.as_str(), senders, threads, labels = labels.len(), "triage state: restored");
             t.restore_account(account, s);
         }
-        t.restore_labels(account, labels);
+        t.restore_records(account, labels);
         (self.read, self.failing) = (true, false);
     }
 
@@ -115,7 +116,8 @@ impl Hub {
         for (changes, id, unsaved) in changed {
             // A removed account has no store here: its state is not written back.
             let Some(s) = saved.get_mut(&id) else { continue };
-            match s.write(&id, changes) {
+            // A panic in one account's store is a write that failed, and no more.
+            match super::guard::caught_now(|| s.write(&id, changes)).unwrap_or_else(|place| Err(format!("panicked at {place}"))) {
                 Ok(()) => s.failing = false,
                 Err(why) => {
                     s.failed(&id, "write", &why);

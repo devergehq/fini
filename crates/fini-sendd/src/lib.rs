@@ -38,6 +38,8 @@ pub enum ScheduledOutcome {
     Failed(String),
     /// More than 15 minutes late: left for the app to ask about.
     Overdue,
+    /// Gmail no longer has the draft: left for the app to ask about.
+    DraftGone,
     /// Transient failure: stays queued for the next run.
     Retry(String),
 }
@@ -102,6 +104,15 @@ pub async fn run<Q: ScheduledQueue>(
                     failed.push(item.id.clone());
                     ScheduledOutcome::Failed(why)
                 }
+                // It cannot look in Sent, so it never tries this one again by itself.
+                Err(e @ SendError::Unconfirmed(_)) => {
+                    failed.push(item.id.clone());
+                    ScheduledOutcome::Failed(e.to_string())
+                }
+                Err(SendError::DraftGone) => {
+                    failed.push(item.id.clone());
+                    ScheduledOutcome::DraftGone
+                }
                 Err(e) => {
                     retry.push(item.id.clone());
                     ScheduledOutcome::Retry(e.to_string())
@@ -125,6 +136,7 @@ fn outcome_kind(o: &ScheduledOutcome) -> &'static str {
         ScheduledOutcome::Sent(_) => "sent",
         ScheduledOutcome::Failed(_) => "failed",
         ScheduledOutcome::Overdue => "overdue",
+        ScheduledOutcome::DraftGone => "draft_gone",
         ScheduledOutcome::Retry(_) => "retry",
     }
 }

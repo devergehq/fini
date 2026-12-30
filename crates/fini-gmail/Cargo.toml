@@ -11,6 +11,7 @@ test-support = ["hyper/server", "dep:hyper-util", "dep:http-body-util", "dep:byt
 [dependencies]
 tracing = "0.1"
 fini-core = { path = "../fini-core" }
+fini-http = { path = "../fini-http" }
 fini-provider = { path = "../fini-provider" }
 fini-mime = { path = "../fini-mime" }
 async-trait = "0.1"
@@ -36,6 +37,7 @@ async-trait = "0.1"
 fini-platform = { path = "../fini-platform" }
 tempfile = "3"
 fini-gmail = { path = ".", features = ["test-support"] }
+fini-core = { path = "../fini-core", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [target.'cfg(not(windows))'.dependencies]

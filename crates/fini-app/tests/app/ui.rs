@@ -916,6 +916,36 @@ fn fini_menu_services_is_the_system_submenu(cx: &mut TestAppContext) {
     });
 }
 
+/// In the narrowest sidebar an account's long name gives way: "⚠ auth", the triangle
+/// and the count stay whole and in the row (D212).
+#[gpui::test]
+fn win_22_a_long_account_name_never_pushes_out_what_follows(cx: &mut TestAppContext) {
+    let (view, vcx, shared) = open_active(cx);
+    let [long, other] = [0, 1].map(|i| shared.borrow().mailbox.accounts[i].id().clone());
+    {
+        let a = &mut shared.borrow_mut().mailbox.accounts[0];
+        a.name = "The Northwind Trading Company of Melbourne".into();
+        a.health = fini_app::state::mailbox::Health::AuthExpired;
+    }
+    view.update(vcx, |v, cx| {
+        v.model.layout.sidebar_width = 180.;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let i = view.read_with(vcx, |v, _| (0..v.model.sidebar().len()).find(|&i| v.model.sidebar_account(i).is_some_and(|a| a == long))).unwrap();
+    let mut at = |sel: String| vcx.debug_bounds(Box::leak(sel.clone().into_boxed_str())).unwrap_or_else(|| panic!("`{sel}` is not drawn"));
+    let row = at(format!("sidebar-item-{long}"));
+    let [name, auth, triangle, count] = [format!("sidebar-label-{long}"), format!("sidebar-auth-{i}"), format!("sidebar-disclosure-{i}"), format!("sidebar-count-{i}")].map(&mut at);
+    assert!(row.size.width <= px(180.));
+    assert!(name.size.width >= px(10.), "some of the name is left: {name:?}");
+    for (a, b) in [(name, auth), (auth, triangle), (triangle, count)] {
+        assert!(a.right() <= b.left(), "{a:?} before {b:?}");
+    }
+    assert!(auth.size.width > px(25.) && triangle.size.width == px(22.) && count.right() <= row.right(), "{auth:?} {triangle:?} {count:?}");
+    // One line: as high as the row beside it.
+    assert_eq!(row.size.height, at(format!("sidebar-item-{other}")).size.height);
+}
+
 // ⌘-hold sidebar hints (D161) ------------------------------------------------
 
 /// The main window, active (as the frontmost window is): the hints only
@@ -1084,3 +1114,79 @@ fn win_25_every_sidebar_hint_is_its_go_menu_items_key(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(vcx, |v, _| v.model.sidebar_count_labels())[entries.iter().position(|(_, v)| *v == Some(fini_app::state::mailbox::View::Other)).unwrap()].as_deref(), Some("2"));
 }
 
+/// A long file name on a compose chip leaves room for the size and for the
+/// button that removes it.
+#[gpui::test]
+fn a_long_file_name_stays_inside_the_compose_window(cx: &mut TestAppContext) {
+    use fini_app::design_capture;
+    let shared = design_capture::shared("compose", false);
+    let s2 = shared.clone();
+    cx.update(|cx| app::init(cx, s2));
+    let model = design_capture::compose_window(&shared);
+    let eng = fini_app::compose::engine(&shared);
+    let id = *eng.borrow().hosts.values().next().expect("a composer");
+    let name = "statement_of_work_with_every_page_".repeat(6) + ".pdf";
+    eng.borrow_mut().get_mut(id).unwrap().attachments[0].name = name.clone();
+    let (_, vcx) = cx.add_window_view(move |window, cx| MainView::new(model, None, window, cx));
+    let chip_id: &'static str = Box::leak(format!("attachment-{name}").into_boxed_str());
+    for wide in [821., 520.] {
+        vcx.simulate_resize(size(px(wide), px(721.)));
+        vcx.run_until_parked();
+        let chip = vcx.debug_bounds(chip_id).expect("the chip");
+        let remove = vcx.debug_bounds("attachment-remove").expect("its remove button");
+        assert!(chip.right() <= px(wide), "at {wide}: {chip:?}");
+        assert!(remove.right() <= chip.right() && remove.size.width > px(8.), "at {wide}: {remove:?} in {chip:?}");
+    }
+}
+
+// One name per account (D215) -------------------------------------------------
+
+/// The filter tag: one dot, the name cut at its end, and the × always there.
+#[gpui::test]
+fn win_23_a_long_name_leaves_the_tag_its_cross(cx: &mut TestAppContext) {
+    let (view, vcx, shared) = open_active(cx);
+    let id = shared.borrow().mailbox.accounts[0].id().clone();
+    for (name, wide) in [("The Northwind Trading Company of Melbourne", 1300.), ("The Northwind Trading Company of Melbourne", 700.), ("Me", 1300.)] {
+        shared.borrow_mut().mailbox.accounts[0].name = name.into();
+        vcx.simulate_resize(size(px(wide), px(800.)));
+        view.update(vcx, |v, cx| {
+            v.model.filter = vec![id.clone()];
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let [tag, text, cross] = ["filter-token", "filter-token-name", "filter-token-x"].map(|s| vcx.debug_bounds(s).unwrap_or_else(|| panic!("{s} is not drawn at {wide}")));
+        assert!(tag.size.width <= px(160.), "{name} at {wide}: {tag:?}");
+        assert!(text.size.width > px(8.) && text.right() <= cross.left(), "{name} at {wide}: {text:?} {cross:?}");
+        assert!(cross.size.width > px(4.) && cross.right() <= tag.right(), "{name} at {wide}: {cross:?} in {tag:?}");
+        view.read_with(vcx, |v, _| assert!(!v.model.filter_tokens()[0].name.contains('●')));
+    }
+    let cross = vcx.debug_bounds("filter-token-x").unwrap();
+    vcx.simulate_click(cross.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(view.read_with(vcx, |v, _| v.model.filter.is_empty()));
+}
+
+/// In a sentence, a title and a menu a name has 40 characters at most, so that
+/// what follows it is still read.
+#[gpui::test]
+fn win_23_a_long_name_is_cut_in_sentences(cx: &mut TestAppContext) {
+    let (view, vcx, shared) = open_active(cx);
+    let long = "The Northwind Trading Company of Melbourne";
+    let cut = "The Northwind Trading Company of Melbou…";
+    assert_eq!(cut.chars().count(), 40);
+    let id = {
+        let a = &mut shared.borrow_mut().mailbox.accounts[0];
+        a.name = long.into();
+        a.health = fini_app::state::mailbox::Health::AuthExpired;
+        a.id().clone()
+    };
+    view.update(vcx, |v, _| v.model.filter = vec![id]);
+    view.read_with(vcx, |v, _| {
+        let m = &v.model;
+        assert!(m.title().contains(&format!("· {cut} — Fini")), "{}", m.title());
+        assert!(m.banners().iter().any(|b| b.text == format!("{cut}: sign-in expired. Press ⏎ to sign in again.")));
+        assert_eq!(m.dynamic().accounts[0].label, cut);
+        assert_eq!(shared.borrow().mailbox.accounts[0].unhealthy_line().unwrap(), format!("{cut}: sign-in expired"));
+        assert_eq!(m.filter_tokens()[0].name, long, "the tag cuts by width, and is read whole");
+    });
+}

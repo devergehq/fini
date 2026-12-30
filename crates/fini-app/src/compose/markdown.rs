@@ -1,6 +1,7 @@
 //! The body is Markdown (05 D2, REQ-CMP-17/19): CommonMark plus GFM tables,
 //! strikethrough and autolinks, converted to style-inlined HTML at send.
 
+use fini_render::form::Form;
 use pulldown_cmark::{html, Options, Parser};
 
 /// Inline styles for the elements Markdown produces, so clients that drop
@@ -15,6 +16,12 @@ const STYLES: &[(&str, &str)] = &[
     ("<ul>", "<ul style=\"margin:0 0 1em 0\">"),
     ("<ol>", "<ol style=\"margin:0 0 1em 0\">"),
 ];
+
+/// HTML without the styles [`to_html`] adds: they are no formatting of the
+/// person's own.
+pub fn unstyled(html: &str) -> String {
+    STYLES.iter().fold(html.to_string(), |h, (plain, styled)| h.replace(styled, plain))
+}
 
 /// Bare `http(s)://` URLs become `<…>` autolinks (GFM's extended autolink),
 /// except inside code spans and existing link syntax.
@@ -43,6 +50,61 @@ pub(crate) fn autolink(md: &str) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+/// Markdown that shows `text` as it is: every sign that could mean something
+/// becomes a character reference, which CommonMark never reads as structure.
+pub fn as_written(text: &str) -> String {
+    let kept = text.trim_end_matches('\n');
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut line_start = true;
+    for c in kept.chars() {
+        match c {
+            '\n' => out.push_str("\\\n"),
+            c if c.is_ascii_punctuation() || c == '\t' || (c == ' ' && line_start) => out.push_str(&format!("&#{};", c as u32)),
+            c => out.push(c),
+        }
+        line_start = c == '\n' || (line_start && c == ' ');
+    }
+    out.push_str(&text[kept.len()..]);
+    out
+}
+
+/// What Markdown writes without attributes, and cannot load anything.
+const PLAIN: &[&str] = &[
+    "a", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul",
+];
+
+/// Whether `md` could show a picture, or load anything else, that `html` does
+/// not have. A tag is harmless when it is plain, has one of [`STYLES`] or is a
+/// link with nothing but its address. A picture that `html` shows too, with
+/// nothing but its address and text, is no new one. Any other tag must stand
+/// in `html` word for word, with the text up to the next tag: mail apps read
+/// far more than `<img src="https://…">` as something to load.
+pub fn adds_picture(md: &str, html: &str) -> bool {
+    let html = html.replace("\r\n", "\n");
+    let shown = Form::read(&html, false).pictures();
+    let there = |s: &str| picture(s).is_some_and(|p| shown.contains(&p));
+    to_html(md).split('<').skip(1).any(|s| !harmless(s) && !there(s) && !html.contains(&format!("<{}", s.trim_end())))
+}
+
+/// The address of a picture as Markdown writes it, with no other attribute.
+fn picture(s: &str) -> Option<String> {
+    let (tag, _) = s.split_once('>')?;
+    let (src, alt) = tag.strip_prefix("img src=\"")?.strip_suffix("\" /")?.split_once("\" alt=\"")?;
+    if src.contains('"') || alt.contains('"') {
+        return None;
+    }
+    Form::read(&format!("<{tag}>"), false).pictures().pop()
+}
+
+/// `s` is a tag without its `<`, and what follows it.
+fn harmless(s: &str) -> bool {
+    let Some((tag, _)) = s.split_once('>') else { return false };
+    let tag = tag.strip_prefix('/').unwrap_or(tag).trim_end_matches(" /");
+    PLAIN.contains(&tag)
+        || STYLES.iter().any(|(_, styled)| styled[1..styled.len() - 1] == *tag)
+        || tag.strip_prefix("a href=\"").and_then(|t| t.strip_suffix('"')).is_some_and(|address| !address.contains('"'))
 }
 
 /// Markdown to the HTML part's body.

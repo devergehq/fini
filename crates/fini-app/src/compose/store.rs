@@ -34,7 +34,11 @@ pub struct Snapshot {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_written: Option<super::composer::AsWritten>,
     pub reply_thread: Option<String>,
+    /// "Email my answer" (D182): its calendar part, so Undo knows it after a relaunch.
+    pub calendar_reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,37 @@ pub struct StoredSend {
     /// Retries so far (backoff).
     pub attempts: u32,
     pub next_try_ms: i64,
+    /// Gmail no longer has the message's draft (REQ-CMP-54). With
+    /// [`SendState::Overdue`], the person is asked about it.
+    #[serde(default)]
+    pub draft_gone: bool,
+    /// The person was asked about it and chose *Send anyway*.
+    #[serde(default)]
+    pub send_anyway: bool,
+    /// What Fini knows of the draft: one that changed since is not deleted
+    /// after the send (REQ-CMP-10).
+    #[serde(default)]
+    pub seen: super::elsewhere::Seen,
+    /// The last try ended at this time without an answer that says what became
+    /// of it. Until Fini has looked in Sent, the message may have gone.
+    #[serde(default)]
+    pub unsure_since_ms: Option<i64>,
+}
+
+/// The provider may still be working on a request it was cut off from, so a
+/// look in Sent proves nothing before this long after it.
+pub const UNSURE_WAIT_MS: i64 = 60_000;
+
+impl StoredSend {
+    /// Whether another try may start, as far as an unconfirmed one goes.
+    pub fn may_try(&self, now: i64) -> bool {
+        self.unsure_since_ms.is_none_or(|t| now - t >= UNSURE_WAIT_MS)
+    }
+
+    /// Waiting for an answer to "its draft is no longer in Gmail".
+    pub fn asks_about_draft(&self) -> bool {
+        self.state == SendState::Overdue && self.draft_gone
+    }
 }
 
 pub trait SendStore {
@@ -73,7 +108,7 @@ impl SendStore for MemoryStore {
     }
 }
 
-/// A JSON file, written atomically (temp file then rename).
+/// A JSON file for this user only, written atomically (temp file then rename).
 pub struct JsonFileStore {
     pub path: PathBuf,
 }
@@ -87,7 +122,7 @@ impl SendStore for JsonFileStore {
             std::fs::create_dir_all(d)?;
         }
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(all).map_err(std::io::Error::other)?)?;
+        super::kept::write_private(&tmp, &serde_json::to_vec(all).map_err(std::io::Error::other)?)?;
         std::fs::rename(tmp, &self.path)
     }
 }

@@ -9,11 +9,12 @@
 //! the simplified renderer (REQ-RDR-08).
 
 use crate::net::LocalNet;
+use crate::pictures::Place;
 use crate::select::{Rect, SelectBy, TextIndex};
 use blitz_dom::{BaseDocument, CopyStyleGetters, DocumentConfig, NodeId, Point, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
-use html5ever::local_name;
+use html5ever::{local_name, ns, LocalName, QualName};
 use std::ops::Range;
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock};
@@ -158,6 +159,12 @@ pub trait RenderedBody: Send {
     fn resize(&mut self, _width: u32) -> bool {
         false
     }
+    /// Lay the body out with the resources that landed in it since
+    /// ([`crate::net::LocalNet::expect`]), within `deadline`. The place in
+    /// logical px where the text that was at `line` is now.
+    fn settle(&mut self, line: f32, _deadline: Duration) -> Result<f32, RenderError> {
+        Ok(line)
+    }
     /// The width in logical px the body is laid out at: the requested width,
     /// or wider when the email's own content is wider than that (a fixed
     /// 600 px table in a narrower column). The view then draws it shrunk to
@@ -187,12 +194,27 @@ pub trait RenderedBody: Send {
     fn copy(&mut self, _range: Range<usize>) -> String {
         String::new()
     }
+    /// The text a reader can see, as it is laid out: what the ranges of
+    /// [`Selected`] and [`RenderedBody::places`] are places in.
+    fn visible_text(&mut self) -> String {
+        String::new()
+    }
+    /// Where those of `ranges` are drawn that have a line between `y0` and
+    /// `y1` logical px, each with its number. `ranges` are in order and do not
+    /// overlap. No layout or paint.
+    fn places(&mut self, _ranges: Arc<[Range<usize>]>, _y0: f32, _y1: f32) -> Vec<(usize, crate::select::Rect)> {
+        vec![]
+    }
 }
 
 /// A rendering engine.
 pub trait HtmlEngine: Send + Sync {
     fn render(&self, req: RenderRequest, deadline: Duration) -> Result<Box<dyn RenderedBody>, RenderError>;
 }
+
+/// The stack of a render thread. Style, layout and paint call themselves for
+/// each level of nesting; at [`crate::nesting::MOST`] a debug build needs 2 MB.
+const STACK: usize = 16 << 20;
 
 /// Blitz on the CPU rasteriser (vello_cpu).
 #[derive(Debug, Default, Clone, Copy)]
@@ -205,8 +227,12 @@ enum Cmd {
     Hover(f32, f32, mpsc::Sender<Hover>),
     Text(mpsc::Sender<String>),
     Resize(u32, mpsc::Sender<(f32, u32)>),
+    /// The new height and width, and where the text at a line is now.
+    Settle(f32, mpsc::Sender<Result<(f32, u32, f32), RenderError>>),
     Select(Pick, mpsc::Sender<Option<Selected>>),
     Copy(Range<usize>, mpsc::Sender<String>),
+    Visible(mpsc::Sender<String>),
+    Places(Arc<[Range<usize>]>, f32, f32, mpsc::Sender<Vec<(usize, crate::select::Rect)>>),
 }
 
 /// What to select.
@@ -231,6 +257,7 @@ impl HtmlEngine for BlitzEngine {
         let (tx, rx) = mpsc::channel::<Cmd>();
         std::thread::Builder::new()
             .name("fini-render".into())
+            .stack_size(STACK)
             .spawn(move || run(req, ready_tx, rx))
             .map_err(|e| RenderError::Failed(e.to_string()))?;
         match ready_rx.recv_timeout(deadline) {
@@ -256,7 +283,7 @@ fn document_html(req: &RenderRequest) -> String {
         s.push_str("</style>");
     }
     s.push_str("</head><body>");
-    s.push_str(&req.html);
+    s.push_str(&crate::nesting::limited(&req.html));
     s.push_str("</body></html>");
     s
 }
@@ -271,6 +298,96 @@ fn viewport(width: u32, scale: f32, scheme: Scheme) -> Viewport {
             Scheme::Dark => ColorScheme::Dark,
         },
     )
+}
+
+/// On an `<img>` whose picture is still to come: its shape, as the message
+/// gives it. The mail's own HTML cannot have it.
+const SHAPE: &str = "fini-shape";
+
+/// On an `<img>` whose picture did not come.
+const MISSING: &str = "fini-missing";
+
+/// A picture that did not come is an empty box of its size, or a small one
+/// where the message gives none, not a hole in the mail.
+const MISSING_BOX: &str = "img[fini-missing]{outline:1px solid rgba(128,128,128,.55);outline-offset:-1px}img[fini-missing=unsized]{min-width:24px;min-height:24px}";
+
+fn named(attribute: &str) -> QualName {
+    QualName::new(None, ns!(), LocalName::from(attribute))
+}
+
+/// An `<img>` whose picture was not here when it was laid out.
+struct Room {
+    id: NodeId,
+    src: String,
+    /// Width by height, where the message gives both.
+    size: Option<(f32, f32)>,
+}
+
+impl Room {
+    fn mark_missing(&self, doc: &mut BaseDocument) {
+        // Spacers and rules a few px thin are nothing to miss.
+        let kind = match self.size {
+            Some((w, h)) if w.min(h) < 8.0 => return,
+            Some(_) => "sized",
+            None => "unsized",
+        };
+        doc.mutate().set_attribute(self.id, named(MISSING), kind);
+    }
+}
+
+/// Keep the room of pictures still to come: those with a `width` and a
+/// `height` take the shape these give even where the message says
+/// `height:auto`, as browsers do.
+fn keep_room(doc: &mut BaseDocument, net: &LocalNet) -> Vec<Room> {
+    let mut found = vec![];
+    let mut next = vec![doc.root_element().id];
+    while let Some(n) = next.pop().and_then(|id| doc.get_node(id)) {
+        next.extend(n.children.iter().copied());
+        if !n.data.is_element_with_tag_name(&local_name!("img")) {
+            continue;
+        }
+        let px = |a: Option<&str>| a.and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v >= 1.0 && v.is_finite());
+        let Some(src) = n.attr(local_name!("src")).filter(|s| matches!(net.place(s), Some(Place::Coming | Place::Missing))) else { continue };
+        found.push(Room { id: n.id, src: src.to_string(), size: px(n.attr(local_name!("width"))).zip(px(n.attr(local_name!("height")))) });
+    }
+    if found.is_empty() {
+        return vec![];
+    }
+    let shape = |r: &Room| r.size.map(|(w, h)| format!("{w}/{h}"));
+    let shapes: std::collections::BTreeSet<String> = found.iter().filter_map(shape).collect();
+    let css: String = shapes.iter().map(|s| format!("img[{SHAPE}=\"{s}\"]{{aspect-ratio:{s}}}")).collect();
+    doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(&(css + MISSING_BOX)));
+    for r in &found {
+        if let Some(s) = shape(r) {
+            doc.mutate().set_attribute(r.id, named(SHAPE), &s);
+        }
+    }
+    found.retain(|r| {
+        let missing = matches!(net.place(&r.src), Some(Place::Missing));
+        if missing {
+            r.mark_missing(doc);
+        }
+        !missing
+    });
+    found
+}
+
+/// The element with text of its own that starts nearest to `line`: what a
+/// person reads there.
+fn nearest_text(doc: &BaseDocument, line: f32) -> Option<(NodeId, f32)> {
+    let mut best: Option<(NodeId, f32)> = None;
+    let mut next = vec![doc.root_element().id];
+    while let Some(n) = next.pop().and_then(|id| doc.get_node(id)) {
+        next.extend(n.children.iter().copied());
+        let reads = n.is_element() && n.final_layout().size.height > 0.0 && n.children.iter().filter_map(|c| doc.get_node(*c)).any(|c| c.text_data().is_some_and(|t| !t.content.trim().is_empty()));
+        if reads {
+            let y = n.absolute_position(0.0, 0.0).y;
+            if best.is_none_or(|(_, b)| (y - line).abs() < (b - line).abs()) {
+                best = Some((n.id, y));
+            }
+        }
+    }
+    best
 }
 
 /// The laid-out content's right and bottom edges in logical px: the root's
@@ -372,20 +489,24 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     let scale = req.scale;
     let width = req.width;
     let html = document_html(&req);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut asked = width;
+    let result = fini_core::guard::caught_now(|| {
         let cfg = DocumentConfig {
             viewport: Some(viewport(width, scale, req.scheme)),
             net_provider: Some(req.net.clone()),
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), NO_WINDOW.clone()],
+            font_ctx: Some(crate::fonts::copy()),
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(&html, cfg).into_inner();
+        fini_mime::fault::at("layout", html.as_bytes());
+        let room = keep_room(&mut doc, &req.net);
         doc.resolve_at_time_origin();
         // Resources answered during parsing are applied on the next pass.
         doc.resolve_at_time_origin();
-        doc
-    }));
-    let mut doc = match result {
+        (doc, room)
+    });
+    let (mut doc, mut room) = match result {
         Ok(d) => d,
         Err(_) => {
             let _ = ready.send(Err(RenderError::Failed("renderer panicked".into())));
@@ -403,7 +524,7 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Select(pick, reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     let ix = index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc)));
                     let range = match pick {
                         Pick::Points(by, from, to) => ix.select(&doc, by, from, to),
@@ -411,13 +532,25 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                         Pick::Range(r) => ix.has(&r).then_some(r),
                     }?;
                     Some(Selected { rects: ix.rects(&doc, range.clone()), range })
-                }));
+                });
                 let _ = reply.send(r.unwrap_or_default());
             }
             Cmd::Copy(range, reply) => {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).copy(range)
-                }));
+                });
+                let _ = reply.send(r.unwrap_or_default());
+            }
+            Cmd::Visible(reply) => {
+                let r = fini_core::guard::caught_now(|| {
+                    index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).text().to_string()
+                });
+                let _ = reply.send(r.unwrap_or_default());
+            }
+            Cmd::Places(ranges, y0, y1, reply) => {
+                let r = fini_core::guard::caught_now(|| {
+                    index.get_or_insert_with(|| TextIndex::build(&doc, width as f32, content_height(&doc))).places(&doc, &ranges, y0, y1)
+                });
                 let _ = reply.send(r.unwrap_or_default());
             }
             Cmd::Paint(yoff, ph, reply) => {
@@ -426,13 +559,13 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 // tests and text positions are measured from the top.
                 let boxes = fixed.get_or_insert_with(|| fixed_boxes(&doc));
                 scroll_to(&mut doc, boxes, yoff as f64 / scale as f64);
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let r = fini_core::guard::caught_now(|| {
                     anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
                         |s| blitz_paint::paint_scene(s, &mut doc, scale as f64, pw, ph, 0, 0),
                         pw,
                         ph,
                     )
-                }))
+                })
                 .map(|rgba| Bitmap { width: pw, height: ph, rgba })
                 .map_err(|_| RenderError::Failed("paint panicked".into()));
                 scroll_to(&mut doc, boxes, 0.0);
@@ -475,7 +608,37 @@ fn run(req: RenderRequest, ready: mpsc::Sender<Result<(f32, u32), RenderError>>,
                 }
                 let _ = reply.send(found);
             }
+            Cmd::Settle(line, reply) => {
+                let r = fini_core::guard::caught_now(|| {
+                    let at = nearest_text(&doc, line);
+                    // A picture that is here has its own shape. One that did
+                    // not come leaves its room as it is.
+                    room.retain(|r| match req.net.place(&r.src) {
+                        Some(Place::Coming) => true,
+                        Some(Place::Here) => {
+                            doc.mutate().clear_attribute(r.id, named(SHAPE));
+                            false
+                        }
+                        _ => {
+                            r.mark_missing(&mut doc);
+                            false
+                        }
+                    });
+                    if width == asked {
+                        doc.resolve_at_time_origin();
+                    }
+                    if width != asked || content_extent(&doc).0.ceil() as u32 > width {
+                        width = fit(&mut doc, asked, scale, req.scheme);
+                    }
+                    let now = at.and_then(|(id, was)| Some(line + doc.get_node(id)?.absolute_position(0.0, 0.0).y - was));
+                    (content_height(&doc), width, now.unwrap_or(line))
+                });
+                index = None;
+                fixed = None;
+                let _ = reply.send(r.map_err(|_| RenderError::Failed("renderer panicked".into())));
+            }
             Cmd::Resize(w, reply) => {
+                asked = w;
                 width = fit(&mut doc, w, scale, req.scheme);
                 index = None;
                 fixed = None;
@@ -554,6 +717,15 @@ impl RenderedBody for RenderSession {
         }
     }
 
+    fn settle(&mut self, line: f32, deadline: Duration) -> Result<f32, RenderError> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Cmd::Settle(line, tx)).map_err(|_| RenderError::Failed("render thread gone".into()))?;
+        let (h, w, now) = rx.recv_timeout(deadline).map_err(|_| RenderError::TimedOut)??;
+        self.height = h;
+        self.layout_width = w;
+        Ok(now)
+    }
+
     fn text(&mut self) -> String {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Text(tx)).is_err() {
@@ -578,6 +750,22 @@ impl RenderedBody for RenderSession {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Copy(range, tx)).is_err() {
             return String::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    fn visible_text(&mut self) -> String {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::Visible(tx)).is_err() {
+            return String::new();
+        }
+        rx.recv().unwrap_or_default()
+    }
+
+    fn places(&mut self, ranges: Arc<[Range<usize>]>, y0: f32, y1: f32) -> Vec<(usize, crate::select::Rect)> {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Cmd::Places(ranges, y0, y1, tx)).is_err() {
+            return vec![];
         }
         rx.recv().unwrap_or_default()
     }

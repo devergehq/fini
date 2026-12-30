@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use fini_core::send::BoxFuture;
+use fini_http::Http;
 use fini_core::{AccessToken, AccountId, HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
 
 /// Supplies a fresh access token for an account. fini-app wires this to the Gmail OAuth
@@ -14,7 +15,7 @@ pub trait AccessTokenSource: Send + Sync {
 }
 
 pub struct GmailSendProvider {
-    http: reqwest::Client,
+    http: Http,
     base_url: String,
     tokens: Arc<dyn AccessTokenSource>,
 }
@@ -29,13 +30,17 @@ impl GmailSendProvider {
     /// Points the provider at another host (the mock Gmail server in tests).
     pub fn with_base_url(base_url: impl Into<String>, tokens: Arc<dyn AccessTokenSource>) -> Self {
         GmailSendProvider {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .expect("reqwest client"),
+            http: Http::new(Default::default()),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             tokens,
         }
+    }
+
+    /// Other limits on silence than the app's (tests).
+    #[cfg(feature = "test-support")]
+    pub fn with_limits(mut self, limits: fini_http::Limits) -> Self {
+        self.http = Http::new(limits);
+        self
     }
 
     fn request_body(msg: &OutgoingMessage) -> (String, serde_json::Value) {
@@ -55,29 +60,43 @@ impl GmailSendProvider {
         }
     }
 
-    async fn send_inner(&self, msg: OutgoingMessage) -> Result<SendReceipt, SendError> {
+    async fn send_inner(&self, mut msg: OutgoingMessage) -> Result<SendReceipt, SendError> {
         let token = self.tokens.access_token(&msg.account).await?;
-        let (path, body) = Self::request_body(&msg);
-        let resp = self
-            .http
-            .post(format!("{}{}", self.base_url, path))
-            .header(reqwest::header::AUTHORIZATION, token.bearer_header().as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| SendError::Transient(format!("network: {}", e.without_url())))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let from_draft = msg.draft.is_some();
+        let (status, text) = loop {
+            let (path, body) = Self::request_body(&msg);
+            let request = self
+                .http
+                .request(reqwest::Method::POST, format!("{}{}", self.base_url, path))
+                .header(reqwest::header::AUTHORIZATION, token.bearer_header().as_str())
+                .json(&body);
+            let resp = self.http.send(request).await.map_err(|e| match e.unreached() {
+                true => SendError::Transient(format!("network: {e}")),
+                false => SendError::Unconfirmed(e.to_string()),
+            })?;
+            let status = resp.status();
+            // Without its text, a refusal is still one and an acceptance is not confirmed.
+            let text = resp.text().await.unwrap_or_default();
+            // The conversation may have been deleted for good since. Refused is
+            // not sent, so the message goes once more, on its own.
+            if matches!(status.as_u16(), 400 | 404) && msg.draft.is_none() && msg.thread.take().is_some() {
+                continue;
+            }
+            break (status, text);
+        };
         match status.as_u16() {
             200..=299 => {
                 let v: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|_| SendError::Transient("unreadable Gmail response".into()))?;
+                    .map_err(|_| SendError::Unconfirmed("unreadable Gmail response".into()))?;
                 // drafts.send returns a Message; messages.send too.
                 let id = v["id"].as_str().unwrap_or_default();
                 let thread = v["threadId"].as_str().unwrap_or(id);
                 Ok(SendReceipt { message: id.into(), thread: thread.into() })
             }
             401 => Err(SendError::AuthExpired),
+            404 if from_draft => Err(SendError::DraftGone),
+            // It failed somewhere behind the front door, perhaps after taking the message.
+            500 | 502 | 504 => Err(SendError::Unconfirmed(format!("Gmail {status}"))),
             408 | 429 | 500..=599 => Err(SendError::Transient(format!("Gmail {status}"))),
             _ => Err(SendError::Rejected(format!("Gmail {status}: {}", gmail_error_message(&text)))),
         }

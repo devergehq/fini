@@ -7,6 +7,7 @@
 //! with the macOS text system. No network: the offline provider stands in
 //! for Gmail, and nothing is sent.
 
+use fini_app::compose::composer::Conflict;
 use fini_app::views::main::model::{Pane, Placement, WindowModel};
 use fini_app::views::main::MainView;
 use gpui::{point, px, size, AnyWindowHandle, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
@@ -902,6 +903,103 @@ fn cmp_31_the_outbox_row_shows_a_held_send_and_its_actions_work() {
     });
 }
 
+/// The question about a send whose draft is gone (REQ-CMP-54): a sheet with
+/// three answers, and the same three in the Outbox.
+#[test]
+fn cmp_54_the_sheet_and_the_outbox_ask_about_a_draft_that_is_gone() {
+    for answer in ["draft-gone-discard", "draft-gone-edit", "draft-gone-send"] {
+        real_text(|cx| {
+            let (main, eng) = send_from_compose_window(cx, "hi there mate");
+            let mut m = vcx(cx, main);
+            assert!(!drawn(&mut m, "draft-gone-sheet"));
+            click(&mut m, "sidebar-item-outbox");
+            {
+                let mut e = eng.borrow_mut();
+                e.set_online(false);
+                let s = &mut e.sends[0];
+                (s.state, s.draft_gone, s.draft) = (fini_app::compose::store::SendState::Overdue, true, None);
+            }
+            assert!(drawn(&mut m, "draft-gone-sheet") && !drawn(&mut m, "overdue-sheet"));
+            assert!(drawn(&mut m, "outbox-send-0") && drawn(&mut m, "outbox-edit-0") && drawn(&mut m, "outbox-discard-0"));
+            click(&mut m, answer);
+            assert!(!drawn(&mut m, "draft-gone-sheet"), "{answer}: answered");
+            let e = eng.borrow();
+            match answer {
+                "draft-gone-send" => assert!(e.sends[0].send_anyway && !e.sends[0].asks_about_draft()),
+                _ => assert!(e.sends.is_empty()),
+            }
+            assert_eq!(e.composers.len(), usize::from(answer == "draft-gone-edit"), "{answer}");
+        });
+    }
+}
+
+/// Its message may have been sent from the phone: Enter alone sends nothing,
+/// Escape leaves it in the Outbox, and sending takes Tab and Enter.
+#[test]
+fn cmp_54_enter_alone_never_sends_a_message_whose_draft_is_gone() {
+    use fini_app::compose::store::SendState;
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        eng.borrow_mut().set_online(false);
+        eng.borrow_mut().sends[0].draft_gone = true;
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "draft-gone-sheet"));
+        let up = |m: &mut VisualTestContext| m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        m.executor().advance_clock(fini_app::views::question::SETTLE);
+        for _ in 0..2 {
+            keys(&mut m, "enter");
+            up(&mut m);
+        }
+        assert!(drawn(&mut m, "draft-gone-sheet"), "still asked");
+        assert!(eng.borrow().sends[0].asks_about_draft() && !eng.borrow().sends[0].send_anyway);
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-draft-gone-discard"));
+        keys(&mut m, "tab tab");
+        assert!(drawn(&mut m, "ring-draft-gone-send"));
+        keys(&mut m, "enter");
+        up(&mut m);
+        assert!(!drawn(&mut m, "draft-gone-sheet") && eng.borrow().sends[0].send_anyway, "asked to");
+        {
+            let mut e = eng.borrow_mut();
+            let s = &mut e.sends[0];
+            (s.state, s.draft_gone, s.send_anyway) = (SendState::Overdue, true, false);
+        }
+        assert!(drawn(&mut m, "draft-gone-sheet"));
+        m.executor().advance_clock(fini_app::views::question::SETTLE);
+        keys(&mut m, "escape");
+        assert!(!drawn(&mut m, "draft-gone-sheet"), "put aside");
+        assert!(eng.borrow().sends[0].asks_about_draft(), "neither sent nor dropped");
+    });
+}
+
+/// A sheet over the window has the keys: Enter answers it, not the question
+/// or the banner about a draft behind it, and those are still there after it.
+#[test]
+fn cmp_55_a_sheet_over_a_draft_question_takes_enter_for_itself() {
+    real_text(|cx| {
+        let (_, eng, id) = open_formatted(cx);
+        let (_, h) = compose_windows(cx).pop().unwrap();
+        let mut c = vcx(cx, h);
+        click(&mut c, "compose-body");
+        type_text(&mut c, "x");
+        assert!(drawn(&mut c, "compose-formatting"));
+        let before = eng.borrow().get(id).unwrap().body.clone();
+        eng.borrow_mut().quit = Some(fini_app::compose::engine::QuitState::Asking);
+        c.update(|w, _| w.refresh());
+        c.run_until_parked();
+        for k in ["enter", "escape", "tab", "y"] {
+            keys(&mut c, k);
+        }
+        eng.borrow_mut().quit = None;
+        c.update(|w, _| w.refresh());
+        c.run_until_parked();
+        assert!(drawn(&mut c, "compose-formatting"), "not answered by a key");
+        let e = eng.borrow();
+        assert!(e.get(id).unwrap().formatted.is_some() && e.get(id).unwrap().draft_id.as_deref() == Some("r-1"));
+        assert_eq!(e.get(id).unwrap().body, before);
+    });
+}
+
 #[test]
 fn cmp_31_a_send_whose_account_was_removed_offers_edit_and_discard_only() {
     real_text(|cx| {
@@ -923,6 +1021,38 @@ fn cmp_31_a_send_whose_account_was_removed_offers_edit_and_discard_only() {
         assert!(eng.borrow().sends.is_empty());
         assert_eq!(eng.borrow().composers.len(), 1, "Edit brings the message back");
     });
+}
+
+/// Neither question offers to send what no account can send (REQ-CMP-54).
+#[test]
+fn cmp_54_the_sheets_do_not_offer_to_send_for_a_removed_account() {
+    for (gone, sheet, send, edit) in [(true, "draft-gone-sheet", "draft-gone-send", "draft-gone-edit"), (false, "overdue-sheet", "overdue-send", "overdue-edit")] {
+        real_text(|cx| {
+            let (main, eng) = send_from_compose_window(cx, "hi there mate");
+            let mut m = vcx(cx, main);
+            let account = fini_core::ids::AccountId::new(eng.borrow().sends[0].account.clone());
+            {
+                let mut e = eng.borrow_mut();
+                let s = &mut e.sends[0];
+                (s.state, s.draft_gone) = (fini_app::compose::store::SendState::Overdue, gone);
+            }
+            assert!(drawn(&mut m, sheet) && drawn(&mut m, send), "{sheet}: its account is here");
+            cx.update(|cx| fini_app::app::shared(cx).borrow_mut().settings.remove_account(account.as_str()));
+            eng.borrow_mut().unregister(&account);
+            cx.update(|cx| {
+                let shared = fini_app::app::shared(cx);
+                fini_app::views::compose::tick_app(cx, &shared);
+            });
+            assert!(drawn(&mut m, sheet) && drawn(&mut m, edit), "{sheet}: still asks");
+            assert!(!drawn(&mut m, send), "{sheet}: nothing can send it");
+            // Nor by key: Tab goes round the two that are left.
+            m.executor().advance_clock(fini_app::views::question::SETTLE);
+            for ring in ["discard", "edit", "discard"] {
+                keys(&mut m, "tab");
+                assert!(drawn(&mut m, Box::leak(format!("ring-{}", edit.replace("edit", ring)).into_boxed_str())), "{sheet}: {ring}");
+            }
+        });
+    }
 }
 
 /// A send provider that accepts every message and records its subject.
@@ -1006,5 +1136,286 @@ fn cmp_28_cmp_38_sent_mail_leaves_on_time_and_quit_does_not_ask_once_the_outbox_
         keys(&mut m, "cmd-q");
         assert!(eng.borrow().quit.is_none(), "nothing to ask about");
         assert!(!drawn(&mut m, "quit-sheet"), "the quit sheet does not appear once the Outbox is empty");
+    });
+}
+
+/// Letters alone are saved too, not only once a command runs after them.
+#[test]
+fn cmp_09_a_draft_is_saved_when_only_letters_were_typed() {
+    use fini_app::compose::engine::Job;
+    real_text(|cx| {
+        let (_, v, h) = open_compose(cx);
+        let mut c = vcx(cx, h);
+        let eng = model(&v, &mut c, |m| fini_app::compose::engine(&m.shared));
+        eng.borrow_mut().set_clock(1_765_700_000_000);
+        click(&mut c, "compose-body");
+        type_text(&mut c, "Hello");
+        // What the last save out holds; Gmail then takes it.
+        let saved = |eng: &fini_app::compose::EngineRef| {
+            let mut e = eng.borrow_mut();
+            let Some(Job::SaveDraft { composer, account, content, rev, .. }) = e.take_jobs().into_iter().rfind(|j| matches!(j, Job::SaveDraft { .. })) else { return String::new() };
+            let draft = fini_provider::model::Draft { provider_draft_id: "r-1".into(), provider_message_id: format!("m-{rev}"), thread_id: None };
+            e.apply(fini_app::compose::engine::Done::DraftSaved { composer, account, rev, result: Ok(draft) });
+            String::from_utf8(content.rfc822).unwrap()
+        };
+        assert!(saved(&eng).contains('H'), "the first letters make the draft");
+        let wait = |cx: &mut VisualTestContext, ms: i64| {
+            eng.borrow_mut().advance(ms);
+            cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+            cx.run_until_parked();
+        };
+        wait(&mut c, 2_500);
+        saved(&eng);
+        wait(&mut c, 60_000);
+        assert!(!eng.borrow().busy(), "all is saved, nothing ticks");
+        // Going on after a pause.
+        type_text(&mut c, " and more");
+        wait(&mut c, 1_000);
+        assert_eq!(saved(&eng), "", "not at each letter");
+        wait(&mut c, 1_500);
+        assert!(saved(&eng).contains("Hello and more"), "2 s after the last letter");
+    });
+}
+
+// ------------------------------------------- continue a draft (REQ-CMP-47)
+
+/// A draft from Gmail with red text, fetched, and its compose window.
+fn open_formatted(cx: &mut TestAppContext) -> (AnyWindowHandle, fini_app::compose::EngineRef, fini_app::compose::composer::ComposerId) {
+    use fini_app::compose::engine::{Fetched, OpenDraft};
+    let (view, main) = main_window(cx, "inbox");
+    let mut m = vcx(cx, main);
+    let eng = model(&view, &mut m, |m| fini_app::compose::engine(&m.shared));
+    let raw = b"From: patrick@deverge.example\r\nTo: kate@client.example\r\nSubject: Plan\r\nContent-Type: text/html\r\n\r\n<div>Hello <font color=\"#cc0000\">there</font></div>\r\n".to_vec();
+    let draft = fini_provider::model::Draft { provider_draft_id: "r-1".into(), provider_message_id: "m-1".into(), thread_id: None };
+    let f = Fetched { account: fini_core::ids::AccountId::new("deverge"), draft, parts: fini_app::compose::reopen::read(&raw), raw };
+    let OpenDraft::Show(id, None) = eng.borrow_mut().open_draft(f, |_, _| None) else { panic!("opens") };
+    // No window shows it: it gets one, and once only.
+    for _ in 0..2 {
+        eng.borrow_mut().focus_requests.push(id);
+        eng.borrow().wake();
+        cx.executor().advance_clock(fini_app::views::compose::TICK * 2);
+        cx.run_until_parked();
+        assert_eq!(compose_windows(cx).len(), 1);
+    }
+    (main, eng, id)
+}
+
+#[test]
+fn cmp_47_an_open_draft_comes_to_the_front() {
+    real_text(|cx| {
+        let (main, eng, id) = open_formatted(cx);
+        let (_, h) = compose_windows(cx).pop().unwrap();
+        vcx(cx, main).update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        assert_ne!(cx.update(|cx| cx.active_window()), Some(h));
+        eng.borrow_mut().focus_requests.push(id);
+        cx.update(|cx| {
+            let shared = fini_app::app::shared(cx);
+            fini_app::views::compose::tick_app(cx, &shared);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(h));
+    });
+}
+
+#[test]
+fn cmp_55_the_question_is_drawn_and_holds_the_window_open() {
+    real_text(|cx| {
+        let (_, eng, id) = open_formatted(cx);
+        let (v, h) = compose_windows(cx).pop().unwrap();
+        let mut c = vcx(cx, h);
+        assert!(!drawn(&mut c, "compose-formatting"), "nothing is asked before an edit");
+        let edit = |c: &mut VisualTestContext| {
+            click(c, "compose-body");
+            type_text(c, "x");
+        };
+        edit(&mut c);
+        assert!(drawn(&mut c, "compose-formatting"));
+        assert!(!c.simulate_close(), "the close button waits for the answer");
+        keys(&mut c, "cmd-w");
+        assert_eq!(compose_windows(cx).len(), 1);
+        click(&mut c, "formatting-cancel");
+        assert!(!drawn(&mut c, "compose-formatting"));
+        assert_eq!(model(&v, &mut c, |m| m.compose.as_ref().unwrap().draft.body.text.clone()), "Hello there");
+        edit(&mut c);
+        click(&mut c, "formatting-edit");
+        assert!(!drawn(&mut c, "compose-formatting"));
+        assert!(eng.borrow().get(id).unwrap().formatted.is_none());
+        assert!(c.simulate_close());
+    });
+}
+
+/// A narrow window and a long first line on the other device: both answers
+/// stay inside the window, and the quote takes two lines at most.
+#[test]
+fn cmp_10_the_banner_fits_a_narrow_window() {
+    real_text(|cx| {
+        let (_, eng, id) = open_formatted(cx);
+        let (_, h) = compose_windows(cx).pop().unwrap();
+        let mut c = vcx(cx, h);
+        for words in ["Can we move the review to Thursday instead?".to_string(), "Can we move the review to Thursday? ".repeat(20)] {
+            {
+                let mut e = eng.borrow_mut();
+                let d = e.get_mut(id).unwrap();
+                d.conflict = Some(Conflict { account: d.account.clone(), draft: "r-2".into(), message: "m-2".into(), thread: None, other_body: words, raw: vec![] });
+            }
+            for w in [821., 520.] {
+                c.simulate_resize(size(px(w), px(721.)));
+                c.update(|w, _| w.refresh());
+                c.run_until_parked();
+                let banner = bounds(&mut c, "compose-conflict");
+                assert!(banner.right() <= px(w) && banner.size.height <= px(60.), "{w}: {banner:?}");
+                for b in ["conflict-keep", "conflict-other"] {
+                    let b = bounds(&mut c, b);
+                    assert!(b.right() <= banner.right() && b.size.width > px(60.) && b.size.height < px(32.), "{w}: {b:?} in {banner:?}");
+                }
+            }
+        }
+        click(&mut c, "conflict-keep");
+        assert!(!drawn(&mut c, "compose-conflict"));
+    });
+}
+
+// ------------------------------------------------------------- the questions about sends
+
+fn ran(view: &Entity<MainView>, cx: &mut VisualTestContext, cmd: &str) -> usize {
+    model(view, cx, |m| m.ran.iter().filter(|c| *c == cmd).count())
+}
+
+fn main_view(cx: &mut TestAppContext, h: AnyWindowHandle) -> Entity<MainView> {
+    h.downcast::<MainView>().unwrap().root(cx).unwrap()
+}
+
+#[test]
+fn the_quit_sheet_answers_to_enter_escape_and_tab() {
+    real_text(|cx| {
+        let (main, eng) = send_from_compose_window(cx, "hi there mate");
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        // Another question was up: the quit sheet is the one shown.
+        v.update(&mut m, |v, _| {
+            v.model.dialog = Some(fini_app::views::main::model::Dialog::MarkAllDone { critical: vec![], others: vec![], include_critical: false })
+        });
+        assert!(drawn(&mut m, "dialog"));
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-sheet") && !drawn(&mut m, "dialog"), "one question at a time");
+        keys(&mut m, "e");
+        assert_eq!(ran(&v, &mut m, "fini.done"), 0, "no Done in the list behind");
+        keys(&mut m, "escape");
+        assert!(!drawn(&mut m, "quit-sheet") && eng.borrow().quit.is_none(), "Escape: Fini stays");
+        assert!(drawn(&mut m, "dialog"), "the other question waited");
+        keys(&mut m, "escape");
+        // Enter and the ring are on Cancel (D197).
+        let lift = |m: &mut VisualTestContext| m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "ring-quit-cancel"), "Cancel is the default");
+        assert!(!drawn(&mut m, "ring-quit-send-now"));
+        keys(&mut m, "enter");
+        lift(&mut m);
+        assert!(!drawn(&mut m, "quit-sheet") && eng.borrow().quit.is_none(), "Enter: Fini stays");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now") + ran(&v, &mut m, "fini.quit.later"), 0);
+        assert_eq!(eng.borrow().sends[0].state, fini_app::compose::store::SendState::Held, "still held, so Undo still works");
+        // Tab reaches the other two, in the order drawn.
+        keys(&mut m, "cmd-q");
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-quit-later"));
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-quit-send-now"));
+        keys(&mut m, "enter");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1, "chosen with Tab, Enter sends it now");
+    });
+}
+
+/// Send Now and Quit by mouse.
+#[test]
+fn a_click_on_send_now_and_quit_sends() {
+    real_text(|cx| {
+        let (main, _) = send_from_compose_window(cx, "hi there mate");
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        keys(&mut m, "cmd-q");
+        click(&mut m, "quit-send-now");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1);
+    });
+}
+
+/// A send found overdue asks by itself, perhaps while someone types.
+fn overdue(cx: &mut TestAppContext) -> (AnyWindowHandle, fini_app::compose::EngineRef) {
+    let (main, eng) = send_from_compose_window(cx, "hi there mate");
+    eng.borrow_mut().advance(10_000 + 16 * 60_000);
+    eng.borrow_mut().release_due(false);
+    assert_eq!(eng.borrow().sends[0].state, fini_app::compose::store::SendState::Overdue);
+    (main, eng)
+}
+
+#[test]
+fn typing_on_does_not_answer_the_overdue_question_that_appears() {
+    use fini_app::compose::store::SendState;
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "overdue-sheet"));
+        // What was meant for the text, right after it came.
+        for k in ["y", "tab", "enter", "space", "escape", "enter"] {
+            keys(&mut m, k);
+        }
+        assert!(drawn(&mut m, "overdue-sheet"), "still asked");
+        assert!(!drawn(&mut m, "ring-overdue-discard"), "the ring has not moved");
+        assert_eq!(eng.borrow().sends[0].state, SendState::Overdue);
+        // Later, Enter alone still chooses nothing.
+        m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        m.executor().advance_clock(fini_app::views::question::SETTLE);
+        keys(&mut m, "enter");
+        m.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        assert!(drawn(&mut m, "overdue-sheet"));
+        assert_eq!(eng.borrow().sends[0].state, SendState::Overdue);
+        // Tab chooses, Enter presses.
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-overdue-discard"));
+        keys(&mut m, "tab tab");
+        assert!(drawn(&mut m, "ring-overdue-send"));
+        keys(&mut m, "shift-tab");
+        assert!(drawn(&mut m, "ring-overdue-edit"), "Shift-Tab goes back");
+        keys(&mut m, "tab");
+        keys(&mut m, "enter");
+        assert!(!drawn(&mut m, "overdue-sheet"));
+        assert_ne!(eng.borrow().sends.first().map(|s| s.state.clone()), Some(SendState::Overdue), "sent when asked to");
+    });
+}
+
+#[test]
+fn escape_leaves_an_overdue_send_in_the_outbox() {
+    use fini_app::compose::store::SendState;
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "overdue-sheet"));
+        m.executor().advance_clock(fini_app::views::question::SETTLE);
+        keys(&mut m, "escape");
+        assert!(!drawn(&mut m, "overdue-sheet"), "put aside");
+        assert_eq!(eng.borrow().sends.iter().map(|s| s.state.clone()).collect::<Vec<_>>(), [SendState::Overdue], "neither sent nor dropped");
+        click(&mut m, "sidebar-item-outbox");
+        for b in ["outbox-discard-0", "outbox-edit-0", "outbox-send-0"] {
+            assert!(drawn(&mut m, b), "{b}");
+        }
+    });
+}
+
+/// A press counts for the question that was on screen, not for one that has
+/// just taken its place.
+#[test]
+fn an_answer_is_never_for_a_question_that_was_not_drawn() {
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        assert!(drawn(&mut m, "overdue-sheet"));
+        let mut other = eng.borrow().sends[0].clone();
+        other.key = "another".into();
+        m.update(|window, cx| {
+            eng.borrow_mut().sends.insert(0, other);
+            v.update(cx, |v, cx| fini_app::views::question::press(v, "overdue-discard", window, cx));
+        });
+        assert_eq!(eng.borrow().sends.len(), 2, "nothing was discarded");
     });
 }

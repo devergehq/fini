@@ -10,9 +10,11 @@ use crate::screener::{Decision, ScreenerBook};
 use crate::snooze::{SnoozePreset, Snoozes};
 use crate::view::{AccountFilter, View};
 use fini_core::undo::UNDO_CAPACITY;
-use fini_core::{AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
-use fini_rules::{ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use fini_core::{Account, AccountId, Label, LabelDelta, MailClass, Message, MessageId, TriageAction, UndoEntry, UndoStack};
+use crate::state::Record;
+use fini_core::guard::caught_now;
+use fini_rules::{Classification, ClassifyContext, KeywordHit, KeywordList, MailItem, Pipeline, RuleAction, SenderKey, Stage};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Settings the engine reads (12 Settings › Inbox & Triage, Notifications).
 #[derive(Clone, Debug)]
@@ -100,6 +102,11 @@ impl UndoLedger {
     }
 }
 
+/// The address a message came from, as decisions store it.
+fn address_of(m: &Message) -> SenderKey {
+    SenderKey::Address(m.from.email.trim().to_ascii_lowercase())
+}
+
 /// The senders of one decision, for its toast: the one by name, else how many.
 fn describe(senders: &[(AccountId, SenderKey)]) -> String {
     match senders {
@@ -146,6 +153,50 @@ pub fn lane_name(c: MailClass) -> &'static str {
     }
 }
 
+/// Why a message has the place it has when Fini could not sort it (D220).
+pub const UNSORTED: &str = "Fini couldn't sort this message";
+
+/// Where a message that goes into the model comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Load {
+    /// It just arrived: it is screened and may be announced.
+    New,
+    /// It was here already, without a class.
+    Held,
+    /// It was here already, with its class.
+    Stored,
+}
+
+/// What was worked out about one message, before anything is changed.
+pub(crate) struct Sorted {
+    pub classification: Classification,
+    /// The label change, already on the message.
+    pub delta: LabelDelta,
+    pub possibly_critical: Vec<KeywordHit>,
+    pub sender_key: SenderKey,
+    pub new_sender: bool,
+    pub screened: bool,
+    pub quiet: bool,
+    pub record: Record,
+    pub unsorted: bool,
+}
+
+impl Sorted {
+    pub fn new(classification: Classification, m: &Message) -> Self {
+        Sorted {
+            classification,
+            delta: LabelDelta::effective(m, &[], &[]),
+            possibly_critical: vec![],
+            sender_key: SenderKey::Address(String::new()),
+            new_sender: false,
+            screened: false,
+            quiet: false,
+            record: Record::None,
+            unsorted: false,
+        }
+    }
+}
+
 /// What ingesting one message did.
 #[derive(Clone, Debug)]
 pub struct IngestOutcome {
@@ -154,6 +205,9 @@ pub struct IngestOutcome {
     /// The label change written for the new message (local view).
     pub delta: LabelDelta,
     pub screened: bool,
+    /// Its sender waits in the Screener or is blocked, or its thread is muted (D185).
+    /// Critical mail the inbox takes from the last two is not.
+    pub quiet: bool,
     pub notification: Option<NotificationRequest>,
 }
 
@@ -208,6 +262,13 @@ pub struct Triage {
     pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
     /// What is out of date in each account's saved state (D187).
     pub(crate) unsaved: BTreeMap<AccountId, crate::state::Unsaved>,
+    /// Messages whose `Fini/*` labels are still to be handed to the provider,
+    /// on accounts that were Local only before (D207).
+    pub(crate) owed: BTreeMap<AccountId, BTreeSet<MessageId>>,
+    /// Accounts that stopped being Local only while Fini runs.
+    pub(crate) switched: BTreeSet<AccountId>,
+    /// Places where sorting a message stopped, for the log.
+    stopped: Vec<String>,
 }
 
 /// The provider half of a local delta: Local-only accounts keep every
@@ -241,6 +302,9 @@ impl Triage {
             pending_overrides: vec![],
             pending_local: HashMap::new(),
             unsaved: BTreeMap::new(),
+            owed: BTreeMap::new(),
+            switched: BTreeSet::new(),
+            stopped: vec![],
         }
     }
 
@@ -250,7 +314,20 @@ impl Triage {
     }
 
     pub fn add_account(&mut self, info: AccountInfo) {
+        let id = info.account.id.clone();
+        let before = self.inbox.account(&id).map(AccountInfo::local_only);
         self.inbox.add_account(info);
+        self.storage_changed(&id, before);
+    }
+
+    /// Settings changed an account: its identity, its Screener switch, or
+    /// where its `Fini/*` labels are kept.
+    pub fn set_account(&mut self, id: &AccountId, account: Account) {
+        let before = self.inbox.account(id).map(AccountInfo::local_only);
+        if let Some(a) = self.inbox.account_mut(id) {
+            a.account = account;
+        }
+        self.storage_changed(id, before);
     }
 
     /// Remove an account, its mail and what was decided for it from the model
@@ -260,7 +337,7 @@ impl Triage {
         self.inbox.remove_account(id)
     }
 
-    fn local_only(&self, a: &AccountId) -> bool {
+    pub fn local_only(&self, a: &AccountId) -> bool {
         self.inbox.account(a).is_some_and(AccountInfo::local_only)
     }
 
@@ -286,23 +363,97 @@ impl Triage {
         self.ingest_inner(it, now_ms, false)
     }
 
-    fn ingest_inner(&mut self, mut it: MailItem, now_ms: i64, existing: bool) -> IngestOutcome {
+    fn ingest_inner(&mut self, it: MailItem, now_ms: i64, existing: bool) -> IngestOutcome {
         let acct = it.message.account_id.clone();
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
-        let info = self.inbox.account(&acct);
-        let screener_on = !existing && info.is_some_and(|i| i.account.screener_on);
-        let thread_override = self.thread_override(&key);
-        let screened_in = self.screener.is_screened_in(&acct, &it);
-        let ctx = ClassifyContext { thread_override, screened_in, screener_on };
-        let c = self.pipeline.classify(&it, &ctx);
+        let (it, d) = self.sorted(it, &key, if existing { Load::Held } else { Load::New });
+        // From here on nothing reads what the message says.
+        let notification = if existing || !it.message.in_inbox() {
+            None
+        } else {
+            let policy = &self.settings.notify;
+            let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
+            let rule_notify = d.classification.actions.contains(&RuleAction::Notify);
+            policy.decide_at(minute, &acct, d.classification.class, d.screened, !d.possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
+                thread: key.clone(),
+                account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
+                sender: match policy.preview {
+                    true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
+                    false => HIDDEN_TITLE.into(),
+                },
+                subject: if policy.preview { it.message.subject.clone() } else { String::new() },
+                sound: policy.sound.clone().filter(|_| sound),
+            })
+        };
+        let (class, delta, screened, quiet) = (d.classification.class, d.delta.clone(), d.screened, d.quiet);
+        if !d.unsorted || !delta.add.is_empty() || !delta.remove.is_empty() {
+            let pd = provider_delta(&delta, self.local_only(&acct));
+            let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
+            self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
+            self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
+        }
+        self.enter(it, &key, d);
+        IngestOutcome { key, class, delta, screened, quiet, notification }
+    }
 
-        let first_time = self.screener.is_first_time(&acct, &it) && !self.pipeline.any_rule_matches(&it);
+    /// Work a message out. One that Fini cannot sort goes on with what its row says
+    /// and costs no other message anything (D220). Working it out changes nothing
+    /// here, so there is nothing to put right after a panic but `it`'s labels.
+    pub(crate) fn sorted(&mut self, mut it: MailItem, key: &ThreadKey, load: Load) -> (MailItem, Sorted) {
+        let labels = it.message.labels.clone();
+        if !it.unreadable {
+            let this = &*self;
+            let got = caught_now(|| {
+                fini_core::fault::at("sort", it.body_text.as_bytes());
+                match load {
+                    Load::Stored => this.sort_stored(&mut it, key),
+                    _ => this.sort(&mut it, key, load == Load::New),
+                }
+            });
+            match got {
+                Ok(d) => return (it, d),
+                Err(place) => self.stopped.push(place),
+            }
+            it.message.labels = labels;
+        }
+        let mut it = MailItem::unreadable(it.message);
+        let d = self.unsorted(&mut it, key, load);
+        (it, d)
+    }
+
+    /// Put a message in the model as it was worked out. Nothing here reads what the
+    /// message says.
+    pub(crate) fn enter(&mut self, it: MailItem, key: &ThreadKey, d: Sorted) {
+        self.settle_record(&key.account, &it.message.id, d.record);
+        let meta = MessageMeta { sender_key: d.sender_key, classification: d.classification, possibly_critical: d.possibly_critical, new_sender: d.new_sender, unsorted: d.unsorted };
+        self.inbox.insert_classified(it.message, meta);
+        self.settle_override(key);
+    }
+
+    /// The places in Fini's code where sorting a message stopped, since the last call.
+    pub fn take_stopped(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.stopped)
+    }
+
+    /// What the rules make of a message. `it` gets the labels that follow.
+    fn sort(&self, it: &mut MailItem, key: &ThreadKey, new: bool) -> Sorted {
+        let acct = &key.account;
+        // New mail has no saved labels, unless its account is loaded again.
+        let record = if new { Record::None } else { self.put_on_record(it, key) };
+        let screener_on = new && self.inbox.account(acct).is_some_and(|i| i.account.screener_on);
+        let thread_override = self.thread_override(key);
+        let screened_in = self.screener.is_screened_in(acct, it);
+        let ctx = ClassifyContext { thread_override, screened_in, screener_on };
+        let c = self.pipeline.classify(it, &ctx);
+
+        let first_time = self.screener.is_first_time(acct, it) && !self.pipeline.any_rule_matches(it);
         let mut add: Vec<Label> = vec![Label::Class(c.class)];
         let mut remove: Vec<Label> = MailClass::ALL.into_iter().filter(|x| *x != c.class).map(Label::Class).collect();
         let mut screened = false;
+        let mut quiet = matches!(self.screener.decision_for(acct, it), Some((_, Decision::Out))) || self.inbox.any_label(key, &Label::Muted);
         if it.message.in_inbox() && c.class != MailClass::Critical {
-            let thread_muted = self.inbox.any_label(&key, &Label::Muted);
-            if let Some((_, Decision::Out)) = self.screener.decision_for(&acct, &it) {
+            let thread_muted = self.inbox.any_label(key, &Label::Muted);
+            if let Some((_, Decision::Out)) = self.screener.decision_for(acct, it) {
                 // Screened-out sender: out of the inbox at sync (REQ-TRI-19).
                 add.push(Label::ScreenedOut);
                 remove.push(Label::Inbox);
@@ -315,6 +466,11 @@ impl Triage {
                 add.push(Label::Screener);
                 screened = true;
             }
+        }
+        // It waited in the Screener because it could not be sorted. What the Screener
+        // would not have held leaves it now (D220).
+        if !new && (c.class == MailClass::Critical || c.stage.is_recognised() || !first_time) {
+            remove.push(Label::Screener);
         }
         for a in &c.actions {
             match a {
@@ -333,34 +489,110 @@ impl Triage {
         let delta = LabelDelta::effective(&it.message, &add, &remove);
         delta.apply(&mut it.message.labels);
 
-        let possibly_critical = self.keywords.scan(&it, &c).unwrap_or_default();
+        quiet |= [Label::ScreenedOut, Label::Muted].iter().any(|l| it.message.labels.contains(l));
+        quiet = screened || quiet && !it.message.in_inbox();
+
+        let possibly_critical = self.keywords.scan(it, &c).unwrap_or_default();
         let new_sender = c.class == MailClass::Critical && first_time;
-        let rule_notify = c.actions.contains(&RuleAction::Notify);
-        let meta = MessageMeta { sender_key: SenderKey::for_item(&it), classification: c.clone(), possibly_critical: possibly_critical.clone(), new_sender };
-        let notification = if existing || !it.message.in_inbox() {
-            None
-        } else {
-            let policy = &self.settings.notify;
-            let minute = (now_ms.div_euclid(60_000) + self.settings.tz_offset_min as i64).rem_euclid(24 * 60) as u32;
-            policy.decide_at(minute, &acct, c.class, screened, !possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
-                thread: key.clone(),
-                account: self.inbox.account(&acct).map(|a| a.short_name.clone()).unwrap_or_else(|| acct.0.clone()),
-                sender: match policy.preview {
-                    true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
-                    false => HIDDEN_TITLE.into(),
-                },
-                subject: if policy.preview { it.message.subject.clone() } else { String::new() },
-                sound,
-            })
+        Sorted { delta, possibly_critical, sender_key: SenderKey::for_item(it), new_sender, screened, quiet, record, ..Sorted::new(c, &it.message) }
+    }
+
+    /// What is known of a message that cannot be sorted: its row. The user's own
+    /// decisions about the thread and the address hold; it gets no class label, as its
+    /// class is not known, and is marked possibly critical, as nothing rules that out
+    /// (D220). `it` holds nothing but the row.
+    fn unsorted(&self, it: &mut MailItem, key: &ThreadKey, load: Load) -> Sorted {
+        let acct = &key.account;
+        let record = if load == Load::New { Record::None } else { self.put_on_record(it, key) };
+        let chosen = self.thread_override(key);
+        let blocked = matches!(self.screener.decision_for(acct, it), Some((_, Decision::Out)));
+        let screener_on = load == Load::New && self.inbox.account(acct).is_some_and(|i| i.account.screener_on);
+        let screened = it.message.in_inbox() && !blocked && screener_on && chosen.is_none() && self.screener.is_first_time(acct, it);
+        let (add, remove) = match () {
+            _ if load == Load::Stored || !it.message.in_inbox() || chosen == Some(MailClass::Critical) => (vec![], vec![]),
+            _ if blocked => (vec![Label::ScreenedOut], vec![Label::Inbox, Label::Screener]),
+            _ if screened => (vec![Label::Screener], vec![]),
+            _ => (vec![], vec![]),
         };
-        let local_only = self.local_only(&acct);
-        let pd = provider_delta(&delta, local_only);
-        let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
-        self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
-        self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
+        let delta = LabelDelta::effective(&it.message, &add, &remove);
+        delta.apply(&mut it.message.labels);
+        let stored = fini_core::class::class_of(&it.message.labels);
+        let (stage, reason) = match chosen {
+            Some(c) => (Stage::UserOverride, format!("Reclassified by you as {}", c.short_name())),
+            None => (Stage::Default, UNSORTED.into()),
+        };
+        let class = stored.or(chosen).unwrap_or(MailClass::Important);
+        let c = Classification { class, stage, reason, detector: None, overridden: None, auth_warning: false, actions: vec![], matched_rules: vec![] };
+        let marked = it.message.in_inbox() && chosen.is_none() && class != MailClass::Critical;
+        let possibly_critical = if marked { vec![KeywordHit::not_read()] } else { vec![] };
+        let quiet = screened || !it.message.in_inbox();
+        Sorted { delta, possibly_critical, sender_key: SenderKey::for_item(it), screened, quiet, record, unsorted: true, ..Sorted::new(c, &it.message) }
+    }
+
+    /// The source of a message has come that could not be sorted without it: sort it as
+    /// mail that was here already, with nothing announced. One the user has given a
+    /// class since keeps it. Whether it is sorted now.
+    pub fn sort_again(&mut self, mut it: MailItem, now_ms: i64) -> bool {
+        let mk = MessageKey { account: it.message.account_id.clone(), message: it.message.id.clone() };
+        let Some(held) = self.inbox.message(&mk).filter(|_| self.inbox.unsorted(&mk.account, &mk.message)) else { return false };
+        if fini_core::class::class_of(&held.labels).is_some() {
+            return false;
+        }
+        it.message.labels = held.labels.clone();
+        self.ingest_inner(it, now_ms, true);
+        !self.inbox.unsorted(&mk.account, &mk.message)
+    }
+
+    /// The source of a message has come that was classified as `was` without it
+    /// (REQ-PRV-42): work its class out again. A class the user chose, or one that has
+    /// changed since, stays, and so does that of mail out of the inbox. Only the class
+    /// and what is read from the source with it change: nothing is notified, screened or
+    /// undone, and what the rules do besides classifying was done when the mail came.
+    /// Whether the class changed.
+    pub fn classify_late(&mut self, mut it: MailItem, was: MailClass) -> bool {
+        let acct = it.message.account_id.clone();
+        let mk = MessageKey { account: acct.clone(), message: it.message.id.clone() };
+        let Some(held) = self.inbox.message(&mk).cloned() else { return false };
+        let key = ThreadKey { account: acct.clone(), thread: held.thread_id.clone() };
+        if !held.in_inbox() || fini_core::class::class_of(&held.labels) != Some(was) || self.thread_override(&key).is_some() {
+            return false;
+        }
+        it.message = held;
+        let this = &*self;
+        let got = caught_now(|| {
+            fini_core::fault::at("sort", it.body_text.as_bytes());
+            let ctx = ClassifyContext { thread_override: None, screened_in: this.screener.is_screened_in(&acct, &it), screener_on: false };
+            let c = this.pipeline.classify(&it, &ctx);
+            let first_time = this.screener.is_first_time(&acct, &it) && !this.pipeline.any_rule_matches(&it);
+            // Markers the user's yes to this sender cleared do not come back (REQ-TRI-40).
+            let possibly_critical = match this.screener.decision_for(&acct, &it) {
+                Some((_, Decision::In { .. })) => this.inbox.meta(&mk).map(|m| m.possibly_critical.clone()),
+                _ => this.keywords.scan(&it, &c),
+            };
+            (c, first_time, possibly_critical, SenderKey::for_item(&it))
+        });
+        let (c, first_time, possibly_critical, sender_key) = match got {
+            Ok(got) => got,
+            // The class it has stays.
+            Err(place) => {
+                self.stopped.push(place);
+                return false;
+            }
+        };
+        let others: Vec<Label> = MailClass::ALL.into_iter().filter(|x| *x != c.class).map(Label::Class).collect();
+        let delta = LabelDelta::effective(&it.message, &[Label::Class(c.class)], &others);
+        delta.apply(&mut it.message.labels);
+        let changed = c.class != was;
+        if changed {
+            let pd = provider_delta(&delta, self.local_only(&acct));
+            let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key)].into_iter().collect();
+            self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
+            self.queue.enqueue("Classify", vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
+        }
+        let new_sender = c.class == MailClass::Critical && first_time;
+        let meta = MessageMeta { sender_key, classification: c, possibly_critical: possibly_critical.unwrap_or_default(), new_sender, unsorted: false };
         self.inbox.insert_classified(it.message, meta);
-        self.settle_override(&key);
-        IngestOutcome { key, class: c.class, delta, screened, notification }
+        changed
     }
 
     // ── Actions ─────────────────────────────────────────────────────────
@@ -566,6 +798,20 @@ impl Triage {
             .collect()
     }
 
+    /// The address the mail of `sender` in thread `k` came from: of their
+    /// newest blocked mail there, else of their newest.
+    fn address_in(&self, k: &ThreadKey, sender: &SenderKey) -> Option<SenderKey> {
+        let theirs = self.inbox.meta_for_thread(k).into_iter().filter(|(_, meta)| &meta.sender_key == sender);
+        theirs.max_by_key(|(m, _)| (m.labels.contains(&Label::ScreenedOut), m.date_ms)).map(|(m, _)| address_of(m))
+    }
+
+    /// The mail in thread `k` that carries `Fini/Screened Out` and that no
+    /// decision blocks (any more).
+    fn freed_in(&self, k: &ThreadKey) -> Vec<(&Message, &MessageMeta)> {
+        let blocked = |m: &Message, meta: &MessageMeta| matches!(self.screener.decide(&k.account, &[address_of(m), meta.sender_key.clone()]), Some((_, Decision::Out)));
+        self.inbox.meta_for_thread(k).into_iter().filter(|(m, meta)| m.labels.contains(&Label::ScreenedOut) && !blocked(m, meta)).collect()
+    }
+
     /// Threads in the inbox from `sender` on `account`, Critical left out
     /// (it is never moved or blocked by a sender decision): the Screener's
     /// waiting mail and the mail already let in.
@@ -581,11 +827,12 @@ impl Triage {
         keys
     }
 
-    /// Changes whenever [`Triage::allowed_senders`] or
-    /// [`Inbox::screener_senders`] may answer differently. Both go through
-    /// the mail, so whoever shows them asks again only then.
-    pub fn senders_rev(&self) -> [u64; 3] {
-        [self.inbox.senders_rev(), self.screener.rev(), self.pipeline.memory.rev()]
+    /// Changes whenever [`Triage::allowed_senders`] (the first) or
+    /// [`Inbox::screener_senders`] (the second) may answer differently, so
+    /// that whoever shows them asks again only then.
+    pub fn senders_rev(&self) -> ([u64; 3], u64) {
+        let [names, waiting] = self.inbox.senders().revs();
+        ([names, self.screener.rev(), self.pipeline.memory.rev()], waiting)
     }
 
     /// Every allowed sender on the accounts `filter` allows, by name (the
@@ -593,20 +840,7 @@ impl Triage {
     /// holds; the lane is the decision's, else sender memory's, else `None`:
     /// the rules sort their mail.
     pub fn allowed_senders(&self, filter: &AccountFilter) -> Vec<AllowedSender> {
-        let mut names: HashMap<(AccountId, SenderKey), (i64, String)> = HashMap::new();
-        for (k, m) in self.inbox.messages() {
-            if m.labels.contains(&Label::Sent) {
-                continue;
-            }
-            let Some(meta) = self.inbox.meta(k) else { continue };
-            let Some(name) = m.from.name.clone().filter(|n| !n.trim().is_empty()) else { continue };
-            for key in [meta.sender_key.clone(), SenderKey::Address(m.from.email.trim().to_ascii_lowercase())] {
-                let e = names.entry((k.account.clone(), key)).or_insert((i64::MIN, String::new()));
-                if m.date_ms > e.0 {
-                    *e = (m.date_ms, name.clone());
-                }
-            }
-        }
+        let kept = self.inbox.senders();
         let mut out = vec![];
         for a in self.inbox.accounts.keys().filter(|a| filter.allows(a)) {
             for (key, d) in self.screener.allowed(a) {
@@ -614,7 +848,7 @@ impl Triage {
                     Some(Decision::In { class }) => Some(class),
                     _ => self.pipeline.memory.get(a, &key),
                 };
-                let name = names.get(&(a.clone(), key.clone())).map(|(_, n)| n.clone());
+                let name = kept.name(a, &key);
                 out.push(AllowedSender { account: a.clone(), key, name, lane, decided: d.is_some() });
             }
         }
@@ -647,25 +881,68 @@ impl Triage {
         self.screen_in_all(&[(account.clone(), sender.clone())], class, now_ms)
     }
 
+    /// [`Triage::screen_in_all`] for the senders of the threads the user chose.
+    /// Where such a mail came through a mailing list, a block of the address on
+    /// it goes too, or that same mail would stay blocked. Only the address on the
+    /// chosen mail: others who write to the list stay as the user decided.
+    pub fn screen_in_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
+        let of = |k: &ThreadKey| Some((k.account.clone(), self.latest_sender_key(k)?));
+        let senders: Vec<_> = threads.iter().filter_map(of).collect();
+        let on_list = |k: &ThreadKey| {
+            let (account, sender) = of(k)?;
+            let address = self.address_in(k, &sender).filter(|a| a != &sender)?;
+            Some((account, sender, address))
+        };
+        let addresses: Vec<_> = threads.iter().filter_map(on_list).collect();
+        self.allow(&senders, &addresses, class, now_ms)
+    }
+
     /// Screen in (REQ-TRI-19): each sender's default class becomes `class`
     /// (stage-3 memory, so later mail skips the Screener into that class),
     /// and their waiting mail leaves the Screener for that class. A blocked
     /// sender is unblocked the same way (D171): the block is replaced by the
-    /// lane, and their blocked mail comes back to the inbox in it. One undo
-    /// step for all; which senders: [`Triage::to_decide`].
+    /// lane, and their blocked mail comes back to the inbox in it, but for mail
+    /// that another decision blocks. One undo step for all; which senders:
+    /// [`Triage::to_decide`].
     pub fn screen_in_all(&mut self, senders: &[(AccountId, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
+        self.allow(senders, &[], class, now_ms)
+    }
+
+    /// `addresses`: per sender, an address whose own block ends with this.
+    fn allow(&mut self, senders: &[(AccountId, SenderKey)], addresses: &[(AccountId, SenderKey, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
         let senders = self.to_decide(senders);
         let mut x = Extras::default();
         let mut threads: Vec<(ThreadKey, bool)> = vec![];
         let mut unblocked = 0;
+        // Every decision first: what is still blocked depends on all of them.
+        let mut ended: Vec<Vec<SenderKey>> = vec![];
         for (account, sender) in &senders {
+            let theirs = addresses.iter().filter(|(a, s, _)| a == account && s == sender).map(|(_, _, address)| address);
+            let mut out = vec![];
+            for address in theirs {
+                if self.screener.account(account).and_then(|s| s.decision(address)) == Some(Decision::Out) {
+                    x.decisions.push((account.clone(), address.clone(), self.screener.account_mut(account).set_decision(address.clone(), None)));
+                    out.push(address.clone());
+                }
+            }
+            let was = self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }));
+            if was == Some(Decision::Out) {
+                out.push(sender.clone());
+            }
+            x.decisions.push((account.clone(), sender.clone(), was));
+            x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
+            ended.push(out);
+        }
+        for ((account, sender), ended) in senders.iter().zip(&ended) {
             let waiting = self.waiting_from(account, sender);
-            let blocked = self.blocked_from(account, sender);
-            if !blocked.is_empty() || self.screener.account(account).and_then(|s| s.decision(sender)) == Some(Decision::Out) {
+            let mut blocked: Vec<ThreadKey> = vec![];
+            for key in ended.iter().filter(|k| *k != sender).chain([sender]) {
+                let theirs = |k: &ThreadKey| self.freed_in(k).iter().any(|(_, meta)| &meta.sender_key == key);
+                blocked.extend(self.blocked_from(account, key).into_iter().filter(theirs));
+            }
+            if !blocked.is_empty() || !ended.is_empty() {
                 unblocked += 1;
             }
-            x.decisions.push((account.clone(), sender.clone(), self.screener.account_mut(account).set_decision(sender.clone(), Some(Decision::In { class }))));
-            x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
             for t in waiting.into_iter().map(|k| (k, false)).chain(blocked.into_iter().map(|k| (k, true))) {
                 // Two of the senders can write in one thread.
                 if !threads.contains(&t) {
@@ -682,7 +959,8 @@ impl Triage {
             let mut msgs = self.inbox.thread_messages_cloned(k);
             let mut planned: Vec<LabelDelta> = vec![];
             if *unblock {
-                for m in msgs.iter().filter(|m| m.labels.contains(&Label::ScreenedOut)) {
+                let freed: Vec<MessageId> = self.freed_in(k).into_iter().map(|(m, _)| m.id.clone()).collect();
+                for m in msgs.iter().filter(|m| freed.contains(&m.id)) {
                     let d = LabelDelta::effective(m, &[Label::Inbox], &[Label::ScreenedOut, Label::Screener]);
                     if !d.is_empty() {
                         planned.push(d);

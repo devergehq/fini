@@ -86,6 +86,69 @@ impl General {
     }
 }
 
+// ---------------------------------------------------------------- Calendar
+
+/// Settings › Calendar (12 §7a; D180, D182).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Calendar {
+    pub show_in_sidebar: bool,
+    /// `monday` | `sunday` | `saturday`
+    pub week_start: String,
+    pub show_declined: bool,
+    /// Account → its calendar turned on or off by hand. An account not here
+    /// follows its permission: on once Google has granted it.
+    pub accounts: BTreeMap<String, bool>,
+    pub notify: CalendarNotify,
+    pub reminders: Reminders,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for Calendar {
+    fn default() -> Self {
+        Calendar { show_in_sidebar: true, week_start: "monday".into(), show_declined: false, accounts: BTreeMap::new(), notify: CalendarNotify::default(), reminders: Reminders::default(), extra: Extra::new() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarNotify {
+    /// `banner_actions` | `banner` | `badge` | `none`
+    pub new_invite: String,
+    /// `banner` | `badge` | `none`
+    pub changed_invite: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for CalendarNotify {
+    fn default() -> Self {
+        CalendarNotify { new_invite: "banner_actions".into(), changed_invite: "banner".into(), extra: Extra::new() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reminders {
+    pub enabled: bool,
+    /// 5, 10, 15, 20, 30 or 60.
+    pub lead_minutes: u32,
+    pub at_start: bool,
+    /// `accepted_or_unanswered` | `accepted`
+    pub scope: String,
+    /// A system sound's name, or `none`.
+    pub sound: String,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Default for Reminders {
+    fn default() -> Self {
+        Reminders { enabled: true, lead_minutes: 15, at_start: true, scope: "accepted_or_unanswered".into(), sound: "Glass".into(), extra: Extra::new() }
+    }
+}
+
 // ---------------------------------------------------------------- Accounts
 
 /// One hand-added send-as alias (Graph and IMAP only).
@@ -106,7 +169,9 @@ pub struct AccountSettings {
     pub address: String,
     /// Description; the provider's display name by default.
     pub name: String,
-    /// Short label, 2–4 characters.
+    /// The short label accounts had before D215. Never shown and never written
+    /// anew: a search that names the account by it goes on working.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// Account palette colour, 1..=8 (13's eight account colours).
     pub color: u8,
@@ -127,6 +192,9 @@ pub struct AccountSettings {
     pub oauth_client: Option<String>,
     /// Privacy › "Also load for people I have written to".
     pub remote_content_sent_to: bool,
+    /// The account gave Fini the calendar permission (REQ-PRV-31), so signing
+    /// in again asks for it too. Google's own answer corrects it.
+    pub calendar_access: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -149,6 +217,7 @@ impl Default for AccountSettings {
             default_from: None,
             oauth_client: None,
             remote_content_sent_to: false,
+            calendar_access: false,
             extra: Extra::new(),
         }
     }
@@ -344,6 +413,24 @@ impl Default for AppearanceMore {
     fn default() -> Self {
         AppearanceMore { reader_font: "system".into(), row_account_marker: true, reader_width: "readable".into(), extra: Extra::new() }
     }
+}
+
+/// An account that was removed, until the last of it is gone from this Mac.
+/// Its address is only for what the person is told, and is never logged.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Leaving {
+    /// The id it had in `accounts`.
+    pub id: String,
+    pub address: String,
+    /// A message was on its way when Fini closed, and the person has not been
+    /// told yet that Fini does not know what became of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
+    /// The pictures of its signatures, files in `signature-images/`, until
+    /// each is deleted or found in another signature (D203).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
 }
 
 // ---------------------------------------------------------------- Signatures & Compose

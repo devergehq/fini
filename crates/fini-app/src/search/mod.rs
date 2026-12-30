@@ -1,6 +1,6 @@
 //! Search (SRC, 07): the query language, provider search fanned out across
 //! accounts, the watermark merge, saved searches, recents, autocomplete,
-//! highlighting and find in thread. Logic without GPUI lives here; drawing
+//! highlighting. Logic without GPUI lives here; drawing
 //! lives in `crate::views::search`. Owned by the search area worker.
 //!
 //! The async engine (`engine`) runs on the app's tokio runtime; its results
@@ -10,7 +10,6 @@
 //! (and recorded in [`SearchArea::runs`]).
 
 pub mod engine;
-pub mod find;
 pub mod live;
 pub mod local;
 pub mod merge;
@@ -24,7 +23,6 @@ pub mod source;
 use crate::areas::{with_area, Area};
 use crate::state::mailbox::{Row, View};
 use crate::views::main::model::{Pane, WindowModel};
-use find::{Find, FindMessage};
 use merge::{Merge, ResultList};
 use operators::{Suggestion, Vocabulary};
 use query::ParseError;
@@ -79,10 +77,6 @@ pub struct SearchArea {
     pub retries: Vec<(String, String)>,
     pub saved: SavedSearches,
     pub vocab: Vocabulary,
-    pub find: Find,
-    pub find_open: bool,
-    /// The open thread's text as the reader shows it (set by the reader).
-    pub thread_text: Vec<FindMessage>,
     /// The live search behind the result list (`live::start`); replacing it
     /// cancels the previous one.
     pub current: Option<live::Running>,
@@ -280,7 +274,7 @@ pub fn vocabulary(mb: &crate::state::mailbox::Mailbox) -> Vocabulary {
     let mut accounts = vec![];
     for a in &mb.accounts {
         labels.extend(a.labels.iter().cloned());
-        accounts.push(a.short_label.clone());
+        accounts.push(plan::spoken(&a.name));
         accounts.push(a.account.email.clone());
     }
     Vocabulary { addresses: addresses.into_iter().collect(), labels: labels.into_iter().collect(), accounts }
@@ -359,15 +353,6 @@ impl Area for SearchArea {
                     live::load_more(self);
                 }
                 return false;
-            }
-            "fini.find" => {
-                self.find_open = true;
-                if let Some(q) = arg {
-                    self.find.run(q, &mut self.thread_text);
-                }
-            }
-            "fini.find_next" | "fini.find_previous" => {
-                self.find.next(&mut self.thread_text, cmd == "fini.find_next");
             }
             _ => return false,
         }

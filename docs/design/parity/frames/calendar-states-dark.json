@@ -1,0 +1,1343 @@
+{
+ "frame": "calendar-states-dark",
+ "pen_id": "Oq1wu",
+ "scene": "calendar-states",
+ "appearance": "dark",
+ "window": "calendar-states",
+ "size": [
+  1440,
+  944
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "States Title",
+   "path": "Calendar — States — Dark / States Title",
+   "role": "text",
+   "bounds": [
+    48,
+    48,
+    152,
+    24
+   ],
+   "selector": "cal-states-title",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar states",
+    "size": 20,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Empty State Panel",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 1 / Empty State Panel",
+   "role": "region",
+   "bounds": [
+    48,
+    96,
+    418,
+    359
+   ],
+   "selector": "cal-state-empty",
+   "check": "xywh"
+  },
+  {
+   "name": "Loading State Panel",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 1 / Loading State Panel",
+   "role": "region",
+   "bounds": [
+    490,
+    96,
+    418,
+    359
+   ],
+   "selector": "cal-state-loading",
+   "check": "xywh"
+  },
+  {
+   "name": "Offline State Panel",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 2 / Offline State Panel",
+   "role": "region",
+   "bounds": [
+    48,
+    479,
+    418,
+    359
+   ],
+   "selector": "cal-state-offline",
+   "check": "xywh"
+  },
+  {
+   "name": "Connect State Panel",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 2 / Connect State Panel",
+   "role": "region",
+   "bounds": [
+    490,
+    479,
+    418,
+    359
+   ],
+   "selector": "cal-state-connect",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Date",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Header / Narrow Date",
+   "role": "text",
+   "bounds": [
+    950,
+    151,
+    271,
+    21
+   ],
+   "selector": "cal-title",
+   "check": "xyh",
+   "text": {
+    "content": "Tue 22 Dec",
+    "size": 17,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Today",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Header / Narrow Today",
+   "role": "region",
+   "bounds": [
+    1229,
+    150,
+    56,
+    23
+   ],
+   "selector": "cal-today",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Today Label",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Header / Narrow Today / Narrow Today Label",
+   "role": "text",
+   "bounds": [
+    1239,
+    154,
+    36,
+    15
+   ],
+   "selector": "cal-today-label",
+   "check": "xyh",
+   "text": {
+    "content": "Today",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow View Menu",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Header / Narrow View Menu",
+   "role": "region",
+   "bounds": [
+    1293,
+    150,
+    81,
+    23
+   ],
+   "selector": "cal-view-menu",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow View Label",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Header / Narrow View Menu / Narrow View Label",
+   "role": "text",
+   "bounds": [
+    1303,
+    154,
+    45,
+    15
+   ],
+   "selector": "cal-view-agenda-label",
+   "check": "xyh",
+   "text": {
+    "content": "Agenda",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Needs Heading",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Needs Heading",
+   "role": "text",
+   "bounds": [
+    950,
+    183,
+    151,
+    13
+   ],
+   "selector": "cal-asks",
+   "check": "xyh",
+   "text": {
+    "content": "NEEDS YOUR ANSWER · 2",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "warn",
+    "colour": "#F2B45A"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Invite Card",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Invite Card",
+   "role": "region",
+   "bounds": [
+    950,
+    204,
+    424,
+    90
+   ],
+   "selector": "cal-ask-0",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Invite Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Invite Card / Narrow Invite Title",
+   "role": "text",
+   "bounds": [
+    962,
+    214,
+    164,
+    16
+   ],
+   "selector": "cal-ask-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Quarterly numbers review",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Invite Meta",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Invite Card / Narrow Invite Meta",
+   "role": "text",
+   "bounds": [
+    962,
+    238,
+    210,
+    15
+   ],
+   "selector": "cal-ask-0-meta",
+   "check": "xyh",
+   "text": {
+    "content": "Today 3:00 – 3:30 pm · Ava Lindqvist",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Narrow Yes Button",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Invite Card / Narrow Invite Buttons / Narrow Yes Button",
+   "role": "region",
+   "bounds": [
+    962,
+    261,
+    41,
+    23
+   ],
+   "selector": "cal-ask-0-yes",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow Maybe Button",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Invite Card / Narrow Invite Buttons / Narrow Maybe Button",
+   "role": "region",
+   "bounds": [
+    1009,
+    261,
+    59,
+    23
+   ],
+   "selector": "cal-ask-0-maybe",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow No Button",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow Invite Card / Narrow Invite Buttons / Narrow No Button",
+   "role": "region",
+   "bounds": [
+    1074,
+    261,
+    37,
+    23
+   ],
+   "selector": "cal-ask-0-no",
+   "check": "xywh"
+  },
+  {
+   "name": "Narrow More Invites",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Needs Answer / Narrow More Invites",
+   "role": "text",
+   "bounds": [
+    950,
+    302,
+    154,
+    15
+   ],
+   "selector": "cal-more-label",
+   "check": "xyh",
+   "text": {
+    "content": "+ 1 more: Team dinner, Thu",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "accent-text",
+    "colour": "#7EA6F8"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Empty Show next 30 days Button",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 1 / Empty State Panel / Empty State Buttons / Empty Show next 30 days Button",
+   "role": "region",
+   "bounds": [
+    185,
+    348.5,
+    144,
+    26
+   ],
+   "selector": "cal-thirty",
+   "check": "xywh"
+  },
+  {
+   "name": "Offline Retry  ⌘R Button",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 2 / Offline State Panel / Offline State Buttons / Offline Retry  ⌘R Button",
+   "role": "region",
+   "bounds": [
+    214,
+    731.5,
+    86,
+    26
+   ],
+   "selector": "cal-retry",
+   "check": "yh"
+  },
+  {
+   "name": "Connect Connect Button",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 2 / Connect State Panel / Connect State Buttons / Connect Connect Button",
+   "role": "region",
+   "bounds": [
+    609.5,
+    731.5,
+    78,
+    26
+   ],
+   "selector": "cal-connect",
+   "check": "xywh"
+  },
+  {
+   "name": "Connect Hide Client Button",
+   "path": "Calendar — States — Dark / States Main / State Grid / State Row 2 / Connect State Panel / Connect State Buttons / Connect Hide Client Button",
+   "role": "region",
+   "bounds": [
+    695.5,
+    731.5,
+    93,
+    26
+   ],
+   "selector": "cal-hide",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Today Day Header / Today Day Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Today Day Header / Today Day Title",
+   "role": "text",
+   "bounds": [
+    960,
+    349,
+    36,
+    15
+   ],
+   "selector": "cal-line-0-title",
+   "check": "xyh",
+   "text": {
+    "content": "Today",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Today Day Header / Today Day Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Today Day Header / Today Day Sub",
+   "role": "text",
+   "bounds": [
+    1004,
+    349,
+    65,
+    15
+   ],
+   "selector": "cal-line-0-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Tue 22 Dec",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Sam Ortiz — annual leave All-day Row / Sam Ortiz — annual leave All-day Label",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Sam Ortiz — annual leave All-day Row / Sam Ortiz — annual leave All-day Label",
+   "role": "text",
+   "bounds": [
+    960,
+    378,
+    92,
+    15
+   ],
+   "selector": "cal-line-1-time",
+   "check": "xyh",
+   "text": {
+    "content": "All day",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Sam Ortiz — annual leave All-day Row / Sam Ortiz — annual leave All-day Chip",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Sam Ortiz — annual leave All-day Row / Sam Ortiz — annual leave All-day Chip",
+   "role": "region",
+   "bounds": [
+    1064,
+    374,
+    300,
+    23
+   ],
+   "selector": "cal-line-1-chip",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Sam Ortiz — annual leave All-day Row / Sam Ortiz — annual leave All-day Chip / Sam Ortiz — annual leave All-day Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Sam Ortiz — annual leave All-day Row / Sam Ortiz — annual leave All-day Chip / Sam Ortiz — annual leave All-day Title",
+   "role": "text",
+   "bounds": [
+    1072,
+    378,
+    147,
+    15
+   ],
+   "selector": "cal-line-1-chip-title",
+   "check": "xyh",
+   "text": {
+    "content": "Sam Ortiz — annual leave",
+    "size": 12,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0]",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0]",
+   "role": "region",
+   "bounds": [
+    932,
+    401,
+    460,
+    45
+   ],
+   "selector": "cal-line-2",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Time",
+   "role": "text",
+   "bounds": [
+    960,
+    416,
+    92,
+    15
+   ],
+   "selector": "cal-line-2-time",
+   "check": "xyh",
+   "text": {
+    "content": "9:00 – 9:30",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    408.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-2-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Text / Standup Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Text / Standup Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    407,
+    52,
+    16
+   ],
+   "selector": "cal-line-2-title",
+   "check": "xyh",
+   "text": {
+    "content": "Standup",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Text / Standup Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[0] / Standup Text / Standup Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    425,
+    133,
+    15
+   ],
+   "selector": "cal-line-2-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Google Meet · 6 people",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Now Row / Now Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Now Row / Now Time",
+   "role": "text",
+   "bounds": [
+    960,
+    448,
+    30,
+    13
+   ],
+   "selector": "cal-now",
+   "check": "xyh",
+   "text": {
+    "content": "10:05",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "danger",
+    "colour": "#FF8A80"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Now Row / Now Line",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Now Row / Now Line",
+   "role": "shape",
+   "bounds": [
+    998,
+    454,
+    366,
+    1
+   ],
+   "selector": "cal-now-line",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row",
+   "role": "region",
+   "bounds": [
+    932,
+    463,
+    460,
+    45
+   ],
+   "selector": "cal-line-4",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Time",
+   "role": "text",
+   "bounds": [
+    960,
+    478,
+    92,
+    15
+   ],
+   "selector": "cal-line-4-time",
+   "check": "xyh",
+   "text": {
+    "content": "10:30 – 11:30",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    470.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-4-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Text / Design review: onboarding Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Text / Design review: onboarding Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    469,
+    167,
+    16
+   ],
+   "selector": "cal-line-4-title",
+   "check": "xyh",
+   "text": {
+    "content": "Design review: onboarding",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Text / Design review: onboarding Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Text / Design review: onboarding Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    487,
+    137,
+    15
+   ],
+   "selector": "cal-line-4-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Google Meet · Kenji Abe",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Join Icon",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Design review: onboarding Agenda Row / Design review: onboarding Join Icon",
+   "role": "icon",
+   "bounds": [
+    1350,
+    478.5,
+    14,
+    14
+   ],
+   "selector": "cal-line-4-join",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row",
+   "role": "region",
+   "bounds": [
+    932,
+    508,
+    460,
+    45
+   ],
+   "selector": "cal-line-5",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Time",
+   "role": "text",
+   "bounds": [
+    960,
+    523,
+    92,
+    15
+   ],
+   "selector": "cal-line-5-time",
+   "check": "xyh",
+   "text": {
+    "content": "11:00 – 11:45",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    515.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-5-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Text / Northwind weekly sync Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Text / Northwind weekly sync Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    514,
+    146,
+    16
+   ],
+   "selector": "cal-line-5-title",
+   "check": "xyh",
+   "text": {
+    "content": "Northwind weekly sync",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Text / Northwind weekly sync Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Text / Northwind weekly sync Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    532,
+    154,
+    15
+   ],
+   "selector": "cal-line-5-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Microsoft Teams · overlaps",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Join Icon",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Northwind weekly sync Agenda Row / Northwind weekly sync Join Icon",
+   "role": "icon",
+   "bounds": [
+    1350,
+    523.5,
+    14,
+    14
+   ],
+   "selector": "cal-line-5-join",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row",
+   "role": "region",
+   "bounds": [
+    932,
+    553,
+    460,
+    45
+   ],
+   "selector": "cal-line-6",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Time",
+   "role": "text",
+   "bounds": [
+    960,
+    568,
+    92,
+    15
+   ],
+   "selector": "cal-line-6-time",
+   "check": "xyh",
+   "text": {
+    "content": "1:00 – 2:00 pm",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    560.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-6-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Text / Lunch with Mia Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Text / Lunch with Mia Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    559,
+    95,
+    16
+   ],
+   "selector": "cal-line-6-title",
+   "check": "xyh",
+   "text": {
+    "content": "Lunch with Mia",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Text / Lunch with Mia Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Lunch with Mia Agenda Row / Lunch with Mia Text / Lunch with Mia Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    577,
+    75,
+    15
+   ],
+   "selector": "cal-line-6-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Brunswick St",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row",
+   "role": "region",
+   "bounds": [
+    932,
+    598,
+    460,
+    45
+   ],
+   "selector": "cal-line-7",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Time",
+   "role": "text",
+   "bounds": [
+    960,
+    613,
+    92,
+    15
+   ],
+   "selector": "cal-line-7-time",
+   "check": "xyh",
+   "text": {
+    "content": "3:00 – 3:30 pm",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    605.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-7-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Text / Quarterly numbers review Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Text / Quarterly numbers review Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    604,
+    162,
+    16
+   ],
+   "selector": "cal-line-7-title",
+   "check": "xyh",
+   "text": {
+    "content": "Quarterly numbers review",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Text / Quarterly numbers review Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Text / Quarterly numbers review Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    622,
+    124,
+    15
+   ],
+   "selector": "cal-line-7-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Ava Lindqvist · Teams",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Tag",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Tag",
+   "role": "region",
+   "bounds": [
+    1274,
+    612,
+    90,
+    17
+   ],
+   "selector": "cal-line-7-tag",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Tag / Quarterly numbers review Tag Label",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Quarterly numbers review Agenda Row / Quarterly numbers review Tag / Quarterly numbers review Tag Label",
+   "role": "text",
+   "bounds": [
+    1281,
+    614,
+    76,
+    13
+   ],
+   "selector": "cal-line-7-tag-label",
+   "check": "xyh",
+   "text": {
+    "content": "Needs answer",
+    "size": 11,
+    "weight": 500,
+    "colour_token": "warn",
+    "colour": "#F2B45A"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row",
+   "role": "region",
+   "bounds": [
+    932,
+    643,
+    460,
+    45
+   ],
+   "selector": "cal-line-8",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Time",
+   "role": "text",
+   "bounds": [
+    960,
+    658,
+    92,
+    15
+   ],
+   "selector": "cal-line-8-time",
+   "check": "xyh",
+   "text": {
+    "content": "4:30 – 5:00 pm",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    650.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-8-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Text / Dentist Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Text / Dentist Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    649,
+    44,
+    16
+   ],
+   "selector": "cal-line-8-title",
+   "check": "xyh",
+   "text": {
+    "content": "Dentist",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Text / Dentist Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Dentist Agenda Row / Dentist Text / Dentist Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    667,
+    82,
+    15
+   ],
+   "selector": "cal-line-8-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Carlton Dental",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Tomorrow Day Header / Tomorrow Day Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Tomorrow Day Header / Tomorrow Day Title",
+   "role": "text",
+   "bounds": [
+    960,
+    700,
+    59,
+    15
+   ],
+   "selector": "cal-line-9-title",
+   "check": "xyh",
+   "text": {
+    "content": "Tomorrow",
+    "size": 12,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Tomorrow Day Header / Tomorrow Day Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Tomorrow Day Header / Tomorrow Day Sub",
+   "role": "text",
+   "bounds": [
+    1027,
+    700,
+    70,
+    15
+   ],
+   "selector": "cal-line-9-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Wed 23 Dec",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1]",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1]",
+   "role": "region",
+   "bounds": [
+    932,
+    721,
+    460,
+    45
+   ],
+   "selector": "cal-line-10",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Time",
+   "role": "text",
+   "bounds": [
+    960,
+    736,
+    92,
+    15
+   ],
+   "selector": "cal-line-10-time",
+   "check": "xyh",
+   "text": {
+    "content": "9:00 – 9:30",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    728.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-10-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Text / Standup Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Text / Standup Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    727,
+    52,
+    16
+   ],
+   "selector": "cal-line-10-title",
+   "check": "xyh",
+   "text": {
+    "content": "Standup",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Text / Standup Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Standup Agenda Row[1] / Standup Text / Standup Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    745,
+    73,
+    15
+   ],
+   "selector": "cal-line-10-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Google Meet",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row",
+   "role": "region",
+   "bounds": [
+    932,
+    766,
+    460,
+    45
+   ],
+   "selector": "cal-line-11",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Time",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Time",
+   "role": "text",
+   "bounds": [
+    960,
+    781,
+    92,
+    15
+   ],
+   "selector": "cal-line-11-time",
+   "check": "xyh",
+   "text": {
+    "content": "2:00 – 3:00 pm",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Stripe",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Stripe",
+   "role": "shape",
+   "bounds": [
+    1064,
+    773.5,
+    3,
+    30
+   ],
+   "selector": "cal-line-11-stripe",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Text / Contract walkthrough Title",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Text / Contract walkthrough Title",
+   "role": "text",
+   "bounds": [
+    1079,
+    772,
+    135,
+    16
+   ],
+   "selector": "cal-line-11-title",
+   "check": "xyh",
+   "text": {
+    "content": "Contract walkthrough",
+    "size": 13,
+    "weight": 500,
+    "colour_token": "text",
+    "colour": "#F2F2F4"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Text / Contract walkthrough Sub",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Text / Contract walkthrough Sub",
+   "role": "text",
+   "bounds": [
+    1079,
+    790,
+    110,
+    15
+   ],
+   "selector": "cal-line-11-sub",
+   "check": "xyh",
+   "text": {
+    "content": "Lena Okoye · Zoom",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#9E9EA5"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Tag",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Tag",
+   "role": "region",
+   "bounds": [
+    1314,
+    780,
+    50,
+    17
+   ],
+   "selector": "cal-line-11-tag",
+   "check": "xywh"
+  },
+  {
+   "name": "States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Tag / Contract walkthrough Tag Label",
+   "path": "Calendar — States — Dark / States Main / Narrow Window / Narrow Agenda List / Contract walkthrough Agenda Row / Contract walkthrough Tag / Contract walkthrough Tag Label",
+   "role": "text",
+   "bounds": [
+    1321,
+    782,
+    36,
+    13
+   ],
+   "selector": "cal-line-11-tag-label",
+   "check": "xyh",
+   "text": {
+    "content": "Maybe",
+    "size": 11,
+    "weight": 500,
+    "colour_token": "muted",
+    "colour": "#A8A8AF"
+   },
+   "check_text": "size,weight,colour"
+  }
+ ]
+}

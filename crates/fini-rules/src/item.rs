@@ -102,11 +102,19 @@ pub struct MailItem {
     pub body_text: String,
     pub attachment_names: Vec<String>,
     pub auth: AuthResults,
+    /// Its source could not be taken apart, or never came: only `message` counts,
+    /// and it is not to be sorted (D220).
+    pub unreadable: bool,
 }
 
 impl MailItem {
     pub fn new(message: Message) -> Self {
-        MailItem { message, headers: vec![], body_text: String::new(), attachment_names: vec![], auth: AuthResults::default() }
+        MailItem { message, headers: vec![], body_text: String::new(), attachment_names: vec![], auth: AuthResults::default(), unreadable: false }
+    }
+
+    /// A message of which only the list's row can be used.
+    pub fn unreadable(message: Message) -> Self {
+        MailItem { unreadable: true, ..MailItem::new(message) }
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
@@ -126,13 +134,7 @@ impl MailItem {
     /// `List-Id` without the angle brackets and display phrase, lower case:
     /// `"CI <ci.example.github.com>"` → `ci.example.github.com`.
     pub fn list_id(&self) -> Option<String> {
-        let v = self.header("List-Id")?;
-        let inner = match (v.rfind('<'), v.rfind('>')) {
-            (Some(s), Some(e)) if e > s => &v[s + 1..e],
-            _ => v,
-        };
-        let inner = inner.trim().to_ascii_lowercase();
-        (!inner.is_empty()).then_some(inner)
+        list_id(self.header("List-Id")?)
     }
 
     pub fn from_email(&self) -> String {
@@ -184,6 +186,16 @@ impl MailItem {
     }
 }
 
+/// A `List-Id` header's value as [`MailItem::list_id`] gives it.
+pub fn list_id(v: &str) -> Option<String> {
+    let inner = match (v.rfind('<'), v.rfind('>')) {
+        (Some(s), Some(e)) if e > s => &v[s + 1..e],
+        _ => v,
+    };
+    let inner = inner.trim().to_ascii_lowercase();
+    (!inner.is_empty()).then_some(inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +217,13 @@ mod tests {
         let it = MailItem::new(m).with_header("list-id", "CI <ci.example.github.com>");
         assert_eq!(it.list_id().as_deref(), Some("ci.example.github.com"));
         assert!(it.from_noreply());
+    }
+
+    /// Not a key that unrelated senders would share.
+    #[test]
+    fn an_empty_list_id_is_none() {
+        for v in ["", " ", "<>", "< >", "Studio <>", "\t<\r\n >"] {
+            assert_eq!(list_id(v), None, "{v:?}");
+        }
     }
 }

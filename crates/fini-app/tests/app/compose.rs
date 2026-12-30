@@ -43,6 +43,8 @@ struct Env {
     me: Account,
     dev: Account,
     store: MemoryStore,
+    /// The store, once a test has put a source in it.
+    sealed: std::cell::OnceCell<whole_source::Stored>,
 }
 
 fn send_as(list: &[(&str, &str, &str, bool)]) -> Vec<SendAs> {
@@ -111,7 +113,7 @@ fn env_with(launch_order: bool) -> Env {
             e.sync_accounts(&shared.borrow().mailbox.accounts);
         }
     }
-    let env = Env { rt, shared, eng, me, dev, store };
+    let env = Env { rt, shared, eng, me, dev, store, sealed: Default::default() };
     env.pump();
     if launch_order {
         env.eng.borrow_mut().sync_accounts(&env.shared.borrow().mailbox.accounts);
@@ -148,6 +150,13 @@ impl Env {
 
     fn advance(&self, ms: i64) {
         self.eng.borrow_mut().advance(ms);
+    }
+
+    /// Open a draft: it is fetched, then shown.
+    fn open_draft(&self, w: &mut WindowModel, draft: &str) {
+        w.run_arg("fini.draft.open", Some(draft));
+        self.pump();
+        w.run("fini.compose.tick");
     }
 
     /// Wait for autosave and run every provider call.
@@ -189,8 +198,27 @@ impl Env {
             if let Some(id) = p.message_id() {
                 m.rfc822_id = Some(format!("<{id}>"));
             }
+            // Sync keeps these from the same headers; a Reply-To it does not.
+            let o = compose::original::Original::parse(m.account_id.clone(), mid.clone(), m.thread_id.clone(), raw.as_bytes());
+            (m.from, m.to, m.cc) = (o.from, o.to, o.cc);
         }
-        self.eng.borrow_mut().originals.insert(mid, raw.into_bytes());
+        self.sealed.get_or_init(whole_source::stored).seal(mid.as_str(), &raw);
+    }
+
+    /// Reply, reply all or forward, once the message's source has been read
+    /// from the store. A message no test gave one has a plain one there.
+    fn answer(&self, w: &mut WindowModel, cmd: &str) {
+        if let Some(m) = w.focused_thread().and_then(|t| self.shared.borrow().mailbox.latest(&t).cloned()) {
+            let st = self.sealed.get_or_init(whole_source::stored);
+            if !st.has(m.id.as_str()) {
+                let id = m.rfc822_id.clone().unwrap_or_default();
+                let to = m.to.iter().map(|a| a.email.clone()).collect::<Vec<_>>().join(", ");
+                st.seal(m.id.as_str(), &format!("From: {}\nTo: {to}\nSubject: {}\nDate: Mon, 8 Dec 2026 09:00:00 +1100\nMessage-ID: {id}\nContent-Type: text/plain; charset=utf-8\n\n{}\n", m.from.email, m.subject, m.snippet));
+            }
+        }
+        w.run(cmd);
+        self.pump();
+        w.run("fini.compose.tick");
     }
 
     fn active(&self, w: &WindowModel) -> compose::composer::ComposerId {
@@ -286,6 +314,14 @@ fn send_and_release(env: &Env, w: &mut WindowModel) {
 
 /// A received subject can decode to several lines. What Fini sends from it has
 /// one subject line and only the recipients the composer shows.
+/// Every account has synced: its drafts are looked at.
+pub fn sync_all(eng: &compose::EngineRef) {
+    let mut e = eng.borrow_mut();
+    for a in e.backends.keys().cloned().collect::<Vec<_>>() {
+        e.sync_drafts(&a);
+    }
+}
+
 #[test]
 fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
     use fini_app::compose::composer::{Composer, Kind};
@@ -379,7 +415,7 @@ fn cmp_03_pop_out_keeps_text_recipients_attachments_cursor() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Inline text here");
     w.compose.as_mut().unwrap().draft.body.set_cursor(6);
     w.run("fini.compose.field");
@@ -412,7 +448,7 @@ fn cmp_04_leaving_thread_keeps_draft_marker_and_restores() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Half-written reply");
     w.run("fini.compose.close"); // Esc
     assert!(w.compose.is_none());
@@ -436,7 +472,7 @@ fn cmp_05_reply_sets_in_reply_to_references_and_thread() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Paid, thanks.");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -465,7 +501,7 @@ Here is the contract.
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     let e = env.eng.borrow();
     let c = e.get(env.active(&w)).unwrap();
     let all: Vec<String> = compose::addr::addresses(&format!("{}, {}", c.to, c.cc)).into_iter().map(|a| a.email).collect();
@@ -488,7 +524,7 @@ Secret list.
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     env.type_body(&mut w, "Noted");
     w.run("fini.send");
     assert!(w.compose.is_some(), "warning instead of sending");
@@ -536,7 +572,7 @@ JVBERi0xLjQgYg==
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.forward");
+    env.answer(&mut w, "fini.forward");
     assert_eq!(w.compose.as_ref().unwrap().draft.attachments, vec!["a.pdf", "b.pdf"], "two removable chips");
     env.type_field(&mut w, "accounts@deverge.example");
     w.run_arg("fini.compose.remove_attachment", Some("1"));
@@ -544,7 +580,7 @@ JVBERi0xLjQgYg==
     w.run_arg("fini.compose.attach", None);
     // Put b back by re-forwarding: instead check both in a fresh forward.
     w.run("fini.compose.discard");
-    w.run("fini.forward");
+    env.answer(&mut w, "fini.forward");
     env.type_field(&mut w, "accounts@deverge.example");
     w.compose.as_mut().unwrap().draft.focus = ComposeFocus::Body;
     w.focus = Pane::Compose;
@@ -568,7 +604,7 @@ fn cmp_09_draft_created_on_first_edit_saved_after_two_seconds() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "H");
     env.pump();
     assert_eq!(env.drafts(&env.me).len(), 1, "created on the first edit");
@@ -608,13 +644,15 @@ fn cmp_10_remote_edit_applies_and_conflict_offers_both() {
     assert!(text_part(&raw).starts_with("Original text"));
     let edited = String::from_utf8(raw.clone()).unwrap().replace("Original text", "Edited on phone");
     env.rt.block_on(env.me.provider.update_draft(&draft_id, &DraftContent { rfc822: edited.into_bytes(), thread_id: None })).unwrap();
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
-    assert_eq!(env.eng.borrow().get(id).unwrap().body, "Edited on phone");
+    assert!(env.eng.borrow().get(id).is_none(), "the old text is not kept");
     // Both changed: a banner offers both versions.
     let mut w2 = env.window();
-    w2.run_arg("fini.draft.open", Some(&draft_id));
+    env.open_draft(&mut w2, &draft_id);
     let mut cw2 = env.compose_window(&mut w2);
+    let id = env.active(&cw2);
+    assert_eq!(env.eng.borrow().get(id).unwrap().body, "Edited on phone");
     env.eng.borrow_mut().online = false;
     env.type_body(&mut cw2, " plus desk");
     let raw2 = env.drafts(&env.me).remove(0).1;
@@ -624,7 +662,7 @@ fn cmp_10_remote_edit_applies_and_conflict_offers_both() {
     env.eng.borrow_mut().jobs.clear();
     env.eng.borrow_mut().get_mut(id).unwrap().saving = false;
     env.eng.borrow_mut().online = true;
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
     let conflict = env.eng.borrow().get(id).unwrap().conflict.clone().expect("banner");
     assert_eq!(conflict.other_body, "Phone again");
@@ -651,12 +689,14 @@ fn cmp_10_conflict_keep_this_writes_local_text() {
     env.eng.borrow_mut().jobs.clear();
     let other = String::from_utf8(raw).unwrap().replace("Mine", "Theirs");
     env.rt.block_on(env.me.provider.update_draft(&draft_id, &DraftContent { rfc822: other.into_bytes(), thread_id: None })).unwrap();
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
     assert!(env.eng.borrow().get(id).unwrap().conflict.is_some());
     cw.run("fini.compose.keep_this");
-    env.pump();
-    assert!(text_part(&env.drafts(&env.me)[0].1).contains("Mine edited offline"));
+    env.settle(&mut cw);
+    let d = env.drafts(&env.me);
+    assert_eq!(d.len(), 1);
+    assert!(text_part(&d[0].1).contains("Mine edited offline"));
 }
 
 // ------------------------------------------------------------- identity
@@ -678,7 +718,7 @@ Invoice query.
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Looking into it");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.dev);
@@ -722,7 +762,7 @@ fn cmp_13_cross_account_from_moves_draft_and_warns() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Moving this");
     env.settle(&mut w);
     assert_eq!(env.drafts(&env.me).len(), 1);
@@ -884,6 +924,21 @@ fn cmp_14_cmp_18_compose_preview_draws_the_logo() {
     let bytes = img.as_bytes(0).expect("frame");
     let blue = bytes.chunks(4).filter(|p| (p[0] as i32 - 0xe8).abs() < 12 && (p[1] as i32 - 0x73).abs() < 12 && (p[2] as i32 - 0x1a).abs() < 12).count();
     assert!(blue > 400, "logo pixels drawn: {blue}");
+}
+
+/// The edges of a signature's letters keep its colour: the window mixes them
+/// with what is behind.
+#[test]
+fn cmp_14_the_edges_of_a_signature_keep_its_colour() {
+    use fini_app::compose::sig_render;
+    let prepared = sig_render::prepare("<p style=\"color:#d9480f;font-size:20px\">Pat Example, Director</p>", &[], Default::default());
+    let (img, _) = sig_render::render(&prepared, 600, fini_render::render::Scheme::Light, None).expect("drawn");
+    // A pixel with little ink holds its colour only roughly.
+    let edges: Vec<_> = img.as_bytes(0).unwrap().chunks_exact(4).filter(|p| (64..255).contains(&p[3])).collect();
+    assert!(edges.len() > 100, "{} edge pixels", edges.len());
+    for p in edges {
+        assert!([0x0f, 0x48, 0xd9].iter().zip(p).all(|(c, v)| v.abs_diff(*c) <= 4), "{p:?}");
+    }
 }
 
 /// Put a message Pat sent into the mock mailbox, `from` as its From header.
@@ -1058,7 +1113,7 @@ Here is the contract.
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     {
         let e = env.eng.borrow();
         let c = e.get(env.active(&w)).unwrap();
@@ -1093,10 +1148,10 @@ fn cmp_47_a_reopened_draft_shows_recipient_names_as_written() {
     let (draft_id, _) = env.drafts(&env.me).remove(0);
     env.eng.borrow_mut().composers.remove(&id);
     env.eng.borrow_mut().closed.remove(&id);
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
     let mut w2 = env.window();
-    w2.run_arg("fini.draft.open", Some(&draft_id));
+    env.open_draft(&mut w2, &draft_id);
     let cw2 = env.compose_window(&mut w2);
     let e = env.eng.borrow();
     let c = e.get(env.active(&cw2)).unwrap();
@@ -1123,10 +1178,10 @@ fn cmp_14_fini_draft_reopened_keeps_its_signature_block() {
     // Opened later from the synced draft (not the composer still in memory).
     env.eng.borrow_mut().composers.remove(&id);
     env.eng.borrow_mut().closed.remove(&id);
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
     let mut w2 = env.window();
-    w2.run_arg("fini.draft.open", Some(&draft_id));
+    env.open_draft(&mut w2, &draft_id);
     let cw2 = env.compose_window(&mut w2);
     let id2 = env.active(&cw2);
     let e = env.eng.borrow();
@@ -1219,10 +1274,10 @@ fn cmp_19_cmd_b_i_k_wrap_selection() {
 fn cmp_20_quote_is_byte_identical_collapsed_block() {
     let env = env();
     env.original("t1", HTML_ORIGINAL);
-    let original_html = parse(&env.eng.borrow().originals[&MessageId::new("t1-m1")]).html_bodies[0].clone();
+    let original_html = parse(HTML_ORIGINAL.replace('\n', "\r\n").as_bytes()).html_bodies[0].clone();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     let q = w.compose.as_ref().unwrap().draft.quote.clone().expect("one quote block");
     assert!(!q.expanded, "collapsed");
     // Space expands it when the block is focused.
@@ -1245,7 +1300,7 @@ fn cmp_20_delete_removes_quote_and_cmd_z_restores() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     w.compose.as_mut().unwrap().draft.focus = ComposeFocus::Quote;
     w.run("fini.quote.remove");
     w.run("fini.compose.tick");
@@ -1263,7 +1318,7 @@ fn cmp_21_reader_selection_limits_quote() {
     let mut w = env.window();
     env.select(&mut w, "t1");
     env.eng.borrow_mut().reader_selection = Some("Second sentence here.".into());
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "On that point");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -1475,7 +1530,7 @@ fn cmp_29_u_during_hold_cancels_and_reopens_unchanged() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Never arrives");
     w.compose.as_mut().unwrap().draft.body.set_cursor(5);
     w.run("fini.compose.tick");
@@ -1509,7 +1564,7 @@ fn cmp_30_send_and_done_then_undo_restores_both() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Done with this");
     w.run("fini.send_and_done");
     assert!(!env.shared.borrow().mailbox.in_inbox(&ThreadId::new("t3")), "thread leaves the inbox");
@@ -1588,6 +1643,7 @@ fn file_in_sent(a: &Account, change: impl Fn(String) -> String) {
 }
 
 const UNREACHED: &str = "Not sent: Could not reach Gmail — will retry";
+const UNSURE: &str = "Not sure this was sent. Fini will check Sent before trying again.";
 
 #[test]
 fn cmp_31_a_send_that_met_no_network_goes_out_by_itself() {
@@ -1659,7 +1715,7 @@ fn cmp_31_a_lost_reply_never_sends_a_second_copy() {
         env.advance(10_001);
         tick(&env);
         assert_eq!(env.sent(&env.me).len(), 1, "accepted");
-        assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED, "but Fini heard nothing");
+        assert_eq!(env.eng.borrow().outbox()[0].1, UNSURE, "but Fini heard nothing");
         *env.me.send.drop_reply.lock().unwrap() = false;
         if kept {
             file_in_sent(&env.me, |s| change.map_or(s.clone(), |f| f(s)));
@@ -1668,6 +1724,145 @@ fn cmp_31_a_lost_reply_never_sends_a_second_copy() {
         tick(&env);
         assert_eq!(env.sent(&env.me).len(), if kept { 1 } else { 2 });
         assert!(env.eng.borrow().sends.is_empty(), "and the Outbox is empty");
+    }
+}
+
+/// Short limits on silence for `me`, for sending and for reading.
+fn impatient(env: &Env) {
+    let ms = std::time::Duration::from_millis;
+    let limits = fini_http::Limits { connect: ms(2_000), silence: ms(300), answer: ms(300) };
+    let drafts = fini_sync::test_support::google_account_with(&env.me.gmail, "me", "pat@example.com", limits).provider;
+    let send = Arc::new(GmailSendProvider::with_base_url(env.me.send.url.clone(), Arc::new(StaticTokens("ya29.test"))).with_limits(limits));
+    env.eng.borrow_mut().register(AccountId::new("me"), Backend { drafts, send });
+    env.pump();
+}
+
+/// `Plan` was sent and Gmail took it, but the connection broke, or Gmail said
+/// nothing until Fini's limit. It is not in Sent yet.
+fn cut_off(env: &Env, stalled: bool) -> WindowModel {
+    impatient(env);
+    let mut w = env.window();
+    let how = if stalled { &env.me.send.stall_reply } else { &env.me.send.drop_reply };
+    *how.lock().unwrap() = true;
+    send_titled(env, &mut w, "Plan", "Hello");
+    env.advance(10_001);
+    tick(env);
+    *how.lock().unwrap() = false;
+    assert_eq!(env.sent(&env.me).len(), 1, "accepted");
+    assert_eq!(env.eng.borrow().outbox(), [("Plan".to_string(), UNSURE.to_string())]);
+    env.me.gmail.clear_requests();
+    w
+}
+
+/// Gmail may still be working on it: for a minute a look in Sent proves
+/// nothing, whatever asks for another try.
+#[test]
+fn cmp_31_nothing_hurries_the_look_for_a_message_that_may_have_gone() {
+    for stalled in [false, true] {
+        for what in ["send now", "online", "account back", "relaunch"] {
+            let env = env();
+            let mut w = cut_off(&env, stalled);
+            env.advance(1_000);
+            let mut now = (env.shared.clone(), env.eng.clone());
+            match what {
+                "send now" => {
+                    let key = env.eng.borrow().sends[0].key.clone();
+                    w.run_arg("fini.outbox.send_now", Some(&key));
+                }
+                "online" => {
+                    w.run("fini.toggle_offline");
+                    w.run("fini.toggle_offline");
+                }
+                "account back" => {
+                    set_health(&env, "me", Health::Paused);
+                    tick(&env);
+                    set_health(&env, "me", Health::Ok);
+                }
+                _ => now = relaunch(&env, 0),
+            }
+            let turn = |ms: i64| {
+                now.1.borrow_mut().advance(ms);
+                compose::tick_engine(&now.0, &now.1);
+                env.rt.block_on(compose::pump(&now.1));
+            };
+            turn(0);
+            turn(58_000);
+            let why = format!("{what}, stalled {stalled}");
+            assert_eq!(env.me.gmail.requests().iter().filter(|r| r.query.contains("SENT")).count(), 0, "{why}: no look yet");
+            assert_eq!(env.sent(&env.me).len(), 1, "{why}: nothing sent");
+            assert_eq!(now.1.borrow().outbox(), [("Plan".to_string(), UNSURE.to_string())], "{why}");
+            // Only now has Gmail put it in Sent.
+            file_in_sent(&env.me, |s| s);
+            turn(2_000);
+            assert_eq!(env.sent(&env.me).len(), 1, "{why}: one copy");
+            assert_eq!(now.1.borrow().outbox(), [], "{why}: found in Sent");
+        }
+    }
+}
+
+/// The look itself meets a silent server, or a sign-in that ended: the message
+/// still may have gone, and says so.
+#[test]
+fn cmp_31_a_look_in_sent_that_fails_leaves_it_unsure() {
+    let env = env();
+    let _w = cut_off(&env, true);
+    file_in_sent(&env.me, |s| s);
+    env.me.gmail.stall(Some("GET"), "/messages", 1);
+    env.advance(60_001);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNSURE, "the look ended by itself");
+    env.me.gmail.script(Some("GET"), "/messages", 401, "{}", None, 2);
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, "Not sure this was sent. Sign in again so Fini can check Sent.");
+    env.advance(15 * 60_000);
+    tick(&env);
+    assert_eq!((env.sent(&env.me).len(), env.eng.borrow().sends.len()), (1, 0), "found in Sent");
+}
+
+/// It is not in Sent after all: it goes out, and what that try says counts.
+#[test]
+fn cmp_31_once_sent_was_looked_through_it_is_not_unsure_any_more() {
+    let env = env();
+    let _w = cut_off(&env, false);
+    *env.me.send.fail_status.lock().unwrap() = Some(400);
+    env.advance(60_001);
+    tick(&env);
+    assert_eq!(env.eng.borrow().outbox()[0].1, "Not sent: Gmail 400 Bad Request: mock failure");
+    assert_eq!(env.eng.borrow().sends[0].unsure_since_ms, None);
+}
+
+/// Edit, Discard, a waiting update and the account's removal all say that the
+/// message may have gone.
+#[test]
+fn cmp_31_a_person_is_told_that_it_may_have_gone() {
+    for what in ["edit", "discard", "update", "remove", "removed elsewhere"] {
+        let env = env();
+        let mut w = cut_off(&env, false);
+        let key = env.eng.borrow().sends[0].key.clone();
+        match what {
+            "edit" => {
+                w.run_arg("fini.outbox.edit", Some(&key));
+                let e = env.eng.borrow();
+                let c = e.composers.values().last().unwrap();
+                assert_eq!(c.warnings, ["This message may already have been sent. Check Sent before you send it again."]);
+            }
+            "discard" => {
+                env.eng.borrow_mut().outbox_action(&key, "discard");
+                assert_eq!(env.eng.borrow().notices, ["Discarded here, but the message may already have been sent. Check Sent."]);
+            }
+            "update" => assert_eq!(env.eng.borrow().blocking_send().unwrap(), "“Plan” may already have been sent and is waiting in the Outbox"),
+            "remove" => {
+                env.eng.borrow_mut().remove_account(&AccountId::new("me"));
+                let e = env.eng.borrow();
+                assert!(e.notices[0].contains("could not confirm that a message was sent"), "{:?}", e.notices);
+            }
+            _ => {
+                env.eng.borrow_mut().backends.remove(&AccountId::new("me"));
+                tick(&env);
+                assert_eq!(env.eng.borrow().outbox()[0].1, "Not sure this was sent: its account was removed. Edit or Discard");
+            }
+        }
     }
 }
 
@@ -1758,6 +1953,12 @@ fn cmp_31_after_a_relaunch_waiting_messages_go_out() {
         all.push(other);
     }
     let (shared, eng) = relaunch(&env, 3 * 3_600_000);
+    // The one that was on its way may have gone: a look in Sent must be able to tell.
+    assert_eq!(env.sent(&env.me).len(), 2);
+    assert_eq!(eng.borrow().outbox()[0], ("Two".to_string(), UNSURE.to_string()));
+    eng.borrow_mut().advance(60_000);
+    compose::tick_engine(&shared, &eng);
+    env.rt.block_on(compose::pump(&eng));
     assert_eq!(env.sent(&env.me).len(), 3, "every message of the working account, once");
     assert_eq!(eng.borrow().outbox(), vec![("Five".to_string(), "Not sent: Gmail 503 Service Unavailable — will retry".to_string())]);
     *env.dev.send.fail_status.lock().unwrap() = None;
@@ -1824,12 +2025,12 @@ fn cmp_31_a_draft_sent_again_is_a_new_message() {
     file_in_sent(&env.me, |s| s);
     // Gmail still has the draft.
     env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: raw, thread_id: None })).unwrap();
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
     let left = env.drafts(&env.me).remove(0).0;
     assert_ne!(left, draft);
     let mut w2 = env.window();
-    w2.run_arg("fini.draft.open", Some(&left));
+    env.open_draft(&mut w2, &left);
     let mut cw2 = env.compose_window(&mut w2);
     env.type_body(&mut cw2, " and more");
     set_network(&env, "me", false);
@@ -1854,7 +2055,7 @@ fn cmp_31_send_undo_and_send_again_is_one_message_with_a_new_id() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Once");
     w.run("fini.send");
     let first = ident(&env.store.load_all()[0].rfc822).message_ids;
@@ -1996,7 +2197,7 @@ fn cmp_38_hold_persisted_before_toast_and_quit_choices() {
     w.run("app.quit");
     assert!(w.requests.is_empty(), "quit confirmation instead of quitting");
     assert_eq!(env.eng.borrow().quit, Some(compose::engine::QuitState::Asking));
-    w.run("fini.quit.send_now"); // the default button
+    w.run("fini.quit.send_now");
     env.pump();
     w.run("fini.compose.tick");
     assert!(w.requests.contains(&Request::Quit));
@@ -2047,7 +2248,7 @@ fn cmp_39_one_undo_stack_shared_with_triage() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Reply first");
     w.run("fini.send");
     // E on another thread.
@@ -2102,6 +2303,22 @@ fn cmp_40_overdue_rule_after_crash_or_sleep() {
     eng.borrow_mut().overdue(&key, "send_now");
     env.rt.block_on(compose::pump(&eng));
     assert_eq!(env.sent(&env.me).len(), 2);
+}
+
+/// Escape on the overdue question puts it aside for this run of Fini only.
+#[test]
+fn cmp_40_an_overdue_question_put_aside_is_back_after_a_launch() {
+    let env = env();
+    let mut w = env.window();
+    send_titled(&env, &mut w, "hi there mate", "Late");
+    let (_s, eng) = relaunch(&env, 20 * 60_000);
+    let key = eng.borrow().overdue_asked().expect("asked").key.clone();
+    eng.borrow_mut().put_aside(&key);
+    assert!(eng.borrow().overdue_asked().is_none());
+    assert_eq!(eng.borrow().sends.len(), 1, "it stays in the Outbox");
+    let (_s, eng) = relaunch(&env, 30 * 60_000);
+    assert_eq!(eng.borrow().overdue_asked().map(|s| s.key.clone()), Some(key), "asked again");
+    assert!(env.sent(&env.me).is_empty());
 }
 
 /// Compose a message to Kate in a compose window with this subject, and press Send.
@@ -2238,7 +2455,7 @@ Line two
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Reply body");
     w.run("fini.compose.plain_text");
     send_and_release(&env, &mut w);
@@ -2270,7 +2487,7 @@ Line two
 
     // A reply whose quote was removed ends with the delimiter and signature too.
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     w.compose.as_mut().unwrap().draft.focus = ComposeFocus::Quote;
     w.run("fini.quote.remove");
     env.type_body(&mut w, "No quote");
@@ -2329,7 +2546,7 @@ fn cmp_43_quoted_cid_parts_carried_with_original_ids() {
     env.original("t1", HTML_ORIGINAL);
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "With logo");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -2356,7 +2573,7 @@ Look: <b>hi</b>
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Literal");
     send_and_release(&env, &mut w);
     let raw = sent_one(&env, &env.me);
@@ -2390,7 +2607,7 @@ Content-Type: text/html
     );
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     w.run("fini.compose.preview");
     let id = env.active(&w);
     let log = Log(Mutex::new(vec![]));
@@ -2414,7 +2631,7 @@ fn cmp_46_discard_deletes_and_undo_recreates() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t1");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "To be discarded");
     env.settle(&mut w);
     assert_eq!(env.drafts(&env.me).len(), 1);
@@ -2445,25 +2662,28 @@ fn cmp_47_existing_draft_opens_in_its_surface() {
         let n = env.me.provider.create_draft(&DraftContent { rfc822: fresh.as_bytes().to_vec(), thread_id: None }).await.unwrap();
         (r, n)
     });
-    env.eng.borrow_mut().sync_drafts();
+    crate::compose::sync_all(&env.eng);
     env.pump();
+    // Its conversation is in Drafts, as Gmail lists it.
+    env.shared.borrow_mut().mailbox.messages.get_mut(&MessageId::new("t1-m1")).unwrap().labels.insert(Label::Draft);
+    env.shared.borrow_mut().mailbox.touch();
     let mut w = env.window();
     w.go(View::Drafts);
-    w.run_arg("fini.draft.open", Some(&r.provider_draft_id));
+    env.open_draft(&mut w, &r.provider_draft_id);
     let host = w.compose.as_ref().expect("inline");
     assert_eq!(host.placement, Placement::Inline);
     assert_eq!(host.draft.reply_to, Some(ThreadId::new("t1")));
     assert_eq!(host.draft.body.text, "Web reply");
-    w.run_arg("fini.draft.open", Some(&n.provider_draft_id));
+    env.open_draft(&mut w, &n.provider_draft_id);
     assert!(w.requests.iter().any(|r| matches!(r, Request::OpenCompose(_))), "compose window");
     let cw = env.compose_window(&mut w);
     assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Web new");
     // Choosing either again focuses the open composer.
-    w.run_arg("fini.draft.open", Some(&n.provider_draft_id));
+    env.open_draft(&mut w, &n.provider_draft_id);
     assert!(!w.requests.iter().any(|r| matches!(r, Request::OpenCompose(_))), "not opened twice");
     assert_eq!(env.eng.borrow().focus_requests.len(), 1);
     w.focus = Pane::List;
-    w.run_arg("fini.draft.open", Some(&r.provider_draft_id));
+    env.open_draft(&mut w, &r.provider_draft_id);
     assert_eq!(w.focus, Pane::Compose);
 }
 
@@ -2484,7 +2704,7 @@ Our invoice.
     );
     let mut w = env.window();
     env.select(&mut w, "t2");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     let id = env.active(&w);
     {
         let e = env.eng.borrow();
@@ -2494,7 +2714,7 @@ Our invoice.
         assert!(c.cc.is_empty());
     }
     w.run("fini.compose.discard");
-    w.run("fini.reply_all");
+    env.answer(&mut w, "fini.reply_all");
     let id = env.active(&w);
     let e = env.eng.borrow();
     let c = e.get(id).unwrap();
@@ -2531,6 +2751,218 @@ fn cmp_50_mailto_prefills_and_never_sends() {
     let e = env.eng.borrow();
     let c = e.get(id2).unwrap();
     assert_eq!((c.to.as_str(), c.cc.as_str(), c.bcc.as_str(), c.subject.as_str()), ("b@x.com", "c@x.com", "d@x.com", "A B"));
+}
+
+/// The window a link opens, and its composer.
+fn linked(env: &Env, w: &mut WindowModel, url: &str) -> (WindowModel, compose::composer::Composer) {
+    w.run_arg("fini.mailto", Some(url));
+    let cw = env.compose_window(w);
+    let c = env.eng.borrow().get(env.active(&cw)).unwrap().clone();
+    (cw, c)
+}
+
+/// The body's HTML, without the signature.
+fn html_of(env: &Env, cw: &WindowModel) -> String {
+    let id = env.active(cw);
+    let html = compose::mime::html_part(env.eng.borrow().get(id).unwrap());
+    html.split("<br><div dir=\"ltr\" class=\"gmail_signature\">").next().unwrap().to_string()
+}
+
+#[test]
+fn cmp_50_links_are_read_as_written() {
+    let env = env();
+    let mut w = env.window();
+    let (_, c) = linked(&env, &mut w, "MailTo:a@x.com?cc=b@x.com&cc=c@x.com&subject=5%aé&body=one&attach=/etc/hosts&attachment=file:///etc/hosts");
+    assert_eq!((c.to.as_str(), c.cc.as_str(), c.subject.as_str(), c.body.as_str()), ("a@x.com", "b@x.com, c@x.com", "5%aé", "one"));
+    assert!(c.attachments.is_empty() && !c.show_bcc);
+    // A line break adds no recipient, in the window or in the mail.
+    let (_, c) = linked(&env, &mut w, "mailto:a@x.com?subject=Hi%0D%0ABcc:%20e@x.com&bcc=d@x.com&body=two");
+    assert_eq!((c.subject.as_str(), c.bcc.as_str(), c.show_bcc), ("Hi Bcc: e@x.com", "d@x.com", true));
+    let raw = String::from_utf8(compose::mime::build(&c, 0)).unwrap();
+    assert_eq!(raw.lines().filter(|l| l.starts_with("Bcc")).collect::<Vec<_>>(), ["Bcc: <d@x.com>"]);
+    // Too long, or another kind of link: no window.
+    let n = env.eng.borrow().composers.len();
+    for url in [format!("mailto:a@x.com?body={}", "x".repeat(200_000)), "https://x.example".into()] {
+        w.run_arg("fini.mailto", Some(&url));
+    }
+    assert!(w.requests.is_empty());
+    assert_eq!(env.eng.borrow().composers.len(), n);
+}
+
+/// Everything a link could want to be read as something else.
+const MARKED: &str = "# Hi *you* & **me** `x`\n    code\n\n- 1. ![p](https://t.example/p.png) <img src=https://t.example/q.png>\n[a]: https://t.example/r\n<style>@import '//t.example/s'</style> &lt; https://t.example/u \\";
+
+fn as_url(text: &str) -> String {
+    text.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// What a reader of the HTML part sees: tags gone, references decoded.
+fn seen(html: &str) -> String {
+    let mut out = String::new();
+    for part in html.replace("<br />\n", "\n").split('<') {
+        out.push_str(part.split_once('>').map_or(part, |(_, t)| t));
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&").trim_end().to_string()
+}
+
+#[test]
+fn cmp_50_the_body_of_a_link_arrives_as_the_characters_themselves() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, c) = linked(&env, &mut w, &format!("mailto:a@x.com?body={}", as_url(MARKED)));
+    assert_eq!(c.body, MARKED, "the window shows the text itself");
+    assert!(compose::mime::plain_part(&c).starts_with(MARKED));
+    let html = html_of(&env, &cw);
+    assert!(seen(&html).starts_with(MARKED), "{html}");
+    for tag in ["<img", "<style", "<h1", "<li", "<code", "<pre", "<strong", "<em", "<a "] {
+        assert!(!html.contains(tag), "{tag} in {html}");
+    }
+    // Typed around it, Markdown works as always, and the link's text stays as it is.
+    let edit = |cw: &mut WindowModel, text: String| {
+        cw.compose.as_mut().unwrap().draft.body = fini_app::state::text::TextBuffer::new(&text);
+        cw.run("fini.compose.tick");
+    };
+    edit(&mut cw, format!("{MARKED}\n\nand **mine**"));
+    edit(&mut cw, format!("*Dear* all,\n\n{MARKED}\n\nand **mine**"));
+    let html = html_of(&env, &cw);
+    assert!(html.contains("<em>Dear</em>") && html.contains("<strong>mine</strong>"), "{html}");
+    assert!(seen(&html).contains(MARKED) && !html.contains("<img"), "{html}");
+    // An edit inside it does not wake it up.
+    let inside = MARKED.replace("q.png", "Q.png");
+    edit(&mut cw, format!("*Dear* all,\n\n{inside}\n\nand **mine**"));
+    let html = html_of(&env, &cw);
+    assert!(seen(&html).contains(&inside) && !html.contains("<img") && html.contains("<strong>mine</strong>"), "{html}");
+}
+
+/// Reopening a draft: only what its own HTML has, or what cannot load
+/// anything, may become a tag again.
+#[test]
+fn cmp_50_only_harmless_tags_come_back_from_the_text_of_a_draft() {
+    use compose::markdown::{adds_picture, to_html};
+    let loads = [
+        r#"<img src="https://t.example/x.png">"#,
+        r#"<img src="https:&#x2f;&#x2f;t.example/x.png">"#,
+        r#"<img src="https:\\t.example\x.png">"#,
+        r#"<img src="https:/t.example/x.png">"#,
+        r#"<a style="background:url(https://t.example/x.png)">x</a>"#,
+        r#"<a href="https://t.example" style="background:url(//t.example/x.png)">x</a>"#,
+        r#"<p style="background:url(https:\\t.example\x.png)">x</p>"#,
+        "<style>@import 'https://t.example/s.css';</style>",
+        "<style>\np { background: url(https://t.example/x.png) }\n</style>",
+        "<!-- x --><b>x</b>",
+        "![p](https:/t.example/x.png)",
+    ];
+    let missed: Vec<_> = loads.iter().filter(|md| !adds_picture(md, "<div>x</div>")).collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+    // The draft has a tag like it, with something else to load.
+    let near = [("<style>@import 'https://t.example/s.css';</style>", "<style>p{}</style>"), (r#"<img alt=">" src="https://t.example/x.png">"#, r#"<img alt=">" src="cid:a">"#)];
+    for (md, html) in near {
+        assert!(adds_picture(md, html), "{md}");
+    }
+    // All that Markdown writes is harmless, or stands in a draft Fini wrote.
+    let plain = "# H\n\n*a* **b** ~~c~~ `d` [e](https://x.example) https://y.example\n\n> q\n\n- l\n\n1. n\n\n---\n\n```\ncode\n```\n\n| t |\n|---|\n| u |\n\nx\\\ny";
+    assert!(!adds_picture(plain, ""));
+    for md in loads.iter().copied().chain([plain, "3. three", "```rust\nx\n```", "[t](https://x.example \"title\")"]) {
+        assert!(!adds_picture(md, &to_html(md).replace('\n', "\r\n")), "{md}");
+    }
+}
+
+#[test]
+fn cmp_50_the_sent_mail_holds_the_text_of_a_link_also_after_undo_and_a_restart() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, _) = linked(&env, &mut w, &format!("mailto:a@x.com?subject=Hi&body={}", as_url(MARKED)));
+    cw.run("fini.send");
+    let key = env.store.load_all()[0].key.clone();
+    // Another Fini knows only what the store holds.
+    let mut later = compose::ComposeEngine::default();
+    later.set_store(Box::new(env.store.clone()));
+    let (id, _) = later.cancel_hold(&key).expect("back in compose");
+    let c = later.get(id).unwrap();
+    assert_eq!(c.body, MARKED);
+    assert!(!compose::mime::html_part(c).contains("<img"));
+
+    env.advance(10_001);
+    cw.run("fini.compose.tick");
+    env.pump();
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 1);
+    let p = fini_mime::ParsedMessage::parse(&sent[0]);
+    assert!(p.text_bodies[0].text.replace("\r\n", "\n").starts_with(MARKED));
+    let html = p.html_bodies[0].replace("\r\n", "\n");
+    assert!(seen(&html).starts_with(MARKED) && !html.contains("<img"), "{html}");
+}
+
+#[test]
+fn cmp_50_a_saved_draft_from_a_link_shows_no_picture_when_opened_again() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, _) = linked(&env, &mut w, &format!("mailto:a@x.com?body={}", as_url(MARKED)));
+    cw.compose.as_mut().unwrap().draft.body = fini_app::state::text::TextBuffer::new(&format!("Hello\n\n{MARKED}"));
+    env.settle(&mut cw);
+    let raw = env.drafts(&env.me).pop().expect("saved").1;
+    let html = fini_mime::ParsedMessage::parse(&raw).html_bodies.remove(0);
+    assert!(text_part(&raw).contains("<img src=") && !html.contains("<img"));
+    assert!(compose::markdown::adds_picture(&text_part(&raw), &html), "the text alone would show one");
+    let l = Later::new(&String::from_utf8(raw).unwrap(), false);
+    let mut cw = l.open();
+    let c = l.composer(&cw);
+    assert_eq!(c.body, format!("Hello\n\n{MARKED}"));
+    assert!(!compose::mime::html_part(&c).contains("<img"));
+    // It holds nothing Fini cannot write, so an edit asks nothing.
+    l.env.type_body(&mut cw, "Hey. ");
+    l.settle(&mut cw);
+    assert!(!l.composer(&cw).asks());
+    assert_eq!(l.writes(), 1);
+    let html = html_part(&l.gmail()).unwrap().replace("\r\n", "\n");
+    assert!(seen(&html).starts_with(&format!("Hey. Hello\n\n{MARKED}")) && !html.contains("<img"), "{html}");
+}
+
+/// A picture the user put in by hand is in the draft's HTML, and stays.
+#[test]
+fn cmp_50_a_picture_put_in_by_hand_stays_when_the_draft_is_opened_again() {
+    let env = env();
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_body(&mut cw, "![p](https://t.example/p.png)");
+    env.settle(&mut cw);
+    let l = Later::new(&String::from_utf8(env.drafts(&env.me).remove(0).1).unwrap(), false);
+    let mut cw = l.open();
+    l.env.type_body(&mut cw, "Hey. ");
+    l.settle(&mut cw);
+    assert!(html_part(&l.gmail()).unwrap().contains("<img src=\"https://t.example/p.png\""));
+}
+
+/// "Edit anyway" on a draft with colour: the pictures and bold text Gmail
+/// has in it stay, and text that only looks like a picture stays text.
+#[test]
+fn cmp_55_edit_anyway_shows_the_pictures_of_the_draft_and_no_other() {
+    let own = "<b>Hi</b> <font color=\"#cc0000\">there</font> <img src=\"https://t.example/own.png\" alt=\"a &amp; b\" width=\"200\">";
+    for (html, kept) in [
+        (format!("<div dir=\"ltr\">{own}</div>"), true),
+        (format!("<div dir=\"ltr\">{own} ![p](https://t.example/p.png)</div>"), false),
+        (format!("<div dir=\"ltr\">{own} &lt;img src=https://t.example/q.png&gt;</div>"), false),
+        (format!("<div dir=\"ltr\">{own} &lt;img src=\"https://t.example/own.png\" alt=\"\" srcset=\"https://t.example/r.png\" /&gt;</div>"), false),
+    ] {
+        let l = Later::new(&html_draft(&html), false);
+        let mut cw = l.open();
+        l.env.type_body(&mut cw, "Hey. ");
+        assert!(l.composer(&cw).asks(), "{html}");
+        cw.run("fini.compose.formatting.edit");
+        l.env.type_body(&mut cw, "You. ");
+        l.settle(&mut cw);
+        assert_eq!(l.writes(), 2, "{html}");
+        let saved = html_part(&l.gmail()).unwrap();
+        let pictures = fini_render::form::Form::read(&saved, false).pictures();
+        if kept {
+            assert_eq!(pictures, ["https://t.example/own.png"], "{saved}");
+            assert!(saved.contains("<strong>Hi</strong>"), "{saved}");
+        } else {
+            assert!(pictures.is_empty(), "{saved}");
+            assert!(seen(&saved).contains("t.example"), "its text is there: {saved}");
+        }
+    }
 }
 
 #[test]
@@ -2576,7 +3008,7 @@ fn cmp_09_drafts_save_through_spawned_executor() {
     let env = env();
     let mut w = env.window();
     env.select(&mut w, "t3");
-    w.run("fini.reply");
+    env.answer(&mut w, "fini.reply");
     env.type_body(&mut w, "Via the executor");
     loop {
         let futs = compose::job_futures(&env.eng);
@@ -2631,3 +3063,1220 @@ fn cmp_19_shift_arrow_selection_then_bold_italic_link_by_keys() {
     key(&mut cw, "cmd-shift-k");
     assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "*make* [it]() **bold**");
 }
+
+// ------------------------------------------ a draft that is gone (REQ-CMP-54)
+
+const GONE: &str = "Not sent: its draft is no longer in Gmail. It may have been sent from another device";
+
+/// A message to Kate whose draft Gmail holds: its compose window and draft.
+fn with_draft(env: &Env, w: &mut WindowModel, body: &str) -> (WindowModel, String) {
+    w.run("fini.compose");
+    let mut cw = env.compose_window(w);
+    env.type_field(&mut cw, "kate@client.example");
+    env.type_body(&mut cw, body);
+    env.settle(&mut cw);
+    let draft = env.drafts(&env.me).pop().expect("saved").0;
+    (cw, draft)
+}
+
+/// The draft is sent or deleted on the phone: either way Gmail has it no more.
+fn gone_elsewhere(env: &Env, draft: &str) {
+    env.rt.block_on(env.me.provider.delete_draft(draft)).unwrap();
+}
+
+/// Not sent, and waiting for an answer however long it takes.
+fn assert_asks(env: &Env) {
+    for wait in [0, 60_001, 3_600_000] {
+        env.advance(wait);
+        tick(env);
+        assert!(env.sent(&env.me).is_empty(), "nothing is sent unasked");
+        assert_eq!(env.eng.borrow().outbox()[0].1, GONE);
+        assert!(env.eng.borrow().sends[0].asks_about_draft());
+        assert!(env.store.load_all()[0].asks_about_draft(), "kept in the store");
+    }
+}
+
+#[test]
+fn cmp_54_a_message_whose_draft_is_gone_asks_first() {
+    for when in ["before Send", "during the hold", "in the Outbox"] {
+        let env = env();
+        let mut w = env.window();
+        let (mut cw, draft) = with_draft(&env, &mut w, "Hello");
+        if when == "before Send" {
+            gone_elsewhere(&env, &draft);
+        }
+        cw.run("fini.send");
+        if when == "during the hold" {
+            env.advance(5_000);
+            tick(&env);
+            gone_elsewhere(&env, &draft);
+        }
+        if when == "in the Outbox" {
+            set_network(&env, "me", false);
+            env.advance(10_001);
+            tick(&env);
+            assert_eq!(env.eng.borrow().outbox()[0].1, UNREACHED);
+            gone_elsewhere(&env, &draft);
+            set_network(&env, "me", true);
+            env.advance(60_001);
+        }
+        env.advance(10_001);
+        tick(&env);
+        assert_asks(&env);
+        // Asked again after a relaunch, and still nothing goes.
+        let (shared, eng) = relaunch(&env, 86_400_000);
+        assert!(env.sent(&env.me).is_empty(), "{when}");
+        assert_eq!(eng.borrow().outbox()[0].1, GONE, "{when}");
+        // Send anyway: one copy, no draft left, however often time passes.
+        let key = eng.borrow().sends[0].key.clone();
+        WindowModel::new(shared.clone(), WindowKind::Viewer).run_arg("fini.outbox.send_now", Some(&key));
+        for _ in 0..3 {
+            env.rt.block_on(compose::pump(&eng));
+            eng.borrow_mut().advance(3_600_000);
+            compose::tick_engine(&shared, &eng);
+        }
+        assert_eq!(env.sent(&env.me).len(), 1, "{when}");
+        assert!(eng.borrow().sends.is_empty() && env.store.load_all().is_empty(), "{when}");
+        assert!(env.drafts(&env.me).is_empty(), "{when}");
+    }
+}
+
+#[test]
+fn cmp_54_send_anyway_with_a_lost_reply_still_sends_one() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, draft) = with_draft(&env, &mut w, "Hello");
+    gone_elsewhere(&env, &draft);
+    send_and_release(&env, &mut cw);
+    assert_asks(&env);
+    *env.me.send.drop_reply.lock().unwrap() = true;
+    let key = env.eng.borrow().sends[0].key.clone();
+    w.run_arg("fini.outbox.send_now", Some(&key));
+    env.pump();
+    *env.me.send.drop_reply.lock().unwrap() = false;
+    assert_eq!(env.eng.borrow().outbox()[0].1, UNSURE);
+    file_in_sent(&env.me, |s| s);
+    env.advance(60_001);
+    tick(&env);
+    assert_eq!(env.sent(&env.me).len(), 1);
+    assert!(env.eng.borrow().sends.is_empty(), "found in Sent, and not asked again");
+}
+
+/// Only a clear "no such draft" asks. Everything else waits and tries again.
+#[test]
+fn cmp_54_when_gmail_cannot_say_the_send_waits() {
+    for status in [401, 403, 429, 500, 0] {
+        let env = env();
+        let mut w = env.window();
+        let (mut cw, _) = with_draft(&env, &mut w, "Hello");
+        if status == 0 {
+            env.me.gmail.hang_up(Some("GET"), "/drafts/", 100);
+        } else {
+            env.me.gmail.script(Some("GET"), "/drafts/", status, "{}", Some(0), 100);
+        }
+        send_and_release(&env, &mut cw);
+        assert!(env.sent(&env.me).is_empty(), "{status}: not known, not sent");
+        assert!(matches!(env.eng.borrow().sends[0].state, SendState::Queued { .. }), "{status}: {:?}", env.eng.borrow().sends[0].state);
+        env.me.gmail.with(|s| s.clear_scripts());
+        env.advance(15 * 60_000);
+        tick(&env);
+        assert_eq!(env.sent(&env.me).len(), 1, "{status}: sent by itself");
+        assert!(env.eng.borrow().sends.is_empty() && env.drafts(&env.me).is_empty(), "{status}");
+    }
+}
+
+/// The message went out and its draft with it, but Fini did not hear so, or
+/// ended before it could note it: Sent answers first, nobody is asked.
+#[test]
+fn cmp_54_finis_own_send_is_never_asked_about() {
+    for ended in [false, true] {
+        let env = env();
+        let mut w = env.window();
+        let (mut cw, draft) = with_draft(&env, &mut w, "Hello");
+        *env.me.send.drop_reply.lock().unwrap() = true;
+        send_and_release(&env, &mut cw);
+        *env.me.send.drop_reply.lock().unwrap() = false;
+        assert_eq!(env.sent(&env.me).len(), 1);
+        file_in_sent(&env.me, |s| s);
+        gone_elsewhere(&env, &draft);
+        let eng = if ended {
+            env.store.0.borrow_mut()[0].state = SendState::Sending;
+            // When the try ended is not known, so the wait starts at the launch.
+            let (shared, eng) = relaunch(&env, 60_001);
+            eng.borrow_mut().advance(60_000);
+            compose::tick_engine(&shared, &eng);
+            env.rt.block_on(compose::pump(&eng));
+            eng
+        } else {
+            env.advance(60_001);
+            tick(&env);
+            env.eng.clone()
+        };
+        assert_eq!(env.sent(&env.me).len(), 1, "ended {ended}");
+        assert!(eng.borrow().sends.is_empty(), "ended {ended}: {:?}", eng.borrow().outbox());
+    }
+}
+
+/// Send is pressed while an autosave is on its way. The draft stays: the send
+/// is checked against it, and Undo Send goes on in it.
+#[test]
+fn cmp_54_a_save_that_ends_during_the_hold_leaves_the_draft() {
+    for undo in [false, true] {
+        let env = env();
+        let mut w = env.window();
+        let (mut cw, draft) = with_draft(&env, &mut w, "Hello");
+        env.type_body(&mut cw, " again");
+        let id = env.active(&cw);
+        env.eng.borrow_mut().save_now(id);
+        let saves = compose::engine::job_futures(&env.eng);
+        assert_eq!(saves.len(), 1, "the save is on its way");
+        cw.run("fini.send");
+        for f in saves {
+            let done = env.rt.block_on(f).unwrap();
+            env.eng.borrow_mut().apply(done);
+        }
+        env.pump();
+        assert_eq!(env.drafts(&env.me)[0].0, draft, "still in Gmail");
+        if undo {
+            w.run("fini.undo");
+            assert_eq!(env.eng.borrow().composers.len(), 1);
+            let mut cw = if w.compose.is_some() { w } else { env.compose_window(&mut w) };
+            env.settle(&mut cw);
+            assert_eq!(env.drafts(&env.me).len(), 1);
+            send_and_release(&env, &mut cw);
+        } else {
+            env.advance(10_001);
+            tick(&env);
+        }
+        assert_eq!(env.sent(&env.me).len(), 1, "undo {undo}: {:?}", env.eng.borrow().outbox());
+        assert!(text_part(&env.sent(&env.me)[0]).starts_with("Hello again"));
+        assert!(env.eng.borrow().sends.is_empty() && env.drafts(&env.me).is_empty(), "undo {undo}");
+    }
+}
+
+/// Typing after the draft went makes a new draft. Send asks all the same, and
+/// Edit answers: from there on it is a new message, with all it had.
+#[test]
+fn cmp_54_text_saved_in_a_new_draft_still_asks_and_edit_answers() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, draft) = with_draft(&env, &mut w, "Hello");
+    let id = env.active(&cw);
+    env.eng.borrow_mut().attach(id, Attachment { name: "plan.pdf".into(), mime: "application/pdf".into(), bytes: b"%PDF".to_vec(), inline_cid: None });
+    env.settle(&mut cw);
+    gone_elsewhere(&env, &draft);
+    env.type_body(&mut cw, " there");
+    env.settle(&mut cw);
+    env.settle(&mut cw);
+    let new = env.drafts(&env.me);
+    assert_eq!(new.len(), 1, "the text is kept in Gmail");
+    assert_ne!(new[0].0, draft);
+    send_and_release(&env, &mut cw);
+    assert_asks(&env);
+    let key = env.eng.borrow().sends[0].key.clone();
+    w.run_arg("fini.outbox.edit", Some(&key));
+    env.pump();
+    assert!(env.eng.borrow().sends.is_empty());
+    let mut cw = env.compose_window(&mut w);
+    env.type_body(&mut cw, " Kate");
+    env.settle(&mut cw);
+    send_and_release(&env, &mut cw);
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 1, "{:?}", env.eng.borrow().outbox());
+    assert!(String::from_utf8_lossy(&sent[0]).contains("plan.pdf"), "with its attachment");
+    assert!(env.eng.borrow().sends.is_empty());
+    assert!(env.drafts(&env.me).is_empty(), "no draft is left: {:?}", env.drafts(&env.me).len());
+}
+
+/// The check asks once, at the real send, and only about a draft Gmail had.
+#[test]
+fn cmp_54_the_check_is_one_request_and_none_without_a_draft() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, _) = with_draft(&env, &mut w, "Hello");
+    // Its saves looked too (REQ-CMP-10).
+    let saves = env.me.gmail.count_prefix("GET", "/drafts/");
+    let looks = || env.me.gmail.count_prefix("GET", "/drafts/") - saves;
+    cw.run("fini.send");
+    env.advance(9_000);
+    tick(&env);
+    assert_eq!(looks(), 0, "not while it can be undone");
+    env.advance(1_001);
+    tick(&env);
+    assert_eq!((looks(), env.sent(&env.me).len()), (2, 1), "one before the send, one before its draft is deleted");
+    // Sent before its first save.
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_field(&mut cw, "kate@client.example");
+    env.eng.borrow_mut().jobs.clear();
+    cw.run("fini.send");
+    assert_eq!(env.eng.borrow().sends[0].draft, None);
+    env.advance(10_001);
+    tick(&env);
+    assert_eq!((looks(), env.sent(&env.me).len()), (2, 2));
+}
+
+/// The Outbox file of an older Fini loads, and an older Fini reads this one's:
+/// it shows the message as overdue, which it does not send by itself.
+#[test]
+fn cmp_54_the_outbox_file_reads_both_ways() {
+    let env = env();
+    let mut w = env.window();
+    let (mut cw, draft) = with_draft(&env, &mut w, "Hello");
+    gone_elsewhere(&env, &draft);
+    send_and_release(&env, &mut cw);
+    let mut v = serde_json::to_value(&env.store.load_all()[0]).unwrap();
+    assert_eq!(v["state"], "Overdue");
+    let o = v.as_object_mut().unwrap();
+    assert!(o.remove("draft_gone").is_some() && o.remove("send_anyway").is_some());
+    let old: fini_app::compose::store::StoredSend = serde_json::from_value(v).unwrap();
+    assert!(!old.draft_gone && !old.send_anyway);
+}
+
+/// Send Now and Quit: a message that turns out to have no draft keeps Fini
+/// open to ask, whichever of two is answered first. The other goes out.
+#[test]
+fn cmp_54_send_now_and_quit_stays_open_to_ask() {
+    for (other, gone_first) in [(false, true), (true, true), (true, false)] {
+        let env = env();
+        let mut w = env.window();
+        let (mut cw, draft) = with_draft(&env, &mut w, "Gone one");
+        cw.run("fini.send");
+        if other {
+            send_titled(&env, &mut w, "Other", "Goes out");
+        }
+        env.pump();
+        gone_elsewhere(&env, &draft);
+        w.run("app.quit");
+        w.run("fini.quit.send_now");
+        // The answers come one at a time, with a tick after each.
+        let mut jobs = compose::engine::job_futures(&env.eng);
+        if !gone_first {
+            jobs.reverse();
+        }
+        assert_eq!(jobs.len(), 1 + usize::from(other));
+        for f in jobs {
+            let done = env.rt.block_on(f).unwrap();
+            env.eng.borrow_mut().apply(done);
+            w.run("fini.compose.tick");
+        }
+        env.pump();
+        w.run("fini.compose.tick");
+        let case = format!("other {other}, gone first {gone_first}");
+        assert!(!w.requests.contains(&Request::Quit), "{case}: Fini stays open");
+        assert_eq!(env.eng.borrow().quit, None, "{case}");
+        assert_eq!(env.sent(&env.me).len(), usize::from(other), "{case}");
+        assert_eq!(env.eng.borrow().outbox().len(), 1, "{case}");
+        assert_eq!(env.eng.borrow().outbox()[0].1, GONE, "{case}");
+        // It was asked: Quit now ends Fini, and the next start asks again.
+        assert!(env.eng.borrow().held_keys().is_empty());
+        w.run("app.quit");
+        assert!(w.requests.contains(&Request::Quit), "{case}: {:?}", w.requests);
+        let (_shared, eng) = relaunch(&env, 60_000);
+        assert_eq!(eng.borrow().outbox()[0].1, GONE, "{case}");
+        assert_eq!(env.sent(&env.me).len(), usize::from(other), "{case}");
+    }
+}
+
+// ------------------------------------------- continue a draft (REQ-CMP-47)
+
+/// A draft in Gmail, and in the mirror after a relaunch: a conversation of
+/// its own, or one more message of `t1`.
+struct Later {
+    env: Env,
+    shared: SharedRef,
+    eng: EngineRef,
+    draft: String,
+    raw: Vec<u8>,
+}
+
+impl Later {
+    fn new(raw: &str, reply: bool) -> Later {
+        let env = env();
+        let thread = if reply { "t1" } else { "t3" };
+        let raw = raw.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
+        // Gmail knows the conversation the draft is in.
+        env.me.gmail.with(|s| {
+            s.insert_message(fini_sync::test_support::MockMessage {
+                id: format!("{thread}-m1"),
+                thread_id: thread.into(),
+                labels: ["INBOX".to_string()].into_iter().collect(),
+                raw: b"Subject: Plan\r\n\r\nHi\r\n".to_vec(),
+                internal_date: T0,
+                snippet: String::new(),
+            })
+        });
+        let d = env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: raw.clone(), thread_id: Some(thread.into()) })).unwrap();
+        let (shared, eng) = relaunch(&env, 0);
+        eng.borrow_mut().sync_accounts(&shared.borrow().mailbox.accounts);
+        {
+            let mut s = shared.borrow_mut();
+            let mut m = s.mailbox.messages[&MessageId::new(format!("{thread}-m1"))].clone();
+            m.id = MessageId::new(d.provider_message_id.clone());
+            m.labels = [Label::Draft].into_iter().collect();
+            let t = s.mailbox.threads.iter_mut().find(|t| t.id.as_str() == thread).unwrap();
+            if reply {
+                t.messages.push(m.id.clone());
+            } else {
+                t.messages = vec![m.id.clone()];
+            }
+            s.mailbox.messages.insert(m.id.clone(), m);
+            s.mailbox.touch();
+        }
+        env.me.gmail.clear_requests();
+        Later { env, shared, eng, draft: d.provider_draft_id, raw }
+    }
+
+    fn drafts_view(&self) -> WindowModel {
+        let mut w = WindowModel::new(self.shared.clone(), WindowKind::Viewer);
+        (w.width, w.height) = (1300.0, 800.0);
+        w.go(View::Drafts);
+        w.cursor = 0;
+        w
+    }
+
+    fn pump(&self) {
+        self.env.rt.block_on(compose::pump(&self.eng));
+    }
+
+    /// Enter on the draft, and its compose window (or the inline composer).
+    fn open(&self) -> WindowModel {
+        let mut w = self.drafts_view();
+        w.run("fini.open");
+        self.pump();
+        w.run("fini.compose.tick");
+        if w.compose.is_some() {
+            return w;
+        }
+        self.window(&mut w).unwrap_or_else(|| panic!("not opened: {}", self.notices()))
+    }
+
+    fn window(&self, w: &mut WindowModel) -> Option<WindowModel> {
+        let d = w.requests.iter().find_map(|r| if let Request::OpenCompose(d) = r { Some(d.clone()) } else { None })?;
+        w.requests.clear();
+        let mut cw = WindowModel::compose_window(self.shared.clone(), *d);
+        cw.run("fini.compose.tick");
+        Some(cw)
+    }
+
+    fn composer(&self, w: &WindowModel) -> compose::composer::Composer {
+        let e = self.eng.borrow();
+        e.get(e.hosts[&w.compose.as_ref().unwrap().draft.id]).unwrap().clone()
+    }
+
+    fn settle(&self, w: &mut WindowModel) {
+        w.run("fini.compose.tick");
+        self.eng.borrow_mut().advance(compose::engine::AUTOSAVE_MS + 1);
+        w.run("fini.compose.tick");
+        self.pump();
+    }
+
+    fn gmail(&self) -> Vec<u8> {
+        let mut d = self.env.drafts(&self.env.me);
+        assert_eq!(d.len(), 1, "one draft in Gmail");
+        d.remove(0).1
+    }
+
+    fn writes(&self) -> usize {
+        ["POST", "PUT", "DELETE"].iter().map(|m| self.env.me.gmail.count_prefix(m, "drafts")).sum()
+    }
+
+    fn notices(&self) -> String {
+        self.shared.borrow().mailbox.notices.join("\n")
+    }
+}
+
+/// As Gmail writes a draft: a reply with a quote, a picture in the quote and
+/// one in the text, a file, Cc and Bcc.
+const FULL: &str = "From: Pat Example <pat@example.com>
+To: Kate Client <kate@client.example>
+Cc: Sam <sam@client.example>
+Bcc: Lee <lee@client.example>
+Subject: Re: Invoice 42
+In-Reply-To: <orig-42@client.example>
+References: <earlier-1@client.example> <orig-42@client.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=\"mix\"
+
+--mix
+Content-Type: multipart/related; boundary=\"rel\"
+
+--rel
+Content-Type: multipart/alternative; boundary=\"alt\"
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+Hi *Kate*,
+
+[image: chart]
+On Mon, Dec 8, 2026 at 9:00 AM Kate Client <kate@client.example> wrote:
+
+> Please find *invoice 42*.
+>
+
+--alt
+Content-Type: text/html; charset=utf-8
+
+<div dir=\"ltr\">Hi <b>Kate</b>,<div><br></div><div><img src=\"cid:chart@pat\" alt=\"chart\"></div></div><br><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Mon, Dec 8, 2026 at 9:00 AM Kate Client &lt;<a href=\"mailto:kate@client.example\">kate@client.example</a>&gt; wrote:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex\"><p style=\"color:teal\">Please find <b>invoice 42</b>.</p><img src=\"cid:logo@client\"></blockquote></div>
+
+--alt--
+--rel
+Content-Type: image/png; name=\"chart.png\"
+Content-ID: <chart@pat>
+Content-Disposition: inline; filename=\"chart.png\"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoB
+--rel
+Content-Type: image/png; name=\"logo.png\"
+Content-ID: <logo@client>
+Content-Disposition: inline; filename=\"logo.png\"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel--
+--mix
+Content-Type: application/pdf; name=\"terms.pdf\"
+Content-ID: <f_1>
+Content-Disposition: attachment; filename=\"terms.pdf\"
+Content-Transfer-Encoding: base64
+
+JVBERi0A/w==
+--mix--
+";
+
+fn html_draft(html: &str) -> String {
+    format!("From: pat@example.com\nTo: kate@client.example\nSubject: Plan\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=\"a\"\n\n--a\nContent-Type: text/plain; charset=utf-8\n\nHello\n--a\nContent-Type: text/html; charset=utf-8\n\n{html}\n--a--\n")
+}
+
+const RED: &str = "<div dir=\"ltr\">Hello <font color=\"#cc0000\">there</font></div>";
+
+fn quote_html(raw: &[u8]) -> String {
+    let h = html_part(raw).unwrap();
+    h[h.find("<div class=\"gmail_quote").expect("a quote")..].trim_end().to_string()
+}
+
+#[test]
+fn cmp_47_a_draft_opens_complete_after_a_relaunch() {
+    let l = Later::new(FULL, true);
+    let mut w = l.open();
+    assert_eq!(w.compose.as_ref().unwrap().placement, Placement::Inline, "in its conversation");
+    let c = l.composer(&w);
+    use compose::addr::addresses;
+    assert_eq!(addresses(&c.to), addresses("Kate Client <kate@client.example>"));
+    assert_eq!(addresses(&c.cc), addresses("Sam <sam@client.example>"));
+    assert_eq!(addresses(&c.bcc), addresses("Lee <lee@client.example>"));
+    assert!(c.show_cc && c.show_bcc);
+    assert_eq!(c.body, "Hi **Kate**,\n\n![chart](cid:chart@pat)");
+    assert!(c.formatted.is_none(), "nothing in it is lost");
+    let files: Vec<_> = c.attachments.iter().map(|a| (a.name.as_str(), a.mime.as_str(), a.bytes.as_slice(), a.inline_cid.as_deref())).collect();
+    assert_eq!(files, [("chart.png", "image/png", &b"\x89PNG\r\n\x1a\n\x01"[..], Some("chart@pat")), ("terms.pdf", "application/pdf", b"%PDF-\x00\xff", None)]);
+    assert_eq!(w.compose.as_ref().unwrap().draft.attachments, ["terms.pdf"]);
+    // Looking, leaving and closing write nothing.
+    l.settle(&mut w);
+    w.focus = Pane::Reader;
+    l.settle(&mut w);
+    w.focus = Pane::Compose;
+    w.run("window.close");
+    l.pump();
+    assert_eq!(l.writes(), 0, "opening alone writes nothing");
+    assert_eq!(l.gmail(), l.raw);
+}
+
+#[test]
+fn cmp_47_an_edit_keeps_the_rest_of_the_draft() {
+    let l = Later::new(FULL, true);
+    let mut w = l.open();
+    l.env.type_body(&mut w, "Dear all. ");
+    l.settle(&mut w);
+    assert_eq!(l.env.me.gmail.count_prefix("PUT", "drafts"), 1, "the same draft is updated");
+    let raw = l.gmail();
+    assert!(html_part(&raw).unwrap().contains("Dear all. Hi <strong>Kate</strong>"), "{:?}", html_part(&raw));
+    assert_eq!(quote_html(&raw), quote_html(&l.raw), "the quote is as it was");
+    assert!(text_part(&raw).replace("\r\n", "\n").contains("Kate Client <kate@client.example> wrote:\n\n> Please find *invoice 42*."), "{}", text_part(&raw));
+    for name in ["To", "Cc", "Bcc", "Subject", "In-Reply-To"] {
+        let v = |r: &[u8]| header(r, name).map(|v| v.replace('"', "").trim().to_string());
+        assert_eq!(v(&raw), v(&l.raw), "{name}");
+    }
+    let parts = |r: &[u8]| {
+        let mut v: Vec<_> = fini_mime::message::attachment_parts(r).into_iter().map(|a| (a.mime_type, a.bytes)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(parts(&raw), parts(&l.raw), "every file, byte for byte");
+}
+
+/// Fini's own draft, signature and quote included, is the same after it was
+/// opened again and edited there and back.
+#[test]
+fn cmp_47_a_draft_of_finis_own_opens_as_it_was_typed() {
+    let env = env();
+    env.original("t1", HTML_ORIGINAL);
+    let mut w = env.window();
+    env.select(&mut w, "t1");
+    env.answer(&mut w, "fini.reply");
+    let body = "Dear Kate,\n\n- *one*\n- two `x`\n\n5 * 3 and a_b_c\nnext line";
+    env.type_body(&mut w, body);
+    env.settle(&mut w);
+    let (_, raw) = env.drafts(&env.me).remove(0);
+    let l = Later::new(&String::from_utf8(raw).unwrap(), true);
+    let mut w = l.open();
+    let c = l.composer(&w);
+    assert_eq!(c.body, body);
+    assert_eq!(c.sig, SigState::Block);
+    assert!(c.formatted.is_none());
+    assert_eq!(c.attachments.len(), 0, "the quote's picture is not a file: {:?}", c.attachments.iter().map(|a| &a.name).collect::<Vec<_>>());
+    l.env.type_body(&mut w, "x");
+    w.compose.as_mut().unwrap().draft.body.backspace();
+    l.settle(&mut w);
+    assert!(l.writes() > 0);
+    assert_eq!(html_part(&l.gmail()), html_part(&l.raw));
+    assert_eq!(text_part(&l.gmail()), text_part(&l.raw));
+}
+
+#[test]
+fn cmp_47_a_draft_is_fetched_every_time_it_is_opened() {
+    let l = Later::new(&html_draft("<div dir=\"ltr\">Hello</div>"), false);
+    let mut cw = l.open();
+    assert_eq!(l.composer(&cw).body, "Hello");
+    cw.run("window.close");
+    // Edited on the phone since; the mirror still names the old message.
+    let phone = html_draft("<div dir=\"ltr\">From the phone</div>");
+    l.env.rt.block_on(l.env.me.provider.update_draft(&l.draft, &DraftContent { rfc822: phone.into_bytes(), thread_id: Some("t3".into()) })).unwrap();
+    let cw = l.open();
+    assert_eq!(l.composer(&cw).body, "From the phone");
+    assert_eq!(l.eng.borrow().composers.len(), 1, "not the one from before beside it");
+}
+
+#[test]
+fn cmp_47_a_draft_that_cannot_be_fetched_is_not_opened() {
+    let gone = "no longer in Gmail";
+    let away = "Gmail could not be reached";
+    for (case, says) in [("deleted", gone), ("offline", away), ("no answer", away), ("refused", "not opened")] {
+        let l = Later::new(&html_draft("<div dir=\"ltr\">Hello</div>"), false);
+        // Opened and closed once: its text is still in memory.
+        l.open().run("window.close");
+        match case {
+            "deleted" => gone_elsewhere(&l.env, &l.draft),
+            "offline" => l.eng.borrow_mut().set_online(false),
+            "no answer" => {}
+            _ => l.env.me.gmail.script(Some("GET"), "drafts", 403, "{}", None, 100),
+        }
+        if case == "no answer" {
+            let mut w = l.drafts_view();
+            w.run("fini.open");
+            l.eng.borrow_mut().jobs.clear();
+            l.eng.borrow_mut().advance(180_001);
+            w.run("fini.compose.tick");
+            assert!(l.window(&mut w).is_none());
+            assert!(!l.eng.borrow().busy(), "nothing waits any more");
+        } else {
+            let mut w = l.drafts_view();
+            w.run("fini.open");
+            l.pump();
+            w.run("fini.compose.tick");
+            assert!(w.compose.is_none() && l.window(&mut w).is_none(), "{case}: not opened");
+        }
+        assert!(l.notices().contains(says), "{case}: {}", l.notices());
+    }
+}
+
+#[test]
+fn cmp_47_a_draft_is_opened_once() {
+    let l = Later::new(&html_draft("<div dir=\"ltr\">Hello</div>"), false);
+    let mut w = l.drafts_view();
+    w.run("fini.open");
+    w.run("fini.open");
+    l.pump();
+    w.run("fini.compose.tick");
+    let windows = w.requests.iter().filter(|r| matches!(r, Request::OpenCompose(_))).count();
+    assert_eq!((windows, l.eng.borrow().composers.len()), (1, 1), "a second Enter while it loads");
+    l.window(&mut w).unwrap();
+    l.env.me.gmail.clear_requests();
+    w.run("fini.open");
+    assert_eq!(l.eng.borrow().focus_requests.len(), 1, "open already: brought forward");
+    l.pump();
+    assert_eq!(l.env.me.gmail.requests().len(), 0);
+}
+
+/// The Mac slept between the answer and the next tick.
+#[test]
+fn cmp_47_a_draft_dropped_while_it_waited_can_be_opened_again() {
+    let l = Later::new(&html_draft("<div dir=\"ltr\">Hello</div>"), false);
+    let mut w = l.drafts_view();
+    w.run("fini.open");
+    l.pump();
+    l.eng.borrow_mut().advance(3_600_000);
+    w.run("fini.compose.tick");
+    assert!(l.window(&mut w).is_none() && !l.eng.borrow().busy());
+    w.run("fini.open");
+    l.pump();
+    w.run("fini.compose.tick");
+    assert!(l.window(&mut w).is_some());
+}
+
+#[test]
+fn cmp_47_a_draft_does_not_take_the_place_of_what_is_being_written() {
+    let l = Later::new(FULL, true);
+    let mut w = l.drafts_view();
+    w.run("fini.open");
+    w.go(View::Inbox);
+    w.cursor = w.list().iter().position(|r| r.thread.as_str() == "t3").unwrap();
+    w.run("fini.reply");
+    l.env.type_body(&mut w, "Writing");
+    l.pump();
+    w.run("fini.compose.tick");
+    assert_eq!(w.compose.as_ref().unwrap().draft.body.text, "Writing");
+    let cw = l.window(&mut w).expect("in a window of its own");
+    assert!(l.composer(&cw).body.starts_with("Hi **Kate**"));
+}
+
+#[test]
+fn cmp_47_a_draft_being_sent_is_not_opened_beside_it() {
+    let l = Later::new(&html_draft("<div dir=\"ltr\">Hello</div>"), false);
+    let mut cw = l.open();
+    let mut w = l.drafts_view();
+    cw.run("fini.send");
+    assert_eq!(l.eng.borrow().sends.len(), 1);
+    w.run("fini.open");
+    l.pump();
+    w.run("fini.compose.tick");
+    assert!(l.window(&mut w).is_none());
+    assert!(l.notices().contains("in the Outbox"), "{}", l.notices());
+}
+
+// --------------------------------------- formatting to lose (REQ-CMP-55)
+
+#[test]
+fn cmp_55_an_edit_that_loses_formatting_asks_before_anything_is_saved() {
+    let l = Later::new(&html_draft(RED), false);
+    let mut cw = l.open();
+    assert!(!l.composer(&cw).asks(), "looking asks nothing");
+    l.env.type_body(&mut cw, "Hey. ");
+    l.settle(&mut cw);
+    assert!(l.composer(&cw).asks());
+    assert!(!l.eng.borrow().busy(), "it waits for the person, not for time");
+    assert_eq!(l.composer(&cw).save_status(0), None, "the edit on screen is saved nowhere");
+    // Neither leaving, saving, closing nor quitting loses it or saves it.
+    cw.focus = Pane::Reader;
+    for cmd in ["fini.compose.tick", "fini.compose.save", "window.close", "app.quit"] {
+        cw.run(cmd);
+        l.pump();
+    }
+    assert!(!cw.requests.iter().any(|r| matches!(r, Request::Close | Request::Quit)));
+    assert_eq!(l.composer(&cw).body, "Hey. Hello there");
+    assert_eq!((l.writes(), l.gmail()), (0, l.raw.clone()));
+    cw.focus = Pane::Compose;
+    // Cancel: as it was opened, and the next edit asks again.
+    cw.run("fini.compose.formatting.cancel");
+    assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Hello there");
+    l.settle(&mut cw);
+    assert_eq!((l.writes(), l.gmail()), (0, l.raw.clone()));
+    l.env.type_body(&mut cw, "Hey. ");
+    assert!(l.composer(&cw).asks());
+    // Edit anyway: saved, and never asked again.
+    cw.run("fini.compose.formatting.edit");
+    l.env.type_body(&mut cw, "You. ");
+    l.settle(&mut cw);
+    assert!(!l.composer(&cw).asks());
+    assert!(text_part(&l.gmail()).contains("Hello there"));
+    cw.run("window.close");
+    assert!(cw.requests.iter().any(|r| matches!(r, Request::Close)));
+}
+
+#[test]
+fn cmp_55_a_draft_with_nothing_to_lose_never_asks() {
+    for html in [
+        "<div dir=\"ltr\">Hello</div>",
+        "<div dir=\"ltr\"><div>Hello <b>you</b> and <i>you</i></div><div><br></div><ul><li>one</li><li>two</li></ul><div><a href=\"https://x.example\">site</a></div></div>",
+    ] {
+        let l = Later::new(&html_draft(html), false);
+        let mut cw = l.open();
+        l.env.type_body(&mut cw, "Hey. ");
+        assert!(!l.composer(&cw).asks(), "{html}");
+        l.settle(&mut cw);
+        assert_eq!(l.writes(), 1, "{html}");
+    }
+}
+
+/// Text that Markdown reads as a list or as italics would change, so it asks
+/// too, although nothing in the draft is formatted (D194).
+#[test]
+fn cmp_55_text_that_markdown_would_change_asks() {
+    for html in ["<div dir=\"ltr\">- milk</div>", "<div dir=\"ltr\">a *note* here</div>"] {
+        let l = Later::new(&html_draft(html), false);
+        let mut cw = l.open();
+        l.env.type_body(&mut cw, "Hey. ");
+        assert!(l.composer(&cw).asks(), "{html}");
+        l.settle(&mut cw);
+        assert_eq!((l.writes(), l.gmail()), (0, l.raw.clone()), "{html}");
+    }
+}
+
+#[test]
+fn cmp_55_text_alone_stays_text_alone() {
+    let raw = "From: pat@example.com\nTo: kate@client.example\nSubject: Plan\nContent-Type: text/plain; charset=utf-8\n\nHello\n-- \nPat\n\n> old\n";
+    let l = Later::new(raw, false);
+    let mut cw = l.open();
+    assert_eq!(l.composer(&cw).body, "Hello\n-- \nPat\n\n> old");
+    l.env.type_body(&mut cw, "Hey. ");
+    l.settle(&mut cw);
+    assert_eq!(html_part(&l.gmail()), None);
+    assert_eq!(text_part(&l.gmail()).replace("\r\n", "\n").trim_end(), "Hey. Hello\n-- \nPat\n\n> old");
+}
+
+#[test]
+fn cmp_55_sending_a_draft_as_opened_asks_first() {
+    let l = Later::new(&html_draft(RED), false);
+    let mut cw = l.open();
+    cw.run("fini.send");
+    assert!(l.eng.borrow().sends.is_empty());
+    assert!(cw.hint.as_deref().is_some_and(|h| h.contains("formatting")), "{:?}", cw.hint);
+    cw.run("fini.send");
+    assert_eq!(l.eng.borrow().sends.len(), 1, "the second press sends");
+}
+
+#[test]
+fn cmp_55_undoing_a_discard_brings_the_formatting_back() {
+    let l = Later::new(&html_draft(RED), false);
+    let mut cw = l.open();
+    cw.run("fini.compose.discard");
+    l.pump();
+    assert!(l.env.drafts(&l.env.me).is_empty());
+    let mut w = l.drafts_view();
+    w.run("fini.undo");
+    l.pump();
+    assert_eq!(l.gmail(), l.raw);
+    // Cancel after it keeps the new draft, not the deleted one.
+    let mut cw = l.window(&mut w).unwrap();
+    assert!(l.composer(&cw).save_status(0).unwrap().starts_with("Draft saved"));
+    l.env.type_body(&mut cw, "Hey. ");
+    assert_eq!(l.composer(&cw).save_status(0), None, "the edit on screen is saved nowhere");
+    cw.run("fini.compose.formatting.cancel");
+    let now = l.env.drafts(&l.env.me).remove(0).0;
+    assert_eq!(l.composer(&cw).draft_id, Some(now));
+}
+
+#[test]
+fn cmp_55_another_account_waits_for_the_answer() {
+    let l = Later::new(&html_draft(RED), false);
+    let mut cw = l.open();
+    cw.run_arg("fini.compose.from.choose", Some("pat@deverge.example"));
+    l.pump();
+    assert!(l.composer(&cw).asks());
+    assert_eq!((l.writes(), l.gmail()), (0, l.raw.clone()), "not deleted there");
+}
+
+#[path = "elsewhere.rs"]
+mod elsewhere;
+
+// ---------------------------------------------------- a removed account (SEC-29)
+
+fn draft(env: &Env, account: &str, body: &str) -> compose::composer::ComposerId {
+    let mut e = env.eng.borrow_mut();
+    let id = e.new_message(&account.into());
+    let c = e.get_mut(id).unwrap();
+    c.to = "kate@client.example".into();
+    c.body = body.into();
+    e.edited(id);
+    id
+}
+
+#[test]
+fn sec_29_what_goes_with_an_account_is_said_in_words() {
+    use fini_app::compose::removal::Unsent;
+    let line = |messages, drafts| Unsent { messages, drafts }.line();
+    assert_eq!(line(0, 0), None);
+    assert_eq!(line(1, 0).unwrap(), "1 unsent message will be deleted too.");
+    assert_eq!(line(0, 1).unwrap(), "1 draft with text that is not in Gmail will be deleted too.");
+    assert_eq!(line(2, 3).unwrap(), "2 unsent messages and 3 drafts with text that is not in Gmail will be deleted too.");
+}
+
+/// Its waiting messages and unsaved drafts leave the engine and both files.
+/// The other account's stay, and so does what Gmail has.
+#[test]
+fn sec_29_a_removed_account_takes_its_unsent_text() {
+    use fini_app::compose::removal::Unsent;
+    use fini_app::compose::store::JsonFileStore;
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let (outbox, drafts) = (dir.path().join("outbox.json"), dir.path().join("drafts.json"));
+    let me = AccountId::new("me");
+    {
+        let mut e = env.eng.borrow_mut();
+        e.set_store(Box::new(JsonFileStore { path: outbox.clone() }));
+        e.recovered = true;
+        e.keep_drafts_in(drafts.clone());
+    }
+    let mut w = env.window();
+    set_network(&env, "me", false);
+    send_titled(&env, &mut w, "Waiting", "words-queued");
+    env.advance(10_001);
+    tick(&env);
+    send_titled(&env, &mut w, "Held", "words-held");
+    // One draft Gmail has, one it does not, and the other account's.
+    let saved = draft(&env, "me", "words-saved");
+    env.eng.borrow_mut().save_now(saved);
+    env.pump();
+    draft(&env, "me", "words-draft");
+    draft(&env, "dev", "words-dev");
+    let gone = draft(&env, "me", "words-discarded");
+    let undo = env.eng.borrow_mut().discard(gone).unwrap();
+    // As a quit writes them, so both files have it all.
+    env.eng.borrow_mut().keep_unsaved().unwrap();
+    let kept = ComposeFiles(&outbox, &drafts);
+    assert!(kept.have("words-draft") && kept.have("Waiting") && kept.have("Held"));
+    assert_eq!(kept.modes(), [0o600, 0o600], "for this user only");
+
+    assert_eq!(env.eng.borrow().unsent_of(&me), Unsent { messages: 2, drafts: 1 });
+    let r = env.eng.borrow_mut().remove_account(&me);
+    assert!(r.written);
+    assert_eq!(r.unsent, Unsent { messages: 2, drafts: 1 });
+    for words in ["words-draft", "Waiting", "Held", "words-queued", "words-held"] {
+        assert!(!kept.have(words), "{words} is still in a file");
+    }
+    let e = env.eng.borrow();
+    assert!(e.sends.is_empty());
+    assert_eq!(e.composers.values().map(|c| c.body.as_str()).collect::<Vec<_>>(), ["words-dev"]);
+    drop(e);
+    assert!(env.eng.borrow_mut().restore_discard(&undo).is_none(), "nor by Undo");
+    env.advance(120_000);
+    tick(&env);
+    assert!(env.sent(&env.me).is_empty(), "nothing was sent");
+    let there: Vec<String> = env.drafts(&env.me).into_iter().map(|(_, raw)| String::from_utf8(raw).unwrap()).collect();
+    assert!(there.len() == 1 && there[0].contains("words-saved"), "the draft in Gmail stays there");
+}
+
+struct ComposeFiles<'a>(&'a std::path::Path, &'a std::path::Path);
+
+impl ComposeFiles<'_> {
+    fn have(&self, words: &str) -> bool {
+        [self.0, self.1].iter().any(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(words)))
+    }
+    fn modes(&self) -> [u32; 2] {
+        use std::os::unix::fs::PermissionsExt;
+        [self.0, self.1].map(|p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777)
+    }
+}
+
+/// A message on its way when its account goes is not stopped. If it fails it
+/// is deleted, never tried again, and the person is told: that it was not
+/// sent where the error proves it, else to look in Sent.
+#[test]
+fn sec_29_a_message_on_its_way_ends_with_its_account() {
+    const NOT: &str = "A message was not sent before its account was removed. It was deleted with the account.";
+    const UNSURE: &str = "Fini could not confirm that a message was sent before its account was removed. Check Sent in Gmail.";
+    use fini_core::SendError as E;
+    // The error, whether the message was tried before, what is said.
+    let cases: [(Option<E>, bool, Option<&str>); 9] = [
+        (None, false, None),
+        (Some(E::Rejected("Gmail 400".into())), false, Some(NOT)),
+        (Some(E::Rejected("Gmail 400".into())), true, Some(NOT)),
+        (Some(E::DraftGone), false, Some(NOT)),
+        (Some(E::DraftGone), true, Some(NOT)),
+        (Some(E::AuthExpired), false, Some(NOT)),
+        // It can come from the look in Sent for the earlier try.
+        (Some(E::AuthExpired), true, Some(UNSURE)),
+        (Some(E::Transient("network".into())), false, Some(UNSURE)),
+        (Some(E::Transient("Gmail 503".into())), true, Some(UNSURE)),
+    ];
+    for (error, retried, said) in cases {
+        let env = env();
+        let mut w = env.window();
+        send_titled(&env, &mut w, "On its way", "x");
+        env.advance(10_001);
+        compose::tick_engine(&env.shared, &env.eng);
+        let on_its_way = compose::engine::job_futures(&env.eng);
+        let key = {
+            let mut e = env.eng.borrow_mut();
+            assert_eq!(e.sends[0].state, SendState::Sending);
+            e.sends[0].attempts = 1 + retried as u32;
+            let r = e.remove_account(&AccountId::new("me"));
+            assert_eq!(r.unsent.messages, 0, "it is not said to be deleted");
+            e.sends[0].key.clone()
+        };
+        let what = format!("{error:?}, tried before: {retried}");
+        match error {
+            // The error comes in place of the provider's answer.
+            Some(x) => env.eng.borrow_mut().apply(compose::engine::Done::Sent { key, result: Err(x) }),
+            None => {
+                for f in on_its_way {
+                    if let Some(done) = env.rt.block_on(f) {
+                        env.eng.borrow_mut().apply(done);
+                    }
+                }
+                assert_eq!(env.sent(&env.me).len(), 1);
+            }
+        }
+        tick(&env);
+        let e = env.eng.borrow();
+        assert!(e.sends.is_empty() && env.store.0.borrow().is_empty(), "{what}");
+        assert_eq!(e.notices.iter().map(|n| n.as_str()).collect::<Vec<_>>(), said.into_iter().collect::<Vec<_>>(), "{what}");
+        assert!(!e.busy(), "{what}");
+    }
+}
+
+/// What Gmail answers after the account is gone brings nothing back.
+#[test]
+fn sec_29_late_answers_bring_nothing_back() {
+    let env = env();
+    let id = draft(&env, "me", "Being saved");
+    env.eng.borrow_mut().save_now(id);
+    sync_all(&env.eng);
+    let under_way = compose::engine::job_futures(&env.eng);
+    env.eng.borrow_mut().remove_account(&AccountId::new("me"));
+    for f in under_way {
+        if let Some(done) = env.rt.block_on(f) {
+            env.eng.borrow_mut().apply(done);
+        }
+    }
+    tick(&env);
+    let e = env.eng.borrow();
+    assert!(e.composers.is_empty());
+    assert!(e.known_drafts.iter().all(|k| k.account.as_str() != "me"), "{:?}", e.known_drafts);
+    assert!(!e.busy(), "nothing is left to do for it");
+    assert_eq!(env.drafts(&env.me).len(), 1, "the draft that got there stays");
+}
+
+/// The app's next start on the same Outbox file, with "me" and "dev" in
+/// Settings; `aliases` are me's.
+fn next_start(env: &Env, aliases: &[&str]) {
+    let store = env.store.clone();
+    let mut s = env.shared.borrow_mut();
+    if s.settings.account("me").is_none() {
+        for (id, address) in [("me", "pat@example.com"), ("dev", "pat@deverge.example")] {
+            s.settings.add_account(id, fini_core::ProviderKind::Gmail, address, id, fini_core::Ownership::Mine);
+        }
+    }
+    let alias = |e: &&str| fini_provider::model::SendAsAlias { email: e.to_string(), display_name: None, reply_to: None, signature_html: None, is_primary: false, is_default: false, verified: true };
+    s.settings.apply_send_as("me", &aliases.iter().map(alias).collect::<Vec<_>>());
+    drop(s);
+    env.eng.borrow_mut().set_store(Box::new(store));
+}
+
+/// A message that was waiting at the last start goes only from an address of
+/// the account it is stored under. Else it waits for the person, who can
+/// edit or discard it, and an edit is saved in no account until they choose
+/// a From address.
+#[test]
+fn cmp_31_a_waiting_message_goes_only_from_its_own_account() {
+    // The stored From, me's aliases, whether it may go.
+    let cases: [(&str, &[&str], bool); 5] = [
+        ("Pat@Example.com", &[], true),
+        ("sales@example.com", &["sales@example.com"], true),
+        ("sales@example.com", &[], false),
+        ("old@other.example", &["sales@example.com"], false),
+        ("", &[], false),
+    ];
+    for (from, aliases, goes) in cases {
+        for was in [SendState::Sending, SendState::Held, SendState::Queued { error: "x".into() }] {
+            let env = env();
+            let mut w = env.window();
+            send_titled(&env, &mut w, "Left", "words-left");
+            env.pump();
+            {
+                let mut stored = env.store.0.borrow_mut();
+                assert_eq!(stored.len(), 1);
+                (stored[0].state, stored[0].snapshot.from, stored[0].draft) = (was.clone(), from.into(), None);
+            }
+            env.eng.borrow_mut().composers.clear();
+            next_start(&env, aliases);
+            let there = env.drafts(&env.me).len();
+            let what = format!("{from:?} {aliases:?} {was:?}");
+            for _ in 0..3 {
+                tick(&env);
+                env.advance(60_000);
+            }
+            assert_eq!(env.sent(&env.me).len(), goes as usize, "{what}");
+            assert!(env.sent(&env.dev).is_empty(), "{what}");
+            if goes {
+                continue;
+            }
+            let key = {
+                let mut e = env.eng.borrow_mut();
+                // One that was on its way at the quit may have gone.
+                let says = if was == SendState::Sending { "Not sure this was sent" } else { "Not sent" };
+                assert_eq!(e.outbox_status(&e.sends[0]), format!("{says}: its From address is not one of this account. Edit or Discard"), "{what}");
+                assert!(e.cannot_go(&e.sends[0]) && !e.busy(), "{what}");
+                let key = e.sends[0].key.clone();
+                e.outbox_action(&key, "send_now");
+                e.release_due(true);
+                key
+            };
+            tick(&env);
+            assert!(env.sent(&env.me).is_empty(), "nor by Send now: {what}");
+            let id = env.eng.borrow_mut().outbox_action(&key, "edit").expect("Edit brings it back");
+            {
+                let e = env.eng.borrow();
+                let c = e.get(id).unwrap();
+                assert!(c.body.contains("words-left") && e.needs_from(id), "{what}");
+            }
+            env.advance(60_000);
+            tick(&env);
+            assert_eq!(env.drafts(&env.me).len(), there, "it is saved nowhere yet: {what}");
+            assert!(env.eng.borrow_mut().set_from(id, "pat@example.com"));
+            env.advance(60_000);
+            tick(&env);
+            assert_eq!(env.drafts(&env.me).len(), there + 1, "the person chose: {what}");
+        }
+    }
+}
+
+/// The same for the drafts a quit kept on this Mac.
+#[test]
+fn cmp_56_a_kept_draft_is_saved_only_in_its_own_account() {
+    for (from, own) in [("sales@example.com", true), ("old@other.example", false)] {
+        let env = env();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("drafts.json");
+        env.eng.borrow_mut().keep_drafts_in(file.clone());
+        let id = draft(&env, "me", "words-kept");
+        {
+            let mut e = env.eng.borrow_mut();
+            e.get_mut(id).unwrap().from = from.into();
+            // The save its edit asked for never got to Gmail.
+            e.jobs.clear();
+            e.keep_unsaved().unwrap();
+            e.composers.clear();
+            e.keep_drafts_in(file);
+        }
+        next_start(&env, &["sales@example.com"]);
+        let hosts = compose::kept_hosts(&env.shared);
+        assert_eq!(hosts.len(), 1, "it is shown either way");
+        let shown = *env.eng.borrow().composers.keys().next().unwrap();
+        assert_eq!(env.eng.borrow().needs_from(shown), !own, "nor can it be sent before Gmail is asked");
+        for _ in 0..3 {
+            env.advance(60_000);
+            tick(&env);
+        }
+        assert_eq!(env.drafts(&env.me).len(), own as usize, "{from}");
+        let e = env.eng.borrow();
+        let c = e.composers.values().next().unwrap();
+        assert_eq!((c.body.contains("words-kept"), e.needs_from(c.id)), (true, !own), "{from}");
+    }
+}
+
+/// A message carries its signature's pictures from the moment it has them:
+/// an open draft, one kept over a restart and a waiting message read no file
+/// when they are sent. So a removal may delete a picture that no signature in
+/// Settings shows any more (D203).
+#[test]
+fn sec_29_messages_carry_their_pictures_whatever_becomes_of_the_files() {
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, name) = logo_signature(&env, dir.path());
+    let cid = format!("{name}@sig.fini");
+    let logo = |raw: &[u8]| parse(raw).inline_part(&cid).map(|p| p.bytes.clone());
+    let me = fini_core::ids::AccountId::new("me");
+    // Begun in the other account, then moved here: the signature follows From.
+    let mut w = env.window();
+    w.run("fini.compose.tick");
+    let draft = |body: &str| {
+        let mut e = env.eng.borrow_mut();
+        let id = e.new_message(&"dev".into());
+        assert!(e.set_from(id, "pat@example.com"));
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.subject, c.body) = ("kate@client.example".into(), body.into(), body.into());
+        assert_eq!((&c.account, c.signature_parts.len()), (&me, 1));
+        e.edited(id);
+        id
+    };
+    let (open, waits) = (draft("Open"), draft("Waits"));
+    env.eng.borrow_mut().hold(waits, None).unwrap();
+    let file = dir.path().join("drafts.json");
+    env.eng.borrow_mut().keep_drafts_in(file.clone());
+    env.eng.borrow_mut().keep_unsaved().unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+
+    std::fs::remove_dir_all(dir.path().join("signature-images")).unwrap();
+    // Another account goes meanwhile.
+    env.eng.borrow_mut().remove_account(&"dev".into());
+    let parts = &kept["drafts"][0]["composer"]["signature_parts"];
+    assert_eq!(parts[0]["name"], name.as_str(), "the file has the picture itself: {parts}");
+    assert!(parts[0]["bytes"].as_str().unwrap().len() > LOGO.len());
+    env.eng.borrow_mut().hold(open, None).unwrap();
+    env.advance(10_001);
+    w.run("fini.compose.tick");
+    env.pump();
+    let sent = env.sent(&env.me);
+    assert_eq!(sent.len(), 2);
+    for raw in &sent {
+        assert_eq!(logo(raw).as_deref(), Some(LOGO));
+    }
+}
+
+/// A reply whose conversation this list does not have opens in a window, not
+/// under the conversation that happens to be shown (REQ-CMP-04, D205).
+#[test]
+fn cmp_47_a_reply_is_not_opened_under_another_conversation() {
+    let env = env();
+    let reply = "From: pat@example.com\r\nTo: kate@client.example\r\nSubject: Re: Invoice 42\r\nIn-Reply-To: <orig-42@client.example>\r\nContent-Type: text/plain\r\n\r\nWeb reply\r\n";
+    env.original("t1", HTML_ORIGINAL);
+    let r = env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: reply.as_bytes().to_vec(), thread_id: None })).unwrap();
+    crate::compose::sync_all(&env.eng);
+    env.pump();
+    let mut w = env.window();
+    w.filter = vec![AccountId::new("dev")];
+    assert_eq!(w.rows().iter().map(|r| r.thread.to_string()).collect::<Vec<_>>(), ["t2"]);
+    env.open_draft(&mut w, &r.provider_draft_id);
+    assert!(w.compose.is_none());
+    let cw = env.compose_window(&mut w);
+    assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Web reply");
+}
+
+/// Undo Send while another reply is being written: both are kept, each with
+/// its own conversation.
+#[test]
+fn cmp_04_undo_send_keeps_the_reply_that_was_open() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t1");
+    env.answer(&mut w, "fini.reply");
+    env.type_body(&mut w, "First");
+    w.run("fini.send");
+    env.select(&mut w, "t3");
+    env.answer(&mut w, "fini.reply");
+    env.type_body(&mut w, "Second");
+    w.run("fini.undo_send");
+    assert_eq!(w.focused_thread(), Some(ThreadId::new("t1")));
+    assert_eq!(w.compose.as_ref().unwrap().draft.reply_to, Some(ThreadId::new("t1")));
+    env.select(&mut w, "t3");
+    assert_eq!(w.compose.as_ref().map(|c| (c.draft.reply_to.clone(), c.draft.body.text.clone())), Some((Some(ThreadId::new("t3")), "Second".into())));
+}
+
+/// Done in a conversation's own window closes that window: the reply in it is
+/// kept, and opens with the conversation in the main window.
+#[test]
+fn cmp_04_done_in_a_conversation_window_keeps_its_reply() {
+    let env = env();
+    let mut w = WindowModel::thread_window(env.shared.clone(), ThreadId::new("t1"));
+    env.answer(&mut w, "fini.reply");
+    env.type_body(&mut w, "From the window");
+    w.run("fini.done");
+    assert!(w.compose.is_none() && w.requests.contains(&Request::Close));
+    let mut main = env.window();
+    main.go(View::AllMail);
+    env.select(&mut main, "t1");
+    assert_eq!(main.compose.as_ref().unwrap().draft.body.text, "From the window");
+}
+
+/// Mark All Done takes the conversation of an open reply too.
+#[test]
+fn cmp_04_mark_all_done_keeps_the_open_reply() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t1");
+    env.answer(&mut w, "fini.reply");
+    env.type_body(&mut w, "Half-written");
+    let others: Vec<ThreadId> = w.rows().into_iter().map(|r| r.thread).collect();
+    w.dialog = Some(fini_app::views::main::model::Dialog::MarkAllDone { critical: vec![], others, include_critical: false });
+    assert!(w.dialog_confirm());
+    assert!(w.compose.is_none() && w.rows().is_empty(), "{:?}", w.rows());
+    w.go(View::AllMail);
+    env.select(&mut w, "t1");
+    assert_eq!(w.compose.as_ref().unwrap().draft.body.text, "Half-written");
+}
+
+#[path = "whole_source.rs"]
+pub(crate) mod whole_source;

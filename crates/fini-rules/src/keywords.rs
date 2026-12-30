@@ -22,12 +22,21 @@ pub enum MatchedIn {
     Subject,
     Body,
     Attachment(String),
+    /// Nowhere: the message could not be read, so nothing rules it out (D220).
+    NotRead,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeywordHit {
     pub keyword: String,
     pub matched_in: MatchedIn,
+}
+
+impl KeywordHit {
+    /// The mark of a message that could not be read.
+    pub fn not_read() -> Self {
+        KeywordHit { keyword: String::new(), matched_in: MatchedIn::NotRead }
+    }
 }
 
 /// A compiled keyword list. Keywords match case-insensitively as whole

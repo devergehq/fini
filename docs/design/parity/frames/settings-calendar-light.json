@@ -1,0 +1,1153 @@
+{
+ "frame": "settings-calendar-light",
+ "pen_id": "MF8le",
+ "scene": "settings-calendar",
+ "appearance": "light",
+ "window": "settings",
+ "size": [
+  900,
+  831
+ ],
+ "generated_by": "scripts/parity-manifest.py",
+ "nodes": [
+  {
+   "name": "Settings Toolbar",
+   "path": "Settings — Calendar — Light / Settings Toolbar",
+   "role": "region",
+   "bounds": [
+    0,
+    0,
+    900,
+    85
+   ],
+   "selector": "settings-toolbar",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Window Title",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Settings Title Row / Settings Window Title",
+   "role": "text",
+   "bounds": [
+    76,
+    10,
+    748,
+    16
+   ],
+   "selector": "settings-title",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar",
+    "size": 13,
+    "weight": 600,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Pane Icons",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons",
+   "role": "region",
+   "bounds": [
+    23,
+    34,
+    854,
+    43
+   ],
+   "selector": "settings-panes",
+   "check": "xywh"
+  },
+  {
+   "name": "General Pane Tab",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / General Pane Tab",
+   "role": "region",
+   "bounds": [
+    23,
+    34,
+    74,
+    43
+   ],
+   "selector": "pane-general",
+   "check": "xywh"
+  },
+  {
+   "name": "General Pane Label",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / General Pane Tab / General Pane Label",
+   "role": "text",
+   "bounds": [
+    41.5,
+    60,
+    37,
+    12
+   ],
+   "selector": "pane-label-general",
+   "check": "xyh",
+   "text": {
+    "content": "General",
+    "size": 10,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Accounts Pane Tab",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Accounts Pane Tab",
+   "role": "region",
+   "bounds": [
+    101,
+    34,
+    74,
+    43
+   ],
+   "selector": "pane-accounts",
+   "check": "xywh"
+  },
+  {
+   "name": "Accounts Pane Label",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Accounts Pane Tab / Accounts Pane Label",
+   "role": "text",
+   "bounds": [
+    115.5,
+    60,
+    45,
+    12
+   ],
+   "selector": "pane-label-accounts",
+   "check": "xyh",
+   "text": {
+    "content": "Accounts",
+    "size": 10,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Calendar Pane Tab",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Calendar Pane Tab",
+   "role": "region",
+   "bounds": [
+    569,
+    34,
+    74,
+    43
+   ],
+   "selector": "pane-calendar",
+   "check": "xywh"
+  },
+  {
+   "name": "Calendar Pane Label",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Calendar Pane Tab / Calendar Pane Label",
+   "role": "text",
+   "bounds": [
+    584.5,
+    60,
+    43,
+    12
+   ],
+   "selector": "pane-label-calendar",
+   "check": "xyh",
+   "text": {
+    "content": "Calendar",
+    "size": 10,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Notifications Pane Tab",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Notifications Pane Tab",
+   "role": "region",
+   "bounds": [
+    647,
+    34,
+    74,
+    43
+   ],
+   "selector": "pane-notifications",
+   "check": "xywh"
+  },
+  {
+   "name": "Notifications Pane Label",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Notifications Pane Tab / Notifications Pane Label",
+   "role": "text",
+   "bounds": [
+    654,
+    60,
+    60,
+    12
+   ],
+   "selector": "pane-label-notifications",
+   "check": "xyh",
+   "text": {
+    "content": "Notifications",
+    "size": 10,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Advanced Pane Tab",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Advanced Pane Tab",
+   "role": "region",
+   "bounds": [
+    803,
+    34,
+    74,
+    43
+   ],
+   "selector": "pane-advanced",
+   "check": "xywh"
+  },
+  {
+   "name": "Advanced Pane Label",
+   "path": "Settings — Calendar — Light / Settings Toolbar / Pane Icons / Advanced Pane Tab / Advanced Pane Label",
+   "role": "text",
+   "bounds": [
+    816,
+    60,
+    48,
+    12
+   ],
+   "selector": "pane-label-advanced",
+   "check": "xyh",
+   "text": {
+    "content": "Advanced",
+    "size": 10,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body",
+   "path": "Settings — Calendar — Light / Settings Body",
+   "role": "region",
+   "bounds": [
+    0,
+    85,
+    900,
+    746
+   ],
+   "selector": "settings-body",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[0]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[0]",
+   "role": "region",
+   "bounds": [
+    40,
+    97,
+    820,
+    36
+   ],
+   "selector": "set-row-calendar.show_in_sidebar",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[0] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[0] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    107,
+    774,
+    16
+   ],
+   "selector": "set-label-calendar.show_in_sidebar",
+   "check": "xyh",
+   "text": {
+    "content": "Show Calendar in the sidebar",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[0] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[0] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    105,
+    34,
+    20
+   ],
+   "selector": "ctl-calendar.show_in_sidebar",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[1]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[1]",
+   "role": "region",
+   "bounds": [
+    40,
+    133,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar.week_start",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[1] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[1] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    144.5,
+    723,
+    16
+   ],
+   "selector": "set-label-calendar.week_start",
+   "check": "xyh",
+   "text": {
+    "content": "Week starts on",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[1] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[1] / Control Box",
+   "role": "region",
+   "bounds": [
+    775,
+    141,
+    85,
+    23
+   ],
+   "selector": "ctl-calendar.week_start",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[2]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[2]",
+   "role": "region",
+   "bounds": [
+    40,
+    172,
+    820,
+    36
+   ],
+   "selector": "set-row-calendar.show_declined",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[2] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[2] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    182,
+    774,
+    16
+   ],
+   "selector": "set-label-calendar.show_declined",
+   "check": "xyh",
+   "text": {
+    "content": "Show events you declined",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[2] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[2] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    180,
+    34,
+    20
+   ],
+   "selector": "ctl-calendar.show_declined",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[3]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[3]",
+   "role": "region",
+   "bounds": [
+    40,
+    208,
+    820,
+    32
+   ],
+   "selector": "set-row-time-zone",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[3] / Info Value",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[3] / Info Value",
+   "role": "text",
+   "bounds": [
+    677,
+    216.5,
+    183,
+    15
+   ],
+   "selector": "calendar-zone",
+   "check": "xyh",
+   "text": {
+    "content": "Melbourne (AEDT), from macOS",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[4]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[4]",
+   "role": "region",
+   "bounds": [
+    40,
+    277,
+    820,
+    36
+   ],
+   "selector": "calendar-account-personal",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[4] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[4] / Setting Label",
+   "role": "text",
+   "bounds": [
+    60,
+    287,
+    679,
+    16
+   ],
+   "selector": "calendar-label-personal",
+   "check": "xyh",
+   "text": {
+    "content": "Personal · primary calendar",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[4] / Info Value",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[4] / Info Value",
+   "role": "text",
+   "bounds": [
+    751,
+    287.5,
+    63,
+    15
+   ],
+   "selector": "calendar-state-personal",
+   "check": "xyh",
+   "text": {
+    "content": "Connected",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "ok",
+    "colour": "#17693A"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[4] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[4] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    285,
+    34,
+    20
+   ],
+   "selector": "calendar-on-personal",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[5]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[5]",
+   "role": "region",
+   "bounds": [
+    40,
+    313,
+    820,
+    36
+   ],
+   "selector": "calendar-account-deverge",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[5] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[5] / Setting Label",
+   "role": "text",
+   "bounds": [
+    60,
+    323,
+    679,
+    16
+   ],
+   "selector": "calendar-label-deverge",
+   "check": "xyh",
+   "text": {
+    "content": "Deverge · primary calendar",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[5] / Info Value",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[5] / Info Value",
+   "role": "text",
+   "bounds": [
+    751,
+    323.5,
+    63,
+    15
+   ],
+   "selector": "calendar-state-deverge",
+   "check": "xyh",
+   "text": {
+    "content": "Connected",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "ok",
+    "colour": "#17693A"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[5] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[5] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    321,
+    34,
+    20
+   ],
+   "selector": "calendar-on-deverge",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[6]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[6]",
+   "role": "region",
+   "bounds": [
+    40,
+    349,
+    820,
+    36
+   ],
+   "selector": "calendar-account-client",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[6] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[6] / Setting Label",
+   "role": "text",
+   "bounds": [
+    60,
+    359,
+    577,
+    16
+   ],
+   "selector": "calendar-label-client",
+   "check": "xyh",
+   "text": {
+    "content": "Client · primary calendar",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[6] / Info Value",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[6] / Info Value",
+   "role": "text",
+   "bounds": [
+    649,
+    359.5,
+    165,
+    15
+   ],
+   "selector": "calendar-state-client",
+   "check": "xyh",
+   "text": {
+    "content": "Asks Google when turned on",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "muted",
+    "colour": "#5F5F66"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[6] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[6] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    357,
+    34,
+    20
+   ],
+   "selector": "calendar-on-client",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[7]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[7]",
+   "role": "region",
+   "bounds": [
+    40,
+    385,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar-permission",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[7] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[7] / Control Box",
+   "role": "region",
+   "bounds": [
+    679,
+    393,
+    181,
+    23
+   ],
+   "selector": "ctl-calendar-remove",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[8]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[8]",
+   "role": "region",
+   "bounds": [
+    40,
+    461,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar.notify.new_invite",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[8] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[8] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    472.5,
+    609,
+    16
+   ],
+   "selector": "set-label-calendar.notify.new_invite",
+   "check": "xyh",
+   "text": {
+    "content": "New invite",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[8] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[8] / Control Box",
+   "role": "region",
+   "bounds": [
+    661,
+    469,
+    199,
+    23
+   ],
+   "selector": "ctl-calendar.notify.new_invite",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[9]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[9]",
+   "role": "region",
+   "bounds": [
+    40,
+    500,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar.notify.changed_invite",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[9] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[9] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    511.5,
+    728,
+    16
+   ],
+   "selector": "set-label-calendar.notify.changed_invite",
+   "check": "xyh",
+   "text": {
+    "content": "Updated or cancelled invite",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[9] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[9] / Control Box",
+   "role": "region",
+   "bounds": [
+    780,
+    508,
+    80,
+    23
+   ],
+   "selector": "ctl-calendar.notify.changed_invite",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[10]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[10]",
+   "role": "region",
+   "bounds": [
+    40,
+    576,
+    820,
+    36
+   ],
+   "selector": "set-row-calendar.reminders.enabled",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[10] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[10] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    586,
+    774,
+    16
+   ],
+   "selector": "set-label-calendar.reminders.enabled",
+   "check": "xyh",
+   "text": {
+    "content": "Remind me before meetings",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[10] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[10] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    584,
+    34,
+    20
+   ],
+   "selector": "ctl-calendar.reminders.enabled",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[11]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[11]",
+   "role": "region",
+   "bounds": [
+    40,
+    612,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar.reminders.lead_minutes",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[11] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[11] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    623.5,
+    708,
+    16
+   ],
+   "selector": "set-label-calendar.reminders.lead_minutes",
+   "check": "xyh",
+   "text": {
+    "content": "How long before",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[11] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[11] / Control Box",
+   "role": "region",
+   "bounds": [
+    760,
+    620,
+    100,
+    23
+   ],
+   "selector": "ctl-calendar.reminders.lead_minutes",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[12]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[12]",
+   "role": "region",
+   "bounds": [
+    40,
+    651,
+    820,
+    36
+   ],
+   "selector": "set-row-calendar.reminders.at_start",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[12] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[12] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    661,
+    774,
+    16
+   ],
+   "selector": "set-label-calendar.reminders.at_start",
+   "check": "xyh",
+   "text": {
+    "content": "Also remind when it starts",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[12] / Toggle",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[12] / Toggle",
+   "role": "region",
+   "bounds": [
+    826,
+    659,
+    34,
+    20
+   ],
+   "selector": "ctl-calendar.reminders.at_start",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[13]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[13]",
+   "role": "region",
+   "bounds": [
+    40,
+    687,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar.reminders.scope",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[13] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[13] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    698.5,
+    549,
+    16
+   ],
+   "selector": "set-label-calendar.reminders.scope",
+   "check": "xyh",
+   "text": {
+    "content": "Remind for",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[13] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[13] / Control Box",
+   "role": "region",
+   "bounds": [
+    601,
+    695,
+    259,
+    23
+   ],
+   "selector": "ctl-calendar.reminders.scope",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[14]",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[14]",
+   "role": "region",
+   "bounds": [
+    40,
+    726,
+    820,
+    39
+   ],
+   "selector": "set-row-calendar.reminders.sound",
+   "check": "xywh"
+  },
+  {
+   "name": "Settings Body / Setting Row[14] / Setting Label",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[14] / Setting Label",
+   "role": "text",
+   "bounds": [
+    40,
+    737.5,
+    737,
+    16
+   ],
+   "selector": "set-label-calendar.reminders.sound",
+   "check": "xyh",
+   "text": {
+    "content": "Sound",
+    "size": 13,
+    "weight": 400,
+    "colour_token": "text",
+    "colour": "#1D1D1F"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Settings Body / Setting Row[14] / Control Box",
+   "path": "Settings — Calendar — Light / Settings Body / Setting Row[14] / Control Box",
+   "role": "region",
+   "bounds": [
+    789,
+    734,
+    71,
+    23
+   ],
+   "selector": "ctl-calendar.reminders.sound",
+   "check": "xywh"
+  },
+  {
+   "name": "ACCOUNTS Section Label",
+   "path": "Settings — Calendar — Light / Settings Body / ACCOUNTS Section Head / ACCOUNTS Section Label",
+   "role": "text",
+   "bounds": [
+    40,
+    258,
+    68,
+    13
+   ],
+   "selector": "calendar-head-accounts",
+   "check": "xyh",
+   "text": {
+    "content": "ACCOUNTS",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "INVITES Section Label",
+   "path": "Settings — Calendar — Light / Settings Body / INVITES Section Head / INVITES Section Label",
+   "role": "text",
+   "bounds": [
+    40,
+    442,
+    48,
+    13
+   ],
+   "selector": "calendar-head-invites",
+   "check": "xyh",
+   "text": {
+    "content": "INVITES",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "MEETING REMINDERS Section Label",
+   "path": "Settings — Calendar — Light / Settings Body / MEETING REMINDERS Section Head / MEETING REMINDERS Section Label",
+   "role": "text",
+   "bounds": [
+    40,
+    557,
+    128,
+    13
+   ],
+   "selector": "calendar-head-meeting-reminders",
+   "check": "xyh",
+   "text": {
+    "content": "MEETING REMINDERS",
+    "size": 11,
+    "weight": 600,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Reminder Footnote Text",
+   "path": "Settings — Calendar — Light / Settings Body / Reminder Footnote / Reminder Footnote Text",
+   "role": "text",
+   "bounds": [
+    40,
+    777,
+    820,
+    34
+   ],
+   "selector": "calendar-footnote",
+   "check": "xywh",
+   "text": {
+    "content": "Reminders come from Fini on this Mac while Fini is running, ",
+    "size": 12,
+    "weight": 400,
+    "colour_token": "faint",
+    "colour": "#66666C"
+   },
+   "check_text": "size,weight,colour"
+  },
+  {
+   "name": "Lead Time Menu",
+   "path": "Settings — Calendar — Light / Lead Time Menu",
+   "role": "region",
+   "bounds": [
+    530,
+    567,
+    190,
+    160
+   ],
+   "selector": "popup-calendar.reminders.lead_minutes",
+   "check": "xywh"
+  },
+  {
+   "name": "5 minutes Option",
+   "path": "Settings — Calendar — Light / Lead Time Menu / 5 minutes Option",
+   "role": "region",
+   "bounds": [
+    535,
+    572,
+    180,
+    25
+   ],
+   "selector": "opt-calendar.reminders.lead_minutes-0",
+   "check": "xywh"
+  },
+  {
+   "name": "10 minutes Option",
+   "path": "Settings — Calendar — Light / Lead Time Menu / 10 minutes Option",
+   "role": "region",
+   "bounds": [
+    535,
+    597,
+    180,
+    25
+   ],
+   "selector": "opt-calendar.reminders.lead_minutes-1",
+   "check": "xywh"
+  },
+  {
+   "name": "15 minutes Option",
+   "path": "Settings — Calendar — Light / Lead Time Menu / 15 minutes Option",
+   "role": "region",
+   "bounds": [
+    535,
+    622,
+    180,
+    25
+   ],
+   "selector": "opt-calendar.reminders.lead_minutes-2",
+   "check": "xywh"
+  },
+  {
+   "name": "20 minutes Option",
+   "path": "Settings — Calendar — Light / Lead Time Menu / 20 minutes Option",
+   "role": "region",
+   "bounds": [
+    535,
+    647,
+    180,
+    25
+   ],
+   "selector": "opt-calendar.reminders.lead_minutes-3",
+   "check": "xywh"
+  },
+  {
+   "name": "30 minutes Option",
+   "path": "Settings — Calendar — Light / Lead Time Menu / 30 minutes Option",
+   "role": "region",
+   "bounds": [
+    535,
+    672,
+    180,
+    25
+   ],
+   "selector": "opt-calendar.reminders.lead_minutes-4",
+   "check": "xywh"
+  },
+  {
+   "name": "1 hour Option",
+   "path": "Settings — Calendar — Light / Lead Time Menu / 1 hour Option",
+   "role": "region",
+   "bounds": [
+    535,
+    697,
+    180,
+    25
+   ],
+   "selector": "opt-calendar.reminders.lead_minutes-5",
+   "check": "xywh"
+  }
+ ]
+}

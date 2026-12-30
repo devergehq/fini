@@ -3,7 +3,7 @@
 //! renderer, and the per-message controls that re-render in place.
 
 use crate::darkmode::{classify, plan, DarkPlan, DarkToggle};
-use crate::fetch::Fetcher;
+use crate::fetch::{Answer, Fetcher};
 use crate::net::LocalNet;
 use crate::remote::{banner_in, decide, Banner, Decision, RemoteChoice, RemoteMode, RemotePolicy, TrackerList};
 use crate::render::{reader_css, HtmlEngine, ReaderInk, RenderRequest, RenderedBody, RENDER_DEADLINE};
@@ -127,8 +127,10 @@ impl OpenedBody {
         let net = Arc::new(LocalNet::new(self.cids.clone()));
         for (r, d) in s.resources.iter().zip(&self.decisions) {
             if *d == Decision::Fetch {
-                if let Ok(bytes) = svc.fetcher.get(&r.url) {
-                    net.provide(r.id, bytes);
+                match svc.fetcher.ask(&r.url) {
+                    Answer::Here(bytes) => net.provide(r.id, bytes),
+                    Answer::Later(from) => net.expect(r.id, from, r.url.clone()),
+                    Answer::No => {}
                 }
             }
         }
@@ -175,6 +177,13 @@ impl OpenedBody {
         self.refresh(policy, svc);
     }
 
+    /// Draw the body under other settings (another appearance), keeping what
+    /// was chosen for this message.
+    pub fn set_settings(&mut self, settings: ReaderSettings, policy: &RemotePolicy, svc: &Services) {
+        self.settings = settings;
+        self.refresh(policy, svc);
+    }
+
     /// The quote control (REQ-RDR-02).
     pub fn expand_quotes(&mut self, policy: &RemotePolicy, svc: &Services) {
         self.quotes_expanded = true;
@@ -210,6 +219,22 @@ impl OpenedBody {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Take in the pictures that landed since the body was laid out
+    /// (REQ-RDR-39). `line` is a place in the body, in logical px; the answer
+    /// is where the text there is now.
+    pub fn take_pictures(&mut self, line: f32) -> f32 {
+        let Body::Html(r) = &mut self.body else { return line };
+        match r.settle(line, self.settings.deadline) {
+            Ok(now) => now,
+            Err(_) => {
+                let s = self.sanitized.as_ref().expect("an HTML body has HTML");
+                let html = if self.quotes_expanded || !s.has_quotes { &s.html } else { &s.html_collapsed };
+                self.body = Body::Simplified(SimplifiedDoc::from_html(html));
+                line
+            }
         }
     }
 

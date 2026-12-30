@@ -168,7 +168,8 @@ pub fn state_text(s: &AccountStatus, tz_min: i32) -> (String, Tone) {
         SyncState::BlockedByAdmin { code, .. } => (format!("Error: blocked by your admin ({code})"), Tone::Error),
         SyncState::ClientInvalid { code } => (format!("Error: OAuth client invalid ({code})"), Tone::Error),
         SyncState::Error { reason } => (format!("Error: {reason}"), Tone::Error),
-        _ if s.catching_up => match s.next_due_ms {
+        SyncState::Stopped { address } => (fini_sync::status::stopped_text(address), Tone::Error),
+        _ if s.catching_up && !s.short_wait => match s.next_due_ms {
             Some(at) => (format!("Rate limited, retrying at {}", clock(at as i64, tz_min)), Tone::Warning),
             None => ("Rate limited, retrying soon".into(), Tone::Warning),
         },
@@ -292,8 +293,7 @@ impl SyncActivityView {
         let mut out = Vec::new();
         for a in &s.mailbox.accounts {
             if let Some((_, st)) = statuses.iter().find(|(id, _)| id == a.id()) {
-                let name = if a.account.display_name.is_empty() { a.account.email.clone() } else { a.account.display_name.clone() };
-                out.push(account_block(a.id(), &name, st, now, tz));
+                out.push(account_block(a.id(), &a.name(), st, now, tz));
             }
         }
         for (id, st) in &statuses {
@@ -332,7 +332,9 @@ impl SyncActivityView {
         match id {
             "window.close" => window.remove_window(),
             "window.minimize" => window.minimize_window(),
-            "app.quit" => cx.quit(),
+            "app.quit" => cx.defer(|cx| {
+                crate::compose::quit::quit(cx);
+            }),
             // Everything else belongs to a mail window.
             _ => {}
         }

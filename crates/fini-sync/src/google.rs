@@ -3,9 +3,10 @@
 //! (REQ-PRV-01, D120).
 
 use crate::auth::{AccountAuth, Clock, GmailAuth};
-use fini_core::wipe::WipeReport;
+use fini_core::wipe::{RevokeOutcome, WipeReport};
 use fini_core::SecretStore;
 use fini_gmail::{GmailProvider, GoogleCredentials, GoogleEndpoints, GoogleOAuthClient};
+use fini_provider::calendar::CalendarApi;
 use fini_provider::{AccountId, Provider};
 use std::sync::Arc;
 use url::Url;
@@ -45,6 +46,8 @@ pub struct GoogleAccountSpec {
     pub secrets: Arc<dyn SecretStore>,
     pub opener: Arc<dyn BrowserOpener>,
     pub clock: Arc<dyn Clock>,
+    /// The account had the calendar permission when last seen (REQ-PRV-31).
+    pub calendar_granted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub struct GoogleAccount {
     pub provider: Arc<dyn Provider>,
     pub auth: Arc<dyn AccountAuth>,
     pub tokens: Arc<GoogleAccessTokens>,
+    pub calendar: Arc<dyn CalendarApi>,
 }
 
 /// Why an access token could not be had.
@@ -85,7 +89,7 @@ pub enum AccessTokenError {
 /// Fresh access tokens for one Google account, refreshed from its stored refresh token.
 pub struct GoogleAccessTokens {
     creds: Arc<GoogleCredentials>,
-    http: reqwest::Client,
+    http: fini_gmail::Http,
     endpoints: GoogleEndpoints,
 }
 
@@ -106,15 +110,28 @@ impl GoogleAccessTokens {
 
 /// [`google_account`], also returning the account's access-token handle.
 pub fn google_account_parts(spec: GoogleAccountSpec) -> Result<GoogleAccount, GoogleAccountError> {
+    parts_over(spec, fini_gmail::http_client())
+}
+
+pub(crate) fn parts_over(spec: GoogleAccountSpec, http: fini_gmail::Http) -> Result<GoogleAccount, GoogleAccountError> {
     let client = GoogleOAuthClient::new(&spec.client_id, &spec.client_secret).map_err(|e| GoogleAccountError(e.to_string()))?;
     let endpoints = spec.origin.endpoints();
-    let http = fini_gmail::http_client();
     let creds = Arc::new(GoogleCredentials::new(client, spec.secrets, fini_gmail::onboarding::refresh_token_key(&spec.account)));
+    creds.set_calendar_granted(spec.calendar_granted);
     let provider: Arc<dyn Provider> = Arc::new(GmailProvider::new(http.clone(), endpoints.clone(), creds.clone(), spec.address.clone()));
     let tokens = Arc::new(GoogleAccessTokens { creds: creds.clone(), http: http.clone(), endpoints: endpoints.clone() });
+    let clock = spec.clock.clone();
+    let calendar: Arc<dyn CalendarApi> = Arc::new(fini_gmail::calendar::GoogleCalendar {
+        http: http.clone(),
+        endpoints: endpoints.clone(),
+        creds: creds.clone(),
+        opener: spec.opener.clone(),
+        address: spec.address.clone(),
+        now: Arc::new(move || clock.now_ms() / 1000),
+    });
     let auth: Arc<dyn AccountAuth> =
         Arc::new(GmailAuth { creds, http, endpoints, opener: spec.opener, clock: spec.clock, login_hint: (!spec.address.is_empty()).then_some(spec.address) });
-    Ok(GoogleAccount { provider, auth, tokens })
+    Ok(GoogleAccount { provider, auth, tokens, calendar })
 }
 
 /// The Google OAuth client every Google account uses (REQ-PRV-32): the one the user
@@ -168,12 +185,23 @@ pub fn google_refresh_token_key(account: &AccountId) -> fini_core::SecretKey {
 /// revoke the grant at Google's revoke endpoint first, while the refresh token still exists,
 /// then wipe the store and the Keychain items with that outcome in the report. The wipe runs
 /// whatever the revoke did; an unreachable Google shows as "Revoke failed" in the report.
+/// `keep_grant`: the same address is in Fini again, under another id. Then
+/// the token is only deleted: "Revocation removes all OAuth 2.0 scopes
+/// previously granted to a project, invalidating any issued access or refresh
+/// tokens for all clients registered under that project"
+/// (developers.google.com/identity/protocols/oauth2/native-app, "Token
+/// revocation", page of 2026-12-10, read 2026-12-27), the new account's too.
 pub async fn remove_google_account(
     store: &fini_store::Store,
     secrets: &dyn SecretStore,
     origin: &GoogleOrigin,
     account: &AccountId,
+    keep_grant: bool,
 ) -> Result<WipeReport, fini_store::StoreError> {
-    let revoke = fini_gmail::revoke_grant(&fini_gmail::http_client(), &origin.endpoints(), secrets, account).await;
+    let revoke = if keep_grant {
+        Some(RevokeOutcome::Kept)
+    } else {
+        fini_gmail::revoke_grant(&fini_gmail::http_client(), &origin.endpoints(), secrets, account).await
+    };
     store.wipe_account(account, secrets, revoke)
 }

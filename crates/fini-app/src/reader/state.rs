@@ -4,6 +4,7 @@
 //! turns clicks into calls here.
 
 use super::source::{synthesise, BodySource, MemorySource};
+use crate::integration::guard::caught_now;
 use crate::views::reader::strips::STRIP_ROWS;
 use fini_core::ids::{MessageId, ThreadId};
 use fini_mime::metadata::MetadataPanel;
@@ -13,8 +14,9 @@ use fini_mime::ParsedMessage;
 use fini_provider::model::ProviderKind;
 use fini_render::darkmode::DarkToggle;
 use fini_render::export::BrowserExport;
-use fini_render::fetch::{Fetcher, HttpFetcher};
+use fini_render::fetch::{Answer, Fetcher, HttpFetcher};
 use fini_render::links::{classify, LinkAction};
+use fini_render::pictures::{Limits, Loader, Pictures};
 use fini_render::reader::{Body, OpenedBody, ReaderSettings, Services};
 use fini_render::readstate::{MarkRead, ReadTracker};
 use fini_render::remote::{RemoteChoice, RemotePolicy, TrackerList};
@@ -22,7 +24,7 @@ use fini_render::render::{BlitzEngine, HtmlEngine, RENDER_DEADLINE};
 use fini_render::thread::{layout, CardState};
 use gpui::RenderImage;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -35,7 +37,12 @@ pub struct ReaderShared {
     pub policy: RemotePolicy,
     pub trackers: TrackerList,
     pub engine: Box<dyn HtmlEngine>,
-    pub fetcher: Box<dyn Fetcher>,
+    pub fetcher: Arc<dyn Fetcher>,
+    /// What downloads the remote pictures, and how much per message.
+    pub loader: Loader,
+    pub limits: Limits,
+    /// The pictures of the messages shown last.
+    pub recent: super::pictures::Recent,
     /// The REQ-SEC-07 per-session directory "Open in browser" writes to.
     pub export_dir: PathBuf,
     pub export: BrowserExport,
@@ -56,8 +63,15 @@ pub struct ReaderShared {
     pub width: u32,
     pub deadline: Duration,
     pub boundary: ProviderBoundary,
+    /// The people the user knows, as last worked out (`reader::sender`).
+    pub known: Option<Rc<super::sender::Known>>,
+    /// How often the people were worked out, for the tests.
+    pub people_worked_out: usize,
     /// The on-quit cleanup has been registered with the app.
     pub quit_hook: bool,
+    /// The support directory, while the launch's first conversation is not
+    /// drawn yet (`state::session::at_launch`).
+    pub opening: Option<PathBuf>,
     /// Each window's reader state (see [`crate::reader::states`]).
     pub windows: Vec<std::rc::Weak<RefCell<ReaderState>>>,
     /// Threads fetched from a provider for search results that are not in
@@ -80,7 +94,10 @@ impl ReaderShared {
             policy: RemotePolicy::default(),
             trackers: TrackerList::bundled(),
             engine: Box::new(BlitzEngine),
-            fetcher: Box::new(HttpFetcher::default()),
+            fetcher: Arc::new(HttpFetcher::default()),
+            loader: Loader::default(),
+            limits: Limits::default(),
+            recent: Default::default(),
             export: BrowserExport::new(export_dir.clone()),
             export_dir,
             mark_read: MarkRead::default(),
@@ -95,7 +112,10 @@ impl ReaderShared {
             width: 640,
             deadline: RENDER_DEADLINE,
             boundary: ProviderBoundary::for_kind(ProviderKind::Gmail),
+            known: None,
+            people_worked_out: 0,
             quit_hook: false,
+            opening: None,
             windows: Vec::new(),
         }
     }
@@ -145,10 +165,22 @@ pub struct Card {
     pub sender: String,
     pub snippet: String,
     pub date_ms: i64,
-    /// `Reply-To` names another domain than `From` (REQ-RDR-24).
-    pub reply_to_mismatch: bool,
+    /// What its source says of the sender; none until it is here, or for
+    /// mail the user sent.
+    pub facts: Option<fini_core::security::phishing::SenderFacts>,
+    /// The line about the sender, and whether it waits in the Screener, as
+    /// `reader::sender::refresh` last judged them.
+    pub notice: Option<fini_core::security::phishing::SenderNotice>,
+    pub in_screener: bool,
     /// Its source is not here: the card shows the snippet.
     pub missing: bool,
+    /// Its source is here, but it can't be shown (REQ-RDR-41): the card says
+    /// so and shows the snippet.
+    pub broken: bool,
+    /// What the list knows of it, as a message: shown in place of its source.
+    gist: Vec<u8>,
+    /// The metadata panel was worked out once, so it can be on each frame.
+    panel_read: bool,
     pub body: Option<OpenedBody>,
     pub toggle: DarkToggle,
     /// Bumped whenever the body re-renders and its strips are painted anew.
@@ -157,14 +189,23 @@ pub struct Card {
     /// those on screen and next to it ([`ReaderState::keep_strips`]). None
     /// for one that could not be painted.
     pub strips: BTreeMap<u32, Option<Arc<RenderImage>>>,
+    /// Strips no longer drawn, for the window to let go of.
+    pub old_strips: Vec<Arc<RenderImage>>,
+    /// The remote pictures of this message (REQ-RDR-39).
+    pub pictures: Arc<Pictures>,
+    pub taken: super::pictures::Taken,
+    /// Where the body was drawn in the last frame.
+    pub drawn: Option<super::pictures::Drawn>,
     pub text: Option<String>,
     /// The body's sideways scroll in a column narrower than [`MIN_BODY_WIDTH`].
     pub scroll_x: gpui::ScrollHandle,
     /// What the mouse is over in the HTML body: it picks the cursor (REQ-RDR-36).
     pub hover: fini_render::render::Hover,
-    /// The attachment chips as drawn (label, size, invite), worked out once
-    /// from the raw source rather than on every frame.
-    pub chips: Option<Vec<(String, u64, bool)>>,
+    /// The attachment chips as drawn (label, size, invite, risk of the file
+    /// itself), worked out once from the raw source rather than on every frame.
+    pub chips: Option<Vec<(String, u64, bool, crate::attachments::risk::Assessment)>>,
+    /// The invite it carries (REQ-ATT-22), read once from the raw source.
+    pub invite: Option<Option<Rc<fini_mime::invite::Invite>>>,
 }
 
 /// The raw source view (REQ-RDR-25).
@@ -174,6 +215,8 @@ pub struct RawView {
     pub mode: RawMode,
     /// The tab showing (window-metadata-and-raw-source, D142).
     pub tab: RawTab,
+    /// The source can't be taken apart: every tab shows it as it is.
+    pub whole: bool,
     /// The message's subject, which names a saved `.eml`.
     pub subject: String,
     /// Where "Save as .eml" last wrote the message, or why it could not.
@@ -185,6 +228,9 @@ impl RawView {
     /// Headers tab, otherwise the source as shown (decoded or exact).
     pub fn copy_text(&self) -> String {
         let exact = self.source.exact();
+        if self.whole {
+            return self.source.view(RawMode::Exact);
+        }
         match self.tab {
             RawTab::Headers => String::from_utf8_lossy(&exact[..fini_mime::headers::body_offset(exact).min(exact.len())]).into_owned(),
             _ => self.source.view(self.mode).to_string(),
@@ -255,6 +301,9 @@ pub struct ReaderState {
     /// Whether the reply's header rows were showing at that scroll: they
     /// grow the card, so showing or hiding them scrolls again (D163).
     pub scrolled_rows: bool,
+    /// The people known, and the revision of the mail, when the cards'
+    /// senders were last judged.
+    pub judged_by: Option<(Rc<super::sender::Known>, u64)>,
     /// The card to bring to the top of the column when it is next drawn.
     pub bring: Option<usize>,
     pub thread: Option<ThreadId>,
@@ -277,6 +326,8 @@ pub struct ReaderState {
     pub paints: u64,
     /// Where a drag over a text body started: (card, paragraph).
     pub drag: Option<(usize, usize)>,
+    /// A task looks for pictures that landed.
+    pub looking: bool,
     /// Text selected in the reader; R/A/F quote only it (REQ-CMP-21).
     pub selection: Option<String>,
     /// The same selection when it is in an HTML body, and where it is drawn
@@ -293,6 +344,8 @@ pub struct ReaderState {
     /// The reader pane's drawn width in logical px, measured each frame; 0
     /// until the first layout. HTML bodies are laid out to fill its column.
     pub reader_w: f32,
+    /// Find in this conversation, while it is open (REQ-SRC-13).
+    pub find: Option<super::find::Find>,
 }
 
 /// What stays on screen when the reader scrolls a page: about two lines.
@@ -323,26 +376,31 @@ fn settings(s: &ReaderShared, dark: bool) -> ReaderSettings {
 /// renderer asks for. The renderer's own tracker and policy decisions still
 /// apply first; this only narrows them.
 struct PlanGate<'a> {
-    inner: &'a dyn Fetcher,
+    pictures: &'a Arc<Pictures>,
     allow: std::collections::HashSet<String>,
 }
 
 impl PlanGate<'_> {
-    fn new<'a>(inner: &'a dyn Fetcher, parsed: &ParsedMessage) -> PlanGate<'a> {
+    fn new<'a>(pictures: &'a Arc<Pictures>, parsed: &ParsedMessage) -> PlanGate<'a> {
         let html = parsed.html_bodies.join("\n");
         // `allowed: true`: the plan's upper bound. Whether this message may
         // load at all is the renderer's policy decision, made before it asks.
         let plan = fini_core::security::remote::plan_remote_loads(&html, true, &fini_core::security::remote::TrackerList::default());
-        PlanGate { inner, allow: plan.fetch.into_iter().collect() }
+        PlanGate { pictures, allow: plan.fetch.into_iter().collect() }
     }
 }
 
 impl Fetcher for PlanGate<'_> {
+    /// The window never waits for a server (REQ-RDR-39).
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!("not on the window's thread: {url}"))
+    }
+
+    fn ask(&self, url: &str) -> Answer {
         if self.allow.contains(url) {
-            self.inner.get(url)
+            self.pictures.ask(url)
         } else {
-            Err(format!("not in RemotePlan.fetch: {url}"))
+            Answer::No
         }
     }
 }
@@ -352,22 +410,65 @@ fn services<'a>(s: &'a ReaderShared, gate: &'a PlanGate<'a>) -> Services<'a> {
 }
 
 impl Card {
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.generation += 1;
-        self.strips.clear();
+        self.old_strips.extend(std::mem::take(&mut self.strips).into_values().flatten());
         self.text = None;
+        self.drawn = None;
     }
 
     fn open(&mut self, dark: bool) {
-        if self.body.is_none() {
+        if self.body.is_some() {
+            return;
+        }
+        let landed = self.pictures.landed();
+        let (opened, toggle) = {
             let sh = shared();
             let s = sh.borrow();
-            let gate = PlanGate::new(s.fetcher.as_ref(), &self.parsed);
             let policy = s.policy_for(self.account.as_str());
-            let b = OpenedBody::open(&self.parsed, &settings(&s, dark), &policy, &services(&s, &gate));
-            self.toggle = s.dark_default;
-            self.body = Some(b);
-            self.invalidate();
+            let opened = caught_now(|| {
+                let gate = PlanGate::new(&self.pictures, &self.parsed);
+                OpenedBody::open(&self.parsed, &settings(&s, dark), &policy, &services(&s, &gate))
+            });
+            (opened, s.dark_default)
+        };
+        match opened {
+            Ok(b) => {
+                self.toggle = toggle;
+                self.body = Some(b);
+                self.taken.landed = landed;
+                self.invalidate();
+            }
+            // The snippet instead, and nothing if that can't be shown either.
+            Err(place) if !self.broken => self.give_up(&place, dark),
+            Err(_) => {}
+        }
+    }
+
+    /// Something of this message can't be worked out: say so, and show the
+    /// snippet, or nothing if it is the snippet that can't be shown. Its
+    /// source is kept as it is, for the raw source view.
+    pub(super) fn give_up(&mut self, place: &str, dark: bool) {
+        // The place in Fini's code; nothing of the message.
+        tracing::warn!(account = %self.account.as_str(), place, "reader: a message can't be shown");
+        let again = std::mem::replace(&mut self.broken, true);
+        self.parsed = gist(&self.gist, std::mem::take(&mut self.parsed.raw));
+        self.body = None;
+        self.invalidate();
+        if !again && self.state == CardState::Expanded {
+            self.open(dark);
+        }
+    }
+
+    /// Run `f` on the body. One it fails on is not kept half changed.
+    pub(super) fn change_body<T>(&mut self, dark: bool, f: impl FnOnce(&mut OpenedBody) -> T) -> Option<T> {
+        let b = self.body.as_mut()?;
+        match caught_now(|| f(b)) {
+            Ok(t) => Some(t),
+            Err(place) => {
+                self.give_up(&place, dark);
+                None
+            }
         }
     }
 
@@ -397,6 +498,13 @@ impl Card {
         self.text = Some(t.clone());
         t
     }
+}
+
+/// The message `known` (from [`synthesise`]) holding the source `raw`.
+fn gist(known: &[u8], raw: Vec<u8>) -> ParsedMessage {
+    let nothing = || ParsedMessage { raw: vec![], headers: vec![], text_bodies: vec![], html_bodies: vec![], inline_parts: vec![], subject: None };
+    let known = caught_now(|| ParsedMessage::parse(known)).unwrap_or_else(|_| nothing());
+    ParsedMessage { raw, ..known }
 }
 
 /// Plain-text blocks flattened to (quote depth, text) paragraphs.
@@ -480,7 +588,18 @@ impl ReaderState {
         // The same thread shown afresh (a source arrived, a setting changed)
         // is not the user opening it again.
         let opened = self.shown != thread;
-        *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
+        let finding = self.find_keep(thread.as_ref());
+        // What this message has downloaded stays; what it may ask for is
+        // decided again.
+        let mut kept: HashMap<_, _> = self.cards.drain(..).map(|c| ((c.account, c.id), c.pictures)).collect();
+        kept.values().for_each(|p| p.stop());
+        if opened {
+            let sh = shared();
+            let recent = &mut sh.borrow_mut().recent;
+            recent.leave(kept.drain());
+            kept.extend(messages.iter().filter_map(|m| recent.back(&(m.account_id.clone(), m.id.clone()))));
+        }
+        *self = ReaderState { shown: thread.clone(), tracker: self.tracker.take(), paints: self.paints, looking: self.looking, reader_w: self.reader_w, dark: Some(dark), highlight: std::mem::take(&mut self.highlight), metadata: shared().borrow().metadata_on_open, ..ReaderState::default() };
         self.thread = thread.clone();
         let Some(thread) = thread else { return vec![] };
         let sh = shared();
@@ -504,8 +623,17 @@ impl ReaderState {
                         missing.push((m.account_id.clone(), m.id.clone()));
                         synthesise(m)
                     });
-                let parsed = ParsedMessage::parse(&raw);
-                let mismatch = fini_mime::metadata::reply_to_mismatch(&parsed.headers);
+                let known = synthesise(m);
+                let read = caught_now(|| {
+                    let parsed = ParsedMessage::parse(&raw);
+                    let facts = if gap { None } else { super::sender::facts(m, &parsed.headers, &s.boundary) };
+                    (parsed, facts)
+                });
+                let broken = read.is_err();
+                let (parsed, facts) = read.unwrap_or_else(|place| {
+                    tracing::warn!(account = %m.account_id.as_str(), place, "reader: a message can't be read");
+                    (gist(&known, raw), None)
+                });
                 self.cards.push(Card {
                     id: m.id.clone(),
                     account: m.account_id.clone(),
@@ -514,16 +642,26 @@ impl ReaderState {
                     sender: m.from.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| m.from.email.clone()),
                     snippet: m.snippet.clone(),
                     date_ms: m.date_ms,
-                    reply_to_mismatch: mismatch,
+                    facts,
+                    notice: None,
+                    in_screener: false,
                     missing: gap,
+                    broken,
+                    gist: known,
+                    panel_read: false,
                     body: None,
                     toggle: s.dark_default,
                     generation: 0,
                     strips: BTreeMap::new(),
+                    old_strips: vec![],
+                    pictures: kept.remove(&(m.account_id.clone(), m.id.clone())).unwrap_or_else(|| Pictures::new(s.fetcher.clone(), &s.loader, s.limits)),
+                    taken: Default::default(),
+                    drawn: None,
                     text: None,
                     scroll_x: Default::default(),
                     hover: Default::default(),
                     chips: None,
+                    invite: None,
                 });
             }
         }
@@ -543,10 +681,16 @@ impl ReaderState {
             .filter(|(c, u)| **u && c.state == CardState::Expanded)
             .map(|(c, _)| c.id.to_string())
             .collect();
-        tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect()
+        let read = tracker.thread_opened(thread.as_str(), &expanded_unread, now).into_iter().map(|c| c.message_id).collect();
+        // What Find opens again is not the user opening it: marked read above.
+        if let Some(f) = finding {
+            self.find_resume(f);
+        }
+        read
     }
 
-    /// The app's appearance changed: re-open the expanded bodies in it.
+    /// The app's appearance changed: draw the open bodies in it. What was
+    /// chosen for each stays: pictures loaded once, opened quotes, plain text.
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark == Some(dark) {
             return;
@@ -556,11 +700,10 @@ impl ReaderState {
         if first {
             return;
         }
-        for c in self.cards.iter_mut().filter(|c| c.body.is_some()) {
-            c.body = None;
-            c.open(dark);
+        let now = settings(&shared().borrow(), dark);
+        for i in 0..self.cards.len() {
+            self.with_body(i, |b, p, s| b.set_settings(now.clone(), p, s));
         }
-        (0..self.cards.len()).for_each(|i| self.refind(i));
     }
 
     /// Messages the "After 2 s" setting marks read now.
@@ -712,11 +855,16 @@ impl ReaderState {
                 Effect::Redraw
             }
             LinkAction::ExpandQuotes => {
-                self.with_body(i, |b, p, s| b.expand_quotes(p, s));
+                self.expand_quotes(i);
                 Effect::Redraw
             }
             LinkAction::Ignore => Effect::None,
         }
+    }
+
+    /// Open card `i`'s quoted history (REQ-RDR-02).
+    pub(super) fn expand_quotes(&mut self, i: usize) {
+        self.with_body(i, |b, p, s| b.expand_quotes(p, s));
     }
 
     /// The user confirmed (true) or cancelled the lookalike link.
@@ -729,17 +877,26 @@ impl ReaderState {
 
     fn with_body(&mut self, i: usize, f: impl FnOnce(&mut OpenedBody, &mut RemotePolicy, &Services)) {
         let sh = shared();
-        let mut s = sh.borrow_mut();
-        let s = &mut *s;
-        let Some(parsed) = self.cards.get(i).map(|c| &c.parsed) else { return };
-        let gate = PlanGate::new(s.fetcher.as_ref(), parsed);
-        let svc = Services { engine: s.engine.as_ref(), fetcher: &gate, trackers: &s.trackers };
-        let mut policy = s.policy_for(self.cards[i].account.as_str());
-        if let Some(c) = self.cards.get_mut(i) {
-            if let Some(b) = c.body.as_mut() {
-                f(b, &mut policy, &svc);
-                c.invalidate();
-            }
+        let guard = sh.borrow();
+        let s = &*guard;
+        let Some(c) = self.cards.get_mut(i) else { return };
+        let mut failed = None;
+        if let Some(b) = c.body.as_mut() {
+            let mut policy = s.policy_for(c.account.as_str());
+            let landed = c.pictures.landed();
+            let (pictures, parsed) = (&c.pictures, &c.parsed);
+            failed = caught_now(|| {
+                let gate = PlanGate::new(pictures, parsed);
+                f(b, &mut policy, &Services { engine: s.engine.as_ref(), fetcher: &gate, trackers: &s.trackers });
+            })
+            .err();
+            c.taken.landed = landed;
+            c.invalidate();
+        }
+        drop(guard);
+        if let Some(place) = failed {
+            // Half changed: what was opened is not kept.
+            self.cards[i].give_up(&place, self.dark.unwrap_or(false));
         }
         self.refind(i);
     }
@@ -780,8 +937,63 @@ impl ReaderState {
         self.with_body(i, |b, p, s| b.show_plain(on, p, s));
     }
 
+    /// How many messages here can't be shown.
+    pub fn broken(&self) -> usize {
+        self.cards.iter().filter(|c| c.broken).count()
+    }
+
+    /// Work out what the drawing needs of each message's source, once and
+    /// before anything of it is drawn, so that a message it can't be done for
+    /// says so from its first frame.
+    pub fn work_out(&mut self, zone: &jiff::tz::TimeZone) {
+        let dark = self.dark.unwrap_or(false);
+        let thread = self.thread.clone().unwrap_or_else(|| ThreadId::new(""));
+        let any_open = self.cards.iter().any(|c| c.state == CardState::Expanded);
+        if self.metadata && self.cards.get(self.focus).is_some_and(|c| !c.panel_read) {
+            let r = caught_now(|| self.panel());
+            let c = &mut self.cards[self.focus];
+            c.panel_read = true;
+            if let Some(place) = r.err().filter(|_| !c.broken) {
+                c.give_up(&place, dark);
+            }
+        }
+        for c in self.cards.iter_mut().filter(|_| any_open) {
+            if c.invite.is_none() {
+                let r = caught_now(|| super::invite::of_message(&c.parsed, zone));
+                c.invite = Some(r.as_ref().ok().cloned().flatten());
+                if let Some(place) = r.err().filter(|_| !c.broken) {
+                    c.give_up(&place, dark);
+                }
+            }
+            if c.state != CardState::Expanded {
+                continue;
+            }
+            if c.chips.is_none() {
+                let r = caught_now(|| {
+                    // In the order the attachments area holds them, so chip k
+                    // here is chip k there (REQ-ATT-39).
+                    crate::attachments::meta::from_raw(&c.account, &c.id, &thread, "", c.date_ms, &c.parsed.raw)
+                        .into_iter()
+                        .map(|(r, b)| (crate::attachments::meta::chip_label(&r), r.size, crate::attachments::meta::is_invite(&r), crate::attachments::risk::assess(&r.filename, &r.declared_type, Some(&b))))
+                        .collect()
+                });
+                c.chips = Some(r.as_ref().cloned().unwrap_or_default());
+                if let Some(place) = r.err().filter(|_| !c.broken) {
+                    c.give_up(&place, dark);
+                }
+            }
+            if let Err(place) = caught_now(|| c.body_text()) {
+                c.give_up(&place, dark);
+            }
+        }
+    }
+
     /// The metadata panel for the focused card (REQ-RDR-19 to 24).
     pub fn metadata_panel(&self) -> Option<MetadataPanel> {
+        caught_now(|| self.panel()).ok()?
+    }
+
+    fn panel(&self) -> Option<MetadataPanel> {
         let c = self.cards.get(self.focus)?;
         let sh = shared();
         let s = sh.borrow();
@@ -793,11 +1005,23 @@ impl ReaderState {
         if self.raw.is_some() {
             self.raw = None;
         } else if let Some(c) = self.cards.get(self.focus) {
+            let source = RawSource::from_bytes(c.parsed.raw.clone());
+            // Each tab is worked out as it is drawn; whether it can be is
+            // tried here, once.
+            let apart = caught_now(|| {
+                fini_mime::raw::mime_tree(source.exact());
+                source.view(RawMode::Decoded);
+                for h in fini_mime::headers::parse_header_section(source.exact()).iter().filter(|h| h.is("Authentication-Results")) {
+                    fini_mime::authres::parse_auth_results(&h.value);
+                }
+            });
+            let whole = apart.is_err();
             self.raw = Some(RawView {
                 card: self.focus,
-                source: RawSource::from_bytes(c.parsed.raw.clone()),
-                mode: RawMode::Decoded,
-                tab: RawTab::Headers,
+                source,
+                mode: if whole { RawMode::Exact } else { RawMode::Decoded },
+                tab: if whole { RawTab::Source } else { RawTab::Headers },
+                whole,
                 subject: c.parsed.subject.clone().unwrap_or_default(),
                 saved: None,
             });
@@ -805,13 +1029,13 @@ impl ReaderState {
     }
 
     pub fn set_raw_tab(&mut self, tab: RawTab) {
-        if let Some(r) = self.raw.as_mut() {
+        if let Some(r) = self.raw.as_mut().filter(|r| !r.whole) {
             r.tab = tab;
         }
     }
 
     pub fn set_raw_mode(&mut self, mode: RawMode) {
-        if let Some(r) = self.raw.as_mut() {
+        if let Some(r) = self.raw.as_mut().filter(|r| !r.whole) {
             r.mode = mode;
         }
     }

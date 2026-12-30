@@ -35,20 +35,28 @@ pub struct SendReceipt {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SendError {
-    /// Retry later (network, 5xx, rate limit).
+    /// Not sent; retry later (no network, rate limit).
     Transient(String),
+    /// The request went out and no usable answer came back: the provider may
+    /// have the message. Look for it in Sent before another try (REQ-CMP-31).
+    Unconfirmed(String),
     /// The provider refused (4xx); surfaced to the user.
     Rejected(String),
     /// The account needs re-authentication.
     AuthExpired,
+    /// The message has a provider draft and the provider says that draft is
+    /// no more. Nothing was sent; a person decides (REQ-CMP-54).
+    DraftGone,
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SendError::Transient(m) => write!(f, "send failed, will retry: {m}"),
+            SendError::Unconfirmed(m) => write!(f, "not sure it was sent: {m}"),
             SendError::Rejected(m) => write!(f, "send rejected: {m}"),
             SendError::AuthExpired => f.write_str("send failed: sign in again"),
+            SendError::DraftGone => f.write_str("not sent: its draft is no longer there"),
         }
     }
 }

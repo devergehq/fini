@@ -9,13 +9,19 @@
 //! keymap on the first press (REQ-RDR-06).
 
 pub mod fetch;
+pub mod find;
+pub mod invite;
+pub mod pictures;
 pub mod select;
+pub mod sender;
 pub mod source;
 pub mod state;
 
 use crate::menus::model::MenuState;
 use crate::areas::{Area, Slot};
-use crate::views::main::model::WindowModel;
+use crate::state::layout::Mode;
+use crate::state::text::TextBuffer;
+use crate::views::main::model::{Pane, WindowModel};
 use crate::views::main::MainView;
 use gpui::{AnyElement, Context};
 use fini_mime::raw::RawMode;
@@ -32,6 +38,9 @@ pub use state::{shared, ReaderShared};
 /// Commands the reader handles itself.
 pub const METADATA: &str = "fini.view.metadata";
 pub const RAW_SOURCE: &str = "fini.view.raw_source";
+pub const FIND: &str = "fini.find";
+pub const FIND_NEXT: &str = "fini.find_next";
+pub const FIND_PREVIOUS: &str = "fini.find_previous";
 pub const LOAD_IMAGES: &str = "fini.view.load_images";
 pub const ORIGINAL_COLOURS: &str = "fini.view.original_colours";
 
@@ -78,6 +87,11 @@ pub struct ReaderArea {
     /// The metadata panel's measured height down to its Thread row (D153);
     /// 0 until the first layout.
     pub(crate) metadata_fit: Rc<std::cell::Cell<f32>>,
+    /// The calendar consent sheet was asked for in this window.
+    pub(crate) consent: std::cell::Cell<bool>,
+    /// The last frame drew this reader's questions (a link's real address,
+    /// Open in browser), so they may have the keys.
+    pub asking: std::cell::Cell<bool>,
 }
 
 impl Default for ReaderArea {
@@ -85,7 +99,7 @@ impl Default for ReaderArea {
         let state = Rc::new(RefCell::new(ReaderState::default()));
         state.borrow_mut().metadata = shared().borrow().metadata_on_open;
         shared().borrow_mut().windows.push(Rc::downgrade(&state));
-        ReaderArea { state, metadata_fit: Rc::default() }
+        ReaderArea { state, metadata_fit: Rc::default(), consent: Default::default(), asking: Default::default() }
     }
 }
 
@@ -106,6 +120,23 @@ impl ReaderArea {
 
 fn area(w: &WindowModel) -> Option<&ReaderArea> {
     w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<ReaderArea>())
+}
+
+/// Whether Find is open on the conversation this window shows.
+pub fn finding(w: &WindowModel) -> bool {
+    let Some(a) = area(w) else { return false };
+    let s = a.state.borrow();
+    s.find.as_ref().is_some_and(|f| Some(&f.thread) == w.focused_thread().as_ref())
+}
+
+/// The Find bar's Close button. Esc does it from the field or the reader.
+pub fn close_find(w: &mut WindowModel) {
+    if let Some(a) = area(w) {
+        a.state.borrow_mut().find_close();
+    }
+    if w.focus == Pane::Find {
+        w.focus = Pane::Reader;
+    }
 }
 
 /// The message in focus in this window's reader, while it shows `thread`.
@@ -134,9 +165,9 @@ pub fn shows_original(switched: bool) -> bool {
 }
 
 /// What the menus take from the reader: when it changes, they are built again.
-pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool)> {
+pub fn menu_facts(w: &WindowModel) -> Option<(fini_core::ids::ThreadId, usize, usize, bool, bool)> {
     let s = area(w)?.state.borrow();
-    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote()))
+    Some((s.thread.clone()?, s.focus, s.cards.len(), s.can_load_remote(), s.find_active()))
 }
 
 impl Area for ReaderArea {
@@ -164,13 +195,13 @@ impl Area for ReaderArea {
         state.first_message = s.focus == 0;
         state.last_message = s.focus + 1 >= s.cards.len();
         state.blocked_remote = s.can_load_remote();
+        state.active_find |= s.find_active();
     }
 
-    fn run(&mut self, w: &mut WindowModel, cmd: &str, _arg: Option<&str>) -> bool {
-        if w.focused_thread().is_none() {
-            return false;
-        }
+    fn run(&mut self, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> bool {
+        let Some(thread) = w.focused_thread() else { return false };
         let mut s = self.state.borrow_mut();
+        let finding = s.find.as_ref().is_some_and(|f| f.thread == thread);
         match cmd {
             METADATA => {
                 s.metadata = !s.metadata;
@@ -178,6 +209,28 @@ impl Area for ReaderArea {
             }
             RAW_SOURCE => {
                 s.toggle_raw();
+                true
+            }
+            // Opens the bar with an empty field; on an open one, what is typed
+            // is selected, to type over.
+            FIND => {
+                if let Some(q) = arg {
+                    w.find = TextBuffer::new(q);
+                } else if finding {
+                    let n = w.find.text.chars().count();
+                    w.find.select(0..n);
+                } else {
+                    w.find = TextBuffer::default();
+                }
+                s.find_open(thread, Some(&w.find.text));
+                // Where the reader is not shown, the conversation opens.
+                w.stacked_open |= w.mode() == Mode::Stacked;
+                w.focus = Pane::Find;
+                true
+            }
+            FIND_NEXT | FIND_PREVIOUS if finding => {
+                s.find_open(thread, Some(&w.find.text));
+                s.find_step(cmd == FIND_NEXT);
                 true
             }
             LOAD_IMAGES => {
@@ -214,12 +267,21 @@ impl Area for ReaderArea {
                 s.export_warning = None;
                 true
             }
+            "fini.escape" | "fini.back" if finding && matches!(w.focus, Pane::Find | Pane::Reader) => {
+                s.find_close();
+                w.focus = Pane::Reader;
+                true
+            }
             _ => false,
         }
     }
 
     fn render(&self, slot: Slot, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
-        (slot == Slot::Reader).then(|| crate::views::reader::render(self, w, cx))
+        match slot {
+            Slot::Reader => Some(crate::views::reader::render(self, w, cx)),
+            Slot::Overlay if self.consent.get() => crate::views::reader::invite::sheet(w, cx),
+            _ => None,
+        }
     }
 }
 
@@ -246,6 +308,11 @@ pub fn classified_as(message: &fini_core::ids::MessageId, shell_class: Option<fi
                     return Some(format!("Classified as {} · Reclassified by you as {}", c.short_name(), c.short_name()));
                 }
                 let c = &m.classification;
+                if m.unsorted {
+                    let waits = t.inbox.message(&k).is_some_and(|x| x.in_inbox() && x.labels.contains(&fini_core::label::Label::Screener));
+                    let place = if waits { "the Screener" } else { c.class.short_name() };
+                    return Some(format!("Shown in {place} · {}", c.reason));
+                }
                 return Some(format!("Classified as {} · {}", c.class.short_name(), c.reason));
             }
         }
@@ -315,12 +382,14 @@ pub fn bodies_failed(failed: &[(fini_core::ids::AccountId, fini_core::ids::Messa
 }
 
 /// When each account last synced. An account that has synced since a failure
-/// is back online: what failed is asked for again if it is on screen.
-pub fn accounts_synced(ok: std::collections::HashMap<fini_core::ids::AccountId, u64>) {
+/// is back online: what failed is asked for again if it is on screen, or if a
+/// reply or forward still lacks it (`lacked`).
+pub fn accounts_synced(ok: std::collections::HashMap<fini_core::ids::AccountId, u64>, lacked: Vec<(fini_core::ids::AccountId, fini_core::ids::MessageId)>) {
     if shared().borrow().remote.synced == ok {
         return;
     }
-    let on_screen: std::collections::HashSet<_> = states().iter().flat_map(|s| s.borrow().cards.iter().map(|c| (c.account.clone(), c.id.clone())).collect::<Vec<_>>()).collect();
+    let mut on_screen: std::collections::HashSet<_> = states().iter().flat_map(|s| s.borrow().cards.iter().map(|c| (c.account.clone(), c.id.clone())).collect::<Vec<_>>()).collect();
+    on_screen.extend(lacked);
     let due = {
         let sh = shared();
         let r = &mut sh.borrow_mut().remote;
@@ -361,6 +430,7 @@ pub fn set_remote_mode(mode: fini_render::remote::RemoteMode) -> bool {
         }
         s.policy.mode = mode;
     }
+    pictures::forget(None);
     for st in states() {
         st.borrow_mut().thread = None;
     }
@@ -394,6 +464,7 @@ pub fn apply_remote_settings(s: &crate::settings::Settings) -> bool {
     };
     let mode = set_remote_mode(s.remote_mode());
     if rows.is_some() && !mode {
+        pictures::forget(None);
         for st in states() {
             st.borrow_mut().thread = None;
         }

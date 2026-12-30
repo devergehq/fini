@@ -74,7 +74,7 @@ fn file(h: &Harness) -> Value {
 }
 
 #[gpui::test]
-fn set_01_cmd_comma_twice_shows_one_900pt_window_with_ten_panes(cx: &mut TestAppContext) {
+fn set_01_cmd_comma_twice_shows_one_900pt_window_with_eleven_panes(cx: &mut TestAppContext) {
     let _h = setup(cx, "set01", |_| {});
     cx.update(sv::open);
     cx.update(sv::open); // the second ⌘, before the first window is up
@@ -89,7 +89,7 @@ fn set_01_cmd_comma_twice_shows_one_900pt_window_with_ten_panes(cx: &mut TestApp
     let (_h, mut vcx) = open(cx);
     let xs: Vec<f32> = Pane::ALL.iter().map(|p| f32::from(vcx.debug_bounds(sel(format!("pane-{}", p.id()))).unwrap().origin.x)).collect();
     assert!(xs.windows(2).all(|w| w[0] < w[1]), "toolbar order: {xs:?}");
-    assert_eq!(xs.len(), 10);
+    assert_eq!(xs.len(), 11);
 }
 
 #[gpui::test]
@@ -502,8 +502,8 @@ mod add_account {
         click(&mut vcx, "add-ownership-client");
         click(&mut vcx, "add-confirm");
         assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap(), "the sheet closes on Confirm");
-        let account = fini_core::AccountId::new("google-1");
-        let a = h.shared.borrow().settings.account("google-1").cloned().expect("in Settings");
+        let account = h.shared.borrow().settings.accounts[0].account_id();
+        let a = h.shared.borrow().settings.account(account.as_str()).cloned().expect("in Settings");
         assert_eq!((a.address.as_str(), a.ownership()), ("pat@example.com", Ownership::Client));
         assert_eq!(file(&h)["accounts"][0]["address"], json!("pat@example.com"), "written to settings.json");
 
@@ -534,7 +534,7 @@ mod add_account {
         click(&mut vcx, "account-remove");
         assert!(has(&mut vcx, "remove-confirm"));
         click(&mut vcx, "remove-confirm-button");
-        assert!(h.shared.borrow().settings.account("google-1").is_none());
+        assert!(h.shared.borrow().settings.account(account.as_str()).is_none());
         runtime::runtime().block_on(integ.tick(1_765_400_000_000));
         runtime::mirror_if_changed(&integ.hub, &h.shared, 0);
         assert!(!integ.accounts.contains_key(&account));
@@ -840,7 +840,7 @@ fn p6_accounts_pane_is_full_width_rows_with_status_and_a_chooser_below(cx: &mut 
     let (_sh, mut vcx) = open(cx);
     pane(&mut vcx, Pane::Accounts);
     let keys = [
-        "description", "short-label", "colour", "ownership", "include-in-unified-views", "sync-this-account", "send-as-addresses",
+        "description", "colour", "ownership", "include-in-unified-views", "sync-this-account", "send-as-addresses",
         "screen-first-time-senders", "default-from-address", "oauth-client", "status", "re-authenticate-", "full-resync-", "revoke-access-and-remove-",
     ];
     let mut last_bottom = 0.0f32;
@@ -1085,4 +1085,130 @@ fn set_02_the_shortcut_bar_follows_its_setting_in_open_windows(cx: &mut TestAppC
     by_hand(cx, false);
     assert_eq!(bars(cx), [false, false], "the setting changed, so it wins in both");
     assert!(!menu_shows_bar(cx), "the View menu follows without a command");
+}
+
+// ------------------------------------------------------------- questions from the keyboard
+
+fn keys(vcx: &mut VisualTestContext, k: &str) {
+    vcx.simulate_keystrokes(k);
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn remove_account_is_never_one_enter_away(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-keys", accounts);
+    let n = h.shared.borrow().settings.accounts.len();
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    for k in ["enter", "escape"] {
+        click(&mut vcx, "account-remove");
+        assert!(has(&mut vcx, "ring-remove-cancel"), "Cancel is the default");
+        // Nothing typed reaches the search field or the panes behind.
+        keys(&mut vcx, "x down cmd-]");
+        assert!(has(&mut vcx, "remove-confirm"));
+        keys(&mut vcx, k);
+        assert!(!has(&mut vcx, "remove-confirm"), "{k}");
+        assert_eq!(h.shared.borrow().settings.accounts.len(), n, "{k}");
+    }
+    click(&mut vcx, "account-remove");
+    keys(&mut vcx, "tab");
+    assert!(has(&mut vcx, "ring-remove-confirm-button"));
+}
+
+#[gpui::test]
+fn add_account_answers_to_tab_and_escape(cx: &mut TestAppContext) {
+    use fini_app::accounts::Step;
+    let _h = setup(cx, "add-keys", accounts);
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-add");
+    assert!(has(&mut vcx, "ring-add-continue"));
+    keys(&mut vcx, "tab enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap(), "Tab to Cancel, Enter");
+    // While the browser is open, Enter must not break off the sign-in.
+    let step = |vcx: &mut VisualTestContext, s: Step| {
+        sh.update(vcx, |v, _, cx| {
+            let mut a = fini_app::accounts::AddAccount::new();
+            a.step = s;
+            v.adding = Some(a);
+            cx.notify();
+        })
+        .unwrap();
+        vcx.run_until_parked();
+    };
+    step(&mut vcx, Step::Waiting { account: "a3".into() });
+    keys(&mut vcx, "enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_some()).unwrap());
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap());
+    // In a field, Escape and Enter are the field's first.
+    step(&mut vcx, Step::Client { client_id: String::new(), client_secret: String::new() });
+    assert!(has(&mut vcx, "ring-add-client-continue"));
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.adding.is_none()).unwrap());
+}
+
+#[gpui::test]
+fn a_new_rule_is_previewed_with_enter_and_dropped_with_escape(cx: &mut TestAppContext) {
+    let _h = setup(cx, "rule-keys", |_| {});
+    let (sh, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::InboxTriage);
+    // Its button is greyed until rules can be saved.
+    sh.update(&mut vcx, |v, _, cx| {
+        v.rule = Some(fini_app::settings::rules::RuleDraft { field: fini_app::settings::rules::Field::Header, header: "List-Id".into(), value: String::new(), class: MailClass::Notification });
+        cx.notify();
+    })
+    .unwrap();
+    vcx.run_until_parked();
+    assert!(has(&mut vcx, "ring-rule-preview"));
+    keys(&mut vcx, "enter");
+    assert!(sh.update(&mut vcx, |v, _, _| v.preview.is_some()).unwrap(), "previewed");
+    keys(&mut vcx, "escape");
+    assert!(sh.update(&mut vcx, |v, _, _| v.rule.is_none() && v.preview.is_none()).unwrap());
+}
+
+/// The question before a removal says what is only on this Mac, and only
+/// then. Enter is Cancel.
+#[gpui::test]
+fn sec_29_remove_account_names_unsent_text(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-unsent", accounts);
+    let n = h.shared.borrow().settings.accounts.len();
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-remove");
+    assert!(!has(&mut vcx, "remove-unsent"));
+    keys(&mut vcx, "escape");
+    let eng = fini_app::compose::engine(&h.shared);
+    {
+        let mut e = eng.borrow_mut();
+        for a in ["a", "b"] {
+            let id = e.new_message(&a.into());
+            e.get_mut(id).unwrap().body = "Only here".into();
+            e.edited(id);
+        }
+    }
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-unsent"));
+    keys(&mut vcx, "enter");
+    assert!(!has(&mut vcx, "remove-confirm"));
+    assert_eq!(h.shared.borrow().settings.accounts.len(), n);
+    assert_eq!(eng.borrow().composers.len(), 2);
+}
+
+/// So does it for a signature with content, and only then (D203).
+#[gpui::test]
+fn sec_29_remove_account_names_its_signature(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-signature", accounts);
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-confirm") && !has(&mut vcx, "remove-signatures"), "an empty one is not named");
+    keys(&mut vcx, "escape");
+    h.shared.borrow_mut().settings.set_signature("a", "pat@example.com", "<b>Pat</b>").unwrap();
+    let before = h.shared.borrow().settings.clone();
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-signatures"));
+    keys(&mut vcx, "enter");
+    assert!(!has(&mut vcx, "remove-confirm"));
+    assert_eq!(h.shared.borrow().settings, before);
 }

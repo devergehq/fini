@@ -68,7 +68,8 @@ impl Backend for HubBackend {
                 let info = t.inbox.accounts.get(&id)?;
                 let account = SearchAccount {
                     id: id.clone(),
-                    name: if info.short_name.is_empty() { info.account.display_name.clone() } else { info.short_name.clone() },
+                    name: info.name.clone(),
+                    words: vec![info.account.display_name.clone(), info.search_word.clone()],
                     address: info.account.email.clone(),
                     storage: info.account.state_storage,
                     aliases: aliases.get(&id).cloned().unwrap_or_default(),

@@ -41,6 +41,7 @@ fn plt_15_plt_23_a_copy_with_its_own_folder_leaves_the_installed_one_alone() {
     assert_eq!((&paths.data_dir, &paths.cache_dir), (&library.join("Application Support/Fini"), &library.join("Caches/Fini")));
     assert_eq!(settings::support_dir(), library.join("Application Support/Fini"));
     assert_eq!(fini_platform::log::default_dir(), Some(library.join("Logs/Fini")));
+    assert_eq!(fini_platform::update::check::cache_root(), Some(library.join("Caches/au.com.deverge.fini/updates")));
     let secrets = MemorySecretStore::new();
     let installed = Storage::new(Arc::new(Store::open(paths, &secrets).unwrap()), Arc::new(RecordingDesktop::default()), home.path().join("Downloads"));
     let mut hands = fini_store::DecryptDir::start_session(installed.decrypt.join("w0")).unwrap();
@@ -51,6 +52,7 @@ fn plt_15_plt_23_a_copy_with_its_own_folder_leaves_the_installed_one_alone() {
     std::env::set_var("FINI_SUPPORT_DIR", own.path());
     fini_platform::log::init(&fini_platform::log::default_dir().unwrap()).unwrap();
     tracing::info!("started");
+    assert_eq!(fini_platform::update::check::cache_root(), Some(own.path().join("cache/updates")));
     let second = Storage::new(Arc::new(Store::open(accounts::store_paths(), &MemorySecretStore::new()).unwrap()), Arc::new(RecordingDesktop::default()), own.path().join("Downloads"));
     let raw = second.raw.put("m1", b"Subject: Hello\r\n\r\nHello");
     assert!(raw.is_ok());

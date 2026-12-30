@@ -305,12 +305,3 @@ pub fn provider_verdict(headers: &[Header], rule: &TrustRule) -> ProviderVerdict
         .collect();
     ProviderVerdict { boundary, trusted, claimed }
 }
-
-/// REQ-SEC-15: DMARC `fail`, or SPF and DKIM both failing, from the trusted
-/// verdict only.
-pub fn is_auth_failure(v: &ProviderVerdict) -> bool {
-    match v.results() {
-        None => false,
-        Some(r) => r.dmarc == Some(AuthResult::Fail) || (r.spf == Some(AuthResult::Fail) && r.dkim == Some(AuthResult::Fail)),
-    }
-}

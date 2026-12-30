@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,12 +19,14 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSSpellChecker, NSStatusBar, NSStatusItem, NSWorkspace};
 use objc2_foundation::{
-    NSActivityOptions, NSAppleEventManager, NSBundle, NSError, NSObjectProtocol, NSProcessInfo,
+    NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSError, NSFileManager, NSObjectProtocol, NSProcessInfo, NSSet,
     NSString, NSURL,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+    UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSettings,
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
@@ -39,7 +41,7 @@ use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, Sec
 use crate::ipc::unix;
 use crate::secrets::{parse_item_account, KeychainAttr, KeychainSpec, SecretKey, SecretStore, SecretStoreError, SecretValue};
 use crate::{
-    identity, ActivityGuard, IpcListener, IpcStream, NotificationClickHandler, NotificationStatus, PlatformError,
+    identity, ActivityGuard, IpcListener, IpcStream, NotificationAction, NotificationClickHandler, NotificationStatus, PlatformError,
     PlatformServices, PowerState, Result, ServiceStatus, StatusCounts, UserNotification,
 };
 
@@ -216,11 +218,19 @@ impl PlatformServices for MacPlatform {
         set_service(&send_agent_service(), false, "SMAppService.agent")
     }
 
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>> {
+    fn default_mail_handler(&self) -> Result<Option<crate::MailHandler>> {
         let url = NSURL::URLWithString(&NSString::from_str("mailto:"))
             .ok_or_else(|| os_err(-1, "NSURL mailto:"))?;
         let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url);
-        Ok(app.and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())))
+        Ok(app.and_then(|u| u.path()).map(|p| {
+            let name = NSFileManager::defaultManager().displayNameAtPath(&p).to_string();
+            let id = NSBundle::bundleWithPath(&p).and_then(|b| b.bundleIdentifier());
+            crate::MailHandler {
+                // Finder can be set to show the ending.
+                name: name.strip_suffix(".app").unwrap_or(&name).to_string(),
+                is_fini: id.is_some_and(|i| i.to_string() == crate::identity::BUNDLE_ID),
+            }
+        }))
     }
 
     fn make_default_mail_handler(&self) -> Result<()> {
@@ -341,8 +351,11 @@ impl PlatformServices for MacPlatform {
             content.setSubtitle(&NSString::from_str(sub));
         }
         content.setBody(&NSString::from_str(&n.body));
-        if n.sound {
-            content.setSound(Some(&UNNotificationSound::defaultSound()));
+        if let Some(s) = &n.sound {
+            content.setSound(Some(&notification_sound(s)));
+        }
+        if !n.actions.is_empty() {
+            content.setCategoryIdentifier(&NSString::from_str(&register_category(&n.actions)));
         }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&n.id), &content, None);
         let id = n.id.clone();
@@ -352,6 +365,15 @@ impl PlatformServices for MacPlatform {
             }
         });
         UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, Some(&done));
+        Ok(())
+    }
+
+    fn withdraw_notification(&self, id: &str) -> Result<()> {
+        if !in_app_bundle() {
+            return Err(PlatformError::NotInAppBundle);
+        }
+        let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+        UNUserNotificationCenter::currentNotificationCenter().removeDeliveredNotificationsWithIdentifiers(&ids);
         Ok(())
     }
 
@@ -387,9 +409,12 @@ objc2::define_class!(
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, completion: &block2::DynBlock<dyn Fn()>) {
             let id = response.notification().request().identifier().to_string();
+            let action = response.actionIdentifier().to_string();
+            // SAFETY: constant strings of the framework.
+            let (default, dismiss) = unsafe { (UNNotificationDefaultActionIdentifier.to_string(), UNNotificationDismissActionIdentifier.to_string()) };
             let handler = CLICK_HANDLER.lock().unwrap().clone();
-            if let Some(h) = handler {
-                h(&id);
+            if let Some(h) = handler.filter(|_| action != dismiss) {
+                h(&id, (action != default).then_some(action.as_str()));
             }
             completion.call(());
         }
@@ -411,6 +436,38 @@ fn install_notification_delegate() {
         UNUserNotificationCenter::currentNotificationCenter().setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         std::mem::forget(delegate);
     });
+}
+
+/// Registers the set of buttons with the system once and returns its category.
+/// The call replaces every category, so the ones already registered go with it.
+fn register_category(actions: &[NotificationAction]) -> String {
+    static KNOWN: std::sync::Mutex<Vec<(String, Vec<NotificationAction>)>> = std::sync::Mutex::new(Vec::new());
+    let name = actions.iter().map(|a| format!("{}={}", a.id, a.label)).collect::<Vec<_>>().join("|");
+    let mut known = KNOWN.lock().unwrap();
+    if known.iter().any(|(n, _)| *n == name) {
+        return name;
+    }
+    known.push((name.clone(), actions.to_vec()));
+    let all: Vec<Retained<UNNotificationCategory>> = known
+        .iter()
+        .map(|(n, actions)| {
+            let buttons: Vec<Retained<UNNotificationAction>> = actions
+                .iter()
+                .map(|a| {
+                    let o = if a.opens_app { UNNotificationActionOptions::Foreground } else { UNNotificationActionOptions::empty() };
+                    UNNotificationAction::actionWithIdentifier_title_options(&NSString::from_str(a.id), &NSString::from_str(&a.label), o)
+                })
+                .collect();
+            UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                &NSString::from_str(n),
+                &NSArray::from_retained_slice(&buttons),
+                &NSArray::new(),
+                UNNotificationCategoryOptions::empty(),
+            )
+        })
+        .collect();
+    UNUserNotificationCenter::currentNotificationCenter().setNotificationCategories(&NSSet::from_retained_slice(&all));
+    name
 }
 
 fn utf16_to_byte(text: &str, utf16_index: usize) -> usize {
@@ -575,8 +632,26 @@ impl SecretStore for KeychainSecretStore {
     }
 }
 
+/// macOS looks a named sound up as a file, `/System/Library/Sounds` included,
+/// and plays its default when there is none.
+fn notification_sound(s: &crate::Sound) -> Retained<UNNotificationSound> {
+    match s {
+        crate::Sound::Default => UNNotificationSound::defaultSound(),
+        crate::Sound::Named(n) => UNNotificationSound::soundNamed(&NSString::from_str(&format!("{n}.aiff"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_28_a_named_sound_is_not_the_default_one() {
+        use crate::Sound;
+        let glass = super::notification_sound(&Sound::Named("Glass".into()));
+        assert_eq!(glass, super::notification_sound(&Sound::Named("Glass".into())));
+        assert_ne!(glass, super::notification_sound(&Sound::Default));
+        assert!(std::path::Path::new("/System/Library/Sounds/Glass.aiff").exists());
+    }
+
     use super::*;
     use crate::secrets::SecretKind;
 
@@ -600,7 +675,7 @@ mod tests {
         assert!(power.thermal_state <= 3);
         // Some application is always registered for mailto: (Mail.app at least).
         let handler = p.default_mail_handler().unwrap().expect("a mailto handler");
-        assert!(handler.to_string_lossy().ends_with(".app"));
+        assert!(!handler.name.is_empty() && !handler.name.contains('/') && !handler.name.ends_with(".app"), "{handler:?}");
         // Outside a bundle, Fini cannot make itself the handler, and says why.
         assert!(matches!(p.make_default_mail_handler(), Err(PlatformError::NotInAppBundle)));
         // Badge calls off the main thread are refused rather than crashing AppKit.

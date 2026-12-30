@@ -110,3 +110,82 @@ async fn plt_17_gmail_send_maps_draft_thread_and_errors() {
     *gmail.fail_status.lock().unwrap() = Some(503);
     assert!(matches!(fini_core::send(&human, &p, msg("x")).await, Err(SendError::Transient(_))));
 }
+
+/// The conversation a reply answers was deleted for good: the reply goes out
+/// once, on its own. Its headers still name what it answers.
+#[tokio::test]
+async fn a_reply_is_sent_once_when_its_conversation_is_gone() {
+    let human = HumanCaller::for_tests();
+    // Google does not document which of the two it answers.
+    for status in [404, 400] {
+        let gmail = MockGmail::start();
+        let p = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+        gmail.gone_threads.lock().unwrap().push(("thread-9".into(), status));
+        let mut reply = msg("re");
+        reply.thread = Some("thread-9".into());
+        let bytes = reply.rfc822.clone();
+        fini_core::send(&human, &p, reply).await.unwrap();
+        assert_eq!(gmail.sent_raw(), vec![bytes], "{status}");
+        assert!(gmail.sent()[0].body.get("threadId").is_none());
+    }
+}
+
+/// Whether the message may have gone: only a connection that never came about,
+/// or a clear refusal, says that it has not (REQ-CMP-31).
+#[tokio::test]
+async fn cmp_31_a_send_cut_off_is_unconfirmed_and_one_that_never_left_is_not() {
+    let human = HumanCaller::for_tests();
+    let ms = std::time::Duration::from_millis;
+    let limits = fini_http::Limits { connect: ms(2_000), silence: ms(300), answer: ms(300) };
+    let gmail = MockGmail::start();
+    let to = |url: String| GmailSendProvider::with_base_url(url, Arc::new(StaticTokens("ya29.fake"))).with_limits(limits);
+    let p = to(gmail.url.clone());
+    for how in [&gmail.drop_reply, &gmail.stall_reply] {
+        *how.lock().unwrap() = true;
+        let r = fini_core::send(&human, &p, msg("x")).await;
+        assert!(matches!(r, Err(SendError::Unconfirmed(_))), "{r:?}");
+        *how.lock().unwrap() = false;
+    }
+    for (status, unconfirmed) in [(500, true), (502, true), (504, true), (503, false), (429, false)] {
+        *gmail.fail_status.lock().unwrap() = Some(status);
+        let r = fini_core::send(&human, &p, msg("x")).await;
+        assert!(if unconfirmed { matches!(r, Err(SendError::Unconfirmed(_))) } else { matches!(r, Err(SendError::Transient(_))) }, "{status}: {r:?}");
+    }
+    let r = fini_core::send(&human, &to(offline_url()), msg("x")).await;
+    assert!(matches!(&r, Err(SendError::Transient(m)) if m == "network: no connection"), "{r:?}");
+}
+
+/// This queue cannot look in Sent.
+#[tokio::test]
+async fn cmp_31_the_plain_queue_never_repeats_an_unconfirmed_send() {
+    let human = HumanCaller::for_tests();
+    let gmail = MockGmail::start();
+    let p = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    *gmail.drop_reply.lock().unwrap() = true;
+    let mut outbox = Outbox::default();
+    let id = outbox.enqueue(&human, msg("one"), 0);
+    assert_eq!(outbox.flush(&human, &p, 1).await.failed, [id]);
+    *gmail.drop_reply.lock().unwrap() = false;
+    outbox.flush(&human, &p, 2).await;
+    assert_eq!(gmail.sent().len(), 1);
+    assert_eq!(outbox.items()[0].state, OutboxState::Failed("not sure it was sent: the connection failed".into()));
+}
+
+/// Hundreds of tests start a mock: they share one server, whose threads are few, and each
+/// still has its own mail and its own faults.
+#[tokio::test]
+async fn mocks_share_one_server_and_nothing_else() {
+    let human = HumanCaller::for_tests();
+    let mocks: Vec<_> = (0..20).map(|_| MockGmail::start()).collect();
+    let servers: std::collections::BTreeSet<_> = mocks.iter().map(|m| m.url.split('/').nth(2).unwrap()).collect();
+    assert_eq!(servers.len(), 1);
+    let to = |i: usize| GmailSendProvider::with_base_url(mocks[i].url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    *mocks[3].fail_status.lock().unwrap() = Some(503);
+    for i in [2, 3, 4] {
+        assert_eq!(fini_core::send(&human, &to(i), msg(&format!("to {i}"))).await.is_ok(), i != 3);
+    }
+    let got: Vec<usize> = mocks.iter().map(|m| m.sent().len()).collect();
+    assert_eq!(got.iter().sum::<usize>(), 2);
+    assert_eq!((got[2], got[4]), (1, 1));
+    assert!(String::from_utf8(mocks[4].sent_raw().remove(0)).unwrap().contains("Subject: to 4"));
+}

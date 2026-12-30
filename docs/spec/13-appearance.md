@@ -37,7 +37,7 @@ Contrast ratios are WCAG 2.x relative-luminance ratios, `(L1 + 0.05) / (L2 + 0.0
 | `bg.critical.tint` | `#FDECEA` | `#3A1F1E` | Auth-expired banner, Critical chip, Critical band header |
 | `bg.warning.tint` | `#FDF3E1` | `#33291A` | Provider-error and rate-limit banner, "possibly critical" marker |
 | `bg.agent.tint` | `#F3F1FA` | `#24222C` | Agent summary block above a message body (RDR) |
-| `bg.badge` | `#EDEDF0` | `#2E2E32` | Neutral badges: "new sender", account short label |
+| `bg.badge` | `#EDEDF0` | `#2E2E32` | Neutral badges: "new sender", the account filter token |
 | `bg.overlay.scrim` | `#000000` at 24 % | `#000000` at 48 % | Behind the palette and modal sheets |
 | `border.subtle` | `#E5E5EA` | `#2C2C2F` | Hairline pane dividers (decorative, exempt from 3:1) |
 | `border.strong` | `#86868C` | `#77777E` | Input outlines, checkbox borders |
@@ -172,7 +172,7 @@ Indigo, Teal and Sky are offered only as manual choices.
 
 ### Account colours
 
-Each account gets one colour, shown as a 6 pt dot on list rows, a 3 pt bar in the sidebar account section, and a 6 pt dot beside the short label in compose's From field. The colour is a non-text marker (3:1). The short label itself is drawn in `text.secondary` on `bg.badge`, so the colour is never used as text.
+Each account gets one colour, shown as a 6 pt dot on list rows, a 3 pt bar in the sidebar account section, and a 6 pt dot beside the address in compose's From field. The colour is a non-text marker (3:1). The account's name is drawn in a text colour, so the account's colour is never used as text.
 
 Two limits keep account colours apart from the accent and from Critical, measured with CIEDE2000 (ΔE00, computed from CIELAB D65):
 
@@ -196,7 +196,7 @@ Auto-assigned in this order; the person can reassign in Settings › Accounts. R
 
 The light-theme "lowest" column is set by the Pink selection tint (Ochre on it is 3.08, the lowest of all); the dark one by Fini Blue's (Umber 3.21). Against `critical.text` the closest is Mauve dark at ΔE00 21.2. Between account colours the closest pair is ΔE00 12.5 (Ochre and Mustard, light). Hues run from 36° (Umber, light) to 315° (Orchid, light); Umber dark at 30° is the nearest to the band edge.
 
-The old Blue and Orange are gone: Blue was ΔE00 3.2 from Fini Blue, and Orange (17°) sat inside the red family. Colour is never the only cue: the 2–4 letter short label (`DEV`, `ME`, `ACME`) is shown beside every account marker, and its tooltip shows the full address. This covers colour-blind users and more than eight accounts.
+The old Blue and Orange are gone: Blue was ΔE00 3.2 from Fini Blue, and Orange (17°) sat inside the red family. Colour is never the only cue: the account's name is beside its marker or in the marker's tooltip, with the full address, and VoiceOver reads it with every row (D215). This covers colour-blind users and more than eight accounts.
 
 ### Typography
 
@@ -324,8 +324,8 @@ The heuristic in mode 1 runs on the sanitised DOM produced by RDR, so it works w
   Acceptance: In the Unified Inbox frame with three accounts using the first three palette colours, every pixel cluster within ΔE00 5 of `accent.fill` or `accent.text` belongs to one of those five element types or to the design frames' Blue account dot (colour 3, D130), and no dot of colours 4–8 falls within it.
 - **REQ-APP-07** Settings › Appearance offers Fini Blue plus the seven alternative sets in this file and "Follow system accent", which maps the nine macOS accent values by the fixed table.
   Acceptance: Selecting each of the eight sets and running `theme_contrast` passes for all eight; setting the macOS accent to Red with Follow system on selects the Pink set, and Orange and Yellow select Graphite.
-- **REQ-APP-08** Each account has an auto-assigned colour from the eight-colour palette, in the listed order, plus a 2–4 character short label. In the list the account's dot is the marker, as the design draws it; its tooltip gives the short label and the full address (D133).
-  Acceptance: Adding three accounts assigns Teal, Orange and Blue; every unified-list row shows the account's dot, and the dot's tooltip shows the short label and the full address.
+- **REQ-APP-08** Each account has an auto-assigned colour from the eight-colour palette, in the listed order, and one name, its Description (D215). In the list the account's dot is the marker, as the design draws it; its tooltip gives the name and the full address (D133).
+  Acceptance: Adding three accounts assigns Teal, Orange and Blue; every unified-list row shows the account's dot, and the dot's tooltip shows the name and the full address.
 - **REQ-APP-09** Three density modes (Compact, Comfortable, Roomy) set row, sidebar and footer heights to the density table's values multiplied by the text-size factor, keep the toolbar at 52 pt, and Comfortable is the default.
   Acceptance: At 13 pt, switching density measures list rows of 32, 79 and 98 pt and a 44 pt toolbar each time; at 18 pt, Comfortable rows measure 109 pt and the subject and snippet lines are not clipped.
 - **REQ-APP-10** UI text uses the bundled Inter on every platform, and headers, raw source and Message-IDs use the monospace token, the bundled JetBrains Mono (D130).

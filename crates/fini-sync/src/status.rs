@@ -18,6 +18,15 @@ pub enum SyncState {
     /// A non-auth provider failure that persists (REQ-PLT-18 `error <reason>`). Not one of
     /// 02's seven states; see the report to the orchestrator.
     Error { reason: String },
+    /// Fini itself stopped with a panic while syncing the account (D214). The account is
+    /// tried again by itself.
+    Stopped { address: String },
+}
+
+/// What the user reads when Fini could not sync an account through a fault of its own
+/// (D214): the one place for it.
+pub fn stopped_text(address: &str) -> String {
+    format!("Fini couldn't sync {address}. It will try again by itself.")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +36,8 @@ pub struct AccountStatus {
     pub pending: usize,
     /// Rate-limited and backing off: shown as "catching up", never as an error (REQ-PRV-28).
     pub catching_up: bool,
+    /// The wait is a few seconds only: Sync Activity does not mention it.
+    pub short_wait: bool,
     /// When the last cycle succeeded (ms since the epoch), for the Sync Activity window.
     pub last_ok_ms: Option<u64>,
     /// When the next cycle is due (ms since the epoch).
@@ -40,7 +51,7 @@ pub struct AccountStatus {
 
 impl Default for AccountStatus {
     fn default() -> Self {
-        Self { state: SyncState::Syncing, pending: 0, catching_up: false, last_ok_ms: None, next_due_ms: None, set_aside: 0, first_sync: None }
+        Self { state: SyncState::Syncing, pending: 0, catching_up: false, short_wait: false, last_ok_ms: None, next_due_ms: None, set_aside: 0, first_sync: None }
     }
 }
 
@@ -66,7 +77,7 @@ impl SyncState {
             SyncState::BlockedByAdmin { .. } => "blocked_by_admin",
             SyncState::ClientInvalid { .. } => "client_invalid",
             SyncState::Offline => "offline",
-            SyncState::Error { .. } => "error",
+            SyncState::Error { .. } | SyncState::Stopped { .. } => "error",
         }
     }
 
@@ -98,6 +109,7 @@ impl SyncState {
             SyncState::ClientInvalid { .. } => ("key.slash", "OAuth client invalid", "The OAuth client is deleted or disabled. Restore it or enter a new client ID.".into()),
             SyncState::Offline => ("wifi.slash", "offline", "Offline. Changes are queued.".into()),
             SyncState::Error { reason } => ("exclamationmark.triangle", "error", format!("Error: {reason}")),
+            SyncState::Stopped { address } => ("exclamationmark.triangle", "error", stopped_text(address)),
         };
         StateDescriptor {
             id: self.id(),
@@ -118,6 +130,7 @@ impl SyncState {
             SyncState::BlockedByAdmin { code, .. } => C::Error(format!("blocked by admin ({code})")),
             SyncState::ClientInvalid { code } => C::Error(format!("OAuth client invalid ({code})")),
             SyncState::Error { reason } => C::Error(reason.clone()),
+            SyncState::Stopped { address } => C::Error(stopped_text(address)),
         }
     }
 }
@@ -136,6 +149,7 @@ impl AccountStatus {
             SyncState::ClientInvalid { .. } => "OAuth client invalid".to_string(),
             SyncState::Offline => "Offline".to_string(),
             SyncState::Error { reason } => format!("Error {reason}"),
+            SyncState::Stopped { address } => stopped_text(address),
         };
         if self.pending > 0 {
             format!("{base} · {} pending", self.pending)

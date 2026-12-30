@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub mod handover;
+pub mod links;
+
 /// Where the mail comes from.
 pub enum MailSource {
     /// Configured Gmail accounts, signed in through Google.
@@ -32,6 +35,9 @@ pub struct FixedClock {
 }
 
 pub struct Launch {
+    /// `writer.lock`, from [`handover::when_free`]: without it nothing in the
+    /// support directory may be read or written.
+    pub lock: fini_platform::lock::WriterLock,
     /// The support directory (settings.json, the store, the outbox).
     pub dir: PathBuf,
     pub mail: MailSource,
@@ -71,10 +77,12 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
         MailSource::Google => crate::integration::runtime::default_integration(),
         MailSource::Offline(_) => offline::integration(),
     };
-    // Boot first: claims HumanCaller, takes writer.lock, starts sync (integration worker).
-    let mut boot = crate::integration::runtime::boot(cx, shared.clone(), integration);
+    // Boot first: claims HumanCaller, keeps writer.lock, starts sync (integration worker).
+    let mut boot = crate::integration::runtime::boot(cx, shared.clone(), integration, l.lock);
     // Compose: the HumanCaller for sends, the on-disk Outbox, the provider driver.
     crate::compose::boot(cx, &shared, boot.human.take());
+    // A removal that was cut off: its texts go before anything can be sent.
+    let left = crate::accounts::leaving::texts(&shared, &l.dir);
     match l.mail {
         MailSource::Google => {
             // A Google client JSON, when present, makes Add Account › Google go
@@ -85,16 +93,20 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             }
             // Accounts: Google, the Keychain, the browser and the encrypted store
             // under writer.lock; configured accounts reconnect (REQ-PRV-29).
-            if let Some(c) = crate::accounts::production(boot.writer_lock.as_ref()) {
+            if let Some(c) = crate::accounts::production(&boot.writer_lock) {
                 // The store behind the reader (raw cache), the attachment strip and
-                // sync's per-message hook (cache::on_sync), before any window opens.
+                // sync's per-message hook (cache::from_source), before any window opens.
+                let settings = shared.borrow().settings.clone();
                 if let Some(store) = c.wipe.clone() {
                     let desktop = Arc::new(crate::attachments::desktop::MacDesktop);
-                    crate::storage::Storage::new(store, desktop, crate::storage::downloads_dir()).install(Some(&boot.hub));
+                    let storage = crate::storage::Storage::new(store, desktop, crate::storage::downloads_dir());
+                    storage.install(Some(&boot.hub));
+                    let accounts = settings.accounts.iter().map(|a| a.account_id()).collect();
+                    crate::storage::sweep::later(storage.store, storage.raw, accounts);
                 }
                 let compose = crate::compose::engine(&shared);
-                let settings = shared.borrow().settings.clone();
                 crate::accounts::reconnect_all(&c, &settings, &boot.hub, &compose);
+                crate::accounts::leaving::finish(cx, &shared, &c, &boot.hub, left, crate::accounts::leaving::AFTER);
                 crate::accounts::install(c);
             }
         }

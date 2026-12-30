@@ -124,6 +124,44 @@ async fn plt_25_sendd_leaves_messages_over_15_minutes_overdue_for_the_app() {
     assert_eq!(platform.state.lock().unwrap().send_agent, ServiceStatus::Enabled, "an overdue send still exists");
 }
 
+/// Gmail refuses a scheduled send whose draft was sent or deleted elsewhere.
+/// Nobody is there to ask: it stays for the app, and is not tried again.
+#[tokio::test]
+async fn cmp_54_sendd_leaves_a_send_whose_draft_is_gone_for_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let gmail = MockGmail::start();
+    *gmail.fail_status.lock().unwrap() = Some(404);
+    let provider = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    let platform = FakePlatform::default();
+    let human = HumanCaller::for_tests();
+    let now = 1_800_000_000_000i64;
+    let mut q = MemoryQueue { items: vec![scheduled("s1", now - MIN_MS)], ..Default::default() };
+    let mut q_ref = Some(&mut q);
+    let r = run(dir.path(), |_| Ok(QueueRef(q_ref.take().unwrap())), &human, &provider, &platform, now).await.unwrap();
+    assert!(matches!(&r, RunOutcome::Ran { sent, failed, retry, .. } if sent.is_empty() && retry.is_empty() && failed == &["s1".to_string()]), "{r:?}");
+    assert_eq!(q.results[0].1, ScheduledOutcome::DraftGone);
+    assert!(gmail.sent().is_empty());
+}
+
+/// Gmail took a scheduled send and its answer was lost. `fini-sendd` cannot
+/// look in Sent, so it never sends the message again by itself.
+#[tokio::test]
+async fn cmp_31_sendd_never_repeats_an_unconfirmed_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let gmail = MockGmail::start();
+    *gmail.drop_reply.lock().unwrap() = true;
+    let provider = GmailSendProvider::with_base_url(gmail.url.clone(), Arc::new(StaticTokens("ya29.fake")));
+    let now = 1_800_000_000_000i64;
+    let mut q = MemoryQueue { items: vec![scheduled("s1", now - MIN_MS)], ..Default::default() };
+    for _ in 0..2 {
+        let mut q_ref = Some(&mut q);
+        run(dir.path(), |_| Ok(QueueRef(q_ref.take().unwrap())), &HumanCaller::for_tests(), &provider, &FakePlatform::default(), now).await.unwrap();
+        *gmail.drop_reply.lock().unwrap() = false;
+    }
+    assert_eq!(gmail.sent().len(), 1);
+    assert!(matches!(&q.results[..], [(_, ScheduledOutcome::Failed(why))] if why.starts_with("not sure it was sent")), "{:?}", q.results);
+}
+
 #[test]
 fn plt_25_sendd_crate_graph_has_no_fini_mcp() {
     let out = Command::new(env!("CARGO"))

@@ -102,6 +102,10 @@ impl Category {
             "fini.page_up",
             "fini.expand_all",
             "fini.collapse_all",
+            "fini.calendar.today",
+            "fini.calendar.previous_day",
+            "fini.calendar.next_day",
+            "fini.calendar.open",
             "palette.next",
             "palette.previous",
             "palette.run",
@@ -185,7 +189,6 @@ pub const UNSHIPPED: &[&str] = &[
     "fini.help.mcp",
     "fini.help.whats_new",
     "fini.label",
-    "fini.make_default_mail_app",
     "fini.mark_all_read",
     "fini.move",
     "fini.print",
@@ -205,7 +208,8 @@ pub const UNSHIPPED: &[&str] = &[
 
 /// Commands that operate a transient surface and are not listed in the palette.
 fn palette_internal(id: &str) -> bool {
-    id.starts_with("palette.") || id.starts_with("overlay.") || id.starts_with("autocomplete.")
+    // A key or a click answers an invite, nothing else (D204).
+    matches!(id, "fini.calendar.yes" | "fini.calendar.maybe" | "fini.calendar.no") || id.starts_with("palette.") || id.starts_with("overlay.") || id.starts_with("autocomplete.")
 }
 
 #[derive(Clone, Debug)]

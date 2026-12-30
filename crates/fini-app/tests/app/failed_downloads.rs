@@ -223,6 +223,16 @@ fn prv_40_a_message_opened_offline_says_so_and_loads_once_the_account_is_back(cx
     assert_eq!(r.asked(), 1);
 }
 
+/// Its source came, and its files' facts can't be worked out: the reader hears of it.
+#[gpui::test]
+fn rdr_41_a_source_that_came_and_cannot_be_read_is_not_waited_for(cx: &mut TestAppContext) {
+    let mut r = rig(cx, &[("a.bin", "fini-test-fault:parts;")], false);
+    r.pass();
+    r.pass();
+    assert!(r.drawn("reader-show-failed-0") && !r.drawn(FAILED));
+    assert_eq!(r.asked(), 1);
+}
+
 #[gpui::test]
 fn prv_40_a_failed_message_is_asked_for_again_when_opened_again_and_not_in_between(cx: &mut TestAppContext) {
     let mut r = rig(cx, &[], false);

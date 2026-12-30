@@ -24,7 +24,9 @@ impl Writer {
             .name("fini-store-writer".into())
             .spawn(move || {
                 for job in rx {
-                    job(&mut conn);
+                    // A write that panics ends itself, not the writer: its transaction
+                    // is undone as it unwinds, and its caller hears `WriterGone`.
+                    let _ = fini_core::guard::caught_now(|| job(&mut conn));
                 }
                 // Channel closed: checkpoint the WAL before closing.
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -79,5 +81,25 @@ impl Drop for Writer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write that panics is undone and fails; the writes after it work.
+    #[test]
+    fn a_write_that_panics_does_not_end_the_writer() {
+        let w = Writer::spawn(Connection::open_in_memory().unwrap());
+        w.transaction(|t| Ok(t.execute_batch("CREATE TABLE x (n INTEGER)")?)).unwrap();
+        let r = w.transaction(|t| -> Result<(), StoreError> {
+            t.execute("INSERT INTO x VALUES (1)", [])?;
+            panic!("stopped");
+        });
+        assert!(matches!(r, Err(StoreError::WriterGone)));
+        w.transaction(|t| Ok(t.execute("INSERT INTO x VALUES (2)", []).map(|_| ())?)).unwrap();
+        let rows: Vec<i64> = w.call(|c| Ok(c.prepare("SELECT n FROM x")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(rows, [2]);
     }
 }

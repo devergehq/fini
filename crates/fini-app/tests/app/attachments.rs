@@ -9,7 +9,7 @@ use fini_app::attachments::cache::{self, Cache};
 use fini_app::attachments::desktop::{Call, RecordingDesktop};
 use fini_app::attachments::download::{self, AttachmentSource, Event, FetchError};
 use fini_app::attachments::handoff::{Handoff, Opened};
-use fini_app::attachments::{self as att, cloud, meta, names, preview, risk, tnef, AttachmentsArea, DropTarget, Services};
+use fini_app::attachments::{self as att, cloud, drawing, meta, names, preview, risk, tnef, AttachmentsArea, DropTarget, Services};
 use fini_app::keymap::{Keymap, Platform, Preset, Stroke};
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
@@ -988,10 +988,10 @@ fn att_36_html_and_svg_preview_without_network_or_quick_look() {
     s_rec.declared_type = "image/svg+xml".into();
     for (r, b) in [(&h_rec, html.as_bytes()), (&s_rec, svg.as_bytes())] {
         assert_eq!(preview::route(r), preview::Route::FiniSheet, "{}", r.filename);
-        assert_eq!(preview::thumbnail(r), preview::Thumbnail::TypeIcon, "{}: a type icon", r.filename);
-        let (mut body, net) = preview::render_sheet(r, b, 600).unwrap();
-        let _ = body.paint(0.0, body.height().max(1.0));
-        assert!(net.requests().iter().all(|u| !u.contains("127.0.0.1")), "{}: {:?}", r.filename, net.requests());
+        let mut d = drawing::Drawing::open(crate::drawing::program(), preview::kind(r), b, 600, 1.0, |_| {}).expect("drawn");
+        let p = d.paint(0, d.rows).expect("painted");
+        assert!(p.rgba.chunks(4).any(|c| c != &p.rgba[p.rgba.len() - 4..]), "{}: not an empty page", r.filename);
+        assert!(d.blocked, "{}: says that content was blocked", r.filename);
     }
     match listener.accept() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -1007,6 +1007,18 @@ fn att_36_html_and_svg_preview_without_network_or_quick_look() {
     assert!(h.decrypt.handed_out().is_empty());
     let a = risk::assess("page.html", "text/html", None);
     assert_eq!(h.open(&h_rec, b"<p>x</p>", &a, false).unwrap(), Opened::Preview, "Open previews in Fini");
+}
+
+/// The sheet's Save asks nothing: macOS does, when the saved file is opened.
+#[cfg(target_os = "macos")]
+#[test]
+fn att_36_a_saved_html_or_svg_file_keeps_its_quarantine_mark() {
+    let e = env();
+    let mut h = e.handoff(Arc::new(RecordingDesktop::default()));
+    for name in ["page.html", "drawing.svg"] {
+        let (p, _) = h.save(&record("x", "m1", name, 3), b"<p>").unwrap();
+        assert!(read_quarantine(&p).is_some_and(|q| q.contains("Fini")), "{name}");
+    }
 }
 
 // ---- REQ-ATT-38 ---------------------------------------------------------
@@ -1091,4 +1103,175 @@ fn att_40_sync_summaries_reach_the_list_through_the_mirror() {
     assert_eq!(mb.attachments.get(&MessageId::new("m-pdf")), Some(&2));
     assert!(!mb.attachments.contains_key(&MessageId::new("m-invite")), "an invite is not counted");
     assert!(mb.invites.contains(&MessageId::new("m-invite")));
+}
+
+// ---- records from the source (REQ-ATT-01, REQ-PRV-40) --------------------
+
+/// A made-up message: a logo the body draws, a PDF and a file whose name needs decoding.
+fn source() -> Vec<u8> {
+    let b = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    format!(
+        "From: =?utf-8?Q?B=C3=A9a?= <bea@vendor.example>\r\nSubject: =?utf-8?Q?R=C3=A9sum=C3=A9?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/html\r\n\r\n<p><img src=\"cid:logo1\"> <a href=\"https://www.dropbox.com/s/abc/plan.pdf\">plan</a></p>\r\n--m\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo1>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--m\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"Q3 report.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--m\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename*=utf-8\'\'d%C3%A9tail.csv\r\n\r\na,b\r\n--m--\r\n",
+        b(b"\x89PNG\r\n\x1a\nlogo"),
+        b(&pdf("q3"))
+    )
+    .into_bytes()
+}
+
+fn stored_message(e: &Env, id: &str) {
+    let mut m = fini_core::Message::fixture(id, "t1", "a");
+    m.date_ms = NOW - DAY;
+    e.store.upsert_synced_message(&m).unwrap();
+}
+
+/// A message whose files cannot be listed has no records, and the next one has its own.
+#[test]
+fn att_01_a_message_whose_files_cannot_be_listed_has_no_records() {
+    let e = env();
+    let cache = e.cache(cache::DEFAULT_CAP);
+    let a = AccountId::new("a");
+    ["m1", "m2"].iter().for_each(|id| stored_message(&e, id));
+    let odd = [&source()[..], b"fini-test-fault:parts;"].concat();
+    cache::from_source(&cache, &a, "m1", &odd).unwrap();
+    cache::from_source(&cache, &a, "m2", &source()).unwrap();
+    let count = |id: &str| e.store.attachments_for_message(&a, &MessageId::new(id)).unwrap().len();
+    assert_eq!((count("m1"), count("m2")), (0, 4));
+}
+
+/// Every attachment is recorded from the source, with what the record says of it: nothing is asked of Gmail and no second copy is kept.
+#[test]
+fn att_01_records_come_from_the_source() {
+    let e = env();
+    let cache = e.cache(cache::DEFAULT_CAP);
+    let (a, id) = (AccountId::new("a"), MessageId::new("m1"));
+    stored_message(&e, "m1");
+    cache::from_source(&cache, &a, "m1", &source()).unwrap();
+    let mut got = e.store.attachments_for_message(&a, &id).unwrap();
+    got.sort_by(|x, y| x.id.cmp(&y.id));
+    let short: Vec<_> = got.iter().map(|r| (r.filename.as_str(), r.declared_type.as_str(), r.disposition)).collect();
+    assert_eq!(short.len(), 4, "{short:?}");
+    assert_eq!(got[0].disposition, Disposition::CloudLink);
+    assert_eq!(short[1], ("logo.png", "image/png", Disposition::Inline));
+    assert_eq!(got[1].content_id.as_deref(), Some("logo1"));
+    assert_eq!(short[2], ("Q3 report.pdf", "application/pdf", Disposition::Attachment));
+    assert_eq!((got[2].size, got[2].date_ms), (pdf("q3").len() as u64, NOW - DAY));
+    assert_eq!((got[2].sender.as_str(), got[2].subject.as_str()), ("B\u{e9}a <bea@vendor.example>", "R\u{e9}sum\u{e9}"));
+    assert_eq!(short[3].0, "d\u{e9}tail.csv");
+    assert!(files_under(&e.paths.blobs()).is_empty(), "no second copy");
+    // Again, as after a quit in between: the same records.
+    cache::from_source(&cache, &a, "m1", &source()).unwrap();
+    assert_eq!(e.store.attachments_for_message(&a, &id).unwrap().len(), 4);
+}
+
+/// Records Fini made from Gmail's list before the update stay as they are, with the
+/// files cached for them.
+#[test]
+fn att_01_records_from_gmails_list_stay() {
+    let e = env();
+    let cache = e.cache(cache::DEFAULT_CAP);
+    let (a, id) = (AccountId::new("a"), MessageId::new("m1"));
+    stored_message(&e, "m1");
+    let mut old = record("a:m1:1", "m1", "Q3 report.pdf", 10);
+    cache.put(&mut old, &pdf("q3"), NOW).unwrap();
+    cache::from_source(&cache, &a, "m1", &source()).unwrap();
+    let mut got = e.store.attachments_for_message(&a, &id).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].part_id, old.part_id);
+    assert_eq!(cache.get(&mut got[0], NOW).unwrap().unwrap().to_vec(), pdf("q3"));
+}
+
+/// A file shown from its stored record, with only the source stored, opens from that and
+/// asks for no download.
+#[test]
+fn att_01_a_file_opens_from_the_stored_source() {
+    let mut r = reader(&[]);
+    stored_message(&r.env, "t1-m1");
+    let desktop = Arc::new(RecordingDesktop::default());
+    let storage = fini_app::storage::Storage::new(r.env.store.clone(), desktop, r.env.root.join("Downloads"));
+    storage.raw.put("t1-m1", &source()).unwrap();
+    storage.install(None);
+    // A launch empties the decrypt folder, so the hand-off's own folder comes after it.
+    let handoff = r.env.handoff(r.desktop.clone());
+    att::area(&mut r.w, |a, _| a.services.as_mut().unwrap().handoff = handoff);
+    cache::from_source(&r.env.cache(cache::DEFAULT_CAP), &AccountId::new("a"), "t1-m1", &source()).unwrap();
+    let records = r.env.store.attachments_for_message(&AccountId::new("a"), &MessageId::new("t1-m1")).unwrap();
+    att::area(&mut r.w, |a, _| a.show(records, "<img src=\"cid:logo1\">".into()));
+    r.w.requests.clear();
+    key(&mut r.w, "tab");
+    assert_eq!(att::area(&mut r.w, |a, _| a.strip.focused_record().map(|r| r.filename.clone())).unwrap().as_deref(), Some("Q3 report.pdf"));
+    key(&mut r.w, "enter");
+    fini_app::storage::uninstall();
+    let calls = r.desktop.calls();
+    let [Call::Open(path)] = calls.as_slice() else { panic!("{calls:?}") };
+    assert_eq!(std::fs::read(path).unwrap(), pdf("q3"));
+    assert!(r.w.requests.is_empty(), "nothing asked for");
+}
+
+/// Everything the app caches of a message is sealed (REQ-SEC-06): the source
+/// sync hands over and a file that was opened, written where the app writes
+/// them, under keys from the root key in the Keychain.
+#[test]
+fn sec_06_what_the_app_caches_of_a_message_is_sealed() {
+    use fini_core::secret::{SecretKey, SecretStore, SecretValue};
+    use fini_render::rawcache::RawSourceCache;
+    use fini_sync::RawCache;
+    const SUBJECT: &str = "Quarterly zanzibarite figures";
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    let root = |byte: u8| {
+        let s = MemorySecretStore::new();
+        s.put(&SecretKey::cache_root(), &SecretValue::new(vec![byte; 32])).unwrap();
+        s
+    };
+    let store = Arc::new(Store::open(paths.clone(), &root(7)).unwrap());
+    let storage = fini_app::storage::Storage::new(store.clone(), Arc::new(RecordingDesktop::default()), dir.path().join("Downloads"));
+    let hub = fini_app::integration::engine::Integration::new(fini_triage::Triage::with_defaults()).hub.clone();
+    storage.install(Some(&hub));
+    fini_app::storage::uninstall();
+
+    let (account, id) = (AccountId::new("a"), "t1-m1");
+    let mut m = fini_core::Message::fixture(id, "t1", "a");
+    m.subject = SUBJECT.into();
+    store.upsert_synced_message(&m).unwrap();
+    let file = pdf(SUBJECT);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&file);
+    let raw = format!(
+        "Message-ID: <unique-msgid@mail.example>\r\nFrom: bea@vendor.example\r\nSubject: {SUBJECT}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/plain\r\n\r\nPlease see the file.\r\n--m\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"figures.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--m--\r\n"
+    )
+    .into_bytes();
+    // As sync does it, then as opening the file does.
+    hub.raw.put(&account, id, &raw);
+    cache::from_source(&storage.cache, &account, id, &raw).unwrap();
+    let mut records = store.attachments_for_message(&account, &MessageId::new(id)).unwrap();
+    assert_eq!(records.len(), 1);
+    storage.cache.put(&mut records[0], &file, NOW).unwrap();
+
+    let files = files_under(&paths.cache_dir);
+    assert_eq!(files.len(), 2, "the source and the file: {files:?}");
+    let needles = ["unique-msgid", SUBJECT, "zanzibarite", "bea@vendor", "figures.pdf", "Please see", "%PDF", &encoded[..24]];
+    for f in &files {
+        let bytes = std::fs::read(f).unwrap();
+        for n in needles {
+            assert!(!bytes.windows(n.len()).any(|w| w == n.as_bytes()), "{n:?} is in {f:?}");
+            assert!(!f.strip_prefix(&paths.cache_dir).unwrap().to_string_lossy().contains(n), "{n:?} names {f:?}");
+        }
+    }
+
+    // Both open again, the source with a key that comes from the root key and no
+    // other. fini-store's `sec_06_…` test says the same of the file.
+    assert_eq!(hub.raw.get(&account, id).as_deref(), Some(&raw[..]));
+    assert_eq!(storage.cache.get(&mut records[0], NOW).unwrap().unwrap().to_vec(), file);
+    let source = |byte: u8| {
+        let keys = fini_store::StoreKeys::load_or_create(&root(byte)).unwrap();
+        RawSourceCache::new(paths.cache_dir.join("raw"), &keys.raw_source_key()).get(id)
+    };
+    assert_eq!(source(7).unwrap().unwrap(), raw);
+    assert!(source(8).is_err());
+
+    // A changed file is refused.
+    let sealed = files.iter().find(|f| f.starts_with(paths.cache_dir.join("raw"))).unwrap();
+    let mut bytes = std::fs::read(sealed).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(sealed, bytes).unwrap();
+    assert!(storage.raw.get(id).is_err());
 }

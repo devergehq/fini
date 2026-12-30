@@ -63,7 +63,11 @@ pub fn begin(html: &str) -> Vec<(String, Arc<dyn Fetcher>)> {
 /// Store what a download brought. An image that can't be kept leaves its
 /// link as it is, with one log line that names neither the link nor what
 /// came back.
+/// Nothing is stored for a link that was forgotten meanwhile ([`forget`]).
 pub fn finish(url: &str, got: Result<Vec<u8>, String>, store: &SigImages) {
+    if !STATE.with(|s| s.borrow().contains_key(url)) {
+        return;
+    }
     let kept = match got {
         Err(_) => Err("not downloaded, or over 1 MB"),
         Ok(b) if b.len() > MAX_BYTES => Err("over 1 MB"),
@@ -78,6 +82,19 @@ pub fn finish(url: &str, got: Result<Vec<u8>, String>, store: &SigImages) {
         }
     };
     STATE.with(|s| s.borrow_mut().insert(url.to_string(), state));
+}
+
+/// Signatures went with their account (D203), and `deleted` files with them.
+/// Links that none of the signatures left (`rows`) has are as new: an
+/// account added again has its pictures downloaded again.
+pub fn forget<'a>(deleted: &[String], rows: impl Iterator<Item = &'a str>) {
+    let used: Vec<String> = rows.flat_map(remote_urls).collect();
+    STATE.with(|s| {
+        s.borrow_mut().retain(|url, state| match state {
+            State::Kept(to) => !super::sig_images::refs(to).iter().any(|n| deleted.contains(n)),
+            State::Fetching | State::Failed => used.contains(url),
+        })
+    });
 }
 
 /// Ask again for this signature's images that failed (it was saved again).

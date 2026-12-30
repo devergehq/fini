@@ -20,9 +20,11 @@ pub mod appevents;
 pub mod badge;
 pub mod capture;
 pub mod clock;
+pub mod contain;
 pub mod credsplit;
 pub mod dirs;
 pub mod fake;
+pub mod fonts;
 pub mod identity;
 pub mod ipc;
 pub mod lock;
@@ -152,12 +154,34 @@ pub struct UserNotification {
     /// The subject.
     pub body: String,
     /// Banner + sound (Critical by default) or banner only.
-    pub sound: bool,
+    pub sound: Option<Sound>,
+    /// The banner's buttons, in order. Clicking the banner itself reports no button.
+    pub actions: Vec<NotificationAction>,
 }
 
-/// Called with a notification's `id` when the user clicks it; the app brings Fini forward
-/// with that thread open. Called on an arbitrary thread.
-pub type NotificationClickHandler = Arc<dyn Fn(&str) + Send + Sync>;
+/// What a notification plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sound {
+    /// The system's notification sound.
+    Default,
+    /// One of the system's alert sounds by name, such as `Glass`.
+    Named(String),
+}
+
+/// A button on a notification (D180): an invite's Yes, a reminder's Join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationAction {
+    /// Reported to the click handler.
+    pub id: &'static str,
+    pub label: String,
+    /// The button brings Fini forward; the others answer without it.
+    pub opens_app: bool,
+}
+
+/// Called with a notification's `id` when the user clicks it, and the button's id when they
+/// clicked one; a click on the banner brings Fini forward with that thread open. Dismissing
+/// a banner is not a click. Called on an arbitrary thread.
+pub type NotificationClickHandler = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 /// A connected local-IPC stream whose peer has passed the same-user check.
 pub trait IpcStream: Read + Write + Send {
@@ -176,6 +200,14 @@ pub trait IpcListener: Send {
     /// [`PlatformError::PeerRejected`]; the listener stays usable.
     fn accept(&self) -> Result<Box<dyn IpcStream>>;
     fn path(&self) -> &Path;
+}
+
+/// The application that opens `mailto:` links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailHandler {
+    /// Its name as the system shows it: "Mail", "Fini".
+    pub name: String,
+    pub is_fini: bool,
 }
 
 /// All OS integration Fini uses (14 "PlatformServices covers").
@@ -201,7 +233,7 @@ pub trait PlatformServices: Send + Sync {
     fn unregister_send_agent(&self) -> Result<ServiceStatus>;
 
     /// The application currently registered for `mailto:` URLs.
-    fn default_mail_handler(&self) -> Result<Option<PathBuf>>;
+    fn default_mail_handler(&self) -> Result<Option<MailHandler>>;
     /// Asks the OS to make this app the `mailto:` handler. On macOS this shows the system
     /// confirmation; on Windows it registers the protocol and opens Default Apps.
     fn make_default_mail_handler(&self) -> Result<()>;
@@ -221,6 +253,8 @@ pub trait PlatformServices: Send + Sync {
 
     /// Posts a user notification (REQ-TRI-42). On macOS this needs the installed app bundle.
     fn post_notification(&self, n: &UserNotification) -> Result<()>;
+    /// Takes the notification posted with this id out of Notification Centre.
+    fn withdraw_notification(&self, id: &str) -> Result<()>;
     /// Installs the handler clicks are reported to (replacing any earlier one).
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()>;
 

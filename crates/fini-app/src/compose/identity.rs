@@ -11,10 +11,9 @@ use fini_provider::model::SendAsAlias;
 #[derive(Clone, Debug)]
 pub struct AccountIdentity {
     pub account: AccountId,
-    /// Short label (`DEV`) and the account colour index (REQ-APP-08).
-    pub label: String,
-    /// The account's name in full ("Deverge", D158), as the frames name it.
+    /// The name the account is shown by ("Deverge", D215).
     pub name: String,
+    /// The account colour index (REQ-APP-08).
     pub colour: usize,
     pub primary: String,
     pub display_name: String,
@@ -119,6 +118,19 @@ impl Identities {
         let to = self.without_mine(sender.into_iter().chain(o.to.iter().cloned()).collect());
         let cc: Vec<Address> = self.without_mine(o.cc.clone()).into_iter().filter(|a| !to.iter().any(|t| same(&t.email, &a.email))).collect();
         (to, cc)
+    }
+
+    /// The recipients that a message's Reply-To asks for, and the addresses it
+    /// names. `None` when it asks for nothing else than From: none, none that
+    /// can be read, or only the user's own.
+    pub fn reply_to_recipients(&self, o: &Original, all: bool) -> Option<(Vec<Address>, Vec<Address>, String)> {
+        let asked = self.without_mine(o.reply_to.clone());
+        if asked.is_empty() || self.is_mine(&o.from.email) || asked.len() == 1 && same(&asked[0].email, &o.from.email) {
+            return None;
+        }
+        let names = asked.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ");
+        let (to, cc) = self.reply_recipients(&Original { reply_to: asked, ..o.clone() }, all);
+        Some((to, cc, names))
     }
 
     /// The user was only Bcc'd: none of their addresses is in `To` or `Cc` (REQ-CMP-07).

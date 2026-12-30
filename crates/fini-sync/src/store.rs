@@ -24,13 +24,18 @@ pub enum FullSyncReason {
 }
 
 /// Which part of the mailbox a full sync is listing (REQ-PRV-42). A first sync lists the
-/// inbox, then the last 90 days, at interactive priority and fetching sources for inbox
-/// mail; then everything else at backfill priority, metadata only, while new mail keeps
-/// arriving through `history.list`. A resync after an expired cursor lists everything.
+/// last 90 days, first their inbox mail with its sources, then the rest; then the older
+/// inbox and everything else at backfill priority, rows only, while new mail keeps
+/// arriving through `history.list`. The older inbox's sources come after all of it. A
+/// resync after an expired cursor lists everything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FullSyncPhase {
+    /// The whole inbox with its sources: how Fini 0.1.30 and earlier began. One it left
+    /// half done goes on as it was, then takes the same way as the others.
     Inbox,
+    RecentInbox,
     Recent,
+    OlderInbox,
     /// All mail. Progress saved before phases existed resumes here.
     #[default]
     Backfill,
@@ -40,10 +45,21 @@ impl FullSyncPhase {
     /// The provider search the phase lists by (`None`: all mail).
     pub fn query(self) -> Option<&'static str> {
         match self {
-            FullSyncPhase::Inbox => Some("in:inbox"),
+            FullSyncPhase::Inbox | FullSyncPhase::OlderInbox => Some("in:inbox"),
+            FullSyncPhase::RecentInbox => Some("in:inbox newer_than:90d"),
             FullSyncPhase::Recent => Some("newer_than:90d"),
             FullSyncPhase::Backfill => None,
         }
+    }
+
+    /// Whether the phase fetches each message whole.
+    pub fn with_source(self) -> bool {
+        matches!(self, FullSyncPhase::Inbox | FullSyncPhase::RecentInbox)
+    }
+
+    /// Whether the account is in use already, with new mail arriving beside the phase.
+    pub fn in_background(self) -> bool {
+        matches!(self, FullSyncPhase::OlderInbox | FullSyncPhase::Backfill)
     }
 }
 
@@ -74,7 +90,23 @@ pub struct FullSyncProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub seq: u64,
+    pub queued: QueuedOp,
+}
+
+/// What is saved of a queued operation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueuedOp {
+    #[serde(flatten)]
     pub op: LabelOp,
+    /// Message and label, as in `op`, where the operation changed nothing: the message
+    /// had the label it adds, or lacked the one it removes. If the provider refuses the
+    /// operation, these stay as they are. Entries saved before 0.1.41 have none (D216).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged: Vec<(String, String)>,
+    /// The provider refused the operation, with this status and message. It is undone and
+    /// never sent again; it stays until the user has been told, over a relaunch too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<(u16, String)>,
 }
 
 pub trait SyncStore: Send + Sync {
@@ -90,11 +122,12 @@ pub trait SyncStore: Send + Sync {
     fn set_full_sync(&self, account: &AccountId, p: Option<FullSyncProgress>);
 
     /// Appends to the outbox and returns the entry's sequence number.
-    fn enqueue(&self, account: &AccountId, op: LabelOp) -> u64;
+    fn enqueue(&self, account: &AccountId, op: QueuedOp) -> u64;
     /// The outbox, oldest first.
     fn outbox(&self, account: &AccountId) -> Vec<OutboxEntry>;
-    /// Removes entries up to and including `seq`.
-    fn ack(&self, account: &AccountId, seq: u64);
+    /// Gives entries another operation, in their place, or takes them out
+    /// (`None`). All of them or none, and on disk when this returns.
+    fn rewrite_outbox(&self, account: &AccountId, changes: Vec<(u64, Option<QueuedOp>)>) -> Result<(), String>;
 
     fn send_as(&self, account: &AccountId) -> (Vec<SendAsAlias>, Option<u64>);
     fn set_send_as(&self, account: &AccountId, aliases: Vec<SendAsAlias>, refreshed_at_ms: u64);
@@ -145,6 +178,9 @@ struct AccountData {
 pub struct MemorySyncStore {
     data: Mutex<HashMap<AccountId, AccountData>>,
     state_reads_fail: AtomicBool,
+    panics: Mutex<Option<&'static str>>,
+    /// How many more times the outbox can be saved, and whether it panics after that.
+    outbox_saves: Mutex<Option<(usize, bool)>>,
 }
 
 impl MemorySyncStore {
@@ -161,6 +197,23 @@ impl MemorySyncStore {
     /// writes over what it could not read is caught.
     pub fn fail_state_reads(&self, fails: bool) {
         self.state_reads_fail.store(fails, Ordering::SeqCst);
+    }
+
+    /// Makes every call of one method panic, for tests of what goes on after it:
+    /// `enqueue`, `rewrite_outbox`, `save_states` or `saved_state`; `None` ends it.
+    pub fn panic_in(&self, method: Option<&'static str>) {
+        *self.panics.lock().unwrap() = method;
+    }
+
+    /// Lets the outbox be saved `after` more times; then each save fails with an error, or
+    /// panics. `None` ends it.
+    pub fn fail_outbox_saves(&self, after: Option<usize>, panics: bool) {
+        *self.outbox_saves.lock().unwrap() = after.map(|n| (n, panics));
+    }
+
+    fn trip(&self, method: &str) {
+        let hit = *self.panics.lock().unwrap() == Some(method);
+        assert!(!hit, "the store stopped in {method}");
     }
 
     /// The keys saved for one account.
@@ -204,19 +257,42 @@ impl SyncStore for MemorySyncStore {
     fn set_full_sync(&self, a: &AccountId, p: Option<FullSyncProgress>) {
         self.with(a, |d| d.full_sync = p)
     }
-    fn enqueue(&self, a: &AccountId, op: LabelOp) -> u64 {
+    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> u64 {
+        self.trip("enqueue");
         self.with(a, |d| {
             d.next_seq += 1;
             let seq = d.next_seq;
-            d.outbox.push_back(OutboxEntry { seq, op });
+            d.outbox.push_back(OutboxEntry { seq, queued: op });
             seq
         })
     }
     fn outbox(&self, a: &AccountId) -> Vec<OutboxEntry> {
         self.with(a, |d| d.outbox.iter().cloned().collect())
     }
-    fn ack(&self, a: &AccountId, seq: u64) {
-        self.with(a, |d| d.outbox.retain(|e| e.seq > seq))
+    fn rewrite_outbox(&self, a: &AccountId, changes: Vec<(u64, Option<QueuedOp>)>) -> Result<(), String> {
+        self.trip("rewrite_outbox");
+        let fails = match &mut *self.outbox_saves.lock().unwrap() {
+            Some((0, panics)) => Some(*panics),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        };
+        match fails {
+            Some(true) => panic!("the outbox could not be saved"),
+            Some(false) => return Err("database or disk is full".into()),
+            None => {}
+        }
+        self.with(a, |d| {
+            for (seq, op) in changes {
+                match op {
+                    Some(op) => d.outbox.iter_mut().filter(|e| e.seq == seq).for_each(|e| e.queued = op.clone()),
+                    None => d.outbox.retain(|e| e.seq != seq),
+                }
+            }
+        });
+        Ok(())
     }
     fn send_as(&self, a: &AccountId) -> (Vec<SendAsAlias>, Option<u64>) {
         self.with(a, |d| (d.send_as.clone(), d.send_as_at))
@@ -234,6 +310,7 @@ impl SyncStore for MemorySyncStore {
         self.with(a, |d| d.labels = names)
     }
     fn local_auth(&self, a: &AccountId, id: &str) -> Option<LocalAuthResult> {
+        self.trip("local_auth");
         self.with(a, |d| d.local_auth.get(id).cloned())
     }
     fn set_local_auth(&self, a: &AccountId, id: &str, r: &LocalAuthResult) {
@@ -242,6 +319,7 @@ impl SyncStore for MemorySyncStore {
         })
     }
     fn saved_state(&self, a: &AccountId, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.trip("saved_state");
         if self.state_reads_fail.load(Ordering::SeqCst) {
             return Err("saved state unavailable".into());
         }
@@ -254,6 +332,7 @@ impl SyncStore for MemorySyncStore {
         Ok(self.with(a, |d| d.saved.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()))
     }
     fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
+        self.trip("save_states");
         self.with(a, |d| {
             for (k, v) in changes {
                 match v {

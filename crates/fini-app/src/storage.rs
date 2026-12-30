@@ -2,11 +2,13 @@
 //!
 //! At launch, once the store is open, [`Storage::install`]:
 //! - gives sync a hook that seals each new message's raw source into the
-//!   encrypted raw cache and records its attachments (`cache::on_sync`);
+//!   encrypted raw cache and records its attachments from it (`cache::from_source`);
 //! - points the reader at a [`StoreBodySource`] (raw cache, then the store's
 //!   body blob; the DKIM/DMARC verdict sync recorded);
 //! - gives every new window's `AttachmentsArea` its services (the cache and
 //!   a hand-off with its own decrypt directory).
+
+pub mod sweep;
 
 use crate::attachments::cache::{self, Cache};
 use crate::attachments::handoff::Handoff;
@@ -62,9 +64,21 @@ impl Storage {
                         }
                     }
                 }
+                if let Ok(Some(source)) = raw.get(&m.message) {
+                    if let Err(e) = cache::from_source(&cache, &m.account, &m.message, &source) {
+                        tracing::warn!(error = %e, "attachments: records not stored");
+                    }
+                    return true;
+                }
                 let src = ProviderSource::new(m.account.clone(), m.provider.clone());
-                if let Err(e) = cache::on_sync(&src, &cache, &m.account, &m.message, m.now_ms).await {
-                    eprintln!("fini: attachments on sync: {e}");
+                use crate::search::source::ErrorKind;
+                match cache::on_sync(&src, &cache, &m.account, &m.message, m.now_ms).await {
+                    Ok(_) => true,
+                    Err(e) if matches!(e.kind, ErrorKind::Busy | ErrorKind::Offline) => false,
+                    Err(e) => {
+                        eprintln!("fini: attachments on sync: {}", e.reason);
+                        true
+                    }
                 }
             })
         })
@@ -84,7 +98,7 @@ impl Storage {
         if let Some(h) = hub {
             *h.sync_hook.lock().unwrap() = Some(self.sync_hook());
             // Sync, classification and the reader share the sealed cache (REQ-PRV-40).
-            h.raw.install(Arc::new(SealedRaw(self.raw.clone())));
+            h.raw.install(Arc::new(SealedRaw { raw: self.raw.clone(), store: self.store.clone() }));
         }
         let src = StoreBodySource { raw: self.raw.clone(), store: self.store.clone(), hub: hub.cloned() };
         crate::reader::configure(|r| r.source = Box::new(src));
@@ -113,17 +127,25 @@ pub fn downloads_dir() -> PathBuf {
 
 /// The encrypted raw-source cache as sync's [`fini_sync::RawCache`]. Sealed per message
 /// id (provider ids do not repeat within the store's accounts in practice; the reader
-/// reads it the same way).
-struct SealedRaw(Arc<RawSourceCache>);
+/// reads it the same way), so a source goes only when no account has the message.
+struct SealedRaw {
+    raw: Arc<RawSourceCache>,
+    store: Arc<Store>,
+}
 
 impl fini_sync::RawCache for SealedRaw {
     fn get(&self, _account: &fini_provider::AccountId, id: &str) -> Option<Vec<u8>> {
-        self.0.get(id).ok().flatten()
+        self.raw.get(id).ok().flatten()
     }
     fn put(&self, _account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
-        if let Err(e) = self.0.put(id, raw) {
+        if let Err(e) = self.raw.put(id, raw) {
             tracing::warn!(error = %e, "raw cache: write failed");
         }
+    }
+    fn remove(&self, _account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        // Its own row went first: whoever has the id now is another account.
+        let held = fini_sync::durable::held_ids(&self.store, [id]).map_err(std::io::Error::other)?;
+        if held.is_empty() { self.raw.remove(id) } else { Ok(false) }
     }
 }
 

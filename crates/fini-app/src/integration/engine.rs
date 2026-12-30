@@ -10,25 +10,29 @@
 //!   is only ever held for in-memory work, never across an await.
 
 use futures::StreamExt as _;
-use super::item::{labels_of, mail_item_verified, NoDns};
+use super::guard::{caught, caught_now, Mutex};
+use super::item::{labels_of, read_mail, NoDns};
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::label::Label;
 use fini_core::triage::LabelDelta;
 use fini_mime::localauth::{LocalAuthResult, TxtSource};
 use fini_platform::badge::{BadgeController, MailClass as BadgeClass, UnreadCounts};
-use fini_provider::model::LabelOp;
-use fini_provider::Provider;
+use fini_provider::model::{LabelOp, MessageMeta};
+use fini_provider::{Provider, ProviderError};
 use fini_sync::auth::{AccountAuth, Clock};
-use fini_sync::{AccountStatus, AccountSync, MemoryRawCache, RawCache, ReauthOutcome, RejectedOp, SharedTxtSource, SyncState, SyncStore};
+use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, SharedTxtSource, SyncState, SyncStore};
+use fini_sync::status::stopped_text;
 use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 /// Posts a system notification (REQ-TRI-42).
 pub trait Notifier: Send {
     fn post(&mut self, n: &NotificationRequest);
+    /// Take a thread's notification off the screen, if it is still there.
+    fn withdraw(&mut self, k: &ThreadKey);
 }
 
 /// The notification's id: the thread it opens when clicked.
@@ -55,11 +59,15 @@ impl Notifier for PlatformNotifier {
             title: n.sender.clone(),
             subtitle: Some(n.account.clone()),
             body: n.subject.clone(),
-            sound: n.sound,
+            sound: n.sound.clone().map(fini_platform::Sound::Named),
+            actions: vec![],
         };
         // Refused (permission off, Focus) is not an error to surface here:
         // Settings › Notifications shows `notification_status`.
         let _ = self.0.post_notification(&u);
+    }
+    fn withdraw(&mut self, k: &ThreadKey) {
+        let _ = self.0.withdraw_notification(&notification_id(k));
     }
 }
 
@@ -67,7 +75,11 @@ impl Notifier for PlatformNotifier {
 /// `Hub::open_requests` for the UI to open (REQ-TRI-42).
 pub fn route_notification_clicks(platform: &dyn fini_platform::PlatformServices, hub: &Arc<Hub>) {
     let weak = Arc::downgrade(hub);
-    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str| {
+    let _ = platform.set_notification_click_handler(Arc::new(move |id: &str, action: Option<&str>| {
+        if let Some(hub) = weak.upgrade().filter(|_| crate::calendar::is_calendar_notification(id)) {
+            hub.calendar_clicks.lock().unwrap().push((id.to_string(), action.map(String::from)));
+            return;
+        }
         if let (Some(hub), Some(k)) = (weak.upgrade(), thread_of_notification(id)) {
             hub.open_requests.lock().unwrap().push(k);
             hub.bump();
@@ -82,6 +94,9 @@ pub struct RecordingNotifier(pub Arc<Mutex<Vec<NotificationRequest>>>);
 impl Notifier for RecordingNotifier {
     fn post(&mut self, n: &NotificationRequest) {
         self.0.lock().unwrap().push(n.clone());
+    }
+    fn withdraw(&mut self, k: &ThreadKey) {
+        self.0.lock().unwrap().retain(|n| n.thread != *k);
     }
 }
 
@@ -109,20 +124,33 @@ pub enum Cmd {
 
 /// The raw-source cache sync and the reader share (REQ-PRV-40). In memory until the
 /// app opens the store and installs the encrypted cache (`Storage::install`).
-pub struct SharedRaw(Mutex<Arc<dyn RawCache>>);
+///
+/// Every source is written through here, so this is where an account that was
+/// removed is refused: a fetch that was under way writes nothing after it.
+pub struct SharedRaw {
+    cache: Mutex<Arc<dyn RawCache>>,
+    closed: RwLock<BTreeSet<AccountId>>,
+}
 
 impl Default for SharedRaw {
     fn default() -> Self {
-        SharedRaw(Mutex::new(Arc::new(MemoryRawCache::new())))
+        SharedRaw { cache: Mutex::new(Arc::new(MemoryRawCache::new())), closed: RwLock::default() }
     }
 }
 
 impl SharedRaw {
     pub fn install(&self, cache: Arc<dyn RawCache>) {
-        *self.0.lock().unwrap() = cache;
+        *self.cache.lock().unwrap() = cache;
     }
     fn current(&self) -> Arc<dyn RawCache> {
-        self.0.lock().unwrap().clone()
+        self.cache.lock().unwrap().clone()
+    }
+    /// Refuse the account's sources from here on. A write under way ends first.
+    fn close(&self, account: &AccountId) {
+        self.closed.write().unwrap().insert(account.clone());
+    }
+    fn open(&self, account: &AccountId) {
+        self.closed.write().unwrap().remove(account);
     }
 }
 
@@ -131,7 +159,13 @@ impl RawCache for SharedRaw {
         self.current().get(account, id)
     }
     fn put(&self, account: &fini_provider::AccountId, id: &str, raw: &[u8]) {
-        self.current().put(account, id, raw)
+        let closed = self.closed.read().unwrap();
+        if !closed.contains(&AccountId::new(account.as_str())) {
+            self.current().put(account, id, raw)
+        }
+    }
+    fn remove(&self, account: &fini_provider::AccountId, id: &str) -> std::io::Result<bool> {
+        self.current().remove(account, id)
     }
     fn contains(&self, account: &fini_provider::AccountId, id: &str) -> bool {
         self.current().contains(account, id)
@@ -148,7 +182,8 @@ pub struct NewAccount {
     pub clock: Arc<dyn Clock>,
 }
 
-/// State both halves read. Lock order: `saved`, then `triage`, then `badge`.
+/// State both halves read. Lock order: `saved`, then `triage`, then `badge`,
+/// then `badged_invites`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
     /// Where each account's triage state is kept (D187).
@@ -162,10 +197,20 @@ pub struct Hub {
     /// metadata); installed by the app once the store is open.
     pub sync_hook: Mutex<Option<SyncHook>>,
     pub cmds: Mutex<Vec<Cmd>>,
+    /// Told of each `Cmd::FetchBodies`.
+    opened: tokio::sync::Notify,
     /// The outcome of each re-authentication, for the UI and tests.
     pub reauth_log: Mutex<Vec<(AccountId, ReauthOutcome)>>,
     /// Threads to open, from notification clicks (REQ-TRI-42).
     pub open_requests: Mutex<Vec<ThreadKey>>,
+    /// New mail with a calendar part, for the UI loop to post (REQ-SET-28).
+    pub invites_arrived: Mutex<Vec<crate::calendar::Arrived>>,
+    /// Set once a UI loop takes `invites_arrived`; until then such mail notifies as mail.
+    pub wants_invites: std::sync::atomic::AtomicBool,
+    /// Clicks on invite banners and reminders (id, button), for the UI loop (REQ-SET-28).
+    pub calendar_clicks: Mutex<Vec<(String, Option<String>)>>,
+    /// Invites the user chose "Badge only" for, until they are read (REQ-SET-28).
+    pub badged_invites: Mutex<BTreeSet<ThreadKey>>,
     /// Accounts the UI connected, for the next tick to add.
     pub adds: Mutex<Vec<NewAccount>>,
     /// Accounts the UI removed, for the next tick to drop.
@@ -174,11 +219,21 @@ pub struct Hub {
     pub mirrored: std::sync::atomic::AtomicBool,
     /// Accounts removed since launch: the mirror drops them from the shell.
     pub removed: Mutex<BTreeSet<AccountId>>,
+    /// What to do once sync lets go of an account that was removed, for one
+    /// it did not let go of in time.
+    late: Mutex<BTreeMap<AccountId, Box<dyn FnOnce() + Send>>>,
+    /// Accounts of which nothing is left in the store, the Keychain and the
+    /// cache, for [`crate::accounts::leaving::settle`].
+    pub wiped: Mutex<BTreeSet<AccountId>>,
+    /// The accounts in Settings with their addresses, for the sync side.
+    addresses: Mutex<BTreeMap<AccountId, String>>,
     /// Bumped to have the window mirror and redraw. A change to what
     /// [`super::mirror::Shown`] holds needs no bump: the UI loop sees it.
     pub generation: AtomicU64,
     /// Each connected account's provider, for live search (`search::live`).
     pub providers: Mutex<BTreeMap<AccountId, Arc<dyn Provider>>>,
+    /// Each connected account's calendar, for invites (D179).
+    pub calendars: Mutex<crate::reader::invite::Calendars>,
     /// Each account's send-as aliases, primary excluded, once fetched (REQ-SRC-22).
     pub aliases: Mutex<BTreeMap<AccountId, Vec<String>>>,
     /// Every fetched message source, fetched once (REQ-PRV-40).
@@ -230,14 +285,23 @@ impl Hub {
             local_auth: Mutex::default(),
             sync_hook: Mutex::default(),
             cmds: Mutex::default(),
+            opened: Default::default(),
             reauth_log: Mutex::default(),
             open_requests: Mutex::default(),
+            invites_arrived: Mutex::default(),
+            wants_invites: Default::default(),
+            calendar_clicks: Mutex::default(),
+            badged_invites: Mutex::default(),
             adds: Mutex::default(),
             removes: Mutex::default(),
             mirrored: Default::default(),
             removed: Mutex::default(),
+            late: Mutex::default(),
+            wiped: Mutex::default(),
+            addresses: Mutex::default(),
             generation: AtomicU64::new(1),
             providers: Mutex::default(),
+            calendars: Mutex::default(),
             aliases: Mutex::default(),
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),
@@ -257,19 +321,89 @@ impl Hub {
     }
 
     pub fn request(&self, c: Cmd) {
+        let opened = matches!(c, Cmd::FetchBodies(_));
         self.cmds.lock().unwrap().push(c);
+        if opened {
+            self.opened.notify_one();
+        }
+    }
+
+    /// Wait for messages the reader opened, and take them: what `runtime::start` fetches
+    /// beside the sync loop.
+    pub async fn next_opened(&self) -> Vec<(AccountId, MessageId)> {
+        loop {
+            self.opened.notified().await;
+            let mut cmds = self.cmds.lock().unwrap();
+            let (opened, rest): (Vec<Cmd>, Vec<Cmd>) = std::mem::take(&mut *cmds).into_iter().partition(|c| matches!(c, Cmd::FetchBodies(_)));
+            *cmds = rest;
+            let list: Vec<_> = opened.into_iter().flat_map(|c| if let Cmd::FetchBodies(l) = c { l } else { vec![] }).collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
     }
 
     /// Hand a connected account to the sync side (the next `tick` adds it).
     pub fn connect(&self, a: NewAccount) {
+        self.raw.open(&a.info.account.id);
+        self.addresses.lock().unwrap().insert(a.info.account.id.clone(), a.info.account.email.clone());
         self.adds.lock().unwrap().push(a);
     }
 
     /// Ask the sync side to drop an account. Its triage state is not written
     /// from here on: the store is about to be wiped.
     pub fn disconnect(&self, id: AccountId) {
+        self.raw.close(&id);
         self.saved.lock().unwrap().remove(&id);
+        self.adds.lock().unwrap().retain(|a| a.info.account.id != id);
         self.removes.lock().unwrap().push(id);
+    }
+
+    /// Wait until sync has let go of a disconnected account, at most `wait`.
+    /// Whether it has.
+    pub async fn let_go(&self, id: &AccountId, wait: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + wait;
+        while !self.removed.lock().unwrap().contains(id) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Run `f` when sync lets go of the account; now, if it just has.
+    pub fn when_let_go(&self, id: &AccountId, f: impl FnOnce() + Send + 'static) {
+        let mut late = self.late.lock().unwrap();
+        if !self.removed.lock().unwrap().contains(id) {
+            late.insert(id.clone(), Box::new(f));
+            return;
+        }
+        drop(late);
+        f();
+    }
+
+    /// The accounts in Settings are these now.
+    pub fn set_addresses(&self, s: &crate::settings::Settings) {
+        *self.addresses.lock().unwrap() = s.accounts.iter().map(|a| (a.account_id(), a.address.clone())).collect();
+    }
+
+    /// The accounts in Settings, without `id`.
+    pub fn others(&self, id: &AccountId) -> Vec<AccountId> {
+        self.addresses.lock().unwrap().keys().filter(|a| *a != id).cloned().collect()
+    }
+
+    /// Whether an account in Settings other than `id` has this address.
+    pub fn has_address(&self, address: &str, id: &AccountId) -> bool {
+        self.addresses.lock().unwrap().iter().any(|(a, at)| a != id && at.eq_ignore_ascii_case(address))
+    }
+
+    /// Sync let go of the account.
+    fn finish_late(&self, id: &AccountId) {
+        let f = self.late.lock().unwrap().remove(id);
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// Push the Dock badge for the current model (REQ-TRI-29).
@@ -277,14 +411,33 @@ impl Hub {
         let t = self.triage.lock().unwrap();
         let mut b = self.badge.lock().unwrap();
         if let Some(b) = b.as_mut() {
-            let (classes, counts) = badge_inputs(&t);
+            let (classes, mut counts) = badge_inputs(&t);
+            // Every choice of `general.badge` that shows anything counts Critical.
+            counts.critical += badged_invites(&t, &self.badged_invites.lock().unwrap(), &classes);
             let _ = b.set_classes(&classes, counts);
         }
     }
 }
 
-/// The badge classes for `general.badge` and the counts to feed them, so the
-/// controller's label equals `Inbox::badge(source)` (REQ-TRI-29, REQ-TRI-40).
+/// The unread "Badge only" invites in the inbox that `classes` leaves out.
+fn badged_invites(t: &Triage, invites: &BTreeSet<ThreadKey>, classes: &[BadgeClass]) -> u32 {
+    let counted = |k: &ThreadKey| {
+        t.inbox.thread_class(k).is_some_and(|c| {
+            use fini_core::MailClass;
+            classes.contains(&match c {
+                MailClass::Critical => BadgeClass::Critical,
+                MailClass::Important => BadgeClass::Important,
+                MailClass::Notification => BadgeClass::Notification,
+                MailClass::Marketing => BadgeClass::Marketing,
+            })
+        })
+    };
+    invites.iter().filter(|k| t.inbox.is_unread(k) && t.inbox.thread_messages(k).iter().any(|m| m.in_inbox()) && !counted(k)).count() as u32
+}
+
+/// The badge classes for `general.badge` and the counts to feed them: the Dock
+/// tile shows their sum (REQ-TRI-29, REQ-TRI-40). It counts by the sidebar's
+/// views, so mail waiting in the Screener is in it only if possibly critical.
 pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
     let c = t.inbox.sidebar_counts(&AccountFilter::All);
     let classes = match t.settings.badge {
@@ -302,8 +455,8 @@ pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
     (classes, counts)
 }
 
-/// One local change sent to the outbox. It is kept while the outbox holds it,
-/// so a refusal can be reverted, and for [`STALE_ECHO_SYNCS`] syncs after the
+/// One local change sent to the outbox. It is kept while the outbox holds it
+/// and for [`STALE_ECHO_SYNCS`] syncs after the
 /// provider accepted it, laid over what sync reports, so a sync that still
 /// carries the old labels (Gmail's history lagging a `batchModify`) cannot
 /// undo it: a message opened and marked read must not turn unread again a
@@ -311,6 +464,8 @@ pub fn badge_inputs(t: &Triage) -> (Vec<BadgeClass>, UnreadCounts) {
 /// took the change optimistically.
 #[derive(Clone, Debug)]
 struct Pending {
+    /// The outbox entry it went in.
+    seq: u64,
     message: MessageId,
     add: BTreeSet<Label>,
     remove: BTreeSet<Label>,
@@ -331,8 +486,21 @@ pub struct Linked {
     /// Provider labels last mirrored into triage, per provider message id.
     seen: HashMap<String, BTreeSet<Label>>,
     pending: Vec<Pending>,
+    /// The outbox entries the user was told are refused, should taking them out fail:
+    /// each is said once in one run of Fini.
+    told: HashSet<u64>,
     connected: bool,
     own: Vec<String>,
+    /// New and just fetched mail whose source is still to come: it is not in the inbox
+    /// yet, because it would be classified for good without it (REQ-PRV-41).
+    held_new: HashSet<String>,
+    held_arrived: HashSet<String>,
+    owed_records: Vec<OwedRecords>,
+    /// Messages whose late source is worked in: their marks go once the classes are out
+    /// of triage's queue (REQ-PRV-42).
+    late_written: Vec<String>,
+    /// `sync` is at work. A panic then leaves triage as it was.
+    syncing: bool,
 }
 
 impl Linked {
@@ -352,12 +520,28 @@ impl Linked {
 
     /// Provider labels with this message's pending local changes applied over
     /// them, in the order they were made.
-    fn overlaid(&self, id: &str, mut labels: BTreeSet<Label>) -> BTreeSet<Label> {
-        for p in self.pending.iter().filter(|p| p.message.as_str() == id) {
-            labels.retain(|l| !p.remove.contains(l));
-            labels.extend(p.add.iter().cloned());
+    fn overlaid(&self, id: &str, labels: BTreeSet<Label>) -> BTreeSet<Label> {
+        overlay(labels, self.pending.iter().filter(|p| p.message.as_str() == id))
+    }
+
+    /// Hand one change of many messages to the outbox.
+    fn queue_change(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) {
+        let probe = LabelDelta { message: ids[0].clone(), add: add.clone(), remove: remove.clone() };
+        let mut op = self.sync.op_for_delta(&probe);
+        op.message_ids = ids.iter().map(|m| m.0.clone()).collect();
+        // One line per change handed to the provider; "sync: change accepted"
+        // follows when Gmail takes it, "sync: change refused" when it does not.
+        tracing::info!(
+            account = %self.sync.account.as_str(),
+            messages = ids.len(),
+            add = ?add.iter().map(Label::name).collect::<Vec<_>>(),
+            remove = ?remove.iter().map(Label::name).collect::<Vec<_>>(),
+            "triage: change queued"
+        );
+        let seq = self.sync.apply_local(vec![op])[0];
+        for m in ids {
+            self.pending.push(Pending { seq, message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
         }
-        labels
     }
 
     /// Once the outbox is empty every pending change has been accepted: each
@@ -370,6 +554,23 @@ impl Linked {
     }
 }
 
+fn overlay<'a>(mut labels: BTreeSet<Label>, pending: impl IntoIterator<Item = &'a Pending>) -> BTreeSet<Label> {
+    for p in pending {
+        labels.retain(|l| !p.remove.contains(l));
+        labels.extend(p.add.iter().cloned());
+    }
+    labels
+}
+
+/// A label Fini decides, which a Local-only account never gets. The state
+/// message's own label is no decision about a message.
+fn is_decision(l: &Label) -> bool {
+    *l != Label::State && fini_core::label::is_fini_name(&l.name())
+}
+
+/// Saved labels handed over per step: what the user does meanwhile goes between.
+pub const HAND_OVER_CHUNK: usize = 500;
+
 /// Messages added to the inbox per step of a load: the window draws after each.
 pub const LOAD_CHUNK: usize = 50;
 /// Message sources fetched at once while loading. Gmail allows ~50 `messages.get`
@@ -379,9 +580,11 @@ pub const RAW_FETCH_CONCURRENCY: usize = 8;
 /// fini-triage's queue drains into this: every batch becomes one label
 /// operation in fini-sync's durable outbox (REQ-PLT-16), applied to the
 /// local cache at once. The provider's answer comes back later through
-/// `AccountSync::take_rejections`; a refusal reverts the change (REQ-TRI-24).
+/// `AccountSync::rejections`; a refusal reverts the change (REQ-TRI-24).
 pub struct OutboxSink<'a> {
     pub accounts: &'a mut BTreeMap<AccountId, Linked>,
+    /// The accounts that panicked taking a change, and where.
+    pub stopped: &'a mut BTreeMap<AccountId, String>,
 }
 
 impl LabelSink for OutboxSink<'_> {
@@ -392,25 +595,17 @@ impl LabelSink for OutboxSink<'_> {
         if ids.is_empty() {
             return Ok(());
         }
-        let probe = LabelDelta { message: ids[0].clone(), add: add.clone(), remove: remove.clone() };
-        let mut op = l.sync.op_for_delta(&probe);
-        op.message_ids = ids.iter().map(|m| m.0.clone()).collect();
-        // One line per change handed to the provider; "sync: change accepted"
-        // follows when Gmail takes it, "sync: change refused" when it does not.
-        tracing::info!(
-            account = %account.as_str(),
-            messages = ids.len(),
-            add = ?add.iter().map(Label::name).collect::<Vec<_>>(),
-            remove = ?remove.iter().map(Label::name).collect::<Vec<_>>(),
-            "triage: change queued"
-        );
-        l.sync.apply_local(vec![op]);
-        for m in ids {
-            l.pending.push(Pending { message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
-        }
-        let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).collect();
-        l.refresh_seen(&ids);
-        Ok(())
+        // Caught here, so that triage's queue stays whole: it keeps the change and
+        // hands it over again later. Handing one over twice changes nothing.
+        let handed = caught_now(|| {
+            l.queue_change(ids, add, remove);
+            let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).collect();
+            l.refresh_seen(&ids);
+        });
+        handed.map_err(|place| {
+            self.stopped.insert(account.clone(), place);
+            QueueError::Transient("Fini stopped".into())
+        })
     }
 }
 
@@ -421,11 +616,13 @@ pub fn health_of(s: &SyncState) -> AccountHealth {
         SyncState::BlockedByAdmin { .. } => AccountHealth::Error("blocked by admin".into()),
         SyncState::ClientInvalid { .. } => AccountHealth::Error("OAuth client invalid".into()),
         SyncState::Error { reason } => AccountHealth::Error(reason.clone()),
+        SyncState::Stopped { address } => AccountHealth::Error(stopped_text(address)),
         _ => AccountHealth::Healthy,
     }
 }
 
 /// One message sync has just fetched for the first time.
+#[derive(Clone)]
 pub struct SyncedMessage {
     pub account: AccountId,
     pub provider: Arc<dyn Provider>,
@@ -436,8 +633,74 @@ pub struct SyncedMessage {
     pub now_ms: i64,
 }
 
-/// See [`Hub::sync_hook`].
-pub type SyncHook = Arc<dyn Fn(SyncedMessage) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+/// See [`Hub::sync_hook`]. `false`: the provider could not be asked now; ask again later.
+pub type SyncHook = Arc<dyn Fn(SyncedMessage) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+/// How often a refused source is asked for before the reader says that it did not come,
+/// and how long that may take. The provider's own pacing sits the waits out.
+const OPENED_TRIES: u32 = 5;
+const OPENED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Fetch the sources the reader asked for, each once, ahead of any sync work
+/// (REQ-PRV-40). It needs nothing of [`Integration`], so a message opened from the list
+/// shows its body while a sync runs (`runtime::start`).
+pub async fn fetch_opened(hub: &Hub, list: Vec<(AccountId, MessageId)>) {
+    let mut seen = HashSet::new();
+    let list = list.into_iter().filter(|k| seen.insert(k.clone()));
+    futures::future::join_all(list.map(|(account, id)| async move {
+        match fetch_one(hub, &account, &id).await {
+            Ok(()) => hub.bodies_arrived.lock().unwrap().push((account, id)),
+            Err(why) => hub.bodies_failed.lock().unwrap().push((account, id, why)),
+        }
+    }))
+    .await;
+}
+
+async fn fetch_one(hub: &Hub, account: &AccountId, id: &MessageId) -> Result<(), crate::reader::fetch::Why> {
+    use crate::reader::fetch::Why;
+    let provider = hub.providers.lock().unwrap().get(account).cloned().ok_or(Why::Other)?;
+    let pid = fini_provider::AccountId::new(account.as_str());
+    if hub.raw.contains(&pid, id.as_str()) {
+        return Ok(());
+    }
+    let fetch = async {
+        let mut tries = 1;
+        loop {
+            match provider.get_raw(id.as_str()).await {
+                Err(ProviderError::RateLimited { .. }) if tries < OPENED_TRIES => tries += 1,
+                got => return got,
+            }
+        }
+    };
+    let raw = match tokio::time::timeout(OPENED_PATIENCE, fetch).await {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(e)) => {
+            tracing::warn!(account = %account.as_str(), error = ?e, "reader: source fetch failed");
+            return Err((&e).into());
+        }
+        Err(_) => {
+            tracing::warn!(account = %account.as_str(), "reader: source fetch took too long");
+            return Err(Why::Connection);
+        }
+    };
+    // The source is kept whatever its files' facts come to: the reader waits for it.
+    match caught_now(|| crate::attachments::meta::summary(&raw)) {
+        Ok(facts) => drop(hub.parts.lock().unwrap().insert(id.clone(), facts)),
+        Err(place) => tracing::warn!(account = %account.as_str(), place, "reader: a message's files can't be read"),
+    }
+    hub.raw.put(&pid, id.as_str(), &raw);
+    Ok(())
+}
+
+/// Attachment records the provider was too busy, or not reachable, to give.
+struct OwedRecords {
+    message: SyncedMessage,
+    due_ms: i64,
+    tries: u32,
+}
+
+/// The records are asked for again after 1 s, 2 s, 4 s and so on, this many times.
+const RECORD_TRIES: u32 = 10;
 
 pub struct Integration {
     pub hub: Arc<Hub>,
@@ -447,11 +710,32 @@ pub struct Integration {
     /// The poll interval every account syncs at (REQ-SET-21); `None` keeps
     /// fini-sync's default.
     poll_ms: Option<u64>,
+    /// Accounts whose part of a pass panicked, until they have worked for a while.
+    failures: BTreeMap<AccountId, Failure>,
+    /// Accounts that panicked outside their own part of the pass, and where:
+    /// each is put right when its part comes.
+    stopped: BTreeMap<AccountId, String>,
+}
+
+/// An account whose part of a pass panicked.
+struct Failure {
+    in_a_row: u32,
+    /// It is left alone until then.
+    until_ms: i64,
+}
+
+/// An account that has worked for this long after its last panic starts from
+/// the shortest wait again.
+const WORKS_AGAIN_MS: i64 = 5 * 60_000;
+
+/// The wait after `n` panics in a row: 1 s, 2 s, 4 s and so on, 5 minutes at most.
+pub fn wait_ms(n: u32) -> i64 {
+    fini_triage::queue::backoff_ms(n)
 }
 
 impl Integration {
     pub fn new(triage: Triage) -> Self {
-        Integration { hub: Hub::new(triage), accounts: BTreeMap::new(), dns: Arc::new(NoDns), notifier: Box::new(RecordingNotifier::default()), poll_ms: None }
+        Integration { hub: Hub::new(triage), accounts: BTreeMap::new(), dns: Arc::new(NoDns), notifier: Box::new(RecordingNotifier::default()), poll_ms: None, failures: BTreeMap::new(), stopped: BTreeMap::new() }
     }
 
     /// The TXT source sync verifies DKIM/DMARC with, at sync time
@@ -482,7 +766,7 @@ impl Integration {
 
     /// Add an account. Its sync verifies DKIM/DMARC at sync time with the
     /// integration's TXT source (REQ-SEC-14) and reports refused label
-    /// changes through `take_rejections` (REQ-TRI-24).
+    /// changes through `rejections` (REQ-TRI-24).
     pub fn add_account(&mut self, info: AccountInfo, provider: Arc<dyn Provider>, store: Arc<dyn SyncStore>, auth: Arc<dyn AccountAuth>, clock: Arc<dyn Clock>) {
         let id = info.account.id.clone();
         let own = vec![info.account.email.clone()];
@@ -500,18 +784,31 @@ impl Integration {
         self.hub.restore_triage(&id, store.clone());
         self.hub.providers.lock().unwrap().insert(id.clone(), provider.clone());
         self.hub.aliases.lock().unwrap().remove(&id);
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending: vec![], connected: false, own });
+        self.failures.remove(&id);
+        self.stopped.remove(&id);
+        // What still waits from before the last quit.
+        let names = store.label_names(&id);
+        let mut pending = vec![];
+        for e in sync.waiting() {
+            let (add, remove) = labels_in(&e.queued.op, &names);
+            pending.extend(e.queued.op.message_ids.into_iter().map(|m| Pending { seq: e.seq, message: MessageId::new(m), add: add.clone(), remove: remove.clone(), since_accepted: 0 }));
+        }
+        let told = self.accounts.remove(&id).map(|l| l.told).unwrap_or_default();
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, told, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], syncing: false });
         self.hub.bump();
     }
 
     /// Remove an account: its sync engine, status and mail leave the model.
     pub fn remove_account(&mut self, id: &AccountId) {
         self.accounts.remove(id);
+        self.failures.remove(id);
+        self.stopped.remove(id);
         self.hub.saved.lock().unwrap().remove(id);
         self.hub.providers.lock().unwrap().remove(id);
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
         self.hub.triage.lock().unwrap().remove_account(id);
+        self.hub.finish_late(id);
         self.hub.bump();
     }
 
@@ -545,74 +842,136 @@ impl Integration {
         self.take_account_changes();
         let cmds = std::mem::take(&mut *self.hub.cmds.lock().unwrap());
         for c in cmds {
-            match c {
-                Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
-                Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
-                Cmd::PollAccount(a) => {
-                    if let Some(l) = self.accounts.get_mut(&a) {
-                        l.sync.poll_now();
+            // What the user asks for does not sit out the wait after a panic.
+            match &c {
+                Cmd::PollNow => self.failures.values_mut().for_each(|f| f.until_ms = 0),
+                Cmd::PollAccount(a) | Cmd::Reauth(a) | Cmd::FullResync(a) => {
+                    if let Some(f) = self.failures.get_mut(a) {
+                        f.until_ms = 0;
                     }
                 }
-                Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
-                Cmd::FullResync(a) => self.full_resync(&a),
-                Cmd::RefreshSendAs(a) => {
-                    if let Some(l) = self.accounts.get_mut(&a) {
-                        let _ = l.sync.refresh_send_as().await;
-                    }
+                _ => {}
+            }
+            let of = match &c {
+                Cmd::Reauth(a) | Cmd::PollAccount(a) | Cmd::FullResync(a) | Cmd::RefreshSendAs(a) => Some(a.clone()),
+                _ => None,
+            };
+            if let Err(place) = caught(self.run(c, now_ms)).await {
+                match of {
+                    Some(a) => self.put_right(&a, place, now_ms).await,
+                    None => tracing::error!(%place, "sync: a request stopped with a panic"),
                 }
-                Cmd::FetchBodies(list) => self.fetch_bodies(list).await,
             }
         }
         self.flush(now_ms);
         let ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
         for id in ids {
-            let l = self.accounts.get_mut(&id).unwrap();
-            l.sync.tick().await;
-            self.after_sync(&id, now_ms).await;
-            self.hub.save_triage();
+            if let Some(place) = self.stopped.remove(&id) {
+                self.put_right(&id, place, now_ms).await;
+            }
+            if self.failures.get(&id).is_some_and(|f| now_ms < f.until_ms) {
+                continue;
+            }
+            match caught(self.pass(&id, now_ms)).await {
+                Ok(()) if self.failures.get(&id).is_some_and(|f| now_ms >= f.until_ms + WORKS_AGAIN_MS) => {
+                    self.failures.remove(&id);
+                }
+                Ok(()) => {}
+                Err(place) => self.put_right(&id, place, now_ms).await,
+            }
         }
-        self.hub.update_badge();
+        if let Err(place) = caught_now(|| self.hub.update_badge()) {
+            tracing::error!(%place, "badge: stopped with a panic");
+        }
     }
 
-    /// Fetch the sources the reader asked for, each once, ahead of any sync work
-    /// (REQ-PRV-40): a message opened from the list shows its body without waiting for
-    /// a backfill.
-    pub async fn fetch_bodies(&mut self, list: Vec<(AccountId, MessageId)>) {
-        let mut seen = HashSet::new();
-        let mut arrived = vec![];
-        for (account, id) in list {
-            if !seen.insert((account.clone(), id.clone())) {
-                continue;
-            }
-            let Some(l) = self.accounts.get(&account) else {
-                self.hub.bodies_failed.lock().unwrap().push((account, id, crate::reader::fetch::Why::Other));
-                continue;
-            };
-            let pid = fini_provider::AccountId::new(account.as_str());
-            if !self.hub.raw.contains(&pid, id.as_str()) {
-                match l.provider.get_raw(id.as_str()).await {
-                    Ok(raw) => {
-                        self.hub.parts.lock().unwrap().insert(id.clone(), crate::attachments::meta::summary(&raw));
-                        self.hub.raw.put(&pid, id.as_str(), &raw)
-                    }
-                    Err(e) => {
-                        tracing::warn!(account = %account.as_str(), error = ?e, "reader: source fetch failed");
-                        self.hub.bodies_failed.lock().unwrap().push((account, id, (&e).into()));
-                        continue;
-                    }
+    async fn run(&mut self, c: Cmd, now_ms: i64) {
+        match c {
+            Cmd::Reauth(a) => self.reauthenticate(&a, now_ms).await,
+            Cmd::PollNow => self.accounts.values_mut().for_each(|l| l.sync.poll_now()),
+            Cmd::PollAccount(a) => {
+                if let Some(l) = self.accounts.get_mut(&a) {
+                    l.sync.poll_now();
                 }
             }
-            arrived.push((account, id));
+            Cmd::PollInterval(ms) => self.set_poll_interval_ms(ms),
+            Cmd::FullResync(a) => self.full_resync(&a),
+            Cmd::RefreshSendAs(a) => {
+                if let Some(l) = self.accounts.get_mut(&a) {
+                    let _ = l.sync.refresh_send_as().await;
+                }
+            }
+            Cmd::FetchBodies(list) => self.fetch_bodies(list).await,
         }
-        if !arrived.is_empty() {
-            self.hub.bodies_arrived.lock().unwrap().extend(arrived);
+    }
+
+    /// One account's part of a pass.
+    async fn pass(&mut self, id: &AccountId, now_ms: i64) {
+        self.hand_over(id, now_ms);
+        if !self.keep_local(id) {
+            return;
         }
+        let l = self.accounts.get_mut(id).unwrap();
+        l.syncing = true;
+        let written = std::mem::take(&mut l.late_written);
+        l.sync.late_done(&written);
+        l.sync.tick().await;
+        l.syncing = false;
+        with_priority(Priority::Sync, self.after_sync(id, now_ms)).await;
+        self.hub.save_triage();
+    }
+
+    /// The account's part of a pass panicked at `place`. What it holds in memory may be
+    /// changed half way: its sync starts again from the store, and so does its mail in
+    /// triage, unless only sync was at work. What the user decided, the changes that
+    /// wait and which mail is new are kept. Then it waits, longer each time.
+    async fn put_right(&mut self, id: &AccountId, place: String, now_ms: i64) {
+        let Some(l) = self.accounts.get_mut(id) else { return };
+        let f = self.failures.entry(id.clone()).or_insert(Failure { in_a_row: 0, until_ms: 0 });
+        f.in_a_row += 1;
+        let wait = wait_ms(f.in_a_row);
+        f.until_ms = now_ms + wait;
+        // The place only: the message can hold mail.
+        tracing::error!(account = %id.as_str(), %place, in_a_row = f.in_a_row, next_in_s = wait / 1000, "sync: stopped with a panic");
+        let only_sync = std::mem::take(&mut l.syncing);
+        let again = caught(async {
+            let address = self.hub.triage.lock().unwrap().inbox.account(id).map(|a| a.account.email.clone()).unwrap_or_default();
+            self.accounts.get_mut(id).unwrap().sync.start_over(address);
+            if !only_sync {
+                self.hub.triage.lock().unwrap().unload_mail(id);
+                self.accounts.get_mut(id).unwrap().seen.clear();
+                with_priority(Priority::Sync, self.after_sync(id, now_ms)).await;
+                self.hub.save_triage();
+            }
+        });
+        if let Err(place) = again.await {
+            tracing::error!(account = %id.as_str(), %place, "sync: loading the account again stopped with a panic");
+        }
+        let l = &self.accounts[id];
+        let mut status = l.sync.status().clone();
+        status.next_due_ms = Some((now_ms + wait) as u64);
+        if let Some(a) = self.hub.triage.lock().unwrap().inbox.account_mut(id) {
+            a.health = health_of(&status.state);
+        }
+        self.hub.status.lock().unwrap().insert(id.clone(), status);
+        self.hub.bump();
+    }
+
+    /// A whole pass panicked at `place`, outside any one account's part: every
+    /// account is put right in the next.
+    pub fn pass_stopped(&mut self, place: &str) {
+        self.stopped.extend(self.accounts.keys().map(|id| (id.clone(), place.to_string())));
+    }
+
+    /// See [`fetch_opened`].
+    pub async fn fetch_bodies(&mut self, list: Vec<(AccountId, MessageId)>) {
+        fetch_opened(&self.hub, list).await;
     }
 
     /// Drain triage's provider queue into sync's outboxes.
     pub fn flush(&mut self, now_ms: i64) {
         let mut t = self.hub.triage.lock().unwrap();
-        let mut sink = OutboxSink { accounts: &mut self.accounts };
+        let mut sink = OutboxSink { accounts: &mut self.accounts, stopped: &mut self.stopped };
         let r = t.sync_queue(now_ms, &mut sink, usize::MAX);
         if !r.rejections.is_empty() {
             drop(t);
@@ -620,9 +979,113 @@ impl Integration {
         }
     }
 
+    /// An account that was Local only gets the `Fini/*` labels saved on this Mac,
+    /// once (D207): each goes into the outbox, and only then is the saved copy
+    /// dropped, so a quit half way loses nothing. The triage lock is never held
+    /// while the store is written.
+    fn hand_over(&mut self, id: &AccountId, now_ms: i64) {
+        let owed = self.hub.triage.lock().unwrap().owed(id);
+        let Some(l) = self.accounts.get(id).filter(|_| !owed.is_empty()) else { return };
+        let saved: HashSet<String> = match l.store.saved_states(id, super::saved::LABELS_PREFIX) {
+            Ok(rows) => rows.into_iter().map(|(k, _)| k[super::saved::LABELS_PREFIX.len()..].to_string()).collect(),
+            Err(why) => return tracing::warn!(account = %id.as_str(), %why, "triage state: saved labels not handed over yet"),
+        };
+        let names = l.names();
+        let decisions = |m: &MessageMeta| labels_of(m, &names).into_iter().filter(is_decision).collect::<BTreeSet<_>>();
+        let there: HashMap<String, BTreeSet<Label>> = l.store.messages(id).iter().map(|m| (m.provider_message_id.clone(), decisions(m))).collect();
+        // By change, so that messages with the same one follow each other: the
+        // provider takes up to 1,000 of them in one request.
+        let (mut todo, mut same) = (BTreeMap::<_, Vec<MessageId>>::new(), vec![]);
+        for part in owed.chunks(HAND_OVER_CHUNK) {
+            let here = self.hub.triage.lock().unwrap().fini_labels_now(id, part);
+            for (m, here) in part.iter().zip(here) {
+                let there = there.get(m.as_str()).cloned().unwrap_or_default();
+                if saved.contains(m.as_str()) || !there.iter().eq(here.iter().filter(|l| is_decision(l))) {
+                    todo.entry((here, there)).or_default().push(m.clone());
+                } else {
+                    same.push(m.clone());
+                }
+            }
+        }
+        let todo: Vec<MessageId> = todo.into_values().flatten().collect();
+        self.hub.triage.lock().unwrap().handed_over(id, &same, false);
+        for part in todo.chunks(HAND_OVER_CHUNK) {
+            self.flush(now_ms);
+            let here = self.hub.triage.lock().unwrap().fini_labels_now(id, part);
+            let l = self.accounts.get_mut(id).unwrap();
+            let mut groups: BTreeMap<(BTreeSet<Label>, BTreeSet<Label>), Vec<MessageId>> = BTreeMap::new();
+            for (m, here) in part.iter().zip(here) {
+                // Mail that is gone has nothing to hand over.
+                let Some(there) = l.store.message(id, m.as_str()).map(|m| decisions(&m)) else { continue };
+                let add: BTreeSet<Label> = here.iter().filter(|l| is_decision(l) && !there.contains(l)).cloned().collect();
+                let remove: BTreeSet<Label> = there.difference(&here).cloned().collect();
+                if !add.is_empty() || !remove.is_empty() {
+                    groups.entry((add, remove)).or_default().push(m.clone());
+                }
+            }
+            for ((add, remove), ids) in groups {
+                l.queue_change(&ids, &add, &remove);
+                l.refresh_seen(&ids.into_iter().map(|m| m.0).collect::<Vec<_>>());
+            }
+            self.hub.triage.lock().unwrap().handed_over(id, part, true);
+            self.hub.save_triage();
+        }
+        if !todo.is_empty() {
+            tracing::info!(account = %id.as_str(), messages = todo.len(), "triage state: saved labels handed to the account");
+        }
+    }
+
+    /// A Local-only account never gets a `Fini/*` label, not even from a change
+    /// that already waited when it became one (D207): the label is saved here,
+    /// then taken out of the outbox. `false` when that failed: nothing may be
+    /// sent before it works.
+    fn keep_local(&mut self, id: &AccountId) -> bool {
+        let local = self.hub.triage.lock().unwrap().local_only(id);
+        let Some(l) = self.accounts.get_mut(id).filter(|_| local) else { return true };
+        let waiting = l.sync.waiting_with(fini_core::label::is_fini_name);
+        if waiting.is_empty() {
+            return true;
+        }
+        let names = l.names();
+        let ids: BTreeSet<&String> = waiting.iter().flat_map(|op| &op.message_ids).collect();
+        let ids: Vec<String> = ids.into_iter().cloned().collect();
+        let kept = ids.iter().filter_map(|m| l.store.message(id, m)).map(|m| {
+            let labels = labels_of(&m, &names).iter().filter(|l| is_decision(l)).map(Label::name).collect();
+            (MessageId::new(m.provider_message_id), labels)
+        });
+        let kept = kept.collect();
+        self.hub.triage.lock().unwrap().keep_labels(id, kept);
+        self.hub.save_triage();
+        if self.hub.triage.lock().unwrap().labels_unsaved(id) {
+            return false;
+        }
+        if let Err(why) = l.sync.drop_waiting(fini_core::label::is_fini_name) {
+            tracing::error!(account = %id.as_str(), %why, "triage: changes held back; Fini will try again");
+            return false;
+        }
+        // The same out of what is laid over the account's own labels.
+        for op in waiting.iter().rev() {
+            let (add, remove) = labels_in(op, &names);
+            for m in &op.message_ids {
+                if let Some(p) = l.pending.iter_mut().rev().find(|p| p.message.as_str() == m && add.is_subset(&p.add) && remove.is_subset(&p.remove)) {
+                    p.add.retain(|l| !add.contains(l));
+                    p.remove.retain(|l| !remove.contains(l));
+                }
+            }
+        }
+        l.pending.retain(|p| !p.add.is_empty() || !p.remove.is_empty());
+        // Mail that has not loaded yet must still look new to the load.
+        l.refresh_seen(&ids.iter().filter(|m| l.seen.contains_key(*m)).cloned().collect::<Vec<_>>());
+        tracing::info!(account = %id.as_str(), messages = ids.len(), "triage: Local only now; labels that waited are kept on this Mac");
+        true
+    }
+
     /// `fini.reauth_account`: the sync engine's interactive sign-in, after
     /// which queued writes replay at once (REQ-PRV-10).
     pub async fn reauthenticate(&mut self, account: &AccountId, now_ms: i64) {
+        if !self.keep_local(account) {
+            return;
+        }
         let Some(l) = self.accounts.get_mut(account) else { return };
         let outcome = l.sync.reauthenticate().await;
         if let ReauthOutcome::OtherAccount(why) = &outcome {
@@ -634,11 +1097,24 @@ impl Integration {
 
     async fn after_sync(&mut self, id: &AccountId, now_ms: i64) {
         let l = self.accounts.get_mut(id).unwrap();
-        // 1. Refused changes: revert locally and in the cache, raise a banner.
-        let refused: Vec<RejectedOp> = l.sync.take_rejections();
-        if !refused.is_empty() {
-            Self::revert(&self.hub, l, refused);
+        // 0. Mail deleted for good: before the refused changes, so that one to
+        // a message that is gone is not said to be refused.
+        let removed: BTreeSet<String> = l.sync.take_removed().into_iter().collect();
+        if !removed.is_empty() {
+            let read: Vec<ThreadKey> = {
+                let mut t = self.hub.triage.lock().unwrap();
+                let mut threads = BTreeSet::new();
+                for m in removed {
+                    l.seen.remove(&m);
+                    threads.extend(t.inbox.remove_message(&fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m) }));
+                }
+                // With unread mail left, its notification still leads there.
+                threads.into_iter().filter(|k| !t.inbox.is_unread(k)).collect()
+            };
+            read.iter().for_each(|k| self.notifier.withdraw(k));
         }
+        // 1. Refused changes: raise a banner.
+        Self::tell_refused(&self.hub, l);
         if l.sync.status().pending == 0 {
             l.age_pending();
         }
@@ -659,8 +1135,13 @@ impl Integration {
         let cached = l.store.messages(id);
         let mut fresh = vec![];
         let mut changed: Vec<(MessageId, BTreeSet<Label>, BTreeSet<Label>)> = vec![];
+        let mut pending: HashMap<&str, Vec<&Pending>> = HashMap::new();
+        for p in &l.pending {
+            pending.entry(p.message.as_str()).or_default().push(p);
+        }
         for m in &cached {
-            let now = l.overlaid(&m.provider_message_id, labels_of(m, &names));
+            let over = pending.get(m.provider_message_id.as_str()).into_iter().flatten().copied();
+            let now = overlay(labels_of(m, &names), over);
             match l.seen.get(&m.provider_message_id) {
                 None => fresh.push(m.clone()),
                 Some(before) if *before != now => {
@@ -679,9 +1160,16 @@ impl Integration {
         fresh.sort_by(|a, b| b.internal_date_ms.cmp(&a.internal_date_ms).then_with(|| a.provider_message_id.cmp(&b.provider_message_id)));
         // Only mail history.list delivered is new: it is screened and may notify. Mail a
         // first sync or a backfill loaded, and mail already held at launch, is not.
-        let new_mail: HashSet<String> = l.sync.take_new_mail().into_iter().collect();
+        // Both lists stay with the account until the mail is in, so that a pass that
+        // stops half way does not make it old mail.
+        l.held_new.extend(l.sync.take_new_mail());
+        let new_mail = l.held_new.clone();
         // What sync fetched this session; mail already held at launch is not in it.
-        let arrived: HashSet<String> = l.sync.take_arrivals().into_iter().collect();
+        l.held_arrived.extend(l.sync.take_arrivals());
+        let arrived = l.held_arrived.clone();
+        // The provider was too busy for these: they come in with their source.
+        let mut held: Vec<String> = fresh.iter().map(|m| m.provider_message_id.clone()).filter(|id| l.sync.owes_source(id)).collect();
+        fresh.retain(|m| !l.sync.owes_source(&m.provider_message_id));
         let hook = self.hub.sync_hook.lock().unwrap().clone();
         let mut synced = vec![];
         let mut posted: Vec<NotificationRequest> = vec![];
@@ -693,7 +1181,11 @@ impl Integration {
         }
         {
             let mut t = self.hub.triage.lock().unwrap();
-            for (message, add, remove) in changed {
+            for (message, mut add, mut remove) in changed {
+                // What the user changed since the pass began shows, and is sent next.
+                let newer = t.queue.waiting_labels(id, &message);
+                add.retain(|l: &Label| !newer.contains(l));
+                remove.retain(|l: &Label| !newer.contains(l));
                 t.inbox.apply_delta(id, &LabelDelta { message, add, remove });
             }
         }
@@ -711,31 +1203,40 @@ impl Integration {
                     let p = provider.clone();
                     let mid = m.provider_message_id.clone();
                     let cached = raw_cache.get(&pid, &mid);
-                    // Inbox mail, new or just loaded and not yet classified, whose source
-                    // sync failed to fetch: fetch it now, so nothing in the inbox is
-                    // classified (for good) without its headers and body.
+                    // New inbox mail whose source sync failed to fetch: fetch it now, so
+                    // that it is screened and announced by what it is. Other inbox mail is
+                    // classified without, and again when its source comes (REQ-PRV-42).
                     // Inbox mail only (REQ-PRV-40): mail elsewhere is fetched when opened.
-                    let inbox = m.mailboxes.contains("INBOX");
-                    let unclassified = arrived.contains(&mid) && fini_core::class::class_of(&labels_of(m, &names)).is_none();
-                    let fetch = cached.is_none() && inbox && (new_mail.contains(&mid) || unclassified);
+                    let fetch = cached.is_none() && m.mailboxes.contains("INBOX") && new_mail.contains(&mid);
                     async move {
                         match (cached, fetch) {
-                            (Some(r), _) => (Some(r), false),
-                            (None, true) => (p.get_raw(&mid).await.ok(), true),
-                            (None, false) => (None, false),
+                            (Some(r), _) => Ok((Some(r), false)),
+                            (None, true) => match p.get_raw(&mid).await {
+                                Err(ProviderError::RateLimited { .. }) => Err(mid),
+                                got => Ok((got.ok(), true)),
+                            },
+                            (None, false) => Ok((None, false)),
                         }
                     }
                 })
                 .collect();
-            let raws: Vec<(Option<Vec<u8>>, bool)> = futures::stream::iter(fetches).buffered(RAW_FETCH_CONCURRENCY).collect().await;
+            let raws: Vec<Result<(Option<Vec<u8>>, bool), String>> = futures::stream::iter(fetches).buffered(RAW_FETCH_CONCURRENCY).collect().await;
             // A Local-only account's classes are in its saved triage state, not on
             // the provider: that mail is hydrated too, with the labels it had.
-            let saved_labels: HashSet<String> = {
+            let saved_class: HashSet<String> = {
                 let t = self.hub.triage.lock().unwrap();
-                chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_labels(id, &MessageId::new(m.as_str()))).cloned().collect()
+                chunk.iter().map(|m| &m.provider_message_id).filter(|m| t.has_saved_class(id, &MessageId::new(m.as_str()))).cloned().collect()
             };
             let mut items = Vec::with_capacity(chunk.len());
-            for (m, (raw, fetched)) in chunk.iter().zip(raws) {
+            let mut without_source = vec![];
+            for (m, got) in chunk.iter().zip(raws) {
+                let (raw, fetched) = match got {
+                    Ok(got) => got,
+                    Err(busy) => {
+                        held.push(busy);
+                        continue;
+                    }
+                };
                 if let (Some(r), true) = (&raw, fetched) {
                     raw_cache.put(&pid, &m.provider_message_id, r);
                 }
@@ -744,20 +1245,30 @@ impl Integration {
                 // The class stored with the message is the record (REQ-PRV-41): it is
                 // hydrated, never classified again as a side effect of loading.
                 let stored = !is_new && fini_core::class::class_of(&labels).is_some();
-                // Attachment records (one `format=full` call) for inbox mail sync fetched
-                // this session: new mail and a first sync's inbox, never mail already
-                // held at launch.
-                if hook.is_some() && (is_new || (arrived.contains(&m.provider_message_id) && m.mailboxes.contains("INBOX"))) {
+                // Attachment records, from the source, for mail sync fetched this session:
+                // new mail and a first sync's inbox, never mail already held at launch.
+                // Inbox mail whose source comes later gets them with it.
+                if hook.is_some() && (is_new || (raw.is_some() && arrived.contains(&m.provider_message_id) && m.mailboxes.contains("INBOX"))) {
                     synced.push(SyncedMessage { account: id.clone(), provider: l.provider.clone(), message: m.provider_message_id.clone(), raw: None, now_ms });
                 }
                 // Sync verified DKIM/DMARC when it fetched the message and
                 // stored the verdict; ingest reads it rather than looking up again.
                 let local = l.store.local_auth(id, &m.provider_message_id);
-                if let Some(r) = raw.as_deref() {
-                    self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), crate::attachments::meta::summary(r));
+                // One that stops Fini's code goes on as its row, and is tried again at the
+                // next load (D220).
+                let read = read_mail(id, m, &names, raw.as_deref(), local);
+                log_stopped(id, read.stopped);
+                if let Some(parts) = read.parts {
+                    self.hub.parts.lock().unwrap().insert(MessageId::new(m.provider_message_id.clone()), parts);
                 }
-                let stored = stored || (!is_new && saved_labels.contains(&m.provider_message_id));
-                items.push((is_new, stored, mail_item_verified(id, m, &names, raw.as_deref(), local)));
+                if let Some(row) = read.row {
+                    l.store.put_message(id, row);
+                }
+                let stored = stored || (!is_new && saved_class.contains(&m.provider_message_id));
+                if raw.is_none() && !stored && m.mailboxes.contains("INBOX") {
+                    without_source.push(m.provider_message_id.clone());
+                }
+                items.push((is_new, stored, read.mail));
                 l.seen.insert(m.provider_message_id.clone(), labels);
             }
             {
@@ -772,7 +1283,10 @@ impl Integration {
                 // First connection in this process: seed the Screener from history
                 // (REQ-TRI-17). Every chunk of the first load does, so old mail never
                 // reaches the Screener just because it loaded in a later chunk.
-                let history: Vec<_> = if first_load { items.iter().map(|(_, _, i)| i.item.message.clone()).collect() } else { vec![] };
+                // Mail that waits in the Screener unsorted says nothing about its sender.
+                let waits = |m: &fini_core::Message| m.labels.contains(&Label::Screener) && fini_core::class::class_of(&m.labels).is_none();
+                let counts = |i: &fini_rules::MailItem| !i.unreadable && !waits(&i.message);
+                let history: Vec<_> = if first_load { items.iter().filter(|(_, _, i)| counts(&i.item)).map(|(_, _, i)| i.item.message.clone()).collect() } else { vec![] };
                 let mut existing = vec![];
                 let mut hydrate = vec![];
                 let mut new = vec![];
@@ -792,9 +1306,26 @@ impl Integration {
                     t.hydrate(it);
                 }
                 for it in new {
+                    let mid = it.message.id.clone();
                     let out = t.ingest(it, now_ms);
-                    posted.extend(out.notification);
+                    // An invite posts its own banner in place of the mail's (D180).
+                    let raw = raw_cache.get(&pid, mid.as_str()).filter(|r| crate::calendar::may_hold_invite(r));
+                    match raw.filter(|_| self.hub.wants_invites.load(std::sync::atomic::Ordering::SeqCst)) {
+                        Some(raw) => self.hub.invites_arrived.lock().unwrap().push(crate::calendar::Arrived { account: id.clone(), thread: out.key.thread.clone(), raw, quiet: out.quiet, mail: out.notification }),
+                        None => posted.extend(out.notification),
+                    }
                 }
+                log_stopped(id, t.take_stopped());
+                // Only inbox mail that was to be sorted in this load and had no source is
+                // here: one that Fini could not sort has no class to name (D220).
+                let class = |m: String| {
+                    let k = fini_triage::MessageKey { account: id.clone(), message: MessageId::new(m.as_str()) };
+                    let held = t.inbox.message(&k)?;
+                    let class = fini_core::class::class_of(&held.labels).map(|c| Label::Class(c).name());
+                    (class.is_some() || held.in_inbox() && t.inbox.unsorted(id, &k.message)).then_some((m, class))
+                };
+                let classes = without_source.into_iter().filter_map(class).collect();
+                l.sync.classified_without_source(classes);
             }
             loaded += chunk.len();
             // Let the window draw what has loaded so far.
@@ -802,6 +1333,41 @@ impl Integration {
             if total > LOAD_CHUNK {
                 tracing::info!(account = %id.as_str(), loaded, of = total, "inbox: loading");
             }
+        }
+        // Sources that came after their messages: what depends on them is worked out now.
+        let late = l.sync.take_late();
+        let mut reclassified = 0usize;
+        for (mid, class) in &late {
+            let (Some(raw), Some(m)) = (raw_cache.get(&pid, mid), l.store.message(id, mid)) else { continue };
+            let read = read_mail(id, &m, &names, Some(&raw), l.store.local_auth(id, mid));
+            log_stopped(id, read.stopped);
+            let (it, message) = (read.mail, MessageId::new(mid.as_str()));
+            if let Some(parts) = read.parts {
+                self.hub.parts.lock().unwrap().insert(message.clone(), parts);
+            }
+            if let Some(row) = read.row {
+                l.store.put_message(id, row);
+            }
+            if let Some(a) = it.local_auth {
+                self.hub.local_auth.lock().unwrap().insert(message, a);
+            }
+            {
+                let mut t = self.hub.triage.lock().unwrap();
+                reclassified += match class.as_deref().map(Label::parse) {
+                    // It keeps the class it got without its source.
+                    Some(Label::Class(_)) if it.item.unreadable => false,
+                    Some(Label::Class(was)) => t.classify_late(it.item, was),
+                    _ => t.sort_again(it.item, now_ms),
+                } as usize;
+                log_stopped(id, t.take_stopped());
+            }
+            if hook.is_some() {
+                synced.push(SyncedMessage { account: id.clone(), provider: l.provider.clone(), message: mid.clone(), raw: None, now_ms });
+            }
+        }
+        if !late.is_empty() {
+            tracing::info!(account = %id.as_str(), messages = late.len(), reclassified, to_come = l.sync.sources_to_come(), "inbox: sources that were still to come");
+            self.hub.bump();
         }
         if total > 0 {
             let t = self.hub.triage.lock().unwrap();
@@ -813,54 +1379,55 @@ impl Integration {
         for n in &posted {
             self.notifier.post(n);
         }
+        l.held_new = held.iter().filter(|id| new_mail.contains(*id)).cloned().collect();
+        l.held_arrived = held.into_iter().filter(|id| arrived.contains(id)).collect();
         if let Some(h) = hook {
-            for s in synced {
-                h(s).await;
+            let (due, later) = std::mem::take(&mut l.owed_records).into_iter().partition(|o: &OwedRecords| o.due_ms <= now_ms);
+            l.owed_records = later;
+            let new = synced.into_iter().map(|message| OwedRecords { message, due_ms: 0, tries: 0 });
+            for mut o in new.chain::<Vec<_>>(due) {
+                if !h(o.message.clone()).await && o.tries < RECORD_TRIES {
+                    o.due_ms = now_ms + (1_000 << o.tries);
+                    o.tries += 1;
+                    l.owed_records.push(o);
+                }
             }
         }
+        l.late_written.extend(late.into_iter().map(|(id, _)| id));
     }
 
-    fn revert(hub: &Hub, l: &mut Linked, refused: Vec<RejectedOp>) {
+    /// Says which changes the provider refused, and lays them over its labels no longer.
+    /// Sync has undone them in the cache; the window follows with whatever else changed
+    /// there, and mail that is not loaded yet loads without them (REQ-TRI-24).
+    fn tell_refused(hub: &Hub, l: &mut Linked) {
+        let refused = l.sync.rejections();
+        if refused.is_empty() {
+            return;
+        }
         let account = l.sync.account.clone();
-        let mut t = hub.triage.lock().unwrap();
-        for r in refused {
-            let mut threads: BTreeSet<ThreadKey> = BTreeSet::new();
-            let mut revert = vec![];
-            let mut what = "the change";
-            for id in &r.op.message_ids {
-                let mid = MessageId::new(id.clone());
-                let Some(pos) = l.pending.iter().rposition(|p| p.message == mid) else { continue };
-                let p = l.pending.remove(pos);
-                what = change_name(&p.add, &p.remove);
-                let inverse = LabelDelta { message: mid.clone(), add: p.remove.clone(), remove: p.add.clone() };
-                t.inbox.apply_delta(&account, &inverse);
-                if let Some(m) = t.inbox.message(&fini_triage::MessageKey { account: account.clone(), message: mid.clone() }) {
-                    threads.insert(ThreadKey { account: account.clone(), thread: m.thread_id.clone() });
-                }
-                // The cache took the change optimistically; put it back.
-                if let Some(mut cached) = l.store.message(&account, id) {
-                    for x in &p.add {
-                        cached.mailboxes.remove(&x.name());
-                        if let Some(lid) = id_for(&l.store.label_names(&account), x) {
-                            cached.mailboxes.remove(&lid);
-                        }
-                    }
-                    for x in &p.remove {
-                        let lid = id_for(&l.store.label_names(&account), x).unwrap_or_else(|| x.name());
-                        let _ = cached.mailboxes.insert(lid);
-                    }
-                    l.store.put_message(&account, cached);
-                }
-                revert.push((account.clone(), inverse));
-            }
-            l.refresh_seen(&r.op.message_ids);
+        let names = l.names();
+        let mut banners = vec![];
+        let new: Vec<_> = refused.into_iter().filter(|r| !l.told.contains(&r.seq)).collect();
+        let seqs: Vec<u64> = new.iter().map(|r| r.seq).collect();
+        for r in new {
+            l.pending.retain(|p| p.seq != r.seq);
+            // Mail deleted meanwhile is not said to be refused.
+            let threads: BTreeSet<ThreadKey> = r.op.message_ids.iter()
+                .filter_map(|id| l.store.message(&account, id))
+                .map(|m| ThreadKey { account: account.clone(), thread: ThreadId::new(m.provider_thread_id) })
+                .collect();
             if !threads.is_empty() {
-                let rej = Rejection { op: 0, label: what.into(), status: r.status, message: r.message.clone(), threads: threads.into_iter().collect(), revert };
-                t.banners.push(rej.banner());
+                let (add, remove) = labels_in(&r.op, &names);
+                let rej = Rejection { op: r.seq, label: change_name(&add, &remove).into(), status: r.status, message: r.message, threads: threads.into_iter().collect(), revert: vec![] };
+                banners.push(rej.banner());
             }
         }
-        drop(t);
-        hub.bump();
+        if !seqs.is_empty() {
+            hub.triage.lock().unwrap().banners.extend(banners);
+            l.told.extend(seqs);
+            hub.bump();
+        }
+        l.sync.take_rejections();
     }
 
     /// Cached provider labels of one message (tests).
@@ -871,7 +1438,15 @@ impl Integration {
 
     /// Outbox entries still waiting for the provider.
     pub fn outbox_len(&self, account: &AccountId) -> usize {
-        self.accounts.get(account).map(|l| l.store.outbox(account).len()).unwrap_or(0)
+        self.accounts.get(account).map(|l| l.sync.waiting().len()).unwrap_or(0)
+    }
+}
+
+/// One message stopped Fini's code at these places. The place only: anything else could
+/// hold mail.
+fn log_stopped(account: &AccountId, places: Vec<String>) {
+    for place in places {
+        tracing::warn!(account = %account.as_str(), %place, "inbox: a message could not be read; it is listed by its row");
     }
 }
 
@@ -894,9 +1469,10 @@ fn change_name(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> &'static str 
     }
 }
 
-fn id_for(names: &HashMap<String, String>, l: &Label) -> Option<String> {
-    let n = l.name();
-    names.iter().find(|(_, v)| **v == n).map(|(k, _)| k.clone())
+/// The labels a queued operation adds and removes, by name.
+fn labels_in(op: &LabelOp, names: &HashMap<String, String>) -> (BTreeSet<Label>, BTreeSet<Label>) {
+    let label = |x: &String| Label::parse(names.get(x).unwrap_or(x));
+    (op.add.iter().map(label).collect(), op.remove.iter().map(label).collect())
 }
 
 /// The thread key for a shell thread id, if triage knows it.

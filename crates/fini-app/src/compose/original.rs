@@ -6,14 +6,15 @@ use super::addr;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::mail::Address;
 use fini_mime::headers::RawHeader;
-use fini_mime::message::InlinePart;
+use fini_mime::message::{AttachmentPart, InlinePart};
 use fini_mime::ParsedMessage;
 
 /// An attachment carried by a forward, or added in compose.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
     pub name: String,
     pub mime: String,
+    #[serde(with = "super::kept::b64")]
     pub bytes: Vec<u8>,
     /// `Some(cid)` for an inline image (pasted, REQ-CMP-22).
     pub inline_cid: Option<String>,
@@ -45,17 +46,8 @@ fn all<'a>(h: &'a [RawHeader], name: &str) -> impl Iterator<Item = &'a RawHeader
     h.iter().filter(move |x| x.name.eq_ignore_ascii_case(&name))
 }
 
-fn decode_words(s: &str) -> String {
-    // RFC 2047 words in display names: let mail-parser decode a one-header message.
-    if !s.contains("=?") {
-        return s.to_string();
-    }
-    let raw = format!("Subject: {s}\r\n\r\n");
-    ParsedMessage::parse(raw.as_bytes()).subject.unwrap_or_else(|| s.to_string())
-}
-
 fn decode_name(a: Address) -> Address {
-    Address { name: a.name.map(|n| decode_words(&n)), email: a.email }
+    Address { name: a.name.map(|n| fini_mime::headers::decode_words(&n)), email: a.email }
 }
 
 fn addrs(h: &[RawHeader], name: &str) -> Vec<Address> {
@@ -83,24 +75,12 @@ impl Original {
         let p = ParsedMessage::parse(raw);
         let h = &p.headers;
         let first = |n: &str| all(h, n).next().map(|x| x.value.clone());
-        let mut attachments = vec![];
-        if let Some(m) = mail_parser::MessageParser::new().parse(raw) {
-            for part in m.root().attachments() {
-                if part.content_id().is_some() && part.is_inline() {
-                    continue;
-                }
-                let mime = part
-                    .content_type()
-                    .map(|c| format!("{}/{}", c.ctype().to_ascii_lowercase(), c.subtype().unwrap_or("octet-stream").to_ascii_lowercase()))
-                    .unwrap_or_else(|| "application/octet-stream".into());
-                attachments.push(Attachment {
-                    name: part.attachment_name().unwrap_or("attachment").to_string(),
-                    mime,
-                    bytes: part.decoded().into_owned(),
-                    inline_cid: None,
-                });
-            }
-        }
+        let all_of_it = fini_mime::message::contents(raw);
+        // A file that the body shows goes with the quote. Every other one is
+        // attached, also when it is only marked as inline (REQ-CMP-08).
+        let shown = all_of_it.html.as_deref().map(super::quote::cid_refs).unwrap_or_default();
+        let in_quote = |f: &AttachmentPart| f.inline && f.content_id.as_ref().is_some_and(|c| shown.iter().any(|s| s.eq_ignore_ascii_case(c)));
+        let attachments = all_of_it.files.into_iter().filter(|f| !in_quote(f)).map(|f| Attachment { name: f.file_name, mime: f.mime_type, bytes: f.bytes, inline_cid: None }).collect();
         Original {
             account,
             message,
@@ -114,14 +94,15 @@ impl Original {
             cc: addrs(h, "Cc"),
             subject: p.subject.clone().unwrap_or_default(),
             date: first("Date").unwrap_or_default(),
-            html: p.html_bodies.first().cloned(),
-            text: p.text_bodies.first().map(|t| t.text.clone()),
+            html: all_of_it.html,
+            text: all_of_it.text,
             inline: p.inline_parts.clone(),
             attachments,
         }
     }
 
-    /// An original known only from synced metadata (no raw body yet).
+    /// What the synced row says of a message: enough to open a reply to it.
+    /// It has no text: the row's snippet is never quoted (REQ-CMP-08).
     pub fn from_meta(m: &fini_core::mail::Message) -> Original {
         Original {
             account: m.account_id.clone(),
@@ -137,7 +118,7 @@ impl Original {
             subject: m.subject.clone(),
             date: String::new(),
             html: None,
-            text: Some(m.snippet.clone()),
+            text: None,
             inline: vec![],
             attachments: vec![],
         }
