@@ -115,6 +115,8 @@ pub enum Job {
     CheckKept { composer: ComposerId, account: AccountId, draft: Option<String>, message_id: String },
     /// Read the message a composer answers or forwards from the store.
     ReadOriginal { composer: ComposerId, account: AccountId, message: MessageId, store: super::whole::Sources },
+    /// Write the file of kept drafts.
+    WriteKept(Box<super::kept_write::Write>),
 }
 
 /// What a save knows of its draft before it writes.
@@ -173,6 +175,8 @@ pub enum Done {
     DraftFetched { token: u64, result: Result<Box<Fetched>, ProviderError> },
     KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
     OriginalRead { composer: ComposerId, message: MessageId, read: super::whole::Read },
+    /// `false`: something newer is in the file.
+    KeptWritten { no: u64, result: Result<bool, String> },
 }
 
 /// A draft known at the provider, for the Drafts view and remote edits (REQ-CMP-10/47).
@@ -259,7 +263,9 @@ pub struct ComposeEngine {
     pub(super) rests: HashMap<ComposerId, super::rest::Rest>,
     /// When each account with a draft here was last back.
     pub(super) back: HashMap<AccountId, i64>,
-    /// The revision of each waiting draft that the file has.
+    /// The writes of that file.
+    pub(super) writer: super::kept_write::Writer,
+    /// The revision of each kept draft that the file has or is getting.
     pub(super) kept_revs: HashMap<ComposerId, u64>,
     /// Composers whose original came since their window last looked.
     pub(super) filled: HashMap<ComposerId, super::whole::Filled>,
@@ -390,6 +396,7 @@ impl ComposeEngine {
             out: HashMap::new(),
             rests: HashMap::new(),
             back: HashMap::new(),
+            writer: Default::default(),
             kept_revs: HashMap::new(),
             filled: HashMap::new(),
             arrived: vec![],
@@ -443,6 +450,7 @@ impl ComposeEngine {
             || self.awaits_originals()
             || self.looks()
             || self.drops()
+            || self.writes_wait()
             || self.newer.keys().any(|id| self.composers.contains_key(id))
             || self.quit.is_some()
             || !self.recovered
@@ -784,6 +792,10 @@ impl ComposeEngine {
         if self.rests_now(id) {
             return;
         }
+        if self.kept.contains_key(&id) && (self.rests.contains_key(&id) || !self.kept_revs.contains_key(&id)) {
+            // The file follows the text until Gmail has it (D226).
+            self.keep_waiting(id);
+        }
         let Some(c) = self.composers.get_mut(&id) else { return };
         c.saving = true;
         self.out.insert(id, super::kept::of_composer(c));
@@ -861,7 +873,7 @@ impl ComposeEngine {
     pub fn discard(&mut self, id: ComposerId) -> Option<String> {
         let unchecked = self.unchecked(id);
         let mut c = self.composers.remove(&id)?;
-        self.kept_done(id);
+        let was_kept = self.unkeep(id);
         if unchecked {
             // Gmail's draft may be another one by now: it stays.
             c.draft_id = None;
@@ -871,6 +883,9 @@ impl ComposeEngine {
         if let Some(d) = &c.draft_id {
             let seen = self.seen(&c);
             self.drop_later(c.account.clone(), d.clone(), seen, Why::Discarded, None);
+        } else if was_kept {
+            // At once: it does not come back at the next start.
+            self.keep_kept_now();
         }
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-discard-{}", self.seq));
@@ -1170,7 +1185,10 @@ impl ComposeEngine {
         self.confirmed.retain(|k| *k != key);
         self.sends.push(entry);
         self.persist();
-        self.kept_done(id);
+        if self.unkeep(id) {
+            // At once: only the Outbox has it at the next start.
+            self.keep_kept_now();
+        }
         self.held.insert(key.clone(), c);
         Some((key, release))
     }
@@ -1659,6 +1677,7 @@ impl ComposeEngine {
                         c.draft_id = None;
                         c.draft_gone = true;
                         super::elsewhere::line(c, super::elsewhere::RECREATED);
+                        self.kept_revs.remove(&composer);
                     }
                     Err(e) => {
                         // It may have arrived all the same.
@@ -1673,12 +1692,15 @@ impl ComposeEngine {
                         if self.rest(composer, at, e != stopped()) {
                             self.notices.push(format!("Draft not saved: {e}"));
                         }
+                        // On this Mac too until Gmail has it (D226).
+                        self.keep_waiting(composer);
                     }
                 }
             }
             Done::DraftElsewhere { composer, account, draft, raw } => self.found_elsewhere(composer, account, draft, raw),
             Done::DraftDropped { account, draft, result } => self.draft_dropped(&account, &draft, result),
             Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
+            Done::KeptWritten { no, result } => self.kept_written(no, result),
             Done::OriginalRead { composer, message, read } => self.original_read(composer, &message, read),
             Done::Sent { key, result } => {
                 let now = self.now();
@@ -2037,6 +2059,7 @@ fn stopped_answer(job: &Job) -> Done {
         Job::CheckKept { composer, account, .. } => Done::KeptChecked { composer: *composer, account: account.clone(), result: Err(stopped()) },
         Job::ReadOriginal { composer, message, .. } => Done::OriginalRead { composer: *composer, message: message.clone(), read: super::whole::Read::Unreadable },
         Job::ListDrafts { account, since, .. } => Done::Drafts { account: account.clone(), since: *since, result: Err(stopped()) },
+        Job::WriteKept(w) => Done::KeptWritten { no: w.no(), result: Err(STOPPED.into()) },
     }
 }
 
@@ -2051,6 +2074,7 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
 async fn work_on(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Done> {
     let missing = || ProviderError::Protocol("account has no provider".into());
     Some(match job {
+        Job::WriteKept(w) => Done::KeptWritten { no: w.no(), result: w.land_beside().await },
         Job::SaveDraft { composer, account, draft, content, rev, base } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),

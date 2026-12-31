@@ -140,6 +140,8 @@ impl ComposeEngine {
     pub(super) fn apart(&mut self, id: ComposerId) {
         self.seq += 1;
         self.rests.remove(&id);
+        // The file has it in its old place.
+        self.kept_revs.remove(&id);
         let (now, seq) = (self.now(), self.seq);
         let Some(c) = self.composers.get_mut(&id) else { return };
         c.draft_id = None;
@@ -173,7 +175,8 @@ impl ComposeEngine {
         self.jobs.retain(|j| !matches!(j, Job::DropDraft { account: a, draft: d, .. } if a == account && d == draft));
         if self.losers.iter().any(|l| l.is(account, draft)) {
             self.losers.retain(|l| !l.is(account, draft));
-            self.keep_kept();
+            // At once: the next start would delete it.
+            self.keep_kept_now();
         }
     }
 
@@ -304,7 +307,8 @@ impl ComposeEngine {
         self.losers.retain(|l| !l.is(&account, &draft));
         self.losers.push(Loser { account, draft, seen, why, after, due_ms, asked: false, told: false });
         self.drop_losers();
-        self.keep_kept();
+        // At once: else a draft that was sent or discarded could stay.
+        self.keep_kept_now();
     }
 
     /// It can be deleted now, or once its time comes.

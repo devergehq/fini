@@ -362,7 +362,7 @@ fn cmp_56_an_entry_that_cannot_be_read_leaves_the_others() {
         assert_ne!(bad, whole);
         std::fs::write(w.file(), &bad).unwrap();
         // The new file can't be written: the next start does not add a copy.
-        std::fs::create_dir(w.dir.path().join("drafts.tmp")).unwrap();
+        std::fs::create_dir(w.dir.path().join("drafts.1.tmp")).unwrap();
         for _ in 0..2 {
             let r = w.start(false);
             assert_eq!(r.said(), [kept::UNREADABLE]);
@@ -373,7 +373,7 @@ fn cmp_56_an_entry_that_cannot_be_read_leaves_the_others() {
             assert_eq!(w.asides(), 1);
             assert_eq!(std::fs::read_to_string(w.file()).unwrap(), bad);
         }
-        std::fs::remove_dir(w.dir.path().join("drafts.tmp")).unwrap();
+        std::fs::remove_dir(w.dir.path().join("drafts.1.tmp")).unwrap();
         w.start(false).ended();
         assert_eq!(w.kept().len(), 2, "the file is written anew at once");
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), bad, "the old one has another name");
