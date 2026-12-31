@@ -1586,7 +1586,7 @@ fn cmp_31_the_outbox_is_saved_again_at_a_quit() {
 
 /// The message in the Outbox's file, if it is there.
 fn in_file(w: &World) -> bool {
-    std::fs::read_to_string(w.outbox()).is_ok_and(|t| t.contains("\"subject\":\"Plans\""))
+    w.outbox().exists() && String::from_utf8_lossy(&crate::outbox_file::bytes(&w.outbox())).contains("\"subject\":\"Plans\"")
 }
 
 /// The Outbox is saved again before the quit question, which then offers the
@@ -1686,6 +1686,171 @@ fn cmp_31_discard_edit_and_undo_hold_at_the_next_start() {
                 assert_eq!(saved, 1, "{case}: its text is a draft");
             }
             r.quit();
+        }
+    }
+}
+
+// ------------------------- the Outbox keeps what was decided, with more than one message
+
+/// How a message left the Outbox.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Left {
+    Discard,
+    Edit,
+    Undo,
+    /// The provider has it, and Fini knows.
+    Gone,
+    /// The provider has it, and Fini ended before its answer.
+    Unanswered,
+}
+
+/// The subjects of what reached the provider.
+fn went(w: &World) -> Vec<String> {
+    let mut v: Vec<String> = w.send.sent_raw().iter().map(|m| fini_mime::ParsedMessage::parse(m).subject.unwrap_or_default()).collect();
+    v.sort();
+    v
+}
+
+/// "Plans" and "Other" are in the Outbox's file. With `full`, no save works
+/// from then on. "Plans" leaves the Outbox, and Fini ends. The next start
+/// keeps to that, and "Other" is sent or waits.
+fn one_of_two_leaves(how: Left, crash: bool, full: bool) {
+    let case = format!("{how:?}, crash {crash}, full {full}");
+    let queued = matches!(how, Left::Discard | Left::Edit);
+    let mut m = Mail::held(true);
+    m.r.settle(&m.w);
+    let first = m.r.eng.borrow().sends[0].key.clone();
+    let release = m.r.eng.borrow().sends[0].release_at_ms;
+    {
+        // "Other" is written a little later, so its hold ends later.
+        let mut e = m.r.eng.borrow_mut();
+        e.advance(2_000);
+        let account = fini_core::ids::AccountId::new(e.sends[0].account.clone());
+        let id = e.new_message(&account);
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.subject, c.body) = ("kate@example.net".into(), "Other".into(), "Other words".into());
+        e.hold(id, None).unwrap();
+    }
+    if queued {
+        m.offline();
+        m.r.eng.borrow_mut().advance(60_000);
+        m.ticks();
+    }
+    let text = std::fs::read_to_string(m.w.outbox()).unwrap();
+    assert!(in_file(&m.w) && text.contains("\"subject\":\"Other\""), "{case}");
+    if full {
+        m.w.disk_full(true);
+    }
+    let wanted: usize = match how {
+        Left::Discard | Left::Edit => {
+            let choice = if how == Left::Edit { "edit" } else { "discard" };
+            m.r.eng.borrow_mut().outbox_action(&first, choice);
+            0
+        }
+        Left::Undo => {
+            m.r.eng.borrow_mut().cancel_hold(&first).unwrap();
+            0
+        }
+        Left::Gone | Left::Unanswered => {
+            m.r.eng.borrow_mut().set_clock(release);
+            compose::tick_engine(&m.r.shared, &m.r.eng);
+            // Its text goes to the provider, whose answer may come too late.
+            let jobs = compose::engine::job_futures(&m.r.eng);
+            for f in jobs {
+                let done = m.w.rt.block_on(f);
+                if let (Left::Gone, Some(d)) = (how, done) {
+                    m.r.eng.borrow_mut().apply(d);
+                }
+            }
+            1
+        }
+    };
+    assert_eq!(went(&m.w).len(), wanted, "{case}: before the end");
+    let left: Vec<String> = m.r.eng.borrow().sends.iter().map(|s| s.snapshot.subject.clone()).collect();
+    assert_eq!(left.contains(&"Plans".to_string()), how == Left::Unanswered, "{case}");
+    assert!(left.contains(&"Other".to_string()) && m.r.eng.borrow().save_failed == full, "{case}");
+    if crash {
+        fini_app::integration::runtime::uninstall();
+        std::mem::forget(m.r);
+    } else {
+        // Log out: only the quit hook runs.
+        m.r.quit();
+    }
+    if full {
+        m.w.disk_full(false);
+    }
+
+    let mut r = m.w.start(false);
+    compose::use_file_store(&r.shared, m.w.outbox());
+    r.settle(&m.w);
+    for _ in 0..3 {
+        r.eng.borrow_mut().advance(120_000);
+        r.settle(&m.w);
+    }
+    let sent = went(&m.w);
+    let plans = sent.iter().filter(|s| *s == "Plans").count();
+    let other = sent.iter().filter(|s| *s == "Other").count() + r.eng.borrow().sends.iter().filter(|s| s.snapshot.subject == "Other").count();
+    r.quit();
+    assert_eq!(other, 1, "{case}: the other message is there once");
+    assert_eq!(plans, wanted, "{case}: what was decided holds");
+}
+
+#[test]
+fn cmp_31_one_of_two_discarded_then_a_crash() {
+    one_of_two_leaves(Left::Discard, true, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_discarded_then_a_log_out() {
+    one_of_two_leaves(Left::Discard, false, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_edited_then_a_crash() {
+    one_of_two_leaves(Left::Edit, true, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_edited_then_a_log_out() {
+    one_of_two_leaves(Left::Edit, false, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_undone_then_a_crash() {
+    one_of_two_leaves(Left::Undo, true, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_undone_then_a_log_out() {
+    one_of_two_leaves(Left::Undo, false, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_gone_then_a_crash() {
+    one_of_two_leaves(Left::Gone, true, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_gone_then_a_log_out() {
+    one_of_two_leaves(Left::Gone, false, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_gone_without_an_answer_then_a_crash() {
+    one_of_two_leaves(Left::Unanswered, true, true);
+}
+
+#[test]
+fn cmp_31_one_of_two_gone_without_an_answer_then_a_log_out() {
+    one_of_two_leaves(Left::Unanswered, false, true);
+}
+
+/// The same with a disk that works.
+#[test]
+fn cmp_31_one_of_two_leaves_a_saved_outbox() {
+    for how in [Left::Discard, Left::Edit, Left::Undo, Left::Gone] {
+        for crash in [false, true] {
+            one_of_two_leaves(how, crash, false);
         }
     }
 }
