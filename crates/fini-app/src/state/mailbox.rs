@@ -456,6 +456,8 @@ pub struct Mailbox {
     taken: usize,
     /// Compose's Draft markers on it; `None` until they are put on.
     marks: Option<DraftMarks>,
+    /// Whether a message whose Draft label was changed here was a draft before.
+    drafts_were: BTreeMap<MessageId, bool>,
     /// A row's reason chip ("Contract", "Security", "Failed"), from the
     /// detector or pack that classed it (window-critical-lane, D139).
     pub tags: Tracked<BTreeMap<ThreadId, String>>,
@@ -550,6 +552,8 @@ impl Mailbox {
             summaries: _,
             starred_by: _,
             provider: _,
+            // What a message was before its marker changed: not something to show.
+            drafts_were: _,
             // They count edits, and what was worked out from the fields above.
             mirrored_at: _,
             mirrored_beside: _,
@@ -694,16 +698,12 @@ impl Mailbox {
             if let Some(m) = self.messages.get(id) {
                 self.name(&ThreadKey { account: m.account_id.clone(), thread: m.thread_id.clone() });
             }
-            if let Some(m) = self.messages.get_mut(id) {
-                m.labels.remove(&Label::Draft);
-            }
+            self.set_draft_label(id, false);
         }
         for (account, t) in &marks.replies {
             let Some(last) = self.thread(t).filter(|t| t.account_id == *account).and_then(|t| t.messages.last().cloned()) else { continue };
             self.name(&ThreadKey { account: account.clone(), thread: t.clone() });
-            if let Some(m) = self.messages.get_mut(&last) {
-                m.labels.insert(Label::Draft);
-            }
+            self.set_draft_label(&last, true);
         }
         self.touch();
         self.named();
@@ -711,6 +711,27 @@ impl Mailbox {
             self.marks = Some(marks);
             self.mirrored_at = self.stamp();
         }
+    }
+
+    /// Mark message `id` as a draft, or no more: the marker of a reply saved
+    /// here sits on the conversation's last message, whatever that is.
+    pub(crate) fn set_draft_label(&mut self, id: &MessageId, on: bool) {
+        let Some(m) = self.messages.get_mut(id) else { return };
+        let was = if on { !m.labels.insert(Label::Draft) } else { m.labels.remove(&Label::Draft) };
+        if was != on {
+            self.drafts_were.entry(id.clone()).or_insert(was);
+        }
+    }
+
+    /// Whether `m` itself is a draft, also one that ended here a moment ago.
+    fn is_draft(&self, m: &Message) -> bool {
+        !m.labels.contains(&Label::Sent) && self.drafts_were.get(&m.id).copied().unwrap_or_else(|| m.labels.contains(&Label::Draft))
+    }
+
+    /// The newest message that is not a draft: the one Reply, Forward and the
+    /// commands about a sender act on (decisions.md D241).
+    pub fn newest_mail(&self, id: &ThreadId) -> Option<&Message> {
+        self.thread_messages(id).into_iter().filter(|m| !self.is_draft(m)).max_by_key(|m| m.date_ms)
     }
 
     /// This mailbox is what a mirror of `now` would make it.
@@ -837,7 +858,7 @@ impl Mailbox {
     }
 
     pub fn attachment_count(&self, id: &ThreadId) -> u8 {
-        self.latest(id).and_then(|m| self.attachments.get(&m.id)).copied().unwrap_or(0)
+        self.newest_mail(id).and_then(|m| self.attachments.get(&m.id)).copied().unwrap_or(0)
     }
 
     /// Whether any message of the thread carries a file: the row's paperclip (REQ-ATT-40).
@@ -851,7 +872,7 @@ impl Mailbox {
     }
 
     pub fn recipient_count(&self, id: &ThreadId) -> usize {
-        self.latest(id).map(|m| m.to.len() + m.cc.len()).unwrap_or(0)
+        self.newest_mail(id).map(|m| m.to.len() + m.cc.len()).unwrap_or(0)
     }
 
     /// Unhandled Critical threads across every view and account (REQ-WIN-03).
@@ -1462,4 +1483,59 @@ pub struct ThreadSummary {
     /// Who produced it: "local model (llama3.1:8b)", "Bob via MCP".
     pub by: String,
     pub text: String,
+}
+
+#[cfg(test)]
+mod newest_mail {
+    use super::*;
+    use fini_core::mail::Address;
+    use crate::state::fixture::Builder;
+
+    fn two(newer: &[Label]) -> (Mailbox, ThreadId) {
+        let mut mb = Builder::default().account("a", "A", "pat@a.example").thread("a", "t", "sam@vendor.example", "Papers", MailClass::Important, &[]).build();
+        let t = ThreadId::new("t");
+        let first = mb.latest(&t).unwrap().clone();
+        let mut m = Message::fixture("mine", "t", "a");
+        m.date_ms = first.date_ms + 1_000;
+        m.labels = newer.iter().cloned().collect();
+        mb.messages.insert(m.id.clone(), m);
+        mb.threads.iter_mut().find(|x| x.id == t).unwrap().messages.push(MessageId::new("mine"));
+        mb.touch();
+        (mb, t)
+    }
+
+    fn newest(mb: &Mailbox, t: &ThreadId) -> String {
+        mb.newest_mail(t).map(|m| m.id.to_string()).unwrap_or_default()
+    }
+
+    /// The marker of a reply saved here makes no mail a draft, and a draft
+    /// that ended here is no mail; one that was sent is.
+    #[test]
+    fn cmp_05_the_marker_of_a_reply_does_not_decide_what_is_a_draft() {
+        let (mut mb, t) = two(&[]);
+        assert_eq!(newest(&mb, &t), "mine", "two mails");
+        mb.mark_drafts(DraftMarks { ended: [].into(), replies: [(AccountId::new("a"), t.clone())].into() });
+        assert!(mb.latest(&t).unwrap().labels.contains(&Label::Draft));
+        assert_eq!(newest(&mb, &t), "mine", "marked, and still mail");
+
+        let (mut mb, t) = two(&[Label::Draft]);
+        let first = mb.thread(&t).unwrap().messages[0].to_string();
+        assert_eq!(newest(&mb, &t), first);
+        mb.mark_drafts(DraftMarks { ended: [MessageId::new("mine")].into(), replies: [].into() });
+        assert!(!mb.latest(&t).unwrap().labels.contains(&Label::Draft));
+        assert_eq!(newest(&mb, &t), first, "ended here a moment ago");
+        mb.messages.get_mut(&MessageId::new("mine")).unwrap().labels.insert(Label::Sent);
+        assert_eq!(newest(&mb, &t), "mine", "sent");
+    }
+
+    /// The menus' states are those of the message the commands act on.
+    #[test]
+    fn mnu_the_files_and_people_are_those_of_the_mail() {
+        let (mut mb, t) = two(&[Label::Draft]);
+        let first = mb.thread(&t).unwrap().messages[0].clone();
+        mb.attachments.insert(first.clone(), 2);
+        mb.messages.get_mut(&first).unwrap().cc = vec![Address::new(None, "kim@vendor.example"), Address::new(None, "lee@vendor.example")];
+        let people = mb.messages.get(&first).unwrap().to.len() + 2;
+        assert_eq!((mb.attachment_count(&t), mb.recipient_count(&t)), (2, people));
+    }
 }

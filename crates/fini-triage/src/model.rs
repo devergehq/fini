@@ -446,6 +446,12 @@ impl Inbox {
         self.thread_messages(k).into_iter().max_by_key(|m| m.date_ms)
     }
 
+    /// The newest message that is not a draft: the one a command about the
+    /// thread's sender means (decisions.md D241).
+    pub fn newest_mail(&self, k: &ThreadKey) -> Option<&Message> {
+        self.thread_messages(k).into_iter().filter(|m| !m.labels.contains(&Label::Draft)).max_by_key(|m| m.date_ms)
+    }
+
     pub fn meta_for_thread(&self, k: &ThreadKey) -> Vec<(&Message, &MessageMeta)> {
         self.thread_messages(k)
             .into_iter()

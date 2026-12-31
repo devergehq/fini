@@ -723,7 +723,7 @@ impl Triage {
     }
 
     fn latest_sender_key(&self, k: &ThreadKey) -> Option<SenderKey> {
-        let latest = self.inbox.latest_message(k)?;
+        let latest = self.inbox.newest_mail(k)?;
         self.inbox.meta(&MessageKey { account: k.account.clone(), message: latest.id.clone() }).map(|m| m.sender_key.clone())
     }
 

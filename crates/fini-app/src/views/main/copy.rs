@@ -20,7 +20,7 @@ pub fn conversations(w: &mut WindowModel, threads: &[ThreadId]) -> Option<String
         .into_iter()
         .filter_map(|id| {
             let (account, subject, sender) = match (mb.thread(id), hits.get(id)) {
-                (Some(t), _) => (&t.account_id, &t.subject, mb.latest(id).map(|m| name_and_address(&m.from)).unwrap_or_default()),
+                (Some(t), _) => (&t.account_id, &t.subject, mb.newest_mail(id).map(|m| name_and_address(&m.from)).unwrap_or_default()),
                 (None, Some(h)) => (&h.account, &h.subject, one_line(&h.from)),
                 (None, None) => return None,
             };
@@ -58,10 +58,10 @@ pub fn gmail_links(w: &mut WindowModel, threads: &[ThreadId]) -> Vec<String> {
 }
 
 /// The message a command on `thread` means: the one in focus while the reading
-/// pane has the keys, else the newest, which is the one the list shows.
+/// pane has the keys, else the newest that is not a draft.
 fn message_of(w: &WindowModel, thread: &ThreadId) -> Option<MessageId> {
     let reading = w.focus == Pane::Reader || w.kind == WindowKind::Thread;
-    reading.then(|| crate::reader::focused_in(w, thread)).flatten().or_else(|| w.shared.borrow().mailbox.latest(thread).map(|m| m.id.clone()))
+    reading.then(|| crate::reader::focused_in(w, thread)).flatten().or_else(|| w.shared.borrow().mailbox.newest_mail(thread).map(|m| m.id.clone()))
 }
 
 /// The sender's address in each of `threads`, each address once.
