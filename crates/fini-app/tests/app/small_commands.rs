@@ -292,6 +292,38 @@ fn paste_plain_takes_the_text_beside_a_picture(cx: &mut TestAppContext) {
     assert_eq!(twice.1, 0, "no picture");
 }
 
+/// A line break in the clipboard's text, of any kind, is one in both parts of
+/// the message, and two are two.
+#[gpui::test]
+fn cmp_22_pasted_line_breaks_are_line_breaks_in_the_message(cx: &mut TestAppContext) {
+    let mut o = open(cx, fixture::demo());
+    o.vcx.simulate_keystrokes("cmd-r");
+    let eng = fini_app::compose::engine(&o.shared);
+    let mut parts = vec![];
+    for end in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+        for plain in [false, true] {
+            o.view.update_in(o.vcx, |v, w, cx| {
+                let d = &mut v.model.compose.as_mut().expect("reply open").draft;
+                d.focus = fini_app::state::compose::ComposeFocus::Body;
+                d.body.clear();
+                v.model.focus = Pane::Compose;
+                v.after_change(w, cx);
+            });
+            o.vcx.write_to_clipboard(ClipboardItem::new_string(["One", "Two", "", "Three"].join(end)));
+            if plain { o.choose("text.paste_plain") } else { o.vcx.simulate_keystrokes("cmd-v") }
+            o.view.update(o.vcx, |v, _| v.model.run("fini.compose.tick"));
+            let mut c = eng.borrow().composers.values().last().unwrap().clone();
+            assert!(c.body.starts_with("One"), "{end:?} {plain}: pasted");
+            (c.quote_removed, c.sig) = (true, fini_app::compose::composer::SigState::Removed);
+            let m = fini_mime::message::built(&fini_app::compose::mime::build(&c, 0).unwrap()).unwrap();
+            parts.push((end, plain, m.text.replace("\r\n", "\n").trim_end().to_string(), m.html.unwrap()));
+        }
+    }
+    let html = parts[0].3.clone();
+    let other: Vec<_> = parts.iter().filter(|p| p.2 != "One\nTwo\n\nThree" || p.3 != html).collect();
+    assert!(other.is_empty(), "{other:#?}");
+}
+
 #[gpui::test]
 fn plain_text_only_is_ticked_while_it_is_on(cx: &mut TestAppContext) {
     let mut o = open(cx, fixture::demo());

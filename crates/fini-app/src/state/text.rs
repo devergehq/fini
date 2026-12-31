@@ -13,6 +13,11 @@ pub struct TextBuffer {
     redo: Vec<(String, usize)>,
 }
 
+/// `s` with every kind of line break as `\n`.
+pub fn line_breaks(s: &str) -> String {
+    s.replace("\r\n", "\n").replace(['\r', '\u{2028}', '\u{2029}'], "\n")
+}
+
 impl TextBuffer {
     pub fn new(text: &str) -> Self {
         TextBuffer { text: text.to_string(), cursor: text.chars().count(), ..Default::default() }

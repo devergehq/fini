@@ -3,7 +3,7 @@
 //! draft lives (inline in the reader, a compose window, or a full-screen
 //! card), popping out, and closing with an automatic draft save.
 
-use super::text::TextBuffer;
+use super::text::{line_breaks, TextBuffer};
 use fini_core::ids::{AccountId, ThreadId};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -97,7 +97,9 @@ impl Draft {
         }
     }
 
+    /// Type or paste into the field that has the keyboard.
     pub fn type_text(&mut self, s: &str) {
+        let s = &line_breaks(s);
         match self.focus {
             ComposeFocus::Recipients => {
                 self.recipients.insert(s);
