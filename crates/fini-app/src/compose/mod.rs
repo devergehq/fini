@@ -1024,7 +1024,13 @@ impl ComposeArea {
             and_done && crate::inbox::act_live(w, TriageAction::Done, t).unwrap_or_else(|| w.shared.borrow_mut().mailbox.triage(TriageAction::Done, t))
         });
         let held = eng.borrow_mut().hold(id, done.clone());
-        let Some((key, release)) = held else { return true };
+        let Some((key, release)) = held else {
+            if let Some(c) = eng.borrow_mut().get_mut(id) {
+                c.refused = Some((c.rev, engine::NOT_PREPARED.into()));
+            }
+            w.hint = Some(engine::NOT_PREPARED.into());
+            return true;
+        };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
         undoable(w, eng, &account, &key, release);
         Self::clear_marker(w, &thread);

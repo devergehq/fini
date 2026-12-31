@@ -605,3 +605,18 @@ fn sec_29_an_invite_whose_calendar_was_removed_can_be_answered_again(cx: &mut Te
     r.click("invite-0-button-0");
     assert_eq!(r.calls().last().unwrap(), "import vendor patrick@client.example");
 }
+
+#[gpui::test]
+fn att_41_an_answer_that_cant_be_prepared_says_so(cx: &mut TestAppContext) {
+    let mut r = open(cx, 4, OfflineCalendar::new(true, vec![]));
+    r.click("invite-0-button-0");
+    r.click("invite-0-button-0");
+    let eng = fini_app::compose::engine(&r.shared);
+    let stops = Some("fini-test-fault:from;".to_string());
+    eng.borrow_mut().set_from_names(vec![("patrick@client.example".into(), stops.clone()), ("billing@deverge.example".into(), stops)]);
+    r.click("invite-0-button-1");
+    let toast = r.vcx.update(|w, cx| w.root::<MainView>().flatten().unwrap().read(cx).model.toast.clone().map(|t| format!("{t:?}")));
+    assert!(toast.as_deref().is_some_and(|t| t.contains("Fini couldn't prepare your answer, so it was not sent.")), "{toast:?}");
+    assert_eq!((eng.borrow().sends.len(), eng.borrow().composers.len()), (0, 0));
+    assert!(r.drawn("invite-0-button-1"), "Email my answer is still offered");
+}

@@ -40,6 +40,8 @@ pub const UNREACHED: &str = "Could not reach Gmail — will retry";
 /// The provider may have the message or not (REQ-CMP-31).
 pub const UNSURE: &str = "Not sure this was sent. Fini will check Sent before trying again.";
 const NOT_SAVED: &str = "Could not save the Outbox.";
+/// Send, and the message can't be built.
+pub const NOT_PREPARED: &str = "Fini couldn't prepare this message, so it was not sent. Your text is still here.";
 const SIGN_IN: &str = "Sign in again to send";
 /// On the composer *Edit* opens for such a message, and after its *Discard*.
 pub const MAYBE_SENT: &str = "This message may already have been sent. Check Sent before you send it again.";
@@ -682,7 +684,12 @@ impl ComposeEngine {
         (c.to, c.subject, c.body, c.plain_only) = (l.to, l.subject, l.body, true);
         c.calendar_reply = Some(l.calendar);
         self.composers.insert(id, c);
-        self.hold(id, None)
+        let held = self.hold(id, None);
+        if held.is_none() {
+            // An answer is never a draft.
+            self.composers.remove(&id);
+        }
+        held
     }
 
     /// Reply, reply all or forward (REQ-CMP-01/05/06/07/08/11/48), from what
@@ -789,8 +796,12 @@ impl ComposeEngine {
 
     // --------------------------------------------------------------- drafts
 
-    fn content(c: &Composer, now: i64) -> DraftContent {
-        DraftContent { rfc822: c.unsaved_raw().cloned().unwrap_or_else(|| c.noted(mime::build(c, now / 1000))), thread_id: c.thread.as_ref().map(|t| t.to_string()) }
+    fn content(c: &Composer, now: i64) -> Option<DraftContent> {
+        let rfc822 = match c.unsaved_raw() {
+            Some(raw) => raw.clone(),
+            None => c.noted(mime::build(c, now / 1000)?),
+        };
+        Some(DraftContent { rfc822, thread_id: c.thread.as_ref().map(|t| t.to_string()) })
     }
 
     /// Queue a provider write of this composer now (blur, close, first edit).
@@ -818,9 +829,11 @@ impl ComposeEngine {
             self.keep_waiting(id);
         }
         let Some(c) = self.composers.get_mut(&id) else { return };
+        let Some(content) = Self::content(c, now) else { return self.not_built(id) };
+        c.warnings.retain(|w| w != super::rest::NOT_BUILT);
         c.saving = true;
         self.out.insert(id, super::kept::of_composer(c));
-        let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content: Self::content(c, now), rev: if c.formatted.is_some() { c.saved_rev } else { c.rev }, base: Base::of(c) };
+        let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content, rev: if c.formatted.is_some() { c.saved_rev } else { c.rev }, base: Base::of(c) };
         self.jobs.push(job);
         self.rest_used(id);
     }
@@ -1095,7 +1108,7 @@ impl ComposeEngine {
         if !c.has_recipient() {
             return Err("Add a recipient before sending.".into());
         }
-        let size = mime::build(c, 0).len() as u64;
+        let size = mime::build(c, 0).ok_or(NOT_PREPARED)?.len() as u64;
         if size > GMAIL_LIMIT {
             return Err(size_line(size));
         }
@@ -1174,27 +1187,35 @@ impl ComposeEngine {
 
     /// Put a message into its undo-send hold (05 D5, REQ-CMP-28/38): the
     /// entry is written to the store before this returns, so before the
-    /// toast. Returns the key and release time.
+    /// toast. Returns the key and release time; `None` if the message can't be
+    /// built, and then it stays as it was.
     pub fn hold(&mut self, id: ComposerId, done_thread: Option<ThreadId>) -> Option<(String, i64)> {
         let mut c = self.composers.remove(&id)?;
-        self.rests.remove(&id);
-        self.parked.retain(|_, v| *v != id);
         let now = self.now();
-        // Pending draft writes would race the send: the draft is superseded.
-        c.saving = false;
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-{}-{}", now, self.seq));
         let was = Some(super::store::Was { message_id: c.message_id.clone(), rev: c.rev, at_ms: now });
         // Each press of Send is its own message, whatever its draft was
         // called: a retry is recognised in Sent by this id (REQ-CMP-31).
-        c.message_id = Composer::new_message_id(&c.from, now, &format!("s{}", self.seq));
+        let draft_id = std::mem::replace(&mut c.message_id, Composer::new_message_id(&c.from, now, &format!("s{}", self.seq)));
+        let Some(rfc822) = mime::build(&c, now / 1000) else {
+            // It stays the draft it was.
+            c.message_id = draft_id;
+            self.composers.insert(id, c);
+            return None;
+        };
+        self.rests.remove(&id);
+        self.parked.retain(|_, v| *v != id);
+        c.warnings.retain(|w| w != super::rest::NOT_BUILT);
+        // Pending draft writes would race the send: the draft is superseded.
+        c.saving = false;
         let release = now + self.settings.undo_secs as i64 * 1000;
         let entry = StoredSend {
             key: key.clone(),
             account: c.account.to_string(),
             draft: c.draft_id.clone(),
             thread: c.thread.as_ref().map(|t| t.to_string()),
-            rfc822: mime::build(&c, now / 1000),
+            rfc822,
             release_at_ms: release,
             state: SendState::Held,
             done_thread: done_thread.map(|t| t.to_string()),

@@ -7,6 +7,11 @@ use super::composer::ComposerId;
 use super::engine::{ComposeEngine, AUTOSAVE_MS};
 use fini_core::ids::AccountId;
 
+/// A draft that can't be built.
+pub const NOT_BUILT: &str = "Fini couldn't save this draft to Gmail. Change the text to try again. If you quit, Fini keeps it on this Mac.";
+/// In place of the time of the last save, while a failed one is tried again.
+pub const TRIES_AGAIN: &str = "Not saved to Gmail yet. Fini tries again.";
+
 /// The first wait after a failure; each later one is twice as long.
 const FIRST_MS: i64 = 30_000;
 /// The longest wait of a draft.
@@ -76,6 +81,23 @@ impl ComposeEngine {
             r.hurry(now);
         }
         self.rests.insert(id, r).is_none()
+    }
+
+    /// The text can't be built as a message: it waits for an edit or Save,
+    /// says so, and is kept on this Mac (D235).
+    pub(super) fn not_built(&mut self, id: ComposerId) {
+        let Some(c) = self.composers.get_mut(&id) else { return };
+        if !c.warnings.iter().any(|w| w == NOT_BUILT) {
+            c.warnings.push(NOT_BUILT.into());
+        }
+        let rev = c.rev;
+        self.rest(id, rev, false);
+        self.keep_waiting(id);
+    }
+
+    /// Its save failed, and Fini tries again by itself.
+    pub fn tries_again(&self, id: ComposerId) -> bool {
+        self.rests.get(&id).is_some_and(|r| r.until.is_some()) && self.composers.get(&id).is_some_and(|c| c.dirty() && !c.saving && !c.asks())
     }
 
     /// A try begins and uses up its rest: what follows from its answer, such

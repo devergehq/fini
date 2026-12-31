@@ -332,7 +332,7 @@ fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
     let o = Original::parse(AccountId::new("me"), MessageId::new("m"), ThreadId::new("t"), raw);
     assert!(o.subject.contains('\n'), "the fixture has a line break: {:?}", o.subject);
     let check = |c: &Composer, what: &str| {
-        let sent = mime::build(c, 1_765_700_000);
+        let sent = mime::build(c, 1_765_700_000).unwrap();
         let m = mail_parser::MessageParser::new().parse(&sent).unwrap();
         assert!(m.bcc().is_none(), "{what}: {}", String::from_utf8_lossy(&sent));
         assert!(m.subject().unwrap().ends_with("Hi Bcc: other@example.net"), "{what}: {:?}", m.subject());
@@ -1056,7 +1056,7 @@ fn cmp_26_recipient_names_are_sent_as_any_mail_app_reads_them() {
             "Cc" => &mut c.cc,
             _ => &mut c.bcc,
         } = field.clone();
-        let raw = compose::mime::build(c, 0);
+        let raw = compose::mime::build(c, 0).unwrap();
         let text = String::from_utf8_lossy(&raw);
         let head = text.split("\r\n\r\n").next().unwrap();
         assert!(!head.contains("\"=?"), "{which}: no encoded word inside quotes\n{head}");
@@ -1089,7 +1089,7 @@ fn cmp_26_a_recipient_name_with_line_breaks_adds_no_header() {
     for name in ["Kate\r\nBcc: x@evil.example", "Zoë\r\nBcc: x@evil.example", "Kate\"\r\nBcc: x@evil.example, \""] {
         c.to = compose::addr::join(&[Address { name: Some(name.into()), email: "kate@client.example".into() }]);
         assert_eq!(c.tokens(Field::To).len(), 1, "one recipient in the field: {:?}", c.to);
-        let raw = compose::mime::build(c, 0);
+        let raw = compose::mime::build(c, 0).unwrap();
         let m = mail_parser::MessageParser::new().parse(&raw[..]).unwrap();
         assert!(m.bcc().is_none(), "{}", String::from_utf8_lossy(&raw));
         let to: Vec<_> = m.to().unwrap().mailboxes().map(|a| a.address().unwrap().to_string()).collect();
@@ -2778,7 +2778,7 @@ fn cmp_50_links_are_read_as_written() {
     // A line break adds no recipient, in the window or in the mail.
     let (_, c) = linked(&env, &mut w, "mailto:a@x.com?subject=Hi%0D%0ABcc:%20e@x.com&bcc=d@x.com&body=two");
     assert_eq!((c.subject.as_str(), c.bcc.as_str(), c.show_bcc), ("Hi Bcc: e@x.com", "d@x.com", true));
-    let raw = String::from_utf8(compose::mime::build(&c, 0)).unwrap();
+    let raw = String::from_utf8(compose::mime::build(&c, 0).unwrap()).unwrap();
     assert_eq!(raw.lines().filter(|l| l.starts_with("Bcc")).collect::<Vec<_>>(), ["Bcc: <d@x.com>"]);
     // Too long, or another kind of link: no window.
     let n = env.eng.borrow().composers.len();

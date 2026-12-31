@@ -280,7 +280,7 @@ fn set_13_cmp_14_remote_logo_kept_once_at_launch_seeding_and_save(cx: &mut TestA
         c.to = "kate@client.example".into();
         c.subject = "Hello".into();
         c.body = "Hi Kate".into();
-        mime::build(c, 1_765_700_000)
+        mime::build(c, 1_765_700_000).unwrap()
     };
     let text = String::from_utf8_lossy(&raw).to_string();
     assert!(text.contains("Content-Type: multipart/related") && text.contains("Content-Disposition: inline") && !text.contains("filename"), "{text}");
