@@ -120,7 +120,8 @@ impl ComposeEngine {
         let other_body = caught_now(text).ok();
         let unread = other_body.is_none() || reopen::read(&raw).is_none();
         if unread && c.conflict.is_some() {
-            self.rests.insert(id, c.rev);
+            let rev = c.rev;
+            self.rest(id, rev, false);
             return;
         }
         let other_body = other_body.unwrap_or_default();
@@ -138,6 +139,7 @@ impl ComposeEngine {
     /// one counts, or the two would be taken for each other.
     pub(super) fn apart(&mut self, id: ComposerId) {
         self.seq += 1;
+        self.rests.remove(&id);
         let (now, seq) = (self.now(), self.seq);
         let Some(c) = self.composers.get_mut(&id) else { return };
         c.draft_id = None;
@@ -154,7 +156,6 @@ impl ComposeEngine {
     /// Save this text as a new draft now.
     pub(super) fn save_as_new(&mut self, id: ComposerId) {
         self.apart(id);
-        self.try_again(id);
         let now = self.now();
         let Some(c) = self.composers.get_mut(&id) else { return };
         if let Some(f) = c.formatted.as_mut() {
@@ -242,6 +243,7 @@ impl ComposeEngine {
         if let Some(d) = c.draft_id.clone() {
             self.wanted(&c.account, &d);
         }
+        self.rests.remove(&id);
         self.composers.insert(id, c);
         true
     }
@@ -255,7 +257,7 @@ impl ComposeEngine {
         if keep_mine {
             c.conflict = None;
             let after = Some(c.message_id.clone());
-            self.try_again(id);
+            self.rests.remove(&id);
             self.save_now(id);
             if other.unread {
                 tracing::info!("draft: the version that can't be read stays in Drafts");

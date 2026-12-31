@@ -52,6 +52,7 @@ pub fn save_unsaved(eng: &EngineRef, results: &Results, wait: Duration) {
     if !eng.borrow().online {
         return;
     }
+    eng.borrow_mut().try_before_quit();
     let until = Instant::now() + wait;
     let mut failed: HashSet<ComposerId> = HashSet::new();
     loop {

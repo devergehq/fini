@@ -25,6 +25,7 @@ pub mod quote;
 pub mod quote_remote;
 pub mod removal;
 pub mod reopen;
+pub mod rest;
 pub mod signature;
 pub mod sig_fetch;
 pub mod sig_images;

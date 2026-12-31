@@ -255,9 +255,10 @@ pub struct ComposeEngine {
     pub(super) open: HashSet<ComposerId>,
     /// The text of each save that is under way ([`super::kept::of_composer`]).
     pub(super) out: HashMap<ComposerId, String>,
-    /// The revision at which a save stopped: that text is not saved again by
-    /// itself until it changes.
-    pub(super) rests: HashMap<ComposerId, u64>,
+    /// Texts whose save failed, and until when each is left alone.
+    pub(super) rests: HashMap<ComposerId, super::rest::Rest>,
+    /// When each account with a draft here was last back.
+    pub(super) back: HashMap<AccountId, i64>,
     /// The revision of each waiting draft that the file has.
     pub(super) kept_revs: HashMap<ComposerId, u64>,
     /// Composers whose original came since their window last looked.
@@ -388,6 +389,7 @@ impl ComposeEngine {
             open: HashSet::new(),
             out: HashMap::new(),
             rests: HashMap::new(),
+            back: HashMap::new(),
             kept_revs: HashMap::new(),
             filled: HashMap::new(),
             arrived: vec![],
@@ -765,11 +767,8 @@ impl ComposeEngine {
     /// Queue a provider write of this composer now (blur, close, first edit).
     pub fn save_now(&mut self, id: ComposerId) {
         let now = self.now();
-        let Some(c) = self.composers.get_mut(&id) else { return };
+        let Some(c) = self.composers.get(&id) else { return };
         if !c.has_content() && c.draft_id.is_none() {
-            return;
-        }
-        if self.rests.get(&id) == Some(&c.rev) {
             return;
         }
         if c.saving || !c.dirty() || c.formatted.is_some() && c.unsaved_raw().is_none() {
@@ -778,21 +777,19 @@ impl ComposeEngine {
         if c.waits_for_original() && self.keep_waiting(id) {
             return;
         }
-        let Some(c) = self.composers.get_mut(&id) else { return };
+        let Some(c) = self.composers.get(&id) else { return };
         if !self.backends.contains_key(&c.account) || self.kept.get(&id).is_some_and(|k| k.check != super::kept::Check::Clear) {
             return;
         }
+        if self.rests_now(id) {
+            return;
+        }
+        let Some(c) = self.composers.get_mut(&id) else { return };
         c.saving = true;
         self.out.insert(id, super::kept::of_composer(c));
         let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content: Self::content(c, now), rev: if c.formatted.is_some() { c.saved_rev } else { c.rev }, base: Base::of(c) };
         self.jobs.push(job);
-    }
-
-    /// The person asks for the save: one that stopped is tried once more.
-    pub fn try_again(&mut self, id: ComposerId) {
-        if let Some(rev) = self.rests.get_mut(&id) {
-            *rev = u64::MAX;
-        }
+        self.rest_used(id);
     }
 
     /// Debounced autosave: 2 s after typing stops (REQ-CMP-09).
@@ -800,6 +797,7 @@ impl ComposeEngine {
         self.ask_originals();
         self.check_kept();
         self.drop_losers();
+        self.tidy_rests();
         let now = self.now();
         let due: Vec<ComposerId> = self
             .composers
@@ -1139,6 +1137,7 @@ impl ComposeEngine {
     /// toast. Returns the key and release time.
     pub fn hold(&mut self, id: ComposerId, done_thread: Option<ThreadId>) -> Option<(String, i64)> {
         let mut c = self.composers.remove(&id)?;
+        self.rests.remove(&id);
         self.parked.retain(|_, v| *v != id);
         let now = self.now();
         // Pending draft writes would race the send: the draft is superseded.
@@ -1519,6 +1518,10 @@ impl ComposeEngine {
                 s.next_try_ms = now;
             }
         }
+        let back: Vec<AccountId> = self.unreachable.difference(&gone).cloned().collect();
+        for a in &back {
+            self.drafts_due(Some(a));
+        }
         self.unreachable = gone;
     }
 
@@ -1533,6 +1536,7 @@ impl ComposeEngine {
                     s.next_try_ms = now;
                 }
             }
+            self.drafts_due(None);
         }
     }
 
@@ -1577,8 +1581,7 @@ impl ComposeEngine {
         };
         s.state = SendState::Queued { error };
         // Backoff: 30 s doubling, at most 15 minutes (REQ-CMP-31).
-        let delay = (30_000i64 << s.attempts.min(5)).min(15 * 60 * 1000);
-        s.next_try_ms = now + delay;
+        s.next_try_ms = now + super::rest::growing(s.attempts, 15 * 60 * 1000);
     }
 
     /// Apply a finished provider call.
@@ -1661,14 +1664,15 @@ impl ComposeEngine {
                         // It may have arrived all the same.
                         c.unanswered.extend(sent);
                         c.unanswered.dedup();
-                        if e == stopped() {
-                            // A formatted draft is saved as it was opened: `rev` is not its own.
-                            let at = if c.formatted.is_some() { c.rev } else { rev };
-                            if self.rests.insert(composer, at).is_some() {
-                                return;
-                            }
+                        if c.account != account {
+                            // It moved meanwhile: that says nothing of the new place.
+                            return;
                         }
-                        self.notices.push(format!("Draft not saved: {e}"));
+                        // A formatted draft is saved as it was opened: `rev` is not its own.
+                        let at = if c.formatted.is_some() { c.rev } else { rev };
+                        if self.rest(composer, at, e != stopped()) {
+                            self.notices.push(format!("Draft not saved: {e}"));
+                        }
                     }
                 }
             }
