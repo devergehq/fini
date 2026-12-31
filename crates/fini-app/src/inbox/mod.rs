@@ -62,7 +62,7 @@ fn now_ms(w: &WindowModel) -> i64 {
 }
 
 fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
-    let m = t.inbox.latest_message(k)?;
+    let m = t.inbox.newest_mail(k)?;
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 

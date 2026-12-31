@@ -8,8 +8,13 @@ use crate::state::mailbox::View;
 use crate::views::main::model::{notice, ReplyWhenHere, WindowModel};
 
 /// Reply on a search result that is not on this Mac: it opens once the result
-/// is fetched. False where nothing can fetch it.
+/// is fetched. False where nothing can fetch it. A conversation that is here
+/// and has nothing but a draft says that there is no mail to answer.
 pub fn ask_first(w: &mut WindowModel, kind: Kind, arg: Option<&str>) -> bool {
+    if w.focused_thread().is_some_and(|t| w.shared.borrow().mailbox.thread(&t).is_some()) {
+        notice(&w.shared, whole::NOT_LOADED.into());
+        return true;
+    }
     let Some(row) = w.focused_row().filter(|_| matches!(w.view, View::Search(_)) && live::installed()) else { return false };
     let cmd = match kind {
         Kind::ReplyAll => "fini.reply_all",
@@ -28,7 +33,7 @@ pub fn reply_when_here(w: &mut WindowModel) -> bool {
     let Some(p) = w.reply_when_here.clone() else { return false };
     let selected = w.focused_thread().is_some() && w.focused_row().is_some_and(|r| r.thread == p.thread && r.account == p.account);
     let stays = selected && w.compose.is_none() && w.shared.borrow().mailbox.account(&p.account).is_some();
-    let here = w.shared.borrow().mailbox.latest(&p.thread).is_some() || crate::reader::fetched(&w.shared, &p.thread).is_some();
+    let here = w.shared.borrow().mailbox.newest_mail(&p.thread).is_some() || crate::reader::fetched(&w.shared, &p.thread).is_some();
     if stays && !here {
         let coming = || crate::reader::shared().borrow().remote.results.in_flight(&(p.account.clone(), p.thread.clone()));
         if !coming() && !p.asked {

@@ -17,6 +17,7 @@ mod cannot_show;
 mod compose;
 mod compose_ui;
 mod dialog_keys;
+mod draft_newest;
 mod drawing;
 mod failed_downloads;
 mod invites;

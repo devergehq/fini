@@ -889,9 +889,7 @@ impl ComposeArea {
         let mut s = w.shared.borrow_mut();
         let ids = s.mailbox.thread(t).map(|t| t.messages.clone()).unwrap_or_default();
         for id in ids {
-            if let Some(m) = s.mailbox.messages.get_mut(&id) {
-                m.labels.remove(&Label::Draft);
-            }
+            s.mailbox.set_draft_label(&id, false);
         }
         s.mailbox.touch();
     }
@@ -906,7 +904,7 @@ impl ComposeArea {
             self.show(w, eng, id, Some(t));
             return true;
         }
-        let msg = w.shared.borrow().mailbox.latest(&t).cloned();
+        let msg = w.shared.borrow().mailbox.newest_mail(&t).cloned();
         let Some(msg) = msg.or_else(|| crate::reader::fetched(&w.shared, &t)) else { return crate::search::reply::ask_first(w, kind, arg) };
         // A sender the provider could not confirm: ask first (REQ-SEC-15).
         let confirmed = w.reply_anyway.take();

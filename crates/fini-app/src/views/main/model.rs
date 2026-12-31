@@ -20,7 +20,6 @@ use crate::theme::dark_html::OriginalToggles;
 use crate::theme::{Appearance, Density, SystemAccent, Theme, ThemeMode, Zoom};
 use fini_core::class::MailClass;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
-use fini_core::label::Label;
 use fini_core::triage::TriageAction;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -2108,8 +2107,8 @@ impl WindowModel {
         s.mailbox.provider.save_draft(&d.account, &d.body.text);
         if let Some(t) = &d.reply_to {
             let ids: Vec<MessageId> = s.mailbox.thread(t).map(|t| t.messages.clone()).unwrap_or_default();
-            if let Some(m) = ids.last().and_then(|id| s.mailbox.messages.get_mut(id)) {
-                m.labels.insert(Label::Draft);
+            if let Some(id) = ids.last() {
+                s.mailbox.set_draft_label(id, true);
             }
             s.mailbox.touch();
         }

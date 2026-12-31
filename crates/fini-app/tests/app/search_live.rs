@@ -798,6 +798,30 @@ fn src_11_a_reply_pressed_early_opens_once_the_result_is_here(cx: &mut TestAppCo
     assert_eq!((composers(&view, vcx), toast(&view, vcx)), (1, None));
 }
 
+/// Sync brings only a draft of the conversation meanwhile: the reply still
+/// waits for the mail.
+#[gpui::test]
+fn src_11_a_draft_that_syncs_meanwhile_is_not_the_result(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    vcx.simulate_keystrokes("r");
+    ticks(vcx, 1);
+    view.update(vcx, |v, _| {
+        let mut mb = Builder::default().account("a", "A", "pat@a.example").thread("a", "old", "pat@a.example", "Quarterly figures 2019", fini_core::class::MailClass::Important, &[]).build();
+        for m in mb.messages.values_mut() {
+            m.labels = [Label::Draft].into_iter().collect();
+        }
+        v.model.shared.borrow_mut().mailbox = mb;
+    });
+    ticks(vcx, 3);
+    assert_eq!((toast(&view, vcx).as_deref(), composers(&view, vcx)), (Some("Downloading…"), 0));
+    gate.store(1, Ordering::SeqCst);
+    wait(&view, vcx, "the reply", |v| v.model.compose.is_some());
+    let eng = view.read_with(vcx, |v, _| fini_app::compose::engine(&v.model.shared));
+    assert_eq!(eng.borrow().composers.values().next().and_then(|c| c.awaits.as_ref().map(|a| a.message.clone())), Some(MessageId::new("old-m")));
+}
+
 /// The person went on, or the account is gone: no reply opens, and the line goes.
 #[gpui::test]
 fn src_11_a_reply_pressed_early_is_dropped_when_the_person_goes_on(cx: &mut TestAppContext) {
