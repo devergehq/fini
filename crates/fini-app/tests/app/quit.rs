@@ -53,6 +53,11 @@ impl World {
     /// Start the app; `first` shows the reading scene, a later one the
     /// windows of the last quit.
     fn start(&self, first: bool) -> Run {
+        self.start_with(first, false)
+    }
+
+    /// The same, with the Outbox's file too, as the app does.
+    fn start_with(&self, first: bool, outbox: bool) -> Run {
         compose::install_human(HumanCaller::for_tests());
         let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
         let mut cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, text);
@@ -80,6 +85,9 @@ impl World {
         cx.update(|cx| {
             fini_app::app::init(cx, s.clone());
             compose::keep_drafts(cx, &s, file);
+            if outbox {
+                compose::use_file_store(&s, dir.join(compose::store::FILE));
+            }
             // As the app does, after the drafts.
             let d = dir.clone();
             cx.on_app_quit(move |cx| {
@@ -719,6 +727,7 @@ fn cmp_56_after_a_refused_quit_the_keys_work_again() {
             send_anyway: false,
             seen: Default::default(),
             unsure_since_ms: None,
+            was: None,
         });
     };
     held(&r, "k1");

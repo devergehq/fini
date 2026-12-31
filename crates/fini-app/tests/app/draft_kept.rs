@@ -555,3 +555,6 @@ fn cmp_56_a_file_that_was_set_aside_stays_when_a_save_fails() {
     assert_eq!(std::fs::read_to_string(w.dir.path().join(aside)).unwrap(), bad);
     r.ended();
 }
+
+#[path = "draft_or_sent.rs"]
+mod draft_or_sent;

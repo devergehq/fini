@@ -89,6 +89,8 @@ pub(super) struct Kept {
     /// Its From is none of its account's addresses. That account keeps it
     /// only if Gmail has it there.
     strange: bool,
+    /// Its revision and last edit in the file it was opened from.
+    filed: Option<(u64, Option<i64>)>,
 }
 
 /// Bytes as base64 in the file.
@@ -327,6 +329,7 @@ impl ComposeEngine {
             let id = self.alloc();
             let mut c = e.composer;
             c.id = id;
+            let filed = Some((c.rev, c.edited_at_ms));
             c.saving = false;
             c.refused = None;
             c.confirm_pending = None;
@@ -341,7 +344,7 @@ impl ComposeEngine {
                 }
             }
             let check = if e.ask { Check::Ask } else { Check::Due(now) };
-            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check, strange: false });
+            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check, strange: false, filed });
             self.kept_revs.insert(id, c.rev);
             self.composers.insert(id, c);
         }
@@ -352,6 +355,40 @@ impl ComposeEngine {
             self.keep_kept_now();
         }
         self.kept_read
+    }
+
+    /// At the start: a kept draft that is a message in the Outbox leaves the
+    /// file (D227). One that was edited after that Send stays, and so does one
+    /// with parts that the Outbox does not give back. Undo and Edit give back
+    /// what was sent, as a text that Gmail does not have.
+    pub(super) fn kept_or_sent(&mut self) {
+        let mut any = false;
+        for s in self.sends.clone() {
+            let Some(was) = &s.was else { continue };
+            let found = self.kept.iter().find_map(|(id, k)| {
+                let (rev, edited) = k.filed?;
+                let c = self.composers.get(id)?;
+                (c.message_id == was.message_id && only_words(c) && rev <= was.rev && edited.is_none_or(|t| t <= was.at_ms)).then_some((*id, rev))
+            });
+            let Some((id, rev)) = found else { continue };
+            self.kept.remove(&id);
+            self.kept_revs.remove(&id);
+            let Some(filed) = self.composers.remove(&id) else { continue };
+            any = true;
+            let now = self.now();
+            let mut c = self.from_snapshot(&s);
+            if rev == was.rev {
+                // The very text: with its signature as it was.
+                c = Composer { id: c.id, message_id: c.message_id, draft_id: c.draft_id, base: c.base, unanswered: c.unanswered, ..filed };
+            }
+            c.draft_gone = s.draft_gone;
+            c.touch(now);
+            self.held.insert(s.key.clone(), c);
+        }
+        if any {
+            tracing::info!("kept drafts: one that is in the Outbox is not opened");
+            self.keep_kept_now();
+        }
     }
 
     /// Drafts Gmail does not have as they are here.
@@ -399,7 +436,7 @@ impl ComposeEngine {
         c.thread = None;
         line(c, Some(NO_ACCOUNT));
         let opened_rev = c.rev;
-        self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev, check: Check::NoAccount, strange: false }).check = Check::NoAccount;
+        self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev, check: Check::NoAccount, strange: false, filed: None }).check = Check::NoAccount;
     }
 
     /// Write every unsaved draft to the file, and the saved ones a window
@@ -428,7 +465,7 @@ impl ComposeEngine {
             return false;
         }
         if self.kept_revs.get(&id) != Some(&rev) {
-            self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false });
+            self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false, filed: None });
             self.kept_revs.insert(id, rev);
             self.keep_kept();
         }
@@ -663,6 +700,11 @@ impl ComposeEngine {
             self.save_now(id);
         }
     }
+}
+
+/// The Outbox's snapshot has all that the person put in it.
+fn only_words(c: &Composer) -> bool {
+    c.attachments.is_empty() && c.quote.is_none() && c.awaits.is_none() && c.forward_headers.is_empty() && c.in_reply_to.is_none() && c.formatted.is_none()
 }
 
 /// At most one of this module's lines on a composer.

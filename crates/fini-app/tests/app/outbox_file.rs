@@ -45,6 +45,7 @@ fn message(words: &str) -> StoredSend {
         send_anyway: false,
         seen: Default::default(),
         unsure_since_ms: None,
+        was: None,
     }
 }
 
