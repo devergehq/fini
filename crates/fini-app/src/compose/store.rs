@@ -250,6 +250,9 @@ impl JsonFileStore {
     }
 
     fn write(&self, all: &[StoredSend]) -> io::Result<()> {
+        if let Some(d) = self.path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
         let mut out = vec![];
         serde_json::to_writer(&mut out, &Header { version: VERSION, messages: all.len(), took: self.took.borrow().clone() })?;
         for s in all {
@@ -260,6 +263,21 @@ impl JsonFileStore {
         let tmp = self.path.with_extension("tmp");
         super::kept::write_private(&tmp, &out)?;
         std::fs::rename(tmp, &self.path)
+    }
+
+    /// No message is left, and the disk takes no new file (`why`): an empty
+    /// Outbox has no file then. The old one goes first and for good, since the
+    /// new one names it.
+    fn delete(&self, why: &io::Error) -> io::Result<()> {
+        if self.took.borrow().is_some() || self.old.symlink_metadata().is_ok() {
+            remove(&self.old)?;
+            self.sync()?;
+            self.took.take();
+        }
+        remove(&self.path)?;
+        self.sync()?;
+        tracing::info!(kind = ?why.kind(), "outbox: empty, and could not be written; its file is deleted");
+        Ok(())
     }
 
     /// The new file has the old one's messages: the old one goes, once the new
@@ -330,10 +348,10 @@ impl SendStore for JsonFileStore {
         if self.left_alone.get() {
             return Err(io::Error::other("the file is left alone"));
         }
-        if let Some(d) = self.path.parent() {
-            std::fs::create_dir_all(d)?;
+        if let Err(e) = self.write(all) {
+            // No file says the same as one without a message.
+            return if all.is_empty() { self.delete(&e) } else { Err(e) };
         }
-        self.write(all)?;
         if self.took.borrow().is_some() {
             // The messages are saved. What fails from here on waits for the
             // next save, and the file goes on naming the old one.

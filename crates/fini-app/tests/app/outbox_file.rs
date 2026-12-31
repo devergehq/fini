@@ -3,7 +3,7 @@
 //! mocks only.
 
 use super::compose::{env, file_in_sent, mailbox, Env};
-use fini_app::compose::store::{JsonFileStore, SendState, Snapshot, StoredSend};
+use fini_app::compose::store::{JsonFileStore, SendState, SendStore, Snapshot, StoredSend};
 use fini_app::compose::{self, engine::Backend, EngineRef};
 use fini_app::keymap::{Keymap, Platform, Preset};
 use fini_app::state::layout::WindowKind;
@@ -633,4 +633,126 @@ fn sec_29_a_removal_is_not_done_while_an_older_outbox_is_left() {
     let s = start(&env, dir.path(), NOW);
     assert!(s.eng.borrow_mut().finish_removal(&me).written);
     assert_eq!(names(dir.path()), [FILE]);
+}
+
+/// A folder where the new file is written: no save works.
+fn no_room(dir: &Path) {
+    std::fs::create_dir(dir.join("outbox-2.tmp")).unwrap();
+}
+
+/// A store that has loaded `sends`, on a disk that takes no new file.
+fn full(dir: &Path, sends: &[StoredSend]) -> JsonFileStore {
+    std::fs::write(dir.join(FILE), new_file(sends, None)).unwrap();
+    let store = JsonFileStore::new(dir.join(FILE));
+    assert_eq!(store.load().sends.len(), sends.len());
+    no_room(dir);
+    store
+}
+
+/// The last message has gone and the file cannot be written: an empty Outbox
+/// has no file then.
+#[test]
+fn cmp_31_an_empty_outbox_that_cannot_be_written_has_no_file() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join(FILE), new_file(&[StoredSend { next_try_ms: NOW + 50_000, ..message("one") }], None)).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    no_room(dir.path());
+    s.eng.borrow_mut().advance(50_000);
+    s.go(&env);
+    assert_eq!(sent(&env), ["one"]);
+    assert!(!dir.path().join(FILE).exists());
+    assert!(!s.eng.borrow().save_failed && s.banners().is_empty(), "the disk says what the Outbox says");
+    let s = start(&env, dir.path(), NOW + 200_000);
+    s.go(&env);
+    assert_eq!((sent(&env).len(), s.subjects().len()), (1, 0));
+}
+
+/// While a message is left, the file stays as it is.
+#[test]
+fn cmp_31_a_file_is_not_deleted_while_a_message_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = full(dir.path(), &["one", "two"].map(message));
+    let before = std::fs::read(dir.path().join(FILE)).unwrap();
+    assert!(store.save(&[message("two")]).is_err());
+    assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), before);
+}
+
+/// A file that is left alone is not deleted either.
+#[test]
+fn cmp_31_a_file_left_alone_is_not_deleted() {
+    for file in [OLD, FILE] {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = if file == OLD { old_file(&[message("one")]) } else { new_file(&[message("one")], None) };
+        std::fs::write(dir.path().join(file), &bytes).unwrap();
+        mode(&dir.path().join(file), 0o000);
+        let store = JsonFileStore::new(dir.path().join(FILE));
+        assert_eq!(store.load().say, Some(LEFT));
+        no_room(dir.path());
+        assert!(store.save(&[]).is_err());
+        mode(&dir.path().join(file), 0o600);
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), bytes, "{file}");
+    }
+}
+
+/// The copy set aside stays when the file goes.
+#[test]
+fn cmp_31_the_copy_set_aside_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), "{ not json").unwrap();
+    no_room(dir.path());
+    let store = JsonFileStore::new(dir.path().join(FILE));
+    assert_eq!(store.load().say, Some(NONE));
+    store.save(&[]).unwrap();
+    assert!(!dir.path().join(FILE).exists());
+    assert_eq!(std::fs::read(&aside(dir.path())[0]).unwrap(), b"{ not json");
+}
+
+/// The old file goes first, and for good. Until it has, the new one stays,
+/// which names it.
+#[test]
+fn cmp_31_the_new_file_is_not_deleted_before_the_old_one() {
+    for undeletable in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let old = old_file(&[message("one")]);
+        std::fs::write(dir.path().join(OLD), &old).unwrap();
+        // The change is not finished: the old file is still there, and named.
+        let mut store = unsure_folder(dir.path(), 0);
+        store.load();
+        assert_eq!(took(dir.path()), Some(hash(&old)));
+        no_room(dir.path());
+        if undeletable {
+            store.sync_folder = Rc::new(|_| Ok(()));
+            std::fs::remove_file(dir.path().join(OLD)).unwrap();
+            std::fs::create_dir(dir.path().join(OLD)).unwrap();
+        }
+        assert!(store.save(&[]).is_err(), "undeletable: {undeletable}");
+        assert_eq!(took(dir.path()), Some(hash(&old)), "undeletable: {undeletable}");
+        // Once it can go, both do.
+        store.sync_folder = Rc::new(|_| Ok(()));
+        if undeletable {
+            std::fs::remove_dir(dir.path().join(OLD)).unwrap();
+            std::fs::write(dir.path().join(OLD), &old).unwrap();
+        }
+        store.save(&[]).unwrap();
+        assert_eq!(names(dir.path()), ["outbox-2.tmp"]);
+        std::fs::remove_dir(dir.path().join("outbox-2.tmp")).unwrap();
+        // And the next message is saved without the name of the old one.
+        store.save(&[message("two")]).unwrap();
+        assert_eq!(took(dir.path()), None);
+    }
+}
+
+/// A deletion that fails, or is not sure to last, is a save that failed.
+#[test]
+fn cmp_31_a_deletion_that_fails_is_a_failed_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = full(dir.path(), &[message("one")]);
+    std::fs::remove_file(dir.path().join(FILE)).unwrap();
+    std::fs::create_dir(dir.path().join(FILE)).unwrap();
+    assert!(store.save(&[]).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = full(dir.path(), &[message("one")]);
+    store.sync_folder = Rc::new(|_| Err(std::io::Error::other("no sync")));
+    assert!(store.save(&[]).is_err());
 }

@@ -1326,6 +1326,18 @@ fn the_quit_sheet_answers_to_enter_escape_and_tab() {
     });
 }
 
+/// A store that has these messages and takes no save.
+struct FullDisk(Vec<fini_app::compose::store::StoredSend>);
+
+impl fini_app::compose::store::SendStore for FullDisk {
+    fn load(&self) -> fini_app::compose::store::Loaded {
+        fini_app::compose::store::Loaded { sends: self.0.clone(), say: None }
+    }
+    fn save(&self, _: &[fini_app::compose::store::StoredSend]) -> std::io::Result<()> {
+        Err(std::io::Error::other("full"))
+    }
+}
+
 /// While the Outbox cannot be saved, nothing would be sent at the next launch:
 /// the quit sheet says so and does not offer it (REQ-CMP-38).
 #[test]
@@ -1337,7 +1349,12 @@ fn cmp_38_the_quit_sheet_does_not_offer_the_next_launch_when_the_outbox_is_not_s
         keys(&mut m, "cmd-q");
         assert!(drawn(&mut m, "quit-later") && !drawn(&mut m, "quit-not-saved"));
         keys(&mut m, "escape");
-        eng.borrow_mut().save_failed = true;
+        {
+            let mut e = eng.borrow_mut();
+            let sends = e.sends.clone();
+            e.set_store(Box::new(FullDisk(sends)));
+            e.save_failed = true;
+        }
         keys(&mut m, "cmd-q");
         assert!(drawn(&mut m, "quit-sheet") && drawn(&mut m, "quit-not-saved"));
         assert!(!drawn(&mut m, "quit-later"));

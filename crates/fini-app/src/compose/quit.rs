@@ -107,6 +107,8 @@ fn gather(cx: &mut gpui::App, shared: &SharedRef, eng: &EngineRef) {
 /// neither in Gmail nor on this Mac.
 pub fn before_quit(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wait: Duration) -> std::io::Result<()> {
     let eng = super::engine(shared);
+    // Before the drafts, which may have to wait for Gmail.
+    eng.borrow_mut().save_again();
     gather(cx, shared, &eng);
     let first = eng.borrow_mut().keep_unsaved();
     if eng.borrow().unsaved().is_empty() {
@@ -133,6 +135,7 @@ pub fn before_quit(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wa
 pub fn quit(cx: &mut gpui::App) -> bool {
     let shared = crate::app::shared(cx);
     let eng = super::engine(&shared);
+    eng.borrow_mut().save_again();
     gather(cx, &shared, &eng);
     let kept = eng.borrow_mut().keep_unsaved();
     if let Err(e) = kept {
