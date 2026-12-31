@@ -553,3 +553,6 @@ fn cmp_56_a_save_that_did_not_finish_is_kept_at_a_quit() {
     assert_eq!(w.kept().len(), 1);
     assert!(w.kept()[0]["composer"]["body"].as_str().unwrap().contains(TEXT));
 }
+
+#[path = "draft_kept.rs"]
+mod draft_kept;

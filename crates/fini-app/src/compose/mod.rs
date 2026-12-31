@@ -17,6 +17,7 @@ pub mod elsewhere;
 pub mod engine;
 pub mod identity;
 pub mod kept;
+pub mod kept_write;
 pub mod markdown;
 pub mod mime;
 pub mod original;

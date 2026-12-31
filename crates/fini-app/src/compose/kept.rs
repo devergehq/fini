@@ -46,7 +46,7 @@ struct Entry {
 }
 
 #[derive(Serialize, Deserialize)]
-struct File {
+pub(super) struct File {
     version: u32,
     drafts: Vec<Entry>,
     /// Drafts in Gmail that are still to be deleted (REQ-CMP-10).
@@ -206,16 +206,6 @@ pub(super) fn bare(id: &str) -> String {
     id.trim().trim_matches(['<', '>']).to_string()
 }
 
-/// Written whole beside the file, for this user only, then renamed over it.
-fn write(path: &Path, f: &File) -> io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = path.with_extension("tmp");
-    write_private(&tmp, &serde_json::to_vec(f).map_err(io::Error::other)?)?;
-    std::fs::rename(tmp, path)
-}
-
 /// Written as a new file that only this user can read.
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let _ = std::fs::remove_file(path);
@@ -263,6 +253,11 @@ impl File {
     fn new(drafts: Vec<Entry>, losers: Vec<super::elsewhere::Loser>) -> File {
         File { version: 1, drafts, losers }
     }
+
+    /// See [`fini_mime::fault`].
+    pub(super) fn stop_for_tests(&self) {
+        self.drafts.iter().for_each(|e| fini_mime::fault::at("keep", e.composer.body.as_bytes()));
+    }
 }
 
 /// The names a file gets when it is set aside, in order.
@@ -295,6 +290,8 @@ impl ComposeEngine {
     /// Whether all of it was read.
     pub fn keep_drafts_in(&mut self, path: PathBuf) -> bool {
         self.kept_read = true;
+        self.new_writer();
+        super::kept_write::tidy(&path);
         let mut anew = false;
         self.kept_file = Some(path.clone());
         let file = match read(&path) {
@@ -345,13 +342,14 @@ impl ComposeEngine {
             }
             let check = if e.ask { Check::Ask } else { Check::Due(now) };
             self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check, strange: false });
+            self.kept_revs.insert(id, c.rev);
             self.composers.insert(id, c);
         }
         if !self.kept.is_empty() {
             tracing::info!(drafts = self.kept.len(), "kept drafts: opened");
         }
         if anew {
-            self.keep_kept();
+            self.keep_kept_now();
         }
         self.kept_read
     }
@@ -411,42 +409,47 @@ impl ComposeEngine {
         let open = self.open.iter().filter(|id| self.composers.get(id).is_some_and(|c| !c.dirty() && c.draft_id.is_some()));
         let all: Vec<ComposerId> = unsaved.iter().chain(open).copied().collect();
         if all.len() == unsaved.len() {
-            return self.keep(unsaved);
+            return self.keep(unsaved, false);
         }
-        self.keep(all).or_else(|e| {
+        self.keep(all, false).or_else(|e| {
             // No room for both: the texts that are nowhere else go first.
             tracing::warn!(kind = ?e.kind(), "kept drafts: only the unsaved ones are written");
-            self.keep(unsaved)
+            self.keep(unsaved, false)
         })
     }
 
-    /// A draft whose original is on its way is kept here instead of in Gmail,
-    /// each text once, until Gmail has it (REQ-CMP-08). False when the file
-    /// cannot be written: Gmail is the only place left.
+    /// Keep this text here until Gmail has it, each revision once: that of a
+    /// draft whose original is on its way (REQ-CMP-08), and that of one whose
+    /// save failed (D226). False when the file could not be written: Gmail is
+    /// the only place left. A write under way counts until its answer.
     pub(super) fn keep_waiting(&mut self, id: ComposerId) -> bool {
         let Some(rev) = self.composers.get(&id).map(|c| c.rev) else { return true };
-        if self.kept_revs.get(&id) == Some(&rev) {
-            return true;
+        if self.kept_file.is_none() || self.write_failed(id, rev) {
+            return false;
         }
-        let new = !self.kept.contains_key(&id);
-        if new {
-            self.kept.insert(id, Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false });
-        }
-        if self.keep_kept() {
+        if self.kept_revs.get(&id) != Some(&rev) {
+            self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false });
             self.kept_revs.insert(id, rev);
-            return true;
+            self.keep_kept();
         }
-        if new {
-            self.kept.remove(&id);
-        }
-        false
+        true
     }
 
-    /// The file follows its own drafts while Fini runs. Whether it does.
-    pub(super) fn keep_kept(&mut self) -> bool {
-        let unsaved = self.unsaved();
-        let ids: Vec<ComposerId> = self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect();
-        let r = self.keep(ids);
+    /// The file follows its own drafts while Fini runs, a moment later.
+    pub(super) fn keep_kept(&mut self) {
+        let ids = self.kept_ids();
+        if ids.is_empty() && self.losers.is_empty() {
+            // Nothing to write: the file goes at once.
+            self.keep_kept_now();
+        } else {
+            self.write_later(ids);
+        }
+    }
+
+    /// The same, and it is there when this returns: for what must not come
+    /// back, and for an answer that is waited for. Whether it is.
+    pub(super) fn keep_kept_now(&mut self) -> bool {
+        let r = self.keep(self.kept_ids(), true);
         if let Err(e) = &r {
             // The old entry stays: at the next start Gmail is looked at first.
             tracing::warn!(kind = ?e.kind(), "kept drafts: the file could not be written");
@@ -454,18 +457,22 @@ impl ComposeEngine {
         r.is_ok()
     }
 
-    fn keep(&mut self, ids: Vec<ComposerId>) -> io::Result<()> {
-        let Some(path) = &self.kept_file else {
-            return if ids.is_empty() && self.losers.is_empty() { Ok(()) } else { Err(io::Error::other("no file for kept drafts")) };
-        };
+    fn kept_ids(&self) -> Vec<ComposerId> {
+        let unsaved = self.unsaved();
+        self.kept.keys().filter(|id| unsaved.contains(id) || self.unchecked(**id) && self.composers.contains_key(id)).copied().collect()
+    }
+
+    fn keep(&mut self, ids: Vec<ComposerId>, gone: bool) -> io::Result<()> {
+        if self.kept_file.is_none() && !(ids.is_empty() && self.losers.is_empty()) {
+            return Err(io::Error::other("no file for kept drafts"));
+        }
+        self.write_now(ids, gone)
+    }
+
+    /// The file with these drafts, unless there is nothing to keep.
+    pub(super) fn file_of(&self, ids: &[ComposerId]) -> Option<File> {
         if ids.is_empty() && self.losers.is_empty() {
-            return match std::fs::remove_file(path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => {
-                    self.filed.clear();
-                    Ok(())
-                }
-            };
+            return None;
         }
         let drafts = ids
             .iter()
@@ -486,20 +493,25 @@ impl ComposeEngine {
                 Entry { composer: c.clone(), based_on, tried, ask: k.is_some_and(|k| k.check == Check::Ask), saved }
             })
             .collect();
-        write(path, &File::new(drafts, self.losers.clone()))?;
-        self.filed = ids.into_iter().collect();
-        Ok(())
+        Some(File::new(drafts, self.losers.clone()))
     }
 
-    /// Gmail has the text, or the person sent or discarded it.
+    /// Gmail has the text, or its window closed with nothing unsaved.
     pub(super) fn kept_done(&mut self, id: ComposerId) {
-        self.kept_revs.remove(&id);
-        if self.kept.remove(&id).is_some() {
-            if let Some(c) = self.composers.get_mut(&id) {
-                line(c, None);
-            }
+        if self.unkeep(id) {
             self.keep_kept();
         }
+    }
+
+    /// Fini forgets that it kept this one; the file is still to follow.
+    /// Whether it did.
+    pub(super) fn unkeep(&mut self, id: ComposerId) -> bool {
+        self.kept_revs.remove(&id);
+        let was = self.kept.remove(&id).is_some();
+        if let Some(c) = self.composers.get_mut(&id).filter(|_| was) {
+            line(c, None);
+        }
+        was
     }
 
     /// Unsaved until the person acts: time changes nothing (D168).
