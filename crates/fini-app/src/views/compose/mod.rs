@@ -8,7 +8,7 @@
 
 use crate::areas::Slot;
 use crate::compose::composer::{Composer, Field, SigState};
-use crate::compose::engine::{PickerKind, QuitState};
+use crate::compose::engine::{PickerKind, QuitCase, QuitState};
 use crate::views::question;
 use crate::compose::store::SendState;
 use crate::compose::{addr, engine, mime, spell, ComposeArea, EngineRef};
@@ -390,7 +390,7 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
             // (here or between ticks), its composer, or its toast.
             let waiting = {
                 let e = eng.borrow();
-                Some((e.sends.iter().map(|s| (s.key.clone(), s.state.clone())).collect(), e.quit.clone()))
+                Some((e.sends.iter().map(|s| (s.key.clone(), s.state.clone())).collect(), e.quit.clone().map(|q| (q, e.quit_case()))))
             };
             let changed = waiting != v.waiting;
             v.waiting = waiting;
@@ -1330,7 +1330,13 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
 fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let e = eng.borrow();
     if question::draws(w, "quit-sheet") {
-        let n = e.held_keys().len();
+        let n = e.quit_waits();
+        let case = e.quit_case();
+        let why = match case {
+            QuitCase::Later => None,
+            QuitCase::Drafts => Some(QUIT_AS_DRAFTS),
+            QuitCase::Lost => Some(QUIT_NOT_SAVED),
+        };
         let sheet = div()
             .id("quit-sheet")
             .debug_selector(|| "quit-sheet".into())
@@ -1344,14 +1350,15 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
             .bg(h(t, "bg.raised"))
             .border_1()
             .border_color(h(t, "border.subtle"))
-            .child(label(t, format!("{n} message{} waiting to send.", if n == 1 { " is" } else { "s are" }), "text.primary", "font.ui"))
-            .when(e.save_failed, |d| d.child(label(t, QUIT_NOT_SAVED, "text.primary", "font.ui").debug_selector(|| "quit-not-saved".into())))
+            .child(label(t, quit_title(n), "text.primary", "font.ui"))
+            .children(why.map(|text| label(t, text, "text.primary", "font.ui").debug_selector(move || if case == QuitCase::Lost { "quit-not-saved" } else { "quit-as-drafts" }.into())))
             .child(
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
                     .child(choice(t, w, "quit-cancel", "Cancel", cx))
-                    .when(!e.save_failed, |d| d.child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx)))
+                    .when(case == QuitCase::Later, |d| d.child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx)))
+                    .when(case == QuitCase::Drafts, |d| d.child(choice(t, w, "quit-keep-draft", "Quit and Keep as Draft", cx)))
                     .child(choice(t, w, "quit-send-now", "Send Now and Quit", cx)),
             );
         return Some(sheet.into_any_element());
@@ -1427,8 +1434,14 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
     None
 }
 
-/// Under the quit question while the Outbox cannot be saved (REQ-CMP-38).
-const QUIT_NOT_SAVED: &str = "Fini could not save its Outbox, so a message that has not gone when Fini closes is lost.";
+/// Under the quit question while the Outbox cannot be saved (REQ-CMP-38, D237).
+pub const QUIT_AS_DRAFTS: &str =
+    "Fini could not save its Outbox. A message that has not gone when Fini closes will not be sent. It opens as a draft next time.";
+pub const QUIT_NOT_SAVED: &str = "Fini could not save its Outbox, so a message that has not gone when Fini closes is lost.";
+
+pub fn quit_title(n: usize) -> String {
+    format!("{n} message{} waiting to send.", if n == 1 { " is" } else { "s are" })
+}
 
 /// A button of the quit or the overdue question.
 fn choice(t: &Theme, w: &WindowModel, id: &'static str, text: &'static str, cx: &mut Context<MainView>) -> gpui::Div {

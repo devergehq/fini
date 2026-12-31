@@ -174,7 +174,7 @@ Fini is **one process**: the GPUI app hosts sync, rules, MCP and the inbox agent
   Acceptance: After confirming, `open "mailto:a@x.com?cc=b@x.com&subject=Hi%20there&body=Line1%0ALine2"` opens a Fini compose window with To, Cc, Subject "Hi there" and a two-line body. On Windows, the registry shows `Fini.mailto` under `HKCU\Software\Classes` after the button is pressed.
 - **REQ-PLT-11** "Open at login" registers Fini with `SMAppService.mainApp` and launches it hidden with no window when started at login, so sync, rules and MCP run in the background. The toggle reflects the real `SMAppService` status, including "requires approval" in System Settings.
   Acceptance: With the toggle on, after logging out and in, `pgrep -x Fini` shows the process, no window is open, and the status item is present. Turning the login item off in System Settings → General → Login Items makes Fini's toggle show off on its next activation.
-- **REQ-PLT-12** Closing the last window keeps the process running when "Keep running in background" is on (the default, D25). Cmd-Q asks for confirmation only while agent work or an outbox send is pending, and quits immediately otherwise, after unsaved drafts are saved or kept (REQ-CMP-56).
+- **REQ-PLT-12** Closing the last window keeps the process running when "Keep running in background" is on (the default, D25). Cmd-Q asks for confirmation only while agent work or an outbox send is pending (REQ-CMP-38 says which sends), and quits immediately otherwise, after unsaved drafts are saved or kept (REQ-CMP-56).
   Acceptance: Closing the window with the setting on leaves the process alive and the MCP socket answering. Cmd-Q with an empty outbox and no unsaved draft quits within 1 s with no dialog.
 
 ### Distribution and updates

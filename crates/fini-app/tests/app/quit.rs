@@ -1552,6 +1552,14 @@ impl Mail {
         let sent = self.w.send.sent().len();
         assert_eq!(sent + self.w.next_start().len(), 1);
     }
+
+    /// Fini asks and does not end, and the message still waits.
+    fn stays(mut self) {
+        assert!(!self.ended(), "Fini stays open");
+        assert!(self.asks());
+        assert_eq!(self.states().len(), 1);
+        self.r.quit();
+    }
 }
 
 /// Fini ends without a question, and the next start has the message.
@@ -1862,6 +1870,51 @@ fn cmp_31_one_of_two_leaves_a_saved_outbox() {
             one_of_two_leaves(how, crash, false);
         }
     }
+}
+
+/// ⌘Q while a message is queued and the Outbox could not be saved.
+#[test]
+fn cmp_31_a_queued_message_that_is_not_saved_keeps_fini_open() {
+    let mut m = Mail::queued(false);
+    m.r.keys(m.main, "cmd-q");
+    m.stays();
+}
+
+/// Send Now and Quit after Go Offline: nothing can be sent.
+#[test]
+fn cmp_38_send_now_and_quit_offline_asks_again() {
+    let mut m = Mail::held(false);
+    m.offline();
+    m.r.keys(m.main, "cmd-q");
+    assert!(m.asks());
+    m.r.keys(m.main, "tab tab enter");
+    m.ticks();
+    m.stays();
+}
+
+/// The same online, when Gmail does not take it.
+#[test]
+fn cmp_38_send_now_and_quit_asks_again_when_gmail_refuses() {
+    let mut m = Mail::held(false);
+    *m.w.send.fail_status.lock().unwrap() = Some(503);
+    m.r.keys(m.main, "cmd-q");
+    m.r.keys(m.main, "tab tab enter");
+    m.ticks();
+    m.stays();
+}
+
+/// ⌘Q in the Sync Activity window during a hold.
+#[test]
+fn cmp_38_a_quit_from_sync_activity_asks() {
+    let mut m = Mail::held(false);
+    let origin = m.main;
+    m.r.cx.update(|cx| fini_app::views::activity::open(cx, Some(origin)));
+    m.r.cx.run_until_parked();
+    let win = m.r.cx.windows().into_iter().find(|w| w.downcast::<fini_app::views::activity::SyncActivityView>().is_some()).unwrap();
+    let mut c = VisualTestContext::from_window(win, &mut m.r.cx);
+    c.dispatch_action(fini_app::app::RunCommand { id: "app.quit".into(), arg: None });
+    c.run_until_parked();
+    m.stays();
 }
 
 #[path = "draft_reading.rs"]

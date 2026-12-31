@@ -123,6 +123,11 @@ impl StoredSend {
         self.unsure_since_ms.is_none_or(|t| now - t >= UNSURE_WAIT_MS)
     }
 
+    /// No provider was ever handed it, in this run or an earlier one.
+    pub fn never_tried(&self) -> bool {
+        self.attempts == 0 && self.unsure_since_ms.is_none() && self.state != SendState::Sending
+    }
+
     /// Waiting for an answer to "its draft is no longer in Gmail". Whether it
     /// was sent already is asked first.
     pub fn asks_about_draft(&self) -> bool {
