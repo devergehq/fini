@@ -124,7 +124,8 @@ impl SearchSource for ProviderSource {
         let list = self.provider.search_threads(q, page_token, max).await.map_err(search_error)?;
         let gets = list.items.iter().map(|t| async move {
             let metas = self.provider.thread_meta(t).await.map_err(search_error)?;
-            Ok::<_, SearchError>(metas.iter().max_by_key(|m| m.internal_date_ms).map(|m| self.hit(m)))
+            let mail = fini_core::mail::that_count(metas.iter().collect(), |m| crate::integration::take_in::away(m));
+            Ok::<_, SearchError>(mail.into_iter().max_by_key(|m| m.internal_date_ms).map(|m| self.hit(m)))
         });
         let mut hits = vec![];
         for r in futures::future::join_all(gets).await {

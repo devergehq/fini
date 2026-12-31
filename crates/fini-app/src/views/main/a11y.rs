@@ -7,10 +7,11 @@ use crate::views::probe::Probe;
 use gpui::prelude::*;
 use gpui::{div, px, AnyView, App, Context, SharedString, Window};
 use fini_core::ids::ThreadId;
+use fini_core::mail::Message;
 
 /// A message-list row's label: "<sender>, <subject>, <account>, <class>, unread".
-pub fn row_label(mb: &Mailbox, t: &ThreadId) -> String {
-    let msg = mb.latest(t);
+/// `msg`: the message the row is drawn from.
+pub fn row_label(mb: &Mailbox, t: &ThreadId, msg: Option<&Message>) -> String {
     let sender = msg.map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default();
     let subject = mb.thread(t).map(|t| t.subject.clone()).unwrap_or_default();
     let account = mb.thread(t).and_then(|th| mb.account(&th.account_id)).map(|a| a.name()).unwrap_or_default();

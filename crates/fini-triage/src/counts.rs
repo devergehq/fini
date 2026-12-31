@@ -150,17 +150,18 @@ impl Inbox {
     fn adds(&self, k: &ThreadKey, t: &ThreadState, messages: &[&Message]) -> Adds {
         let class = fini_core::class::thread_view_class(t.class_override, messages.iter().copied(), |m| self.unsorted(&k.account, &m.id));
         let labelled = |l: &Label| messages.iter().any(|m| m.labels.contains(l));
+        let counts = fini_core::mail::Counts::of(messages.iter().copied(), None);
         // As `in_screener`: a class means there is a message in the inbox.
         let screener = class.is_some_and(|c| c != MailClass::Critical)
-            && messages.iter().filter(|m| m.in_inbox()).all(|m| m.labels.contains(&Label::Screener));
+            && messages.iter().filter(|m| m.in_inbox() && counts.has(m)).all(|m| m.labels.contains(&Label::Screener));
         let possibly_critical = |m: &&Message| {
             self.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).is_some_and(|meta| !meta.possibly_critical.is_empty())
         };
         let mut adds = 0;
         let mut add = |figure: usize, yes: bool| adds |= Adds::from(yes) << figure;
         // Read or unread.
-        add(SCREENER_CRITICAL, screener && messages.iter().filter(|m| m.in_inbox()).any(possibly_critical));
-        if messages.iter().any(|m| m.is_unread()) {
+        add(SCREENER_CRITICAL, screener && messages.iter().filter(|m| m.in_inbox() && counts.has(m)).any(possibly_critical));
+        if messages.iter().any(|m| m.is_unread() && counts.has(m)) {
             add(OF_ACCOUNT, class.is_some());
             add(CRITICAL, class == Some(MailClass::Critical));
             let starred = labelled(&Label::Starred);

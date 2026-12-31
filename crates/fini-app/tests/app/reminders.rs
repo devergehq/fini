@@ -157,7 +157,7 @@ fn arrived(n: usize) -> Arrived {
         thread: ThreadId::new("t-invite"),
         raw: INVITES[n].raw(),
         quiet: false,
-        mail: Some(fini_triage::NotificationRequest { thread: key, account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
+        mail: Some(fini_triage::NotificationRequest { thread: key, message: "m-invite".into(), account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
     }
 }
 

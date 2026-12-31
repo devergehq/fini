@@ -219,6 +219,8 @@ pub struct Hub {
     pub calendar_clicks: Mutex<Vec<(String, Option<String>)>>,
     /// Invites the user chose "Badge only" for, until they are read (REQ-SET-28).
     pub badged_invites: Mutex<BTreeSet<ThreadKey>>,
+    /// The message each conversation's notification shows, since the launch.
+    pub notified: Mutex<HashMap<ThreadKey, MessageId>>,
     /// Accounts the UI connected, for the next tick to add.
     pub adds: Mutex<Vec<NewAccount>>,
     /// Accounts the UI removed, for the next tick to drop.
@@ -304,6 +306,7 @@ impl Hub {
             wants_invites: Default::default(),
             calendar_clicks: Mutex::default(),
             badged_invites: Mutex::default(),
+            notified: Default::default(),
             adds: Mutex::default(),
             removes: Mutex::default(),
             mirrored: Default::default(),
@@ -445,7 +448,7 @@ fn badged_invites(t: &Triage, invites: &BTreeSet<ThreadKey>, classes: &[BadgeCla
             })
         })
     };
-    invites.iter().filter(|k| t.inbox.is_unread(k) && t.inbox.thread_messages(k).iter().any(|m| m.in_inbox()) && !counted(k)).count() as u32
+    invites.iter().filter(|k| t.inbox.is_unread(k) && !t.inbox.inbox_messages(k).is_empty() && !counted(k)).count() as u32
 }
 
 /// The badge classes for `general.badge` and the counts to feed them: the Dock
@@ -940,9 +943,26 @@ impl Integration {
                 Err(place) => self.put_right(&id, place, now_ms).await,
             }
         }
+        self.withdraw_deleted();
         if let Err(place) = caught_now(|| self.hub.update_badge()) {
             tracing::error!(%place, "badge: stopped with a panic");
         }
+    }
+
+    /// Take away the notifications whose message is in Trash or Spam by now, put
+    /// there in Fini or elsewhere (decisions.md D249).
+    fn withdraw_deleted(&mut self) {
+        let shown = self.hub.notified.lock().unwrap().clone();
+        if shown.is_empty() {
+            return;
+        }
+        let gone: Vec<ThreadKey> = {
+            let t = self.hub.triage.lock().unwrap();
+            let message = |k: &ThreadKey, m: MessageId| t.inbox.message(&fini_triage::MessageKey { account: k.account.clone(), message: m });
+            shown.into_iter().filter(|(k, m)| message(k, m.clone()).is_some_and(|m| m.is_away())).map(|(k, _)| k).collect()
+        };
+        self.hub.notified.lock().unwrap().retain(|k, _| !gone.contains(k));
+        gone.iter().for_each(|k| self.notifier.withdraw(k));
     }
 
     async fn run(&mut self, c: Cmd, now_ms: i64) {
@@ -1480,6 +1500,7 @@ impl Integration {
         }
         for n in &posted {
             self.notifier.post(n);
+            self.hub.notified.lock().unwrap().insert(n.thread.clone(), n.message.clone());
         }
         l.held_new = held.iter().filter(|id| new_mail.contains(*id)).cloned().collect();
         l.held_arrived = held.into_iter().filter(|id| arrived.contains(id)).collect();

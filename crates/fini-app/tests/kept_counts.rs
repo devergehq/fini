@@ -36,13 +36,17 @@ mod from_nothing {
         let class = thread_view_class(t.class_override, msgs.iter().copied(), |m| mb.unsorted.contains(&m.id));
         let labels: BTreeSet<Label> = msgs.iter().flat_map(|m| m.labels.iter().cloned()).collect();
         let has = |l: &Label| labels.contains(l);
-        let screener = has(&Label::Screener);
+        // In the inbox and in the Screener by the messages that count: one in
+        // Trash or Spam only if all are there (D249).
+        let all_away = msgs.iter().all(|m| m.is_away());
+        let counted = |l: &Label| msgs.iter().any(|m| (all_away || !m.is_away()) && m.labels.contains(l));
+        let screener = counted(&Label::Screener);
         match view {
             View::Inbox | View::Important => class == Some(MailClass::Important) && !screener,
             View::Other => matches!(class, Some(MailClass::Notification | MailClass::Marketing)) && !screener,
             View::Notifications => class == Some(MailClass::Notification) && !screener,
             View::Marketing => class == Some(MailClass::Marketing) && !screener,
-            View::Screener => screener && has(&Label::Inbox),
+            View::Screener => screener && counted(&Label::Inbox),
             View::Starred => has(&Label::Starred),
             View::Muted => has(&Label::Muted),
             View::ScreenedOut => has(&Label::ScreenedOut),
@@ -118,7 +122,9 @@ mod from_nothing {
             }
             let screener = ib.in_screener(k);
             if screener {
-                senders.extend(ib.meta_for_thread(k).into_iter().filter(|(m, _)| m.in_inbox()).map(|(_, meta)| (k.account.clone(), meta.sender_key.clone())));
+                let mail = ib.meta_for_thread(k);
+                let all_away = mail.iter().all(|(m, _)| m.is_away());
+                senders.extend(mail.into_iter().filter(|(m, _)| m.in_inbox() && (all_away || !m.is_away())).map(|(_, meta)| (k.account.clone(), meta.sender_key.clone())));
                 c.screener_possibly_critical += usize::from(ib.possibly_critical(k));
             }
             if !unread {

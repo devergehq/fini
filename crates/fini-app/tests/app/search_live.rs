@@ -1875,3 +1875,214 @@ fn tri_24_trash_then_move_to_inbox_sent_at_once_ends_in_the_inbox(cx: &mut TestA
 fn tri_24_trash_then_undo_sent_at_once_ends_in_the_inbox(cx: &mut TestAppContext) {
     out_of_the_trash_at_once(cx, "fini.undo");
 }
+
+// ---- What is in Trash or Spam doesn't count (D249) -----------------------
+
+/// A conversation of "old-m" from Old and the newer, unread "new-m" from New, with
+/// these labels at Gmail by now. The window is on `view`, its only row chosen.
+fn two_people<'a>(cx: &'a mut TestAppContext, old: &[&str], new: &[&str], view: View) -> Commands<'a> {
+    let mail = |id: &str, name: &str, date: i64, labels: &[&str]| {
+        let mut m = message(id, "conv", date, labels);
+        m.raw = format!("From: {name} <{}@example.com>\r\nTo: pat@a.example\r\nSubject: From {name}\r\nMessage-ID: <{id}@example.com>\r\nDate: Mon, 4 Mar 2019 09:00:00 +0000\r\n\r\ntext\r\n", name.to_lowercase()).into_bytes();
+        m.snippet = format!("text of {id}");
+        m
+    };
+    let mut w = World::new(&["a"]);
+    integration::runtime::install(w.integ.hub.clone());
+    w.mock("a").with(|s| {
+        s.messages.insert("old-m".into(), mail("old-m", "Old", 1_000, &["INBOX"]));
+        s.messages.insert("new-m".into(), mail("new-m", "New", 5_000, &["INBOX", "UNREAD"]));
+    });
+    let rt = integration::runtime::runtime();
+    (0..5).for_each(|i| rt.block_on(w.integ.tick(i)));
+    w.mock("a").with(|s| {
+        for (id, labels) in [("old-m", old), ("new-m", new)] {
+            let add: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            let remove: Vec<String> = ["INBOX", "UNREAD"].into_iter().filter(|l| !labels.contains(l)).map(Into::into).collect();
+            s.modify(id, &add, &remove);
+        }
+    });
+    w.integ.hub.request(integration::Cmd::PollNow);
+    (5..9).for_each(|i| rt.block_on(w.integ.tick(i)));
+    let (v, vcx) = open(cx, Rc::new(w.backend()));
+    let shared = v.read_with(vcx, |v, _| v.model.shared.clone());
+    integration::mirror::mirror_shared(&w.integ.hub, &shared);
+    let mut c = Commands { w, view: v, vcx, at: 20 };
+    c.view.update(c.vcx, |v, _| v.model.go(view));
+    assert_eq!(c.view.read_with(c.vcx, |v, _| v.model.rows().len()), 1, "listed");
+    c.on(0);
+    c
+}
+
+impl Commands<'_> {
+    /// `cmd`, and what the two have at Gmail then; Fini's own labels are left out.
+    fn sent(&mut self, cmd: &str) -> [Vec<String>; 2] {
+        self.view.update_in(self.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+        self.w.integ.hub.request(integration::Cmd::PollNow);
+        (0..4).for_each(|_| self.pass());
+        self.two()
+    }
+
+    fn two(&self) -> [Vec<String>; 2] {
+        let known = ["INBOX", "SPAM", "STARRED", "TRASH", "UNREAD"];
+        ["old-m", "new-m"].map(|id| self.w.mock("a").labels_of(id).into_iter().filter(|l| known.contains(&l.as_str())).collect())
+    }
+
+    /// The name on the row, and whether it is unread.
+    fn row(&self) -> (String, bool) {
+        self.view.read_with(self.vcx, |v, _| match fini_app::inbox::present::lines(&v.model).pop() {
+            Some(fini_app::inbox::present::Line::Row(r)) => (r.sender, r.unread),
+            l => panic!("{l:?}"),
+        })
+    }
+
+    /// The message in focus in the reader, and which are open.
+    fn reader(&mut self) -> (String, Vec<bool>) {
+        (0..3).for_each(|_| self.window());
+        let states = fini_app::reader::states();
+        let s = states.iter().find(|s| !s.borrow().cards.is_empty()).expect("the reader shows it").borrow();
+        (s.cards[s.focus].id.to_string(), s.cards.iter().map(|k| k.state == fini_render::thread::CardState::Expanded).collect())
+    }
+
+    fn badge(&self) -> usize {
+        let t = self.w.integ.hub.triage.lock().unwrap();
+        t.inbox.sidebar_counts(&fini_triage::AccountFilter::All).accounts.iter().map(|(_, n)| *n as usize).sum()
+    }
+
+    /// Whom each of Reply, Reply all and Forward is about: the source's sender.
+    fn answers(&mut self) -> Vec<String> {
+        let shared = self.view.read_with(self.vcx, |v, _| v.model.shared.clone());
+        ["fini.reply", "fini.reply_all", "fini.forward"].map(|cmd| {
+            self.view.update_in(self.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+            self.window();
+            let eng = fini_app::compose::engine(&shared);
+            let said = eng.borrow().composers.values().map(|k| format!("{:?}{:?} {}", k.to, k.cc, k.subject)).collect::<String>();
+            self.keys("escape");
+            self.window();
+            eng.borrow_mut().composers.clear();
+            eng.borrow_mut().parked.clear();
+            ["old", "new"].into_iter().filter(|a| said.to_lowercase().contains(a)).collect::<Vec<_>>().join("+")
+        }).to_vec()
+    }
+}
+
+#[gpui::test]
+fn tri_24_a_deleted_message_is_not_what_a_conversation_shows(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["TRASH", "UNREAD"], View::AllMail);
+    assert_eq!(c.row(), ("Old".into(), false));
+    assert_eq!(c.badge(), 0);
+    assert_eq!(c.view.read_with(c.vcx, |v, _| v.model.shared.borrow().mailbox.unread_in(&View::AllMail, &[])), 0);
+    c.view.update(c.vcx, |v, _| assert!(v.model.open_thread(&ThreadId::new("conv")), "as a notification does"));
+    assert_eq!(c.reader(), ("old-m".into(), vec![true, false]));
+    c.sent("fini.next_message");
+    assert_eq!(c.reader().0, "new-m", "it can still be reached");
+}
+
+#[gpui::test]
+fn tri_24_in_the_trash_a_conversation_shows_what_is_there(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["TRASH"], folder("Trash"));
+    assert_eq!(c.row().0, "New");
+    let copied = c.view.update(c.vcx, |v, _| fini_app::views::main::copy::senders(&mut v.model, &[ThreadId::new("conv")]));
+    assert_eq!(copied, ["new@example.com"]);
+    c.view.update(c.vcx, |v, _| v.model.focus = fini_app::views::main::model::Pane::Reader);
+    assert_eq!(c.reader(), ("new-m".into(), vec![false, true]));
+}
+
+#[gpui::test]
+fn tri_24_an_answer_is_to_the_mail_that_counts(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["SPAM"], View::AllMail);
+    assert_eq!(c.answers(), ["old"; 3]);
+}
+
+#[gpui::test]
+fn tri_24_an_answer_in_spam_is_to_the_mail_there(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["SPAM"], folder("Spam"));
+    assert_eq!(c.answers(), ["new"; 3]);
+}
+
+/// Whom Block and then Allow decide about, in `view`.
+fn decided(cx: &mut TestAppContext, view: View, who: &str) {
+    let mut c = two_people(cx, &["INBOX"], &["SPAM"], view);
+    for (cmd, blocked) in [("fini.screener.block", true), ("fini.screener.allow", false)] {
+        c.on(0);
+        c.sent(cmd);
+        let t = c.w.integ.hub.triage.lock().unwrap();
+        let of = |a: &str| t.screener.account(&AccountId::new("a")).and_then(|s| s.decision(&fini_rules::SenderKey::Address(a.into())));
+        let other = if who == "old@example.com" { "new@example.com" } else { "old@example.com" };
+        assert_eq!(of(who).map(|d| d == fini_triage::screener::Decision::Out), Some(blocked), "{cmd}");
+        assert_eq!(of(other), None, "{cmd}: not the other");
+    }
+}
+
+#[gpui::test]
+fn tri_24_a_decision_is_about_the_sender_that_counts(cx: &mut TestAppContext) {
+    decided(cx, View::AllMail, "old@example.com");
+}
+
+#[gpui::test]
+fn tri_24_a_decision_in_spam_is_about_the_sender_there(cx: &mut TestAppContext) {
+    decided(cx, folder("Spam"), "new@example.com");
+}
+
+#[gpui::test]
+fn tri_24_done_takes_inbox_off_a_deleted_message_too(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["INBOX", "TRASH"], View::AllMail);
+    let before = c.two();
+    assert_eq!(c.sent("fini.done"), [vec![], vec!["TRASH".to_string()]]);
+    assert_eq!(c.sent("fini.undo"), before);
+}
+
+#[gpui::test]
+fn tri_24_star_and_unread_go_on_what_counts_and_come_off_all(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["STARRED", "TRASH", "UNREAD"], View::AllMail);
+    c.reader();
+    assert_eq!(c.sent("fini.toggle_read"), [vec!["INBOX", "UNREAD"], vec!["STARRED", "TRASH", "UNREAD"]]);
+    assert!(c.row().1);
+    assert_eq!(c.sent("fini.toggle_read"), [vec!["INBOX"], vec!["STARRED", "TRASH"]], "read, all of it");
+    assert_eq!(c.sent("fini.undo"), [vec!["INBOX", "UNREAD"], vec!["STARRED", "TRASH", "UNREAD"]]);
+    assert_eq!(c.sent("fini.star"), [vec!["INBOX", "UNREAD"], vec!["TRASH", "UNREAD"]], "unstarred");
+    assert_eq!(c.sent("fini.star"), [vec!["INBOX", "STARRED", "UNREAD"], vec!["TRASH", "UNREAD"]]);
+}
+
+/// The row, and what Reply takes, of a result that isn't on this Mac.
+#[gpui::test]
+fn src_11_a_deleted_message_is_not_what_a_result_shows(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| {
+        w.mock("a").with(|s| {
+            s.messages.insert("one-t".into(), message("one-t", "one", 9_000, &["TRASH"]));
+            s.unlisted.insert("one-t".into());
+        });
+    });
+    // `commands_with` has seen it in its place by the older message's date.
+    c.on(1);
+    let shared = c.view.read_with(c.vcx, |v, _| v.model.shared.clone());
+    c.until("the conversation", |_| fini_app::reader::fetched(&shared, &ThreadId::new("one")).is_some());
+    assert_eq!(fini_app::reader::fetched(&shared, &ThreadId::new("one")).unwrap().id, MessageId::new("one-m"));
+}
+
+/// Both labels on the whole conversation: listed in the inbox, and Move to Inbox takes it out of Trash.
+#[gpui::test]
+fn tri_24_a_deleted_conversation_with_inbox_is_listed_and_can_be_taken_out(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX", "TRASH"], &["INBOX", "TRASH"], View::AllMail);
+    let list = |c: &Commands| c.view.read_with(c.vcx, |v, _| {
+        let s = v.model.shared.borrow();
+        [View::Inbox, View::Other].iter().any(|l| s.mailbox.belongs(l, &ThreadId::new("conv")))
+    });
+    let off = |c: &Commands| c.view.read_with(c.vcx, |v, _| v.model.menu_state().selection_in_inbox);
+    assert!(list(&c) && !off(&c), "listed, and the menu item is on");
+    assert_eq!(c.sent("fini.undone"), [["INBOX"], ["INBOX"]]);
+    assert!(list(&c) && off(&c));
+}
+
+/// A deleted message with INBOX keeps a conversation neither in the inbox nor on the badge.
+#[gpui::test]
+fn tri_24_a_deleted_message_keeps_nothing_in_the_inbox(cx: &mut TestAppContext) {
+    let c = two_people(cx, &["UNREAD"], &["INBOX", "TRASH", "UNREAD"], View::AllMail);
+    c.view.read_with(c.vcx, |v, _| {
+        let s = v.model.shared.borrow();
+        let id = ThreadId::new("conv");
+        assert!(!s.mailbox.in_inbox(&id) && s.mailbox.class(&id).is_none());
+        assert!(![View::Inbox, View::Other, View::Screener].iter().any(|l| s.mailbox.belongs(l, &id)));
+    });
+    assert_eq!(c.badge(), 0);
+}

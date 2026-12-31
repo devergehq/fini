@@ -252,8 +252,7 @@ impl Inbox {
         self.note_render(k);
         let acct = self.account(&k.account);
         let latest = self.latest_message(k);
-        let metas = self.meta_for_thread(k);
-        let inbox_metas = metas.iter().filter(|(m, _)| m.in_inbox());
+        let inbox_metas = self.inbox_meta(k);
         let mut markers = Markers::default();
         for (_, meta) in inbox_metas {
             markers.possibly_critical |= !meta.possibly_critical.is_empty();

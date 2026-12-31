@@ -917,7 +917,7 @@ impl WindowModel {
         }
         let id = self.focused_thread()?;
         let s = self.shared.borrow();
-        let m = s.mailbox.latest(&id)?;
+        let m = s.mailbox.shown_mail(&self.view, &id)?;
         let who = m.from.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| m.from.email.clone());
         Some(format!("{} › {who}", self.view.title()))
     }
@@ -1209,8 +1209,8 @@ impl WindowModel {
             history_forward: !self.forward.is_empty(),
             last_message: true,
             first_message: true,
-            // In Trash and Spam it is what is there that moves.
-            selection_in_inbox: crate::inbox::to_inbox(&self.view) == TriageAction::MoveToInbox && targets.iter().all(|t| mb.in_inbox(t)),
+            // What is in Trash or Spam can be moved to the inbox, whatever else it has.
+            selection_in_inbox: self.view.there().is_none() && targets.iter().all(|t| mb.in_inbox(t) && !mb.is_away(t)),
             screener_sender: targets.iter().any(|t| mb.belongs(&View::Screener, t)),
             agent_draft_selected: false,
             draft_is_reply: self.compose.as_ref().is_some_and(|c| c.draft.reply_to.is_some()),
@@ -1370,7 +1370,7 @@ impl WindowModel {
         let Some(r) = self.list().get(i).map(|r| r.thread.clone()) else { return (vec![], vec![]) };
         let s = self.shared.borrow();
         let subject = s.mailbox.thread(&r).map(|t| t.subject.clone()).unwrap_or_default();
-        let snippet = s.mailbox.latest(&r).map(|m| m.snippet.clone()).unwrap_or_default();
+        let snippet = s.mailbox.shown_mail(&self.view, &r).map(|m| m.snippet.clone()).unwrap_or_default();
         (crate::search::local::highlight(&subject, &self.highlight), crate::search::local::highlight(&snippet, &self.highlight))
     }
 
@@ -2072,14 +2072,14 @@ impl WindowModel {
         self.filter.first().cloned().or_else(|| s.mailbox.registry.default_compose_account().map(|a| a.id.clone()))
     }
 
-    /// The message the reader has in focus, or the newest while the reader
-    /// does not show the thread.
+    /// The message the reader has in focus, or the one the thread is shown
+    /// from while the reader does not show it.
     fn focused_message(&self) -> Option<MessageId> {
         let t = self.focused_thread()?;
         if let Some(m) = crate::reader::focused_in(self, &t) {
             return Some(m);
         }
-        self.shared.borrow().mailbox.latest(&t).map(|m| m.id.clone())
+        self.shared.borrow().mailbox.shown_mail(&self.view, &t).map(|m| m.id.clone())
     }
 
     fn text_undo(&mut self, undo: bool) -> bool {

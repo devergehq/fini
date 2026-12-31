@@ -77,9 +77,13 @@ impl TriageAction {
     /// Plan this action on one thread's messages (oldest first). Returns
     /// only effective deltas; an empty result means nothing changes.
     pub fn plan(&self, messages: &[Message]) -> Vec<LabelDelta> {
+        // What is added goes on the messages that count, what is taken away comes
+        // off all of them (D249).
+        let counts = crate::mail::Counts::of(messages, None);
+        let on = |m: &Message, add: &[Label]| if counts.has(m) { add.to_vec() } else { vec![] };
         // The newest that is not a draft, else the newest of all (D241).
         let draft = |m: &Message| m.labels.contains(&Label::Draft) && !m.is_sent();
-        let latest = messages.iter().max_by_key(|m| (!draft(m), m.date_ms));
+        let latest = messages.iter().filter(|m| counts.has(m)).max_by_key(|m| (!draft(m), m.date_ms));
         let mut out = Vec::new();
         let mut each = |m: &Message, add: &[Label], remove: &[Label]| {
             let d = LabelDelta::effective(m, add, remove);
@@ -89,7 +93,7 @@ impl TriageAction {
         };
         match self {
             TriageAction::Done => messages.iter().for_each(|m| each(m, &[], &[Label::Inbox])),
-            TriageAction::DoneLabel => messages.iter().for_each(|m| each(m, &[Label::User(DONE_LABEL.into())], &[])),
+            TriageAction::DoneLabel => messages.iter().for_each(|m| each(m, &on(m, &[Label::User(DONE_LABEL.into())]), &[])),
             TriageAction::MoveToInbox => {
                 let mail = crate::mail::that_count(messages.iter().collect(), |m| m.is_away());
                 mail.into_iter().for_each(|m| each(m, &[Label::Inbox], &[Label::Trash, Label::Spam]));
@@ -111,19 +115,19 @@ impl TriageAction {
                     each(m, &[Label::Unread], &[]);
                 }
             }
-            TriageAction::Snooze { .. } => messages.iter().for_each(|m| each(m, &[Label::Snoozed], &[Label::Inbox])),
+            TriageAction::Snooze { .. } => messages.iter().for_each(|m| each(m, &on(m, &[Label::Snoozed]), &[Label::Inbox])),
             TriageAction::Unsnooze => messages.iter().for_each(|m| each(m, if m.is_away() { &[] } else { &[Label::Inbox] }, &[Label::Snoozed])),
-            TriageAction::Mute => messages.iter().for_each(|m| each(m, &[Label::Muted], &[Label::Inbox])),
+            TriageAction::Mute => messages.iter().for_each(|m| each(m, &on(m, &[Label::Muted]), &[Label::Inbox])),
             TriageAction::Reclassify(c) => {
                 let others: Vec<Label> = MailClass::ALL.into_iter().filter(|o| o != c).map(Label::Class).collect();
-                messages.iter().for_each(|m| each(m, &[Label::Class(*c)], &others));
+                messages.iter().for_each(|m| each(m, &on(m, &[Label::Class(*c)]), &others));
             }
             TriageAction::ScreenIn => messages.iter().for_each(|m| each(m, &[], &[Label::Screener])),
             TriageAction::ScreenOut => {
-                messages.iter().for_each(|m| each(m, &[Label::ScreenedOut], &[Label::Screener, Label::Inbox]))
+                messages.iter().for_each(|m| each(m, &on(m, &[Label::ScreenedOut]), &[Label::Screener, Label::Inbox]))
             }
-            TriageAction::Trash => messages.iter().for_each(|m| each(m, &[Label::Trash], &[Label::Inbox])),
-            TriageAction::Spam => messages.iter().for_each(|m| each(m, &[Label::Spam], &[Label::Inbox])),
+            TriageAction::Trash => messages.iter().for_each(|m| each(m, &on(m, &[Label::Trash]), &[Label::Inbox])),
+            TriageAction::Spam => messages.iter().for_each(|m| each(m, &on(m, &[Label::Spam]), &[Label::Inbox])),
         }
         out
     }
@@ -298,6 +302,24 @@ mod tests {
         let wake = TriageAction::Unsnooze;
         assert_eq!(run(&wake, &[&[Snoozed], &[Snoozed, Trash], &[Spam]]), [vec![Inbox], vec![Trash], vec![Spam]]);
         assert_eq!(run(&wake, &[&[Snoozed, Trash], &[Snoozed, Spam]]), [[Trash], [Spam]], "deleted mail stays deleted");
+    }
+
+    /// D249: what is added goes on what counts, what is taken away comes off all.
+    #[test]
+    fn a_deleted_message_gets_no_label_and_loses_what_is_taken_away() {
+        let mut msgs = vec![thread()[0].clone(), thread()[0].clone()];
+        msgs[0].id = "here".into();
+        msgs[1].id = "away".into();
+        msgs[1].labels.insert(Label::Trash);
+        let snooze = TriageAction::Snooze { until_ms: 1 };
+        let class = TriageAction::Reclassify(MailClass::Critical);
+        for act in [snooze, TriageAction::Mute, TriageAction::DoneLabel, TriageAction::Trash, TriageAction::Spam, TriageAction::ScreenOut, class] {
+            let plan = act.plan(&msgs);
+            let of = |id: &str| plan.iter().find(|d| d.message == MessageId::new(id));
+            assert!(of("here").is_some_and(|d| !d.add.is_empty()), "{act:?}");
+            assert!(of("away").is_none_or(|d| d.add.is_empty()), "{act:?}");
+            assert_eq!(of("here").unwrap().remove, of("away").map(|d| d.remove.clone()).unwrap_or_default(), "{act:?}");
+        }
     }
 
     #[test]

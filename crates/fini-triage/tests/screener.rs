@@ -916,3 +916,33 @@ fn tri_48_unblock_leaves_deleted_mail_where_it_is() {
     drain(&mut t, &mut g, NOW);
     assert_eq!(g.get(PERSONAL, "k1-m"), before);
 }
+
+/// A deleted message puts no conversation in the Screener or in the band, and mail
+/// that arrives in Spam or Trash isn't announced (D249).
+#[test]
+fn tri_24_a_deleted_message_decides_no_list() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    let k = key(PERSONAL, "k1");
+    for (id, d) in [("a", NOW - 2 * MIN), ("b", NOW - MIN)] {
+        deliver(&mut t, &mut g, msg(PERSONAL, "k1", id, "kate@friend.example", "Dinner on Friday?", d), NOW);
+    }
+    let set = |t: &mut Triage, id: &str, add: &[Label], remove: &[Label]| {
+        t.inbox.apply_delta(&PERSONAL.into(), &fini_core::triage::LabelDelta { message: id.into(), add: add.iter().cloned().collect(), remove: remove.iter().cloned().collect() });
+    };
+    let classes = |c: MailClass| MailClass::ALL.into_iter().filter(|o| *o != c).map(Label::Class).collect::<Vec<_>>();
+    set(&mut t, "a", &[Label::Inbox, Label::Class(MailClass::Important)], &[classes(MailClass::Important), vec![Label::Screener]].concat());
+    set(&mut t, "b", &[Label::Inbox, Label::Trash, Label::Screener, Label::Class(MailClass::Critical)], &classes(MailClass::Critical));
+    assert_eq!(t.inbox.thread_class(&k), Some(MailClass::Important));
+    assert!(!t.inbox.in_screener(&k));
+    assert_eq!(t.inbox.sidebar_counts(&AccountFilter::All).critical, 0);
+    set(&mut t, "a", &[Label::Screener], &[]);
+    assert!(t.inbox.in_screener(&k), "by the message that counts");
+
+    for (id, l) in [("s", Label::Spam), ("d", Label::Trash)] {
+        let mut m = important(DEVERGE, id, NOW);
+        m.message.labels.insert(l);
+        assert!(t.ingest(m, NOW).notification.is_none());
+    }
+    assert!(t.ingest(important(DEVERGE, "n", NOW), NOW).notification.is_some());
+}

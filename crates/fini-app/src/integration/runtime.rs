@@ -573,7 +573,10 @@ impl CalendarLoop {
         for a in arrived {
             match self.center.arrived(a, &settings, now, &zone) {
                 Post::Banner(n) => self.post(&n),
-                Post::AsMail(m) => super::engine::Notifier::post(&mut super::engine::PlatformNotifier(self.platform.clone()), &m),
+                Post::AsMail(m) => {
+                    super::engine::Notifier::post(&mut super::engine::PlatformNotifier(self.platform.clone()), &m);
+                    hub.notified.lock().unwrap().insert(m.thread, m.message);
+                }
                 Post::Badge(k) => badge.push(k),
                 Post::Nothing => {}
             }

@@ -388,7 +388,7 @@ impl Triage {
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
         let (it, d) = self.sorted(it, &key, if existing { Load::Held } else { Load::New });
         // From here on nothing reads what the message says.
-        let notification = if existing || !it.message.in_inbox() {
+        let notification = if existing || !it.message.in_inbox() || it.message.is_away() {
             None
         } else {
             let policy = &self.settings.notify;
@@ -396,6 +396,7 @@ impl Triage {
             let rule_notify = d.classification.actions.contains(&RuleAction::Notify);
             policy.decide_at(minute, &acct, d.classification.class, d.screened, !d.possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
                 thread: key.clone(),
+                message: it.message.id.clone(),
                 account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
                 sender: match policy.preview {
                     true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
@@ -735,15 +736,15 @@ impl Triage {
     /// stage-3 sender-memory entry for the sender or List-Id.
     pub fn reclassify(&mut self, k: &ThreadKey, class: MailClass, always: bool, now_ms: i64) -> Toast {
         let mut x = Extras::default();
-        if let Some(sender) = self.latest_sender_key(k).filter(|_| always) {
+        if let Some(sender) = self.latest_sender_key(k, None).filter(|_| always) {
             let prev = self.pipeline.memory.remember(&k.account, sender.clone(), class);
             x.memory.push((k.account.clone(), sender, prev));
         }
         self.act_with(x, TriageAction::Reclassify(class), std::slice::from_ref(k), now_ms)
     }
 
-    fn latest_sender_key(&self, k: &ThreadKey) -> Option<SenderKey> {
-        let latest = self.inbox.sender_mail(k)?;
+    fn latest_sender_key(&self, k: &ThreadKey, there: Option<&Label>) -> Option<SenderKey> {
+        let latest = self.inbox.sender_mail_in(k, there)?;
         self.inbox.meta(&MessageKey { account: k.account.clone(), message: latest.id.clone() }).map(|m| m.sender_key.clone())
     }
 
@@ -792,7 +793,7 @@ impl Triage {
             }
             let provider = deltas.iter().map(|(a, d)| (a.clone(), provider_delta(d, self.local_only(a)))).collect();
             self.queue.enqueue("Unsnooze", deltas, provider, thread_of);
-            let back = self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
+            let back = !self.inbox.inbox_messages(k).is_empty();
             if let Some(t) = self.inbox.thread_mut(k).filter(|_| back) {
                 t.resurfaced_ms = Some(now_ms);
             }
@@ -805,7 +806,7 @@ impl Triage {
         self.inbox
             .view_threads(&View::Screener, &AccountFilter::one(account.clone()))
             .into_iter()
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.inbox_meta(k).iter().any(|(_, meta)| &meta.sender_key == sender))
             .collect()
     }
 
@@ -841,7 +842,7 @@ impl Triage {
             .inbox
             .thread_keys()
             .filter(|k| &k.account == account && self.inbox.thread_class(k).is_some_and(|c| c != MailClass::Critical))
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && !m.is_sent() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.inbox_meta(k).iter().any(|(m, meta)| !m.is_sent() && &meta.sender_key == sender))
             .cloned()
             .collect();
         keys.sort_by(|a, b| self.inbox.sort_time(b).cmp(&self.inbox.sort_time(a)).then_with(|| a.cmp(b)));
@@ -908,24 +909,30 @@ impl Triage {
     /// newest mail: the block that did it ends, where its sender has none. For
     /// the user's own address nothing is stored instead (D243).
     pub fn screen_in_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
-        self.let_in(threads, false, class, now_ms)
+        self.let_in(threads, false, None, class, now_ms)
     }
 
     /// [`Triage::screen_in_threads`] for threads chosen in the Blocked tab: also
     /// one that is in the inbox again is there for its blocked mail.
     pub fn unblock_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
-        self.let_in(threads, true, class, now_ms)
+        self.let_in(threads, true, None, class, now_ms)
     }
 
-    fn let_in(&mut self, threads: &[ThreadKey], blocked: bool, class: MailClass, now_ms: i64) -> Toast {
+    /// [`Triage::screen_in_threads`] in the view of Trash or Spam: for the senders
+    /// of the mail that is there (D249).
+    pub fn screen_in_threads_there(&mut self, threads: &[ThreadKey], there: &Label, class: MailClass, now_ms: i64) -> Toast {
+        self.let_in(threads, false, Some(there), class, now_ms)
+    }
+
+    fn let_in(&mut self, threads: &[ThreadKey], blocked: bool, there: Option<&Label>, class: MailClass, now_ms: i64) -> Toast {
         let mut own: Vec<(AccountId, SenderKey)> = vec![];
         let mut other: HashMap<&ThreadKey, SenderKey> = HashMap::new();
         let mut waiting: Vec<ThreadKey> = vec![];
         for k in threads {
-            let theirs = self.latest_sender_key(k);
+            let theirs = self.latest_sender_key(k, there);
             let is_out = |a: &SenderKey| self.screener.account(&k.account).and_then(|s| s.decision(a)) == Some(Decision::Out);
             let out = |s: &SenderKey| is_out(s) || self.address_in(k, s).is_some_and(|a| is_out(&a));
-            let taken = blocked || !self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
+            let taken = blocked || self.inbox.inbox_messages(k).is_empty();
             if theirs.as_ref().is_some_and(|s| !taken || out(s)) {
                 continue;
             }
@@ -945,7 +952,7 @@ impl Triage {
         let of = |k: &ThreadKey| match other.get(k) {
             Some(s) => Some((k.account.clone(), s.clone())),
             None if waiting.contains(k) => None,
-            None => Some((k.account.clone(), self.latest_sender_key(k)?)),
+            None => Some((k.account.clone(), self.latest_sender_key(k, there)?)),
         };
         let senders: Vec<_> = threads.iter().filter_map(of).collect();
         let on_list = |k: &ThreadKey| {

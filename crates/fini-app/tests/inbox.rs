@@ -5655,6 +5655,37 @@ fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
     assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
 }
 
+/// A notification goes when the message it shows goes to Trash or Spam, here or
+/// elsewhere, and stays for any other; Undo posts nothing (D249).
+#[test]
+fn tri_42_a_notification_goes_with_the_message_it_shows() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("me", "ME")]);
+    world.tick();
+    for id in ["a", "b", "c", "d"] {
+        world.deliver("me", id, MailClass::Important);
+    }
+    world.tick();
+    let shown = |w: &World| w.notes.0.lock().unwrap().iter().map(|n| n.message.to_string()).collect::<BTreeSet<_>>();
+    let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(shown(&world), ids(&["a", "b", "c", "d"]));
+    world.elsewhere("a", &["TRASH"], &["INBOX"]);
+    world.elsewhere("b", &["SPAM"], &["INBOX"]);
+    world.elsewhere("c", &[], &["INBOX", "UNREAD"]);
+    world.tick();
+    assert_eq!(shown(&world), ids(&["c", "d"]), "not one that is Done or read");
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    put_cursor_on(&mut w, "th-d");
+    assert!(w.run("fini.trash"));
+    world.tick();
+    assert_eq!(shown(&world), ids(&["c"]));
+    assert!(w.run("fini.undo"));
+    world.tick();
+    assert_eq!(shown(&world), ids(&["c"]));
+    integration::runtime::uninstall();
+}
+
 // ───────────────────────── where an account's labels are kept, changed in Settings (REQ-TRI-47, D207) ─────────────────────────
 
 /// Settings with "me" owned as `o`, its Screener on.

@@ -60,7 +60,7 @@ impl KeptSenders {
         let mail = ib.meta_for_thread(k);
 
         let waits: BTreeSet<SenderKey> = if ib.in_screener(k) {
-            mail.iter().filter(|(m, _)| m.in_inbox() && m.labels.contains(&Label::Screener)).map(|(_, meta)| meta.sender_key.clone()).collect()
+            ib.inbox_meta(k).iter().filter(|(m, _)| m.labels.contains(&Label::Screener)).map(|(_, meta)| meta.sender_key.clone()).collect()
         } else {
             BTreeSet::new()
         };

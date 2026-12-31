@@ -63,8 +63,8 @@ fn now_ms(w: &WindowModel) -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
-    let m = t.inbox.sender_mail(k)?;
+fn sender_of(t: &Triage, k: &ThreadKey, there: Option<&Label>) -> Option<fini_rules::SenderKey> {
+    let m = t.inbox.sender_mail_in(k, there)?;
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 
@@ -128,11 +128,7 @@ pub fn redo_title(w: &WindowModel) -> Option<String> {
 /// Move to Inbox as pressed in `view`: Trash and Spam bring back what is
 /// there (decisions.md D248).
 pub fn to_inbox(view: &View) -> TriageAction {
-    match view {
-        View::Folder { folder, .. } if folder == "Trash" => TriageAction::MoveToInboxFrom(Label::Trash),
-        View::Folder { folder, .. } if folder == "Spam" => TriageAction::MoveToInboxFrom(Label::Spam),
-        _ => TriageAction::MoveToInbox,
-    }
+    view.there().map_or(TriageAction::MoveToInbox, TriageAction::MoveToInboxFrom)
 }
 
 /// The commands that act on conversations.
@@ -206,7 +202,9 @@ fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &
         // On a blocked thread, Allow is Unblock: it replaces the
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
-            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
+            // In Trash and Spam the sender on the row, too (D249).
+            let there = view.there();
+            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k, there.as_ref())?))).collect();
             let block = cmd == "fini.screener.block";
             if keys.is_empty() || block && senders.is_empty() {
                 return Some(true);
@@ -219,7 +217,11 @@ fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(if *view == View::ScreenedOut { t.unblock_threads(keys, class, now) } else { t.screen_in_threads(keys, class, now) })
+                Some(match &there {
+                    Some(l) => t.screen_in_threads_there(keys, l, class, now),
+                    None if *view == View::ScreenedOut => t.unblock_threads(keys, class, now),
+                    None => t.screen_in_threads(keys, class, now),
+                })
             } else {
                 Some(t.screen_out_all(&senders, now))
             }
