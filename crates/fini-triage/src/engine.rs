@@ -366,6 +366,17 @@ impl Triage {
         seeded
     }
 
+    /// A message that was there before this Mac had it, as at a first sync: it is
+    /// neither screened nor announced, and a class it has is kept.
+    pub fn take_in(&mut self, it: MailItem, now_ms: i64) {
+        let classed = fini_core::class::class_of(&it.message.labels).is_some();
+        if classed || self.has_saved_class(&it.message.account_id, &it.message.id) {
+            self.hydrate(it);
+        } else {
+            self.ingest_inner(it, now_ms, true);
+        }
+    }
+
     /// A new message from sync. Classification completes before the
     /// message enters the model (REQ-TRI-08).
     pub fn ingest(&mut self, it: MailItem, now_ms: i64) -> IngestOutcome {

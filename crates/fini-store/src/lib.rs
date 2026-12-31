@@ -32,7 +32,8 @@ use fini_core::mail::{Address, Message};
 use fini_core::secret::{SecretStore, SecretStoreError};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub use fini_platform::lock::WriterLock;
 
@@ -310,20 +311,22 @@ impl Store {
     /// always has a row for its sync-time verdict (REQ-SEC-14).
     pub fn upsert_synced_message(&self, m: &Message) -> Result<(), StoreError> {
         let m = m.clone();
+        self.writer.transaction(move |tx| write_synced(tx, &m))
+    }
+
+    /// Add messages the account does not have, each with its bytes under its key,
+    /// unless `on` is off by the time the writer comes to it. All of them or none.
+    /// One that is here already stays as it is.
+    pub fn add_synced_messages(&self, account: &AccountId, batch: Vec<(String, Vec<u8>, Message)>, on: &Arc<AtomicBool>) -> Result<(), StoreError> {
+        let (a, on) = (account.clone(), on.clone());
         self.writer.transaction(move |tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO accounts (id,email,display_name,provider,ownership,state_storage,screener_on)
-                 VALUES (?1,'','','gmail','mine','on_account',0)",
-                params![m.account_id.as_str()],
-            )?;
-            write_message(tx, &m)?;
-            let indexed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM message_fts WHERE rowid=(SELECT rowid FROM messages WHERE account_id=?1 AND id=?2))",
-                params![m.account_id.as_str(), m.id.as_str()],
-                |r| r.get(0),
-            )?;
-            if !indexed {
-                search::index_message(tx, &m, &m.snippet, "")?;
+            if !on.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            for (key, value, m) in &batch {
+                if tx.execute("INSERT OR IGNORE INTO account_state VALUES (?1,?2,?3)", params![a.as_str(), key, value])? > 0 {
+                    write_synced(tx, m)?;
+                }
             }
             Ok(())
         })
@@ -495,6 +498,25 @@ fn dec_addrs(s: &str) -> Vec<Address> {
     } else {
         s.split('\u{1e}').map(dec_addr).collect()
     }
+}
+
+/// A message as sync cached it, see [`Store::upsert_synced_message`].
+fn write_synced(tx: &rusqlite::Transaction<'_>, m: &Message) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO accounts (id,email,display_name,provider,ownership,state_storage,screener_on)
+         VALUES (?1,'','','gmail','mine','on_account',0)",
+        params![m.account_id.as_str()],
+    )?;
+    write_message(tx, m)?;
+    let indexed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_fts WHERE rowid=(SELECT rowid FROM messages WHERE account_id=?1 AND id=?2))",
+        params![m.account_id.as_str(), m.id.as_str()],
+        |r| r.get(0),
+    )?;
+    if !indexed {
+        search::index_message(tx, m, &m.snippet, "")?;
+    }
+    Ok(())
 }
 
 fn write_message(tx: &rusqlite::Transaction<'_>, m: &Message) -> Result<(), StoreError> {

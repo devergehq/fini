@@ -19,7 +19,7 @@ use fini_platform::mailto::Mailto;
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
 use fini_provider::{Provider, ProviderError};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -252,6 +252,8 @@ pub struct ComposeEngine {
     /// Keys of the latest sends the provider confirmed, oldest first: only
     /// these may be called sent. At most [`CONFIRMED_KEPT`].
     confirmed: VecDeque<String>,
+    /// Sends whose conversation is marked Done once it is on this Mac (D240).
+    pub done_later: BTreeSet<String>,
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     pub(super) discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
@@ -419,6 +421,7 @@ impl ComposeEngine {
             store,
             held: HashMap::new(),
             confirmed: VecDeque::new(),
+            done_later: BTreeSet::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
             lists: 0,
@@ -1362,10 +1365,20 @@ impl ComposeEngine {
         Some((key, release))
     }
 
+    /// The Done of Send and Done ran after the message went into its hold:
+    /// Undo Send takes it back too. Whether the message is still held.
+    pub fn done_ran(&mut self, key: &str, thread: &ThreadId) -> bool {
+        let Some(s) = self.sends.iter_mut().find(|s| s.key == key && s.state == SendState::Held) else { return false };
+        s.done_thread = Some(thread.to_string());
+        self.persist();
+        true
+    }
+
     /// Cancel a held send (REQ-CMP-29): the composer comes back unchanged.
     pub fn cancel_hold(&mut self, key: &str) -> Option<(ComposerId, Option<ThreadId>)> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state == SendState::Held)?;
         let s = self.sends.remove(pos);
+        self.done_later.remove(key);
         let c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
         let id = c.id;
         self.closed.remove(&id);
@@ -1576,6 +1589,7 @@ impl ComposeEngine {
             "edit" => {
                 let homeless = self.cannot_go(&self.sends[pos]);
                 let s = self.sends.remove(pos);
+                self.done_later.remove(key);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
                 let mut c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
                 let id = c.id;
@@ -1600,6 +1614,7 @@ impl ComposeEngine {
             }
             _ => {
                 let s = self.sends.remove(pos);
+                self.done_later.remove(key);
                 tracing::info!(account = %s.account, key = %s.key, "send: discarded");
                 self.held.remove(key);
                 if s.unsure_since_ms.is_some() {

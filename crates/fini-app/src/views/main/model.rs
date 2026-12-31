@@ -53,6 +53,8 @@ pub struct Shared {
     pub update: crate::update::UpdateState,
     /// The last draft that could not be opened, in Gmail.
     pub not_opened: Option<String>,
+    /// Commands on search results that are not on this Mac yet (D240).
+    pub when_here: crate::inbox::when_here::WhenHere,
 }
 
 impl Shared {
@@ -79,6 +81,7 @@ impl Shared {
             tz_offset_min: 0,
             update: crate::update::UpdateState::default(),
             not_opened: None,
+            when_here: Default::default(),
         }
     }
 
@@ -335,6 +338,8 @@ pub struct WindowModel {
     pub reply_anyway: Option<MessageId>,
     /// A reply that opens once its search result is fetched.
     pub reply_when_here: Option<ReplyWhenHere>,
+    /// This window, for a command that runs later: gone when it closes.
+    pub me: Rc<()>,
     /// The focus ring of the question on screen ([`crate::views::question`]).
     pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
@@ -478,6 +483,7 @@ impl WindowModel {
             dialog: None,
             reply_anyway: None,
             reply_when_here: None,
+            me: Rc::default(),
             ring: Default::default(),
             toast: None,
             following: None,
@@ -1208,7 +1214,7 @@ impl WindowModel {
             agent_draft_selected: false,
             draft_is_reply: self.compose.as_ref().is_some_and(|c| c.draft.reply_to.is_some()),
             draft_has_recipient: self.compose.as_ref().is_some_and(|c| !c.draft.recipients.is_empty()),
-            undo: crate::inbox::newest_undo(self).is_some(),
+            undo: crate::inbox::newest_undo(self).is_some() || s.when_here.newest(self).is_some(),
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
             redo: crate::inbox::redo_title(self).is_some(),
             text_selection: false,
@@ -1633,6 +1639,9 @@ impl WindowModel {
         // Compose's tick runs by itself: it is nobody's next command.
         if cmd != "fini.compose.tick" {
             self.hint = None;
+        }
+        if cmd == "fini.undo" && crate::inbox::when_here::take_back(self) {
+            return true;
         }
         let handled = self.with_areas(|areas, w| areas.iter_mut().any(|a| a.run(w, cmd, arg)));
         if handled {

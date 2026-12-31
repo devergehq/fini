@@ -112,6 +112,10 @@ pub struct QueuedOp {
 pub trait SyncStore: Send + Sync {
     fn message(&self, account: &AccountId, id: &str) -> Option<MessageMeta>;
     fn put_message(&self, account: &AccountId, meta: MessageMeta);
+    /// Adds the messages the account does not have; one that is here stays as it
+    /// is. All of them or none, and on disk when this returns. Nothing once `on`
+    /// is off, as for [`SyncStore::save_state_while`].
+    fn add_messages(&self, account: &AccountId, metas: Vec<MessageMeta>, on: &Arc<AtomicBool>) -> Result<(), String>;
     fn remove_message(&self, account: &AccountId, id: &str);
     fn messages(&self, account: &AccountId) -> Vec<MessageMeta>;
 
@@ -262,6 +266,16 @@ impl SyncStore for MemorySyncStore {
             d.messages.remove(id);
             d.local_auth.remove(id);
         })
+    }
+    fn add_messages(&self, a: &AccountId, metas: Vec<MessageMeta>, on: &Arc<AtomicBool>) -> Result<(), String> {
+        if on.load(Ordering::SeqCst) {
+            self.with(a, |d| {
+                for m in metas {
+                    d.messages.entry(m.provider_message_id.clone()).or_insert(m);
+                }
+            });
+        }
+        Ok(())
     }
     fn messages(&self, a: &AccountId) -> Vec<MessageMeta> {
         self.with(a, |d| d.messages.values().cloned().collect())

@@ -93,6 +93,12 @@ impl SyncStore for Store {
         }
     }
 
+    fn add_messages(&self, a: &AccountId, metas: Vec<MessageMeta>, on: &Arc<AtomicBool>) -> Result<(), String> {
+        let names = self.label_names(a);
+        let row = |m: &MessageMeta| (format!("{MSG}{}", m.provider_message_id), serde_json::to_vec(m).expect("serialisable"), to_core_message(m, a, |id| names.get(id).cloned()));
+        self.add_synced_messages(a, metas.iter().map(row).collect(), on).map_err(|e| e.to_string())
+    }
+
     fn remove_message(&self, a: &AccountId, id: &str) {
         put::<MessageMeta>(self, a, &format!("{MSG}{id}"), None);
         if let Err(e) = self.delete_message(a, &id.into()) {

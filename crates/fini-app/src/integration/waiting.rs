@@ -76,6 +76,11 @@ impl Waiting {
         }
     }
 
+    /// The account's store, and the switch that is off once it is removed.
+    pub(super) fn store_of(&self, id: &AccountId) -> Option<(Arc<dyn SyncStore>, Arc<AtomicBool>)> {
+        self.0.slots.lock().unwrap().of.get(id).map(|s| (s.store.clone(), s.on.clone()))
+    }
+
     /// The account's list was read.
     pub fn is_open(&self, id: &AccountId) -> bool {
         self.0.slots.lock().unwrap().of.contains_key(id)
