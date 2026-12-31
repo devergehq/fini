@@ -20,6 +20,7 @@ use crate::state::mailbox::View;
 use crate::state::toast::{Toast, Undoes};
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
+use fini_core::label::Label;
 use fini_core::triage::TriageAction;
 use fini_triage::{MessageKey, ThreadKey, Triage};
 use std::sync::{Arc, MutexGuard};
@@ -124,6 +125,16 @@ pub fn redo_title(w: &WindowModel) -> Option<String> {
     }
 }
 
+/// Move to Inbox as pressed in `view`: Trash and Spam bring back what is
+/// there (decisions.md D248).
+pub fn to_inbox(view: &View) -> TriageAction {
+    match view {
+        View::Folder { folder, .. } if folder == "Trash" => TriageAction::MoveToInboxFrom(Label::Trash),
+        View::Folder { folder, .. } if folder == "Spam" => TriageAction::MoveToInboxFrom(Label::Spam),
+        _ => TriageAction::MoveToInbox,
+    }
+}
+
 /// The commands that act on conversations.
 const ON_THREADS: [&str; 17] = [
     "fini.done", "fini.undone", "fini.star", "fini.mute", "fini.toggle_read", "fini.trash", "fini.spam", "fini.classify.critical",
@@ -168,7 +179,7 @@ fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &
             let action = w.shared.borrow().settings.done_action();
             Some(t.act(action, keys, now))
         }
-        "fini.undone" => Some(t.act(TriageAction::MoveToInbox, keys, now)),
+        "fini.undone" => Some(t.act(to_inbox(view), keys, now)),
         "fini.star" => Some(t.act(TriageAction::ToggleStar, keys, now)),
         "fini.mute" => Some(t.act(TriageAction::Mute, keys, now)),
         // Delete and Report spam go through triage like every other change:

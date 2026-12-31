@@ -1476,7 +1476,7 @@ pub fn allowed_row_id(k: &fini_rules::SenderKey) -> ThreadId {
 pub fn action_name(a: &TriageAction) -> String {
     match a {
         TriageAction::Done | TriageAction::DoneLabel => "Done".into(),
-        TriageAction::MoveToInbox => "Move to Inbox".into(),
+        TriageAction::MoveToInbox | TriageAction::MoveToInboxFrom(_) => "Move to Inbox".into(),
         TriageAction::ToggleStar => "Star".into(),
         TriageAction::MarkRead => "Mark as Read".into(),
         TriageAction::MarkUnread => "Mark as Unread".into(),

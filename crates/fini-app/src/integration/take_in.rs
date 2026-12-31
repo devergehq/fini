@@ -106,9 +106,7 @@ async fn get(hub: &Arc<Hub>, account: &AccountId, thread: &ThreadId, have: Vec<(
     };
     // As a first sync does: nothing from Trash or Spam, unless all of it is there.
     let away = |m: &MessageMeta| m.mailboxes.contains("TRASH") || m.mailboxes.contains("SPAM");
-    if !metas.iter().all(away) {
-        metas.retain(|m| !away(m));
-    }
+    metas = fini_core::mail::that_count(metas, away);
     let inbox = |m: &MessageMeta| m.mailboxes.contains("INBOX");
     // What came a moment ago is new mail, and sync brings it as that: screened
     // and announced. A first sync still on its way brings it as this does.

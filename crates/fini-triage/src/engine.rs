@@ -710,7 +710,7 @@ impl Triage {
                     x.snoozes.push((k.clone(), self.snoozes.set(k, Some(*until_ms))));
                 }
             }
-            TriageAction::Unsnooze | TriageAction::MoveToInbox => {
+            TriageAction::Unsnooze | TriageAction::MoveToInbox | TriageAction::MoveToInboxFrom(_) => {
                 for k in keys {
                     x.snoozes.push((k.clone(), self.snoozes.set(k, None)));
                 }
@@ -792,7 +792,8 @@ impl Triage {
             }
             let provider = deltas.iter().map(|(a, d)| (a.clone(), provider_delta(d, self.local_only(a)))).collect();
             self.queue.enqueue("Unsnooze", deltas, provider, thread_of);
-            if let Some(t) = self.inbox.thread_mut(k) {
+            let back = self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
+            if let Some(t) = self.inbox.thread_mut(k).filter(|_| back) {
                 t.resurfaced_ms = Some(now_ms);
             }
         }
@@ -1038,7 +1039,9 @@ impl Triage {
             if *unblock {
                 let freed: Vec<MessageId> = self.freed_in(k).into_iter().map(|(m, _)| m.id.clone()).collect();
                 for m in msgs.iter().filter(|m| freed.contains(&m.id)) {
-                    let d = LabelDelta::effective(m, &[Label::Inbox], &[Label::ScreenedOut, Label::Screener]);
+                    // What is in Trash or Spam by now stays there (D248).
+                    let add: &[Label] = if m.is_away() { &[] } else { &[Label::Inbox] };
+                    let d = LabelDelta::effective(m, add, &[Label::ScreenedOut, Label::Screener]);
                     if !d.is_empty() {
                         planned.push(d);
                     }

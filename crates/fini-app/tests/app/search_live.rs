@@ -1601,7 +1601,7 @@ fn src_11_commands_work_on_a_result_in_the_trash(cx: &mut TestAppContext) {
     c.settle();
     assert!(c.known("one"));
     let now = c.w.mock("a").labels_of("one-m");
-    assert!(["STARRED", "INBOX"].iter().all(|l| now.contains(*l)), "{now:?}");
+    assert!(["STARRED", "INBOX"].iter().all(|l| now.contains(*l)) && !now.contains("TRASH"), "{now:?}");
     assert!(!c.said().iter().any(|s| s == NOT_LOADED), "{:?}", c.said());
 }
 
@@ -1763,4 +1763,115 @@ fn src_11_send_and_done_sends_when_the_conversation_can_not_be_had(cx: &mut Test
     assert!(!c.said().iter().any(|s| s == NOT_LOADED || s.contains("Done")), "{:?}", c.said());
     assert_eq!(eng.borrow().sends.len(), 1, "the message goes its way");
     assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+// ---- Move to Inbox out of Trash and Spam (D248) --------------------------
+
+/// A synced conversation of two, "old-m" and "new-m", with these labels at Gmail
+/// by now, and a window on `view`.
+fn moved_elsewhere<'a>(cx: &'a mut TestAppContext, old: &[&str], new: &[&str], view: View) -> Commands<'a> {
+    let mut w = World::new(&["a"]);
+    integration::runtime::install(w.integ.hub.clone());
+    w.mock("a").with(|s| {
+        for (id, date) in [("old-m", 1_000), ("new-m", 5_000)] {
+            s.messages.insert(id.into(), message(id, "conv", date, &["INBOX"]));
+        }
+    });
+    let rt = integration::runtime::runtime();
+    (0..5).for_each(|i| rt.block_on(w.integ.tick(i)));
+    w.mock("a").with(|s| {
+        for (id, labels) in [("old-m", old), ("new-m", new)] {
+            let add: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            let remove: Vec<String> = Some("INBOX").filter(|l| !labels.contains(l)).map(Into::into).into_iter().collect();
+            s.modify(id, &add, &remove);
+        }
+    });
+    w.integ.hub.request(integration::Cmd::PollNow);
+    (5..9).for_each(|i| rt.block_on(w.integ.tick(i)));
+    let (v, vcx) = open(cx, Rc::new(w.backend()));
+    let shared = v.read_with(vcx, |v, _| v.model.shared.clone());
+    integration::mirror::mirror_shared(&w.integ.hub, &shared);
+    let mut c = Commands { w, view: v, vcx, at: 20 };
+    c.view.update(c.vcx, |v, _| v.model.go(view));
+    c.on(0);
+    c
+}
+
+/// What `cmd` makes of the two, and then its undo. The labels Fini sorts by are left out.
+fn moved_back(c: &mut Commands) -> [Vec<String>; 2] {
+    let at_gmail = |c: &Commands| ["old-m", "new-m"].map(|id| c.w.mock("a").labels_of(id).into_iter().filter(|l| ["INBOX", "SPAM", "TRASH"].contains(&l.as_str())).collect::<Vec<_>>());
+    let send = |c: &mut Commands, cmd: &str| {
+        c.view.update_in(c.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+        c.w.integ.hub.request(integration::Cmd::PollNow);
+        (0..4).for_each(|_| c.pass());
+    };
+    let before = at_gmail(c);
+    send(c, "fini.undone");
+    let after = at_gmail(c);
+    send(c, "fini.undo");
+    assert_eq!(at_gmail(c), before, "undone");
+    after
+}
+
+fn folder(name: &str) -> View {
+    View::Folder { account: AccountId::new("a"), folder: name.into() }
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_takes_a_conversation_out_of_the_trash(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &["TRASH"], &["TRASH", "SPAM"], View::AllMail);
+    assert_eq!(moved_back(&mut c), [["INBOX"], ["INBOX"]]);
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_leaves_a_deleted_message_of_a_conversation_there(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &[], &["TRASH"], View::AllMail);
+    assert_eq!(moved_back(&mut c), [["INBOX"], ["TRASH"]]);
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_in_the_trash_brings_back_what_is_there(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &["INBOX"], &["TRASH"], folder("Trash"));
+    assert!(!c.view.read_with(c.vcx, |v, _| v.model.menu_state().selection_in_inbox), "the menu item is on");
+    assert_eq!(moved_back(&mut c), [["INBOX"], ["INBOX"]]);
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_in_spam_brings_back_what_is_there(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &["TRASH"], &["SPAM"], folder("Spam"));
+    assert_eq!(moved_back(&mut c), [["TRASH"], ["INBOX"]]);
+}
+
+/// Move to Trash and then `back`, both waiting on this Mac: sent in one go, in order.
+fn out_of_the_trash_at_once(cx: &mut TestAppContext, back: &str) {
+    let mut c = moved_elsewhere(cx, &["INBOX"], &["INBOX"], View::AllMail);
+    c.w.mock("a").clear_requests();
+    for cmd in ["fini.trash", back] {
+        c.on(0);
+        c.view.update_in(c.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+    }
+    let sent = |c: &Commands, verb: &str| c.w.mock("a").requests().iter().filter(|r| r.method == "POST" && r.path.ends_with(verb)).count();
+    let all = |c: &Commands| ["/trash", "/untrash"].map(|v| sent(c, v));
+    assert_eq!(all(&c), [0, 0], "both wait");
+    c.w.integ.hub.request(integration::Cmd::PollNow);
+    c.until("both to be sent", |c| all(c) == [2, 2]);
+    for _ in 0..3 {
+        c.w.integ.hub.request(integration::Cmd::PollNow);
+        c.pass();
+    }
+    assert_eq!(all(&c), [2, 2], "each once");
+    for id in ["old-m", "new-m"] {
+        let now = c.w.mock("a").labels_of(id);
+        assert!(now.contains("INBOX") && !now.contains("TRASH"), "{id}: {now:?}");
+    }
+}
+
+#[gpui::test]
+fn tri_24_trash_then_move_to_inbox_sent_at_once_ends_in_the_inbox(cx: &mut TestAppContext) {
+    out_of_the_trash_at_once(cx, "fini.undone");
+}
+
+#[gpui::test]
+fn tri_24_trash_then_undo_sent_at_once_ends_in_the_inbox(cx: &mut TestAppContext) {
+    out_of_the_trash_at_once(cx, "fini.undo");
 }
