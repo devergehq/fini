@@ -67,12 +67,13 @@ impl Store {
 
     /// Those of `ids` that some account has.
     pub fn held_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>, prefix: &str) -> Result<HashSet<String>, StoreError> {
+        let ids: Vec<&str> = ids.into_iter().collect();
         self.read(|c| {
             let accounts = accounts(c)?;
             let mut row = c.prepare("SELECT 1 FROM messages WHERE account_id=?1 AND id=?2")?;
             let mut state = c.prepare("SELECT 1 FROM account_state WHERE account_id=?1 AND key=?2")?;
             let mut out = HashSet::new();
-            for id in ids {
+            for id in &ids {
                 let key = format!("{prefix}{id}");
                 for a in &accounts {
                     if row.exists(params![a, id])? || state.exists(params![a, key])? {

@@ -107,8 +107,13 @@ impl SyncStore for Store {
     }
 
     fn messages(&self, a: &AccountId) -> Vec<MessageMeta> {
-        match self.state_with_prefix(a, MSG) {
-            Ok(rows) => rows.into_iter().filter_map(|(_, v)| serde_json::from_slice(&v).ok()).collect(),
+        match self.readable_with_prefix(a, MSG) {
+            Ok(r) => {
+                if let Some(rows) = r.unreadable.filter(|_| r.news) {
+                    tracing::error!(account = %a.as_str(), rows, readable = r.rows.len(), "sync store: messages that can't be read; the others are listed");
+                }
+                r.rows.into_iter().filter_map(|(_, v)| serde_json::from_slice(&v).ok()).collect()
+            }
             Err(e) => {
                 log("message list", e);
                 vec![]
