@@ -12,6 +12,7 @@ use crate::status::{banner_for, likely_testing_expiry, state_for_auth_failure, A
 use crate::raw::RawCache;
 use crate::store::{FullSyncPhase, FullSyncProgress, FullSyncReason, OutboxEntry, QueuedOp, Read, SyncStore, Unreadable};
 use fini_gmail::pace::{with_priority, Priority};
+use fini_core::label::is_fini_name;
 use fini_provider::model::{Change, LabelOp, MailboxShape, Memberships, MessageMeta, MessageRef, Page, SendAsAlias};
 use fini_provider::{AccountId, Provider, ProviderError};
 use fini_mime::localauth::TxtSource;
@@ -719,7 +720,7 @@ impl AccountSync {
     }
 
     /// Plans a core triage delta into provider operations, resolving label names to ids
-    /// from the last mailbox listing (unknown names are created at replay).
+    /// from the last mailbox listing (unknown names are looked up at replay).
     pub fn op_for_delta(&self, d: &fini_core::LabelDelta) -> LabelOp {
         // Names that can't be read: the change goes by name, which replay resolves.
         let names = self.store.label_names(&self.account).unwrap_or_default();
@@ -980,14 +981,21 @@ impl AccountSync {
         // that needs it is set aside at once. Patrick's 0.1.4 queue paid a label list and
         // a refused create per change, ~1.5 s each, before any mail was fetched.
         let mut labels: HashMap<String, (u16, String)> = HashMap::new();
+        let mut listed = false;
         for e in entries {
             let original = &e.queued.op;
-            if let Some(why) = original.add.iter().chain(original.remove.iter()).find_map(|l| labels.get(l)) {
+            // To take off a label that is gone is no failure.
+            let taken_off = original.remove.iter().filter(|l| labels.get(*l).is_some_and(|(status, _)| *status != 404));
+            if let Some(why) = original.add.iter().chain(taken_off).find_map(|l| labels.get(l)) {
                 refused.insert(e.seq, why.clone());
                 continue;
             }
             let mut op = vec![original.clone()];
-            match self.resolve_label_names(&mut op).await {
+            match self.resolve_label_names(&mut op, &mut listed).await {
+                // Its only label is gone: nothing is left to ask for.
+                Ok(()) if op[0].add.is_empty() && op[0].remove.is_empty() => {
+                    accepted.insert(e.seq);
+                }
                 Ok(()) => {
                     originals.push(e);
                     ops.extend(op);
@@ -1402,29 +1410,53 @@ impl AccountSync {
         }
     }
 
-    /// Replace label names with Gmail ids, creating labels that do not exist yet, in the
-    /// operations and in the rows of their messages.
+    /// Replace label names with Gmail ids, in the operations and in the rows of their
+    /// messages. A label of Fini's own that does not exist yet is made. Any other label is
+    /// the person's, and is never made: one that Gmail no longer has is refused when it is
+    /// to be added, and there is nothing to take off when it is to be removed (D229).
+    /// So Gmail's labels are read before a change with one goes out; `listed` says whether
+    /// they were already.
     /// On failure, names the label that failed.
-    async fn resolve_label_names(&mut self, ops: &mut [LabelOp]) -> Result<(), (String, ProviderError)> {
-        let names = self.store.label_names(&self.account).map_err(|e| (String::new(), e.into()))?;
-        let mut created: HashMap<String, String> = HashMap::new();
+    async fn resolve_label_names(&mut self, ops: &mut [LabelOp], listed: &mut bool) -> Result<(), (String, ProviderError)> {
+        let system = |l: &str| SYSTEM_LABELS.contains(&l) || l.starts_with("CATEGORY_");
+        let unread = |e: Unreadable| (String::new(), ProviderError::from(e));
+        let mut names = self.store.label_names(&self.account).map_err(unread)?;
+        let theirs = ops.iter().flat_map(|op| op.add.iter().chain(&op.remove)).find(|l| !system(l) && !is_fini_name(names.get(*l).unwrap_or(l))).cloned();
+        if let Some(l) = theirs.filter(|_| !*listed) {
+            self.refresh_labels().await.map_err(|e| (l, e))?;
+            *listed = true;
+            names = self.store.label_names(&self.account).map_err(unread)?;
+        }
+        // Name to id, of the names found or made here.
+        let mut found: HashMap<String, String> = HashMap::new();
         for op in ops.iter_mut() {
-            for l in op.add.iter_mut().chain(op.remove.iter_mut()) {
-                if SYSTEM_LABELS.contains(&l.as_str()) || l.starts_with("CATEGORY_") || names.contains_key(l.as_str()) {
-                    continue;
+            for (labels, adds) in [(&mut op.add, true), (&mut op.remove, false)] {
+                for l in std::mem::take(labels) {
+                    let id = if system(&l) || names.contains_key(&l) {
+                        Some(l)
+                    } else if let Some(id) = found.get(&l) {
+                        Some(id.clone())
+                    } else {
+                        let id = if is_fini_name(&l) {
+                            Some(self.provider.ensure_label(&l).await.map_err(|e| (l.clone(), e))?)
+                        } else {
+                            names.iter().find(|(_, n)| **n == l).map(|(id, _)| id.clone())
+                        };
+                        match id {
+                            Some(id) => {
+                                found.insert(l, id.clone());
+                                Some(id)
+                            }
+                            None if adds => return Err((l, ProviderError::NotFound)),
+                            None => None,
+                        }
+                    };
+                    labels.extend(id);
                 }
-                if let Some(id) = created.get(l.as_str()) {
-                    *l = id.clone();
-                    continue;
-                }
-                let id = self.provider.ensure_label(l).await.map_err(|e| (l.clone(), e))?;
-                created.insert(l.clone(), id.clone());
-                *l = id;
             }
         }
-        if !created.is_empty() {
-            let mut names = names;
-            names.extend(created.into_iter().map(|(n, id)| (id, n)));
+        if !found.is_empty() {
+            names.extend(found.into_iter().map(|(n, id)| (id, n)));
             let mut unread = vec![];
             for id in ops.iter().flat_map(|op| &op.message_ids) {
                 match self.store.message(&self.account, id) {
@@ -1443,7 +1475,8 @@ impl AccountSync {
         Ok(())
     }
 
-    async fn refresh_labels(&mut self) -> Result<(), ProviderError> {
+    /// Reads the account's labels from Gmail.
+    pub async fn refresh_labels(&mut self) -> Result<(), ProviderError> {
         let boxes = self.provider.list_mailboxes().await?;
         self.store
             .set_label_names(&self.account, boxes.into_iter().map(|b| (b.provider_mailbox_id, b.name)).collect());

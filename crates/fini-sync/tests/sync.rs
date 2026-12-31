@@ -1920,3 +1920,28 @@ async fn prv_13_a_list_that_cannot_be_read_is_kept() {
     h.run(60).await;
     assert!(h.asked(&ids[1]) > 0 && !h.held(&ids[0]), "both were asked for");
 }
+
+/// Only Fini's own labels are made at Gmail. Another label by a name or an id that Gmail
+/// does not have is looked for once; to add it is refused, and there is nothing to take off.
+#[tokio::test]
+async fn tri_51_a_label_that_is_not_finis_is_never_made() {
+    let mut h = harness().await;
+    h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
+    h.mock.clear_requests();
+    let id = "18c1a0000000a002";
+    let op = |add: &[&str], remove: &[&str]| {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        LabelOp { message_ids: vec![id.into()], add: v(add), remove: v(remove) }
+    };
+    h.sync.apply_local(vec![op(&["Gone"], &["INBOX"]), op(&["Label_404"], &[]), op(&[], &["Label_405"]), op(&["STARRED"], &["Label_406"]), op(&["Fini/Done"], &[]), op(&["Clients/Acme"], &[])]);
+    h.run(31).await;
+    let refused = h.sync.take_rejections();
+    assert_eq!(refused.iter().map(|r| (r.op.add[0].as_str(), r.status)).collect::<Vec<_>>(), [("Gone", 404), ("Label_404", 404)]);
+    assert_eq!(h.sync.status().pending, 0);
+    let there = h.mock.labels_of(id);
+    assert!(there.contains("INBOX"), "a refused change is refused whole: {there:?}");
+    assert!(there.contains("STARRED") && there.contains("Label_1"), "{there:?}");
+    let made: Vec<String> = h.mock.requests().into_iter().filter(|r| r.method == "POST" && r.path.ends_with("/labels")).map(|r| r.body).collect();
+    assert!(!made.is_empty() && made.iter().all(|b| b.contains("Fini")), "{made:?}");
+    assert!(h.mock.count("GET", "/labels") <= 2, "looked for once, not once per change");
+}

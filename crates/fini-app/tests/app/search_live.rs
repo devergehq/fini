@@ -20,7 +20,7 @@ use fini_app::search::{self as search};
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
 use fini_app::state::mailbox::View;
-use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
+use fini_app::views::main::model::{Overlay, Shared, SharedRef, WindowModel};
 use fini_app::views::main::MainView;
 use fini_core::account::{Account, Ownership, ProviderKind};
 use fini_core::ids::{AccountId, MessageId, ThreadId};
@@ -1349,6 +1349,35 @@ fn src_11_done_on_a_mixed_selection_is_one_command(cx: &mut TestAppContext) {
     c.keys("u");
     c.settle();
     assert_eq!(c.at_gmail("INBOX"), [true; 3], "one undo");
+}
+
+/// `L` on results of which two never synced: the list opens with the account's labels,
+/// and the label chosen waits for the mail, then goes on all of them, with one undo.
+#[gpui::test]
+fn src_11_a_label_goes_on_results_that_never_synced(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| {
+        w.mock("a").with(|s| s.labels.push(serde_json::from_value(serde_json::json!({"id": "Label_7", "name": "Travel", "type": "user"})).unwrap()));
+        w.integ.hub.request(integration::Cmd::RefreshLabels(AccountId::new("a")));
+        integration::runtime::runtime().block_on(w.integ.tick(8));
+    });
+    c.on(1);
+    c.select(&["here", "one", "two"]);
+    let choose = |c: &mut Commands| {
+        c.keys("l");
+        c.view.read_with(c.vcx, |v, _| {
+            let Some(Overlay::Labels(l)) = &v.model.overlay else { panic!("the Label list is not open") };
+            assert_eq!((l.threads.len(), l.names()), (3, vec!["Travel"]));
+        });
+        c.keys("enter");
+    };
+    choose(&mut c);
+    assert_eq!((c.said(), c.at_gmail("Label_7")), (vec!["Downloading…".into()], [false; 3]), "none before all are here");
+    c.settle();
+    assert_eq!((c.at_gmail("Label_7"), c.at_gmail("INBOX")), ([true; 3], [true; 3]));
+    assert_eq!((c.said(), c.selected()), (vec!["Labelled Travel · 3 threads".into()], 0));
+    c.keys("u");
+    c.settle();
+    assert_eq!(c.at_gmail("Label_7"), [false; 3], "one undo");
 }
 
 #[gpui::test]

@@ -188,7 +188,6 @@ pub const UNSHIPPED: &[&str] = &[
     "fini.help",
     "fini.help.mcp",
     "fini.help.whats_new",
-    "fini.label",
     "fini.mark_all_read",
     "fini.move",
     "fini.print",
