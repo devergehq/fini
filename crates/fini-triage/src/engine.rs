@@ -396,6 +396,7 @@ impl Triage {
             let rule_notify = d.classification.actions.contains(&RuleAction::Notify);
             policy.decide_at(minute, &acct, d.classification.class, d.screened, !d.possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
                 thread: key.clone(),
+                message: it.message.id.clone(),
                 account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
                 sender: match policy.preview {
                     true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),

@@ -4,7 +4,7 @@
 //! posts it and the app opens the thread on click.
 
 use crate::model::ThreadKey;
-use fini_core::{AccountId, MailClass};
+use fini_core::{AccountId, MailClass, MessageId};
 use std::collections::BTreeMap;
 
 /// Settings › Notifications popup values.
@@ -82,6 +82,8 @@ pub const HIDDEN_TITLE: &str = "New mail";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRequest {
     pub thread: ThreadKey,
+    /// The message it shows.
+    pub message: MessageId,
     pub account: String,
     pub sender: String,
     pub subject: String,
