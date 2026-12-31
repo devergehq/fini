@@ -1439,3 +1439,253 @@ fn cmp_56_quitting_sends_nothing() {
     r.quit();
     assert_eq!(w.send.sent().len(), 0);
 }
+
+// ------------------------------------ the Outbox when Fini ends
+
+/// Fini on an Outbox file of its own, and whether it has ended.
+struct Mail {
+    w: World,
+    r: Run,
+    main: AnyWindowHandle,
+    link: Box<dyn FnMut(Vec<String>)>,
+    ring: fini_platform::log::ActivityRing,
+    _on: (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+    _logs: tempfile::TempDir,
+}
+
+impl World {
+    fn outbox(&self) -> PathBuf {
+        self.dir.path().join("outbox-2.json")
+    }
+
+    /// The disk takes no Outbox: a folder is where its new file is written.
+    fn disk_full(&self, full: bool) {
+        let tmp = self.outbox().with_extension("tmp");
+        if full { std::fs::create_dir(tmp) } else { std::fs::remove_dir(tmp) }.unwrap();
+    }
+
+    /// The subjects of the messages in the Outbox after the next start.
+    fn next_start(&self) -> Vec<String> {
+        let r = self.start(false);
+        compose::use_file_store(&r.shared, self.outbox());
+        let v = r.eng.borrow().sends.iter().map(|s| s.snapshot.subject.clone()).collect();
+        r.quit();
+        v
+    }
+}
+
+impl Mail {
+    /// A message was just sent and is in its hold.
+    fn held(saved: bool) -> Mail {
+        let w = world();
+        let mut r = w.start(true);
+        compose::use_file_store(&r.shared, w.outbox());
+        r.settle(&w);
+        let (link, queue) = fini_app::launch::links::receiver();
+        r.cx.update(|cx| fini_app::launch::links::watch(cx, queue));
+        let logs = tempfile::tempdir().unwrap();
+        let (ring, _on) = crate::reopen::log_ring(logs.path());
+        if !saved {
+            w.disk_full(true);
+        }
+        let main = r.windows(WindowKind::Viewer)[0].1;
+        let win = write(&w, &mut r, What::New);
+        r.keys(win, "cmd-enter");
+        let m = Mail { w, r, main, link: Box::new(link), ring, _on, _logs: logs };
+        assert_eq!(m.states(), [fini_app::compose::store::SendState::Held]);
+        assert_eq!(m.r.eng.borrow().save_failed, !saved);
+        m
+    }
+
+    /// The person is offline by choice and the hold is over: it is queued.
+    fn queued(saved: bool) -> Mail {
+        let mut m = Mail::held(saved);
+        m.offline();
+        m.r.eng.borrow_mut().advance(60_000);
+        m.ticks();
+        assert!(matches!(m.states()[..], [fini_app::compose::store::SendState::Queued { .. }]), "{:?}", m.states());
+        assert_eq!(m.r.eng.borrow().save_failed, !saved);
+        m
+    }
+
+    fn offline(&mut self) {
+        self.r.command(self.main, "fini.toggle_offline", None);
+        assert!(!self.r.eng.borrow().online);
+    }
+
+    fn states(&self) -> Vec<fini_app::compose::store::SendState> {
+        self.r.eng.borrow().sends.iter().map(|s| s.state.clone()).collect()
+    }
+
+    /// The app's own ticker, and the provider's answers.
+    fn ticks(&mut self) {
+        for _ in 0..3 {
+            self.r.settle(&self.w);
+            self.r.cx.executor().advance_clock(Duration::from_secs(1));
+            self.r.cx.run_until_parked();
+        }
+    }
+
+    /// Fini has told macOS to end it: from then on it refuses mail links.
+    fn ended(&mut self) -> bool {
+        (self.link)(vec!["mailto:later@x.example".into()]);
+        self.ring.lines().iter().any(|l| l.text.contains("Fini is ending"))
+    }
+
+    fn asks(&self) -> bool {
+        self.r.eng.borrow().quit == Some(fini_app::compose::engine::QuitState::Asking) || self.r.cx.has_pending_prompt()
+    }
+
+    /// Fini ended, and the message is sent or in the next start's Outbox.
+    fn is_kept(mut self) {
+        assert!(self.ended() && !self.asks(), "Fini ends");
+        self.r.quit();
+        let sent = self.w.send.sent().len();
+        assert_eq!(sent + self.w.next_start().len(), 1);
+    }
+}
+
+/// Fini ends without a question, and the next start has the message.
+#[test]
+fn cmp_31_the_next_start_has_a_queued_message() {
+    let mut m = Mail::queued(true);
+    m.r.keys(m.main, "cmd-q");
+    m.is_kept();
+}
+
+/// The same after Go Offline and Send Now and Quit.
+#[test]
+fn cmp_38_the_next_start_has_a_message_after_send_now_and_quit_offline() {
+    let mut m = Mail::held(true);
+    m.offline();
+    m.r.keys(m.main, "cmd-q");
+    assert!(m.asks());
+    m.r.keys(m.main, "tab tab enter");
+    m.ticks();
+    m.is_kept();
+}
+
+/// Log out, shut down or the Dock's Quit: only the quit hook runs. It saves
+/// the Outbox again.
+#[test]
+fn cmp_31_the_outbox_is_saved_again_at_a_log_out() {
+    let m = Mail::queued(false);
+    m.w.disk_full(false);
+    m.r.quit();
+    assert_eq!(m.w.next_start(), ["Plans"]);
+}
+
+/// ⌘Q saves the Outbox again.
+#[test]
+fn cmp_31_the_outbox_is_saved_again_at_a_quit() {
+    let mut m = Mail::queued(false);
+    m.w.disk_full(false);
+    m.r.keys(m.main, "cmd-q");
+    m.is_kept();
+}
+
+/// The message in the Outbox's file, if it is there.
+fn in_file(w: &World) -> bool {
+    std::fs::read_to_string(w.outbox()).is_ok_and(|t| t.contains("\"subject\":\"Plans\""))
+}
+
+/// The Outbox is saved again before the quit question, which then offers the
+/// next launch.
+#[test]
+fn cmp_38_the_quit_question_saves_the_outbox_first() {
+    let mut m = Mail::held(false);
+    m.w.disk_full(false);
+    m.r.keys(m.main, "cmd-q");
+    assert!(m.asks() && in_file(&m.w) && !m.r.eng.borrow().save_failed);
+    m.r.keys(m.main, "tab enter");
+    m.is_kept();
+}
+
+/// Every end that Fini starts itself saves before macOS is told.
+#[test]
+fn cmp_31_a_quit_saves_the_outbox_before_fini_ends() {
+    let mut m = Mail::queued(false);
+    m.w.disk_full(false);
+    assert!(m.r.cx.update(compose::quit::quit));
+    assert!(in_file(&m.w));
+    m.is_kept();
+}
+
+/// In the quit hook the Outbox comes before the wait for a draft.
+#[test]
+fn cmp_31_the_outbox_is_saved_before_the_wait_for_drafts() {
+    let mut m = Mail::queued(false);
+    write(&m.w, &mut m.r, What::New);
+    m.r.reach();
+    let id = m.r.with(TEXT).id;
+    {
+        let mut e = m.r.eng.borrow_mut();
+        // Its call gets no answer.
+        e.get_mut(id).unwrap().saving = true;
+        e.jobs.clear();
+        e.online = true;
+    }
+    m.w.disk_full(false);
+    let file = m.w.outbox();
+    let had = std::fs::metadata(&file).ok().and_then(|f| f.modified().ok());
+    let seen = std::thread::spawn(move || {
+        let t = Instant::now();
+        while std::fs::metadata(&file).ok().and_then(|f| f.modified().ok()) == had && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Instant::now()
+    });
+    let (shared, wait) = (m.r.shared.clone(), Duration::from_millis(1_500));
+    m.r.cx.update(|cx| compose::quit::before_quit(cx, &shared, &Results::default(), wait)).unwrap();
+    let after = Instant::now().duration_since(seen.join().unwrap());
+    assert!(after > Duration::from_millis(700) && in_file(&m.w), "saved {after:?} before the end");
+    m.r.eng.borrow_mut().get_mut(id).unwrap().saving = false;
+    m.r.quit();
+}
+
+/// Discard, Edit and Undo hold at the next start, also when the Outbox cannot
+/// be written, and however Fini ends. The text of Edit and Undo is a draft.
+#[test]
+fn cmp_31_discard_edit_and_undo_hold_at_the_next_start() {
+    for crash in [false, true] {
+        for (queued, how) in [(true, "discard"), (true, "edit"), (false, "discard"), (false, "undo")] {
+            let case = format!("queued {queued}, {how}, crash {crash}");
+            let mut m = if queued { Mail::queued(true) } else { Mail::held(true) };
+            assert!(in_file(&m.w), "{case}");
+            m.w.disk_full(true);
+            let key = m.r.eng.borrow().sends[0].key.clone();
+            if how == "undo" {
+                m.r.eng.borrow_mut().cancel_hold(&key).unwrap();
+            } else {
+                m.r.eng.borrow_mut().outbox_action(&key, how);
+            }
+            assert!(!in_file(&m.w), "{case}: at once");
+            assert!(!m.r.eng.borrow().save_failed, "{case}");
+            if crash {
+                // Nothing runs at the end. The draft had time to be saved.
+                m.r.eng.borrow_mut().advance(3_000);
+                m.ticks();
+                fini_app::integration::runtime::uninstall();
+                std::mem::forget(m.r);
+            } else {
+                m.r.keys(m.main, "cmd-q");
+                assert!(m.ended(), "{case}: nothing to ask");
+                m.r.quit();
+            }
+            m.w.disk_full(false);
+
+            let mut r = m.w.start(false);
+            compose::use_file_store(&r.shared, m.w.outbox());
+            assert!(r.eng.borrow().sends.is_empty(), "{case}");
+            r.settle(&m.w);
+            r.eng.borrow_mut().advance(120_000);
+            r.settle(&m.w);
+            assert_eq!(m.w.send.sent().len(), 0, "{case}: nothing is sent");
+            if how != "discard" {
+                let saved = m.w.drafts().iter().filter(|d| d.1.contains(TEXT)).count();
+                assert_eq!(saved, 1, "{case}: its text is a draft");
+            }
+            r.quit();
+        }
+    }
+}

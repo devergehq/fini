@@ -1089,6 +1089,13 @@ impl ComposeEngine {
         r
     }
 
+    /// Fini is about to end: an Outbox whose last save failed is saved again.
+    pub(super) fn save_again(&mut self) {
+        if self.save_failed {
+            let _ = self.save_sends();
+        }
+    }
+
     pub(super) fn persist(&mut self) {
         let _ = self.save_sends();
         self.wake();

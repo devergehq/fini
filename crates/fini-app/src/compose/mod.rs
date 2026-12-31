@@ -1614,6 +1614,7 @@ impl ComposeArea {
                     crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
                     return true;
                 }
+                eng.borrow_mut().save_again();
                 let held = !eng.borrow().held_keys().is_empty();
                 if held {
                     eng.borrow_mut().quit = Some(QuitState::Asking);
