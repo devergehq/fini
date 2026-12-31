@@ -363,6 +363,7 @@ fn cmp_29_a_message_that_is_not_whole_gives_its_words_and_leaves_gmails_draft() 
             assert_eq!((now.to, now.bcc, now.subject), (base().to, base().bcc, base().subject), "{name}");
             assert_eq!((now.draft_id.clone(), now.base.clone(), now.unanswered.clone()), (None, None, vec![]), "{name}: Gmail's draft is not its own");
             assert!(now.rev != now.saved_rev && now.attachments.is_empty() && now.formatted.is_none(), "{name}");
+            assert_eq!(now.warnings, [fini_app::compose::back::WORDS_ONLY], "{name}");
         }
     }
 }
@@ -622,3 +623,6 @@ fn cmp_54_edit_from_a_question_keeps_what_it_says() {
         r.ended();
     }
 }
+
+#[path = "draft_texts.rs"]
+mod draft_texts;

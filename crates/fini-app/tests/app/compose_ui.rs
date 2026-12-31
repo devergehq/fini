@@ -1271,6 +1271,17 @@ fn cmp_10_the_banner_fits_a_narrow_window() {
                 }
             }
         }
+        // A version that can't be shown: its line whole, and one button.
+        eng.borrow_mut().get_mut(id).unwrap().conflict.as_mut().unwrap().unread = true;
+        for (w, lines) in [(821., 1.), (520., 2.)] {
+            c.simulate_resize(size(px(w), px(721.)));
+            c.update(|w, _| w.refresh());
+            c.run_until_parked();
+            let (banner, keep) = (bounds(&mut c, "compose-conflict"), bounds(&mut c, "conflict-keep"));
+            assert!(!drawn(&mut c, "conflict-other"));
+            assert!(banner.right() <= px(w) && keep.right() <= banner.right(), "{w}: {keep:?} in {banner:?}");
+            assert!(banner.size.height > px(18. * lines) && banner.size.height <= px(60.), "{w}: {banner:?}");
+        }
         click(&mut c, "conflict-keep");
         assert!(!drawn(&mut c, "compose-conflict"));
     });

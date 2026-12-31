@@ -467,6 +467,16 @@ impl Render for MainView {
         };
         for (i, b) in self.model.banners().into_iter().enumerate() {
             let is_update = update_banner.as_ref() == Some(&b.text);
+            // A draft that can't be opened: the way to it (REQ-CMP-47).
+            let link = self.model.shared.borrow().not_opened.clone().filter(|_| b.text == crate::compose::elsewhere::not_shown());
+            let open = link.map(|url| {
+                crate::views::reader::button(&t, ("banner-open-in-gmail", i), "banner-open-in-gmail".into(), "Open in Gmail".into()).flex_none().on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                    this.model.click_banner();
+                    this.after_change(window, cx);
+                }))
+            });
             let tok = if b.critical { "banner.critical" } else { "banner.warning" };
             let (_, bg) = crate::theme::tokens::COMPOSITES.iter().find(|c| c.0 == tok).map(|c| (c.1, c.2)).unwrap_or((&[], "bg.raised"));
             let focused = self.model.focus == Pane::Banner;
@@ -480,7 +490,11 @@ impl Render for MainView {
                     .py(px(SPACING[2]))
                     .bg(h(&t, bg))
                     .when(focused, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
-                    .child(label(&t, b.text, if b.critical { "critical.text" } else { "warning.text" }, "font.ui"))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACING[2]))
+                    .child(label(&t, b.text, if b.critical { "critical.text" } else { "warning.text" }, "font.ui").flex_1().min_w_0())
+                    .children(open)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if is_update {
                             if let Some(h) = window.window_handle().downcast::<MainView>() {
