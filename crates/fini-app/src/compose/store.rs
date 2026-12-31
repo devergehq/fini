@@ -272,14 +272,7 @@ impl JsonFileStore {
     /// Give a damaged file a second name. It keeps its first one until the new
     /// file is renamed over it, so a crash in between loses nothing.
     fn set_aside(&self, path: &Path) -> io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
-        let this = id(path)?;
-        // Such a crash left it with its second name already.
-        let named = super::kept::aside_names(path).map_while(|p| id(&p).ok()).any(|other| other == this);
-        if !named {
-            std::fs::hard_link(path, super::kept::aside(path))?;
-        }
+        super::kept::link_aside(path)?;
         self.sync()
     }
 
@@ -530,7 +523,7 @@ fn parse(bytes: &[u8]) -> Read {
         return Read::default();
     }
     let header: Option<Header> = serde_json::from_slice(first).ok();
-    let read: Vec<Option<StoredSend>> = lines.map(|l| serde_json::from_slice(l).ok()).collect();
+    let read: Vec<Option<StoredSend>> = lines.map(|l| super::kept::entry(serde_json::from_slice(l).ok()?)).collect();
     let whole = header.as_ref().is_some_and(|h| h.messages == read.len()) && read.iter().all(Option::is_some);
     Read { sends: read.into_iter().flatten().collect(), took: header.and_then(|h| h.took), whole }
 }
@@ -546,9 +539,9 @@ fn parse_old(bytes: &[u8]) -> Read {
         }
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
             while let Some(raw) = a.next_element::<&'de RawValue>()? {
-                match serde_json::from_str(raw.get()) {
-                    Ok(s) => self.0.sends.push(s),
-                    Err(_) => self.0.whole = false,
+                match super::kept::entry(raw) {
+                    Some(s) => self.0.sends.push(s),
+                    None => self.0.whole = false,
                 }
             }
             Ok(())

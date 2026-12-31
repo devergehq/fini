@@ -1187,7 +1187,7 @@ fn open_formatted(cx: &mut TestAppContext) -> (AnyWindowHandle, fini_app::compos
     let eng = model(&view, &mut m, |m| fini_app::compose::engine(&m.shared));
     let raw = b"From: patrick@deverge.example\r\nTo: kate@client.example\r\nSubject: Plan\r\nContent-Type: text/html\r\n\r\n<div>Hello <font color=\"#cc0000\">there</font></div>\r\n".to_vec();
     let draft = fini_provider::model::Draft { provider_draft_id: "r-1".into(), provider_message_id: "m-1".into(), thread_id: None };
-    let f = Fetched { account: fini_core::ids::AccountId::new("deverge"), draft, parts: fini_app::compose::reopen::read(&raw), raw };
+    let f = Fetched { account: fini_core::ids::AccountId::new("deverge"), draft, parts: fini_app::compose::reopen::read(&raw).expect("reads"), raw };
     let OpenDraft::Show(id, None) = eng.borrow_mut().open_draft(f, |_, _| None) else { panic!("opens") };
     // No window shows it: it gets one, and once only.
     for _ in 0..2 {
@@ -1257,7 +1257,7 @@ fn cmp_10_the_banner_fits_a_narrow_window() {
             {
                 let mut e = eng.borrow_mut();
                 let d = e.get_mut(id).unwrap();
-                d.conflict = Some(Conflict { account: d.account.clone(), draft: "r-2".into(), message: "m-2".into(), thread: None, other_body: words, raw: vec![] });
+                d.conflict = Some(Conflict { account: d.account.clone(), draft: "r-2".into(), message: "m-2".into(), thread: None, other_body: words, unread: false, raw: vec![] });
             }
             for w in [821., 520.] {
                 c.simulate_resize(size(px(w), px(721.)));

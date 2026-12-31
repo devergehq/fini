@@ -178,6 +178,7 @@ impl Form {
     /// Read some HTML. `without_signature`: leave out Gmail's signature block
     /// and the `-- ` line before it.
     pub fn read(html: &str, without_signature: bool) -> Form {
+        fini_mime::fault::at("form", html.as_bytes());
         let dom = dom(html);
         let mut b = Build { empty: true, ..Default::default() };
         // The steps still to do, the next one last.

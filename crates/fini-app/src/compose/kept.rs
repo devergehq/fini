@@ -10,10 +10,12 @@
 use super::composer::{Composer, ComposerId};
 use super::engine::{ComposeEngine, Job, KnownDraft};
 use super::{addr, mime};
+use fini_core::guard::caught_now;
 use fini_core::ids::AccountId;
 use fini_provider::model::Draft as ProviderDraft;
 use fini_provider::ProviderError;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -50,6 +52,15 @@ struct File {
     /// Drafts in Gmail that are still to be deleted (REQ-CMP-10).
     #[serde(default)]
     losers: Vec<super::elsewhere::Loser>,
+}
+
+/// The same, before its entries are read.
+#[derive(Deserialize)]
+struct Lines {
+    version: u32,
+    drafts: Vec<Box<RawValue>>,
+    #[serde(default)]
+    losers: Vec<Box<RawValue>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,11 +148,28 @@ pub(super) fn of_composer(c: &Composer) -> String {
         return fingerprint(raw);
     }
     let files: Vec<String> = c.attachments.iter().filter(|a| a.inline_cid.is_none()).map(|a| a.name.clone()).collect();
-    digest(&c.subject, [&c.to, &c.cc, &c.bcc], &mime::plain_part(c), &files)
+    caught_now(|| digest(&c.subject, [&c.to, &c.cc, &c.bcc], &mime::plain_part(c), &files)).unwrap_or_else(|place| {
+        tracing::warn!(place, "draft: its text could not be read back");
+        of_bytes(format!("{:?}", (&c.subject, &c.to, &c.cc, &c.bcc, &c.body)).as_bytes())
+    })
+}
+
+/// What stands for a text that can't be read: only the very same bytes are
+/// the same text, so it is never taken for one that Fini wrote.
+pub(super) fn of_bytes(b: &[u8]) -> String {
+    let hex: String = Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect();
+    format!("bytes:{hex}")
 }
 
 /// Subject, recipients, words and file names of a draft in Gmail.
 pub(super) fn fingerprint(raw: &[u8]) -> String {
+    caught_now(|| words_of(raw)).unwrap_or_else(|place| {
+        tracing::warn!(place, "draft: it could not be read");
+        of_bytes(raw)
+    })
+}
+
+fn words_of(raw: &[u8]) -> String {
     let p = fini_mime::ParsedMessage::parse(raw);
     let field = |n: &str| p.headers.iter().find(|h| h.name.eq_ignore_ascii_case(n)).map(|h| h.value.clone()).unwrap_or_default();
     let files: Vec<String> = fini_mime::message::attachment_parts(raw).into_iter().map(|a| a.file_name).collect();
@@ -149,8 +177,24 @@ pub(super) fn fingerprint(raw: &[u8]) -> String {
 }
 
 pub(super) fn message_id(raw: &[u8]) -> Option<String> {
-    let p = fini_mime::ParsedMessage::parse(raw);
-    p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Message-ID")).map(|h| bare(&h.value))
+    let parsed = || {
+        let p = fini_mime::ParsedMessage::parse(raw);
+        p.headers.iter().find(|h| h.name.eq_ignore_ascii_case("Message-ID")).map(|h| bare(&h.value))
+    };
+    caught_now(parsed).unwrap_or_else(|place| {
+        tracing::warn!(place, "draft: it could not be read; its Message-ID is looked up in the lines of its header");
+        id_line(raw)
+    })
+}
+
+/// The Message-ID as the header's lines have it.
+fn id_line(raw: &[u8]) -> Option<String> {
+    let text = |l: &[u8]| String::from_utf8_lossy(l).trim_end().to_string();
+    let mut lines = raw.split(|b| *b == b'\n').map(text).take_while(|l| !l.is_empty());
+    let (_, first) = lines.by_ref().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim_end().eq_ignore_ascii_case("Message-ID")).map(|(n, v)| (n.to_string(), v.to_string())))?;
+    let folded = lines.take_while(|l| l.starts_with([' ', '\t']));
+    let id = bare(&std::iter::once(first).chain(folded).collect::<String>());
+    (!id.is_empty()).then_some(id)
 }
 
 /// The Message-ID a save of this composer has in Gmail.
@@ -184,18 +228,35 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     out.sync_all()
 }
 
-fn read(path: &Path) -> io::Result<File> {
+/// The file, and whether all of it could be read: an entry that can't be
+/// costs only itself.
+fn read(path: &Path) -> io::Result<(File, bool)> {
     match std::fs::read(path) {
         Ok(b) => {
-            let f: File = serde_json::from_slice(&b).map_err(io::Error::other)?;
+            let f: Lines = serde_json::from_slice(&b).map_err(io::Error::other)?;
             if f.version != 1 {
                 return Err(io::Error::other("another version"));
             }
-            Ok(f)
+            let all = f.drafts.len() + f.losers.len();
+            let file = File::new(f.drafts.iter().filter_map(|l| entry(l)).collect(), f.losers.iter().filter_map(|l| entry(l)).collect());
+            let whole = file.drafts.len() + file.losers.len() == all;
+            Ok((file, whole))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(File::new(vec![], vec![])),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((File::new(vec![], vec![]), true)),
         Err(e) => Err(e),
     }
+}
+
+/// One entry of a file, unless it can't be read.
+pub(super) fn entry<T: serde::de::DeserializeOwned>(line: &RawValue) -> Option<T> {
+    let read = || {
+        fini_mime::fault::at("entry", line.get().as_bytes());
+        serde_json::from_str(line.get()).ok()
+    };
+    caught_now(read).unwrap_or_else(|place| {
+        tracing::warn!(place, "an entry of a file could not be read");
+        None
+    })
 }
 
 impl File {
@@ -214,13 +275,42 @@ pub(super) fn aside(path: &Path) -> PathBuf {
     aside_names(path).find(|p| p.symlink_metadata().is_err()).expect("a free name")
 }
 
+/// Give a damaged file a second name. It keeps its first one until a new
+/// file is renamed over it, so a crash in between loses nothing.
+pub(super) fn link_aside(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
+    let this = id(path)?;
+    // Such a crash left it with its second name already.
+    let named = aside_names(path).map_while(|p| id(&p).ok()).any(|other| other == this);
+    if !named {
+        std::fs::hard_link(path, aside(path))?;
+    }
+    Ok(())
+}
+
 impl ComposeEngine {
     /// Use this file, and open what the last quit left in it. One that
-    /// cannot be read is set aside, never written over. Whether it was read.
+    /// cannot be read, wholly or in part, is set aside, never written over.
+    /// Whether all of it was read.
     pub fn keep_drafts_in(&mut self, path: PathBuf) -> bool {
         self.kept_read = true;
+        let mut anew = false;
+        self.kept_file = Some(path.clone());
         let file = match read(&path) {
-            Ok(f) => f,
+            Ok((f, true)) => f,
+            Ok((f, false)) => {
+                self.kept_read = false;
+                tracing::warn!(drafts = f.drafts.len(), "kept drafts: a part of the file could not be read");
+                match link_aside(&path) {
+                    Ok(()) => anew = true,
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "kept drafts: the file could not be set aside; nothing is kept in this run");
+                        self.kept_file = None;
+                    }
+                }
+                f
+            }
             Err(e) => {
                 let to = aside(&path);
                 // The error's kind only: its text may quote the file.
@@ -234,7 +324,6 @@ impl ComposeEngine {
                 File::new(vec![], vec![])
             }
         };
-        self.kept_file = Some(path);
         let now = self.now();
         self.losers = file.losers;
         for e in file.drafts {
@@ -260,6 +349,9 @@ impl ComposeEngine {
         }
         if !self.kept.is_empty() {
             tracing::info!(drafts = self.kept.len(), "kept drafts: opened");
+        }
+        if anew {
+            self.keep_kept();
         }
         self.kept_read
     }

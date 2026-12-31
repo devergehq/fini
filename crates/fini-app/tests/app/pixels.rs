@@ -950,7 +950,7 @@ fn shots_draft_elsewhere() {
                     "recreated" => c.warnings.push(elsewhere::RECREATED.into()),
                     _ => {
                         let other_body = "Can we move the review to Thursday instead?".into();
-                        c.conflict = Some(Conflict { account: c.account.clone(), draft: "r-1".into(), message: "m-1".into(), thread: None, other_body, raw: vec![] });
+                        c.conflict = Some(Conflict { account: c.account.clone(), draft: "r-1".into(), message: "m-1".into(), thread: None, other_body, unread: false, raw: vec![] });
                     }
                 }
             }

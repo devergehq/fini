@@ -1854,3 +1854,6 @@ fn cmp_31_one_of_two_leaves_a_saved_outbox() {
         }
     }
 }
+
+#[path = "draft_reading.rs"]
+mod draft_reading;

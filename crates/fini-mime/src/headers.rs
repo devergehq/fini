@@ -161,6 +161,7 @@ pub struct SentIdentity {
 
 impl SentIdentity {
     pub fn of(raw: &[u8]) -> Self {
+        crate::fault::at("identity", raw);
         let headers = parse_header_section(&raw[..body_offset(raw)]);
         let message_ids = ["Message-ID", "X-Google-Original-Message-ID"]
             .iter()
