@@ -445,7 +445,7 @@ fn badged_invites(t: &Triage, invites: &BTreeSet<ThreadKey>, classes: &[BadgeCla
             })
         })
     };
-    invites.iter().filter(|k| t.inbox.is_unread(k) && t.inbox.thread_messages(k).iter().any(|m| m.in_inbox()) && !counted(k)).count() as u32
+    invites.iter().filter(|k| t.inbox.is_unread(k) && !t.inbox.inbox_messages(k).is_empty() && !counted(k)).count() as u32
 }
 
 /// The badge classes for `general.badge` and the counts to feed them: the Dock

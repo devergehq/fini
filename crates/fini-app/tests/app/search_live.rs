@@ -2059,3 +2059,30 @@ fn src_11_a_deleted_message_is_not_what_a_result_shows(cx: &mut TestAppContext) 
     c.until("the conversation", |_| fini_app::reader::fetched(&shared, &ThreadId::new("one")).is_some());
     assert_eq!(fini_app::reader::fetched(&shared, &ThreadId::new("one")).unwrap().id, MessageId::new("one-m"));
 }
+
+/// Both labels on the whole conversation: listed in the inbox, and Move to Inbox takes it out of Trash.
+#[gpui::test]
+fn tri_24_a_deleted_conversation_with_inbox_is_listed_and_can_be_taken_out(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX", "TRASH"], &["INBOX", "TRASH"], View::AllMail);
+    let list = |c: &Commands| c.view.read_with(c.vcx, |v, _| {
+        let s = v.model.shared.borrow();
+        [View::Inbox, View::Other].iter().any(|l| s.mailbox.belongs(l, &ThreadId::new("conv")))
+    });
+    let off = |c: &Commands| c.view.read_with(c.vcx, |v, _| v.model.menu_state().selection_in_inbox);
+    assert!(list(&c) && !off(&c), "listed, and the menu item is on");
+    assert_eq!(c.sent("fini.undone"), [["INBOX"], ["INBOX"]]);
+    assert!(list(&c) && off(&c));
+}
+
+/// A deleted message with INBOX keeps a conversation neither in the inbox nor on the badge.
+#[gpui::test]
+fn tri_24_a_deleted_message_keeps_nothing_in_the_inbox(cx: &mut TestAppContext) {
+    let c = two_people(cx, &["UNREAD"], &["INBOX", "TRASH", "UNREAD"], View::AllMail);
+    c.view.read_with(c.vcx, |v, _| {
+        let s = v.model.shared.borrow();
+        let id = ThreadId::new("conv");
+        assert!(!s.mailbox.in_inbox(&id) && s.mailbox.class(&id).is_none());
+        assert!(![View::Inbox, View::Other, View::Screener].iter().any(|l| s.mailbox.belongs(l, &id)));
+    });
+    assert_eq!(c.badge(), 0);
+}

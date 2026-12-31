@@ -103,8 +103,9 @@ pub fn class_of(labels: &std::collections::BTreeSet<Label>) -> Option<MailClass>
 }
 
 /// Where a thread shows (03 REQ-TRI-43): a thread override wins; otherwise
-/// the highest class held by any message that still carries `INBOX`.
-/// Returns `None` when no message carries `INBOX` (the thread is done).
+/// the highest class held by any message that still carries `INBOX`, of those
+/// that count (decisions.md D249).
+/// Returns `None` when no such message carries `INBOX` (the thread is done).
 ///
 /// A message without a class counts as Notifications, unless Fini tried to sort
 /// it and could not (`unsorted`): that one counts as Important, so that it is
@@ -114,20 +115,29 @@ pub fn thread_view_class<'a>(
     messages: impl IntoIterator<Item = &'a Message>,
     unsorted: impl Fn(&Message) -> bool,
 ) -> Option<MailClass> {
-    let mut best: Option<MailClass> = None;
-    let mut any_inbox = false;
+    // Each label once: this runs for every conversation. [in Trash or Spam, not there]
+    let mut best: [Option<MailClass>; 2] = [None; 2];
+    let mut any_here = false;
     for m in messages {
-        if !m.labels.contains(&Label::Inbox) {
+        let (mut inbox, mut here, mut class) = (false, true, None);
+        for l in &m.labels {
+            match l {
+                Label::Inbox => inbox = true,
+                Label::Trash | Label::Spam => here = false,
+                Label::Class(c) => class = class.or(Some(*c)),
+                _ => {}
+            }
+        }
+        any_here |= here;
+        if !inbox {
             continue;
         }
-        any_inbox = true;
-        let c = class_of(&m.labels).unwrap_or_else(|| if unsorted(m) { MailClass::Important } else { MailClass::Notification });
-        best = Some(best.map_or(c, |b| b.max(c)));
+        let c = class.unwrap_or_else(|| if unsorted(m) { MailClass::Important } else { MailClass::Notification });
+        let best = &mut best[usize::from(here)];
+        *best = Some(best.map_or(c, |b| b.max(c)));
     }
-    if !any_inbox {
-        return None;
-    }
-    override_class.or(best)
+    let best = best[usize::from(any_here)]?;
+    Some(override_class.unwrap_or(best))
 }
 
 #[cfg(test)]
@@ -156,6 +166,15 @@ mod tests {
         b.labels.insert(Label::Class(MailClass::Critical));
         assert_eq!(thread_view_class(None, [&a, &b], |_| false), Some(MailClass::Critical));
         assert_eq!(thread_view_class(Some(MailClass::Marketing), [&a, &b], |_| false), Some(MailClass::Marketing));
+        // One in Trash or Spam counts only if all are there (D249).
+        a.labels.insert(Label::Inbox);
+        b.labels.insert(Label::Trash);
+        assert_eq!(thread_view_class(None, [&a, &b], |_| false), Some(MailClass::Important));
+        a.labels.insert(Label::Spam);
+        assert_eq!(thread_view_class(None, [&a, &b], |_| false), Some(MailClass::Critical));
+        a.labels.remove(&Label::Spam);
+        a.labels.remove(&Label::Inbox);
+        assert_eq!(thread_view_class(None, [&a, &b], |_| false), None);
         b.labels.remove(&Label::Inbox);
         assert_eq!(thread_view_class(None, [&a, &b], |_| false), None);
     }

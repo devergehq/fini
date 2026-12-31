@@ -1209,8 +1209,8 @@ impl WindowModel {
             history_forward: !self.forward.is_empty(),
             last_message: true,
             first_message: true,
-            // In Trash and Spam it is what is there that moves.
-            selection_in_inbox: crate::inbox::to_inbox(&self.view) == TriageAction::MoveToInbox && targets.iter().all(|t| mb.in_inbox(t)),
+            // What is in Trash or Spam can be moved to the inbox, whatever else it has.
+            selection_in_inbox: self.view.there().is_none() && targets.iter().all(|t| mb.in_inbox(t) && !mb.is_away(t)),
             screener_sender: targets.iter().any(|t| mb.belongs(&View::Screener, t)),
             agent_draft_selected: false,
             draft_is_reply: self.compose.as_ref().is_some_and(|c| c.draft.reply_to.is_some()),

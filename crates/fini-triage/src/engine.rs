@@ -388,7 +388,7 @@ impl Triage {
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
         let (it, d) = self.sorted(it, &key, if existing { Load::Held } else { Load::New });
         // From here on nothing reads what the message says.
-        let notification = if existing || !it.message.in_inbox() {
+        let notification = if existing || !it.message.in_inbox() || it.message.is_away() {
             None
         } else {
             let policy = &self.settings.notify;
@@ -792,7 +792,7 @@ impl Triage {
             }
             let provider = deltas.iter().map(|(a, d)| (a.clone(), provider_delta(d, self.local_only(a)))).collect();
             self.queue.enqueue("Unsnooze", deltas, provider, thread_of);
-            let back = self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
+            let back = !self.inbox.inbox_messages(k).is_empty();
             if let Some(t) = self.inbox.thread_mut(k).filter(|_| back) {
                 t.resurfaced_ms = Some(now_ms);
             }
@@ -805,7 +805,7 @@ impl Triage {
         self.inbox
             .view_threads(&View::Screener, &AccountFilter::one(account.clone()))
             .into_iter()
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.inbox_meta(k).iter().any(|(_, meta)| &meta.sender_key == sender))
             .collect()
     }
 
@@ -841,7 +841,7 @@ impl Triage {
             .inbox
             .thread_keys()
             .filter(|k| &k.account == account && self.inbox.thread_class(k).is_some_and(|c| c != MailClass::Critical))
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && !m.is_sent() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.inbox_meta(k).iter().any(|(m, meta)| !m.is_sent() && &meta.sender_key == sender))
             .cloned()
             .collect();
         keys.sort_by(|a, b| self.inbox.sort_time(b).cmp(&self.inbox.sort_time(a)).then_with(|| a.cmp(b)));
@@ -931,7 +931,7 @@ impl Triage {
             let theirs = self.latest_sender_key(k, there);
             let is_out = |a: &SenderKey| self.screener.account(&k.account).and_then(|s| s.decision(a)) == Some(Decision::Out);
             let out = |s: &SenderKey| is_out(s) || self.address_in(k, s).is_some_and(|a| is_out(&a));
-            let taken = blocked || !self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
+            let taken = blocked || self.inbox.inbox_messages(k).is_empty();
             if theirs.as_ref().is_some_and(|s| !taken || out(s)) {
                 continue;
             }

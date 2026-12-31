@@ -328,7 +328,8 @@ fn taken<'a>(k: &ThreadKey, st: &ThreadState, msgs: &[Shared<'a>], newest: &mut 
     let (latest, _) = msgs.iter().max_by_key(|(m, _)| m.date_ms)?;
     // The newest message a detector or pack named gives the row its chip.
     newest.clear();
-    newest.extend_from_slice(msgs);
+    let counts = fini_core::mail::Counts::of(msgs.iter().map(|(m, _)| &***m), None);
+    newest.extend(msgs.iter().filter(|(m, _)| counts.has(m)));
     newest.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
     Some(Taken {
         thread: Thread {
@@ -340,7 +341,7 @@ fn taken<'a>(k: &ThreadKey, st: &ThreadState, msgs: &[Shared<'a>], newest: &mut 
             // As [`fini_triage::Inbox::sort_time`]: a thread back from snooze sorts at the top.
             last_date_ms: latest.date_ms.max(st.resurfaced_ms.unwrap_or(i64::MIN)),
         },
-        possibly_critical: msgs.iter().any(|(m, meta)| m.in_inbox() && meta.is_some_and(|x| !x.possibly_critical.is_empty())),
+        possibly_critical: msgs.iter().any(|(m, meta)| m.in_inbox() && counts.has(m) && meta.is_some_and(|x| !x.possibly_critical.is_empty())),
         tag: newest.iter().find_map(|(_, meta)| row_tag(&meta.as_ref()?.classification)),
     })
 }
@@ -571,7 +572,11 @@ mod tests {
                 mb.possibly_critical.insert(k.thread.clone());
             }
             // The newest message a detector or pack named gives the row its chip.
+            // One in Trash or Spam only if all are there (D249).
             let mut metas = t.inbox.meta_for_thread(k);
+            if metas.iter().any(|(m, _)| !m.is_away()) {
+                metas.retain(|(m, _)| !m.is_away());
+            }
             metas.sort_by_key(|(m, _)| std::cmp::Reverse(m.date_ms));
             if let Some(tag) = metas.iter().find_map(|(_, meta)| row_tag(&meta.classification)) {
                 mb.tags.insert(k.thread.clone(), tag.to_string());
