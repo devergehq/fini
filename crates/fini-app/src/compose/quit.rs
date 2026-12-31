@@ -4,7 +4,7 @@
 //! runs draft saves only: nothing is sent by quitting.
 
 use super::composer::ComposerId;
-use super::engine::{futures_of, Done, EngineRef, Job};
+use super::engine::{futures_of, Done, EngineRef, Job, QuitState};
 use super::ComposeArea;
 use crate::views::main::model::SharedRef;
 use crate::views::main::MainView;
@@ -131,18 +131,40 @@ pub fn before_quit(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wa
     first.or(last)
 }
 
-/// Quit, unless an unsaved draft can be kept nowhere: then Fini says so and
-/// stays. Returns whether it quits. Not from inside a window's update.
+/// Quit, unless a message waits that the Outbox's file does not have: then
+/// Fini asks first (REQ-CMP-38). Or unless an unsaved draft can be kept
+/// nowhere: then it says so. Returns whether it quits. Not from inside a
+/// window's update.
 pub fn quit(cx: &mut gpui::App) -> bool {
     let shared = crate::app::shared(cx);
     let eng = super::engine(&shared);
-    eng.borrow_mut().save_again();
+    let as_drafts = eng.borrow().quit == Some(QuitState::AsDrafts);
+    let asks = {
+        let mut e = eng.borrow_mut();
+        e.save_again();
+        !as_drafts && e.save_failed && e.ask_to_quit()
+    };
+    if asks {
+        tracing::info!("quit: a message waits and the Outbox is not saved; asking");
+        // Every mail window shows the question.
+        if cx.active_window().and_then(|w| w.downcast::<MainView>()).is_none() {
+            crate::app::show_main(cx, "a quit asks about a message");
+        }
+        cx.refresh_windows();
+        return false;
+    }
     gather(cx, &shared, &eng);
     let kept = eng.borrow_mut().keep_unsaved();
     if let Err(e) = kept {
         tracing::warn!(kind = ?e.kind(), "quit: drafts could not be kept on this Mac");
         let results = super::results(cx);
         if before_quit(cx, &shared, &results, WAIT).is_err() && !eng.borrow().unsaved().is_empty() {
+            if as_drafts {
+                // Fini goes on, and so do the messages.
+                let mut e = eng.borrow_mut();
+                e.quit = None;
+                e.persist();
+            }
             refuse(cx);
             return false;
         }

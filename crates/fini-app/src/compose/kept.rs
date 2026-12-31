@@ -9,7 +9,7 @@
 //! person edits, saves or closes it, and the window of any other closes.
 
 use super::composer::{Composer, ComposerId};
-use super::engine::{ComposeEngine, Job, KnownDraft, MAYBE_SENT};
+use super::engine::{ComposeEngine, Job, KnownDraft, QuitState, MAYBE_SENT};
 use super::store::{SendState, StoredSend, Was};
 use super::{addr, mime};
 use fini_core::guard::caught_now;
@@ -57,9 +57,12 @@ struct Entry {
 pub(super) struct Sent {
     /// Which Send it was: each one is a message of its own.
     was: Was,
-    /// The end of its undo time; 0 once it was released.
+    /// The end of its undo time; 0 once it was released. [`NOT_SENT`]: the
+    /// person kept it as a draft, and no provider was handed it (D237).
     release_at_ms: i64,
 }
+
+const NOT_SENT: i64 = i64::MAX;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct File {
@@ -406,6 +409,8 @@ impl ComposeEngine {
                 c = Composer { id: c.id, message_id: c.message_id, draft_id: s.draft.clone(), base: s.seen.message.clone(), unanswered: s.seen.tried.clone(), draft_gone: s.draft_gone, ..filed };
                 c.signature_as_sent = c.live_signature().is_some();
                 c.touch(self.now());
+            } else if !whole {
+                self.in_part.insert(s.key.clone());
             }
             self.held.insert(s.key.clone(), c);
         }
@@ -430,7 +435,12 @@ impl ComposeEngine {
             let was = s.was.clone().filter(|w| !self.in_outbox.contains(w))?;
             // "Email my answer" is never a draft.
             let c = self.held.get(&s.key).filter(|c| c.calendar_reply.is_none())?;
-            Some((Sent { was, release_at_ms: if s.state == SendState::Held { s.release_at_ms } else { 0 } }, c))
+            let release_at_ms = match s.state {
+                _ if self.quit == Some(QuitState::AsDrafts) && s.never_tried() => NOT_SENT,
+                SendState::Held => s.release_at_ms,
+                _ => 0,
+            };
+            Some((Sent { was, release_at_ms }, c))
         })
     }
 

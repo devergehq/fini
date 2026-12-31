@@ -1652,20 +1652,16 @@ impl ComposeArea {
                     crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
                     return true;
                 }
-                eng.borrow_mut().save_again();
-                let held = !eng.borrow().held_keys().is_empty();
-                if held {
-                    eng.borrow_mut().quit = Some(QuitState::Asking);
-                    return true;
-                }
-                false
+                let mut e = eng.borrow_mut();
+                e.save_again();
+                e.ask_to_quit()
             }
             "fini.quit.send_now" => {
                 let released = {
                     let mut e = eng.borrow_mut();
                     let until = e.now() + engine::QUIT_WAIT_MS;
                     e.quit = Some(QuitState::Sending { until_ms: until });
-                    e.release_due(true)
+                    e.send_before_quit()
                 };
                 let mut s = w.shared.borrow_mut();
                 for k in released {
@@ -1680,6 +1676,12 @@ impl ComposeArea {
                 }
                 eng.borrow_mut().quit = None;
                 w.requests.push(Request::Quit);
+                true
+            }
+            "fini.quit.keep_draft" => {
+                if eng.borrow_mut().keep_as_drafts() {
+                    w.requests.push(Request::Quit);
+                }
                 true
             }
             "fini.quit.cancel" => {
