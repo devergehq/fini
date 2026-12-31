@@ -35,6 +35,8 @@ pub enum ProviderError {
     RateLimited { retry_after_ms: i64 },
     /// The provider refused the change (403, 404, 400): revert.
     Rejected { status: u16, message: String },
+    /// The account takes no changes for now: its changes wait, and no try is counted.
+    NotNow,
 }
 
 /// Where queued label changes go: one `batchModify`-shaped call.
@@ -280,6 +282,10 @@ impl OpQueue {
                     b.not_before_ms = now_ms + retry_after_ms.max(backoff_ms(b.attempts));
                     r.retried += 1;
                     r.rate_limited += 1;
+                }
+                Err(ProviderError::NotNow) => {
+                    waiting.insert(b.account.clone());
+                    at += 1;
                 }
                 Err(ProviderError::Rejected { status, message }) => {
                     let b = self.batches.remove(at).unwrap();

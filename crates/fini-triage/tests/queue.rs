@@ -87,6 +87,33 @@ fn tri_24_a_change_that_waits_holds_up_its_own_account_only() {
     assert!(!g.has(DEVERGE, "one-m", &Label::Inbox) && !g.has(DEVERGE, "two-m", &Label::Inbox));
 }
 
+/// An account that takes no changes for now (D245) gets them as soon as it does, in
+/// their order: no try is counted, so none waits for a backoff. The others' go on.
+#[test]
+fn tri_24_changes_wait_for_an_account_that_takes_none_now() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for a in [DEVERGE, PERSONAL] {
+        deliver(&mut t, &mut g, important(a, "one", NOW), NOW);
+        deliver(&mut t, &mut g, important(a, "two", NOW), NOW);
+    }
+    drain(&mut t, &mut g, NOW);
+    for a in [DEVERGE, PERSONAL] {
+        t.act(TriageAction::Done, &[key(a, "one")], NOW);
+        t.act(TriageAction::Done, &[key(a, "two")], NOW);
+    }
+    g.script.push_back(Err(ProviderError::NotNow));
+    let r = t.sync_queue(NOW, &mut g, 100);
+    assert_eq!((r.applied_batches, r.retried, r.rejections.len()), (2, 0, 0));
+    assert!(g.has(DEVERGE, "one-m", &Label::Inbox) && g.has(DEVERGE, "two-m", &Label::Inbox));
+    assert!(!g.has(PERSONAL, "one-m", &Label::Inbox) && !g.has(PERSONAL, "two-m", &Label::Inbox));
+    assert_eq!(t.queue.waiting_changes(), 2);
+    let r = t.sync_queue(NOW, &mut g, 100);
+    assert_eq!((r.applied_batches, r.offline), (2, false), "at the same moment");
+    assert!(!g.has(DEVERGE, "one-m", &Label::Inbox) && !g.has(DEVERGE, "two-m", &Label::Inbox));
+    assert!(t.banners.is_empty());
+}
+
 #[test]
 fn tri_34_bulk_done_of_3000_threads_batches_retries_429_and_reports_progress() {
     let mut t = triage();

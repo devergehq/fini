@@ -112,13 +112,18 @@ impl Run {
         fini_sync::Clock::now_ms(&*self.clock) as i64
     }
 
-    /// The loop is in a pass whose question Gmail never answers.
+    /// The loop runs, and the account is at a turn whose question Gmail never answers.
     fn hang(&mut self, w: &World) {
         w.gmail.clear_requests();
         w.gmail.stall(Some("GET"), "/history", 1);
         self.clock.advance(120_000);
         let (mut integ, now) = (self.integ.take().unwrap(), self.clock_ms());
-        self.hanging = Some(runtime::spawn(async move { integ.tick(now).await }));
+        self.hanging = Some(runtime::spawn(async move {
+            loop {
+                integ.tick(now).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }));
         let until = Instant::now() + Duration::from_secs(10);
         while w.gmail.count_prefix("GET", "/history") == 0 {
             assert!(Instant::now() < until, "the pass never asked");

@@ -114,11 +114,32 @@ struct FakeGmail {
     raw_fails: Mutex<BTreeSet<String>>,
     /// When changes were asked for.
     asked: AtomicUsize,
+    /// While set, a question for changes gets no answer.
+    silent: AtomicBool,
+    /// The questions for changes without an answer yet, and the most there ever were.
+    open: AtomicUsize,
+    most_open: AtomicUsize,
     /// While not empty, a batch of several operations is refused as a whole, and each
     /// operation sent alone gets the next of these.
     answers: Mutex<VecDeque<Answer>>,
     /// Done once, while Gmail is at work on the next operations.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// One question that is open, until this is dropped.
+struct Open<'a>(&'a AtomicUsize);
+
+impl<'a> Open<'a> {
+    fn new(now: &'a AtomicUsize, most: &AtomicUsize) -> Self {
+        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        Open(now)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +304,10 @@ impl Provider for FakeGmail {
     }
     async fn changes_since(&self, c: &SyncCursor) -> ProviderResult<ChangeSet> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        let _open = Open::new(&self.open, &self.most_open);
+        while self.silent.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         assert!(!self.panics.load(Ordering::SeqCst), "{SECRET}");
         self.check()?;
         let from: u64 = c.0.parse().unwrap_or(0);
@@ -389,6 +414,8 @@ struct FakeAuth {
     flows: AtomicUsize,
     /// Set to have the next sign-in be for another account.
     other: Mutex<Option<String>>,
+    /// While set, the sign-in page stays open.
+    page: AtomicBool,
 }
 
 #[async_trait]
@@ -404,6 +431,9 @@ impl AccountAuth for FakeAuth {
     }
     async fn reauthenticate(&self) -> Result<(), ReauthError> {
         self.flows.fetch_add(1, Ordering::SeqCst);
+        while self.page.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         if let Some(why) = self.other.lock().unwrap().take() {
             return Err(ReauthError::OtherAccount(why));
         }
@@ -478,6 +508,9 @@ fn account(id: &str, short: &str) -> AccountInfo {
     AccountInfo::new(a, short, "account.1")
 }
 
+/// A pass is over when every account's turn is, however busy the Mac.
+const WHOLE: Duration = Duration::from_secs(120);
+
 impl World {
     fn new(accounts: &[(&str, &str)]) -> World {
         World::with(accounts, |_| {})
@@ -486,14 +519,14 @@ impl World {
     fn with(accounts: &[(&str, &str)], tweak: impl Fn(&mut AccountInfo)) -> World {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let notes = RecordingNotifier::default();
-        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone()));
+        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone())).with_patience(WHOLE);
         let clock = ManualClock::new(T0);
         let raw = Arc::new(fini_sync::MemoryRawCache::new());
         integ.hub.raw.install(raw.clone());
         let mut accts = vec![];
         for (id, short) in accounts {
             let gmail = Arc::new(FakeGmail::default());
-            let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
+            let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default(), page: AtomicBool::new(false) });
             let mut info = account(id, short);
             tweak(&mut info);
             let store = Arc::new(MemorySyncStore::new());
@@ -507,7 +540,7 @@ impl World {
     /// forgotten) over the same stores, raw cache and Gmail accounts.
     fn relaunch(&mut self) {
         let notes = RecordingNotifier::default();
-        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone()));
+        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone())).with_patience(WHOLE);
         integ.hub.raw.install(self.raw.clone());
         for a in &self.accts {
             integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), self.clock.clone());
@@ -866,7 +899,7 @@ fn usr_03_critical_among_300_is_in_the_top_band_and_survives_restart(cx: &mut Te
     // Restart: a new integration over the same Gmail account.
     let gmail = world.accts[0].gmail.clone();
     let mut again = World::new(&[]);
-    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
+    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default(), page: AtomicBool::new(false) });
     again.integ.add_account(account("dev", "DEV"), gmail.clone(), Arc::new(MemorySyncStore::new()), auth, again.clock.clone());
     again.tick();
     let mut w = viewer(&again.hub());
@@ -1404,7 +1437,7 @@ fn set_21_the_app_asks_for_new_mail_at_the_chosen_interval() {
     choose(&w, 0);
     asked_at(&mut w, "dev", 40);
     let gmail = Arc::new(FakeGmail::default());
-    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
+    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default(), page: AtomicBool::new(false) });
     let (info, store) = (account("new", "NEW"), Arc::new(MemorySyncStore::new()));
     w.integ.add_account(info.clone(), gmail.clone(), store.clone(), auth.clone(), w.clock.clone());
     w.accts.push(Acct { id: AccountId::new("new"), gmail, auth, store, info });
@@ -5686,6 +5719,36 @@ fn tri_42_a_notification_goes_with_the_message_it_shows() {
     integration::runtime::uninstall();
 }
 
+/// Two messages come in one turn. The other one goes to Trash while the first is
+/// announced: it is not announced any more (D245).
+#[test]
+fn tri_42_mail_put_in_trash_during_its_turn_is_not_announced() {
+    use fini_app::integration::engine::Notifier;
+    use fini_triage::{NotificationRequest, ThreadKey};
+    #[derive(Clone, Default)]
+    struct Trashing(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<String>>>);
+    impl Notifier for Trashing {
+        fn post(&mut self, n: &NotificationRequest) {
+            self.1.lock().unwrap().push(n.message.to_string());
+            let other = if n.message.as_str() == "a" { "b" } else { "a" };
+            let k = ThreadKey { account: n.thread.account.clone(), thread: fini_core::ids::ThreadId::new(format!("th-{other}")) };
+            let hub = self.0.lock().unwrap().clone().unwrap();
+            hub.triage.try_lock().expect("free while a notification is posted").act(TriageAction::Trash, &[k], 0);
+        }
+        fn withdraw(&mut self, _: &ThreadKey) {}
+    }
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    let seen = Trashing::default();
+    world.integ = std::mem::replace(&mut world.integ, Integration::new(Triage::with_defaults())).with_notifier(Box::new(seen.clone()));
+    *seen.0.lock().unwrap() = Some(world.hub());
+    world.deliver("dev", "a", MailClass::Important);
+    world.deliver("dev", "b", MailClass::Important);
+    world.tick();
+    assert!(world.listed("a") && world.listed("b"));
+    assert_eq!(seen.1.lock().unwrap().len(), 1, "{:?}", seen.1);
+}
+
 // ───────────────────────── where an account's labels are kept, changed in Settings (REQ-TRI-47, D207) ─────────────────────────
 
 /// Settings with "me" owned as `o`, its Screener on.
@@ -7283,4 +7346,371 @@ fn prv_42_a_late_source_fini_cannot_read_leaves_the_class() {
         w.again();
         assert_eq!((w.class_in_fini("bad"), w.sources_asked("bad")), (class, asked), "{step}: after a relaunch");
     }
+}
+
+// ---- An account that takes long (D245) -----------------------------------
+
+/// What a pass waits for one account here.
+const SHORT: Duration = Duration::from_millis(300);
+
+/// `dev` comes before `me` in a pass. Both are loaded, then a pass waits [`SHORT`].
+fn patient_world(accounts: &[(&str, &str)]) -> World {
+    let mut w = World::new(accounts);
+    for (id, _) in accounts {
+        w.deliver(id, &format!("{id}-0"), MailClass::Important);
+    }
+    w.tick_until_synced();
+    w.integ = std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults())).with_patience(SHORT);
+    w
+}
+
+fn dev_and_me() -> World {
+    patient_world(&[("dev", "DEV"), ("me", "ME")])
+}
+
+impl World {
+    fn silent(&self, account: &str, on: bool) {
+        self.gmail(account).silent.store(on, Ordering::SeqCst);
+    }
+
+    /// The account is not at a turn.
+    fn is_back(&self, account: &str) -> bool {
+        self.integ.accounts.contains_key(&AccountId::new(account))
+    }
+
+    fn listed(&self, id: &str) -> bool {
+        self.hub().triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == id)
+    }
+
+    /// Turns that wait go on for a while, between two passes.
+    fn meanwhile(&self) {
+        self.rt.block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
+    }
+
+    /// Star the first message of the account, or take the star away.
+    fn star(&self, account: &str) {
+        let k = fini_triage::ThreadKey { account: AccountId::new(account), thread: fini_core::ids::ThreadId::new(format!("th-{account}-0")) };
+        let now = self.clock_ms();
+        self.hub().triage.lock().unwrap().act(TriageAction::ToggleStar, &[k], now);
+    }
+
+    /// A pass in which the account's server answers after a moment, well within the time
+    /// a pass waits. Whether the pass waited for it.
+    fn waits_for(&mut self, account: &str) -> bool {
+        let gmail = self.accts.iter().find(|a| a.id.as_str() == account).unwrap().gmail.clone();
+        gmail.silent.store(true, Ordering::SeqCst);
+        let asked = gmail.asked.load(Ordering::SeqCst);
+        let answer = std::thread::spawn(move || {
+            while gmail.asked.load(Ordering::SeqCst) == asked {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            gmail.silent.store(false, Ordering::SeqCst);
+        });
+        self.tick();
+        let waited = self.is_back(account);
+        answer.join().unwrap();
+        waited
+    }
+
+    fn timed_tick(&mut self) -> Duration {
+        let t0 = Instant::now();
+        self.tick();
+        t0.elapsed()
+    }
+}
+
+/// The server of one account does not answer: the other one's changes and new mail go
+/// on, in that pass and in the next ones.
+#[test]
+fn prv_12_a_silent_server_holds_up_no_other_account() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.deliver("me", "n1", MailClass::Important);
+    w.star("me");
+    let took = w.timed_tick();
+    assert!(took >= SHORT && took < SHORT * 10, "{took:?}");
+    assert!(!w.is_back("dev"), "still at its turn");
+    assert!(w.listed("n1") && w.gmail("me").label_names("me-0").contains("STARRED"));
+    w.deliver("me", "n2", MailClass::Important);
+    // First in the queue is a change that has to wait.
+    w.star("dev");
+    w.star("me");
+    let took = w.timed_tick();
+    assert!(took < SHORT, "nobody waits for an account that is away: {took:?}");
+    assert!(w.listed("n2") && !w.gmail("me").label_names("me-0").contains("STARRED"));
+    assert!(!w.is_back("dev"));
+}
+
+/// Changes to mail of the account that is away wait: none is refused or counted as a
+/// failed try, and they go in their order.
+#[test]
+fn prv_12_changes_wait_for_an_account_that_is_away() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    w.gmail("dev").accepted.lock().unwrap().clear();
+    for _ in 0..3 {
+        w.star("dev");
+        w.tick();
+    }
+    {
+        let hub = w.hub();
+        let t = hub.triage.lock().unwrap();
+        assert!(t.banners.is_empty(), "{:?}", t.banners);
+        assert_eq!(t.queue.waiting_changes(), 3);
+        assert!(t.inbox.messages().any(|(k, m)| k.message.as_str() == "dev-0" && m.labels.contains(&Label::Starred)), "shown as the user left it");
+    }
+    assert!(w.gmail("dev").accepted.lock().unwrap().is_empty());
+    w.silent("dev", false);
+    w.meanwhile();
+    // A failed try would keep the first change back for a second or more: the time stands.
+    let now = w.clock_ms();
+    w.rt.block_on(w.integ.tick(now));
+    assert_eq!(w.hub().triage.lock().unwrap().queue.waiting_changes(), 0, "handed over at once");
+    w.tick();
+    let stars: Vec<bool> = w.gmail("dev").accepted.lock().unwrap().iter().filter_map(|op| {
+        let on = op.add.iter().any(|l| l == "STARRED");
+        (on || op.remove.iter().any(|l| l == "STARRED")).then_some(on)
+    }).collect();
+    assert_eq!(stars, [true, false, true]);
+}
+
+/// An account that is removed at its turn goes when the turn ends, and what was to
+/// happen then happens. Connected again meanwhile, it is added after that.
+#[test]
+fn prv_12_removing_and_connecting_again_wait_for_the_turn() {
+    let mut w = dev_and_me();
+    let hub = w.hub();
+    let dev = AccountId::new("dev");
+    w.silent("dev", true);
+    w.tick();
+    hub.disconnect(dev.clone());
+    w.tick();
+    assert!(!hub.removed.lock().unwrap().contains(&dev), "its store is in use");
+    let wiped = Arc::new(AtomicBool::new(false));
+    let f = wiped.clone();
+    hub.when_let_go(&dev, move || f.store(true, Ordering::SeqCst));
+    let a = &w.accts[0];
+    let store = Arc::new(MemorySyncStore::new());
+    hub.connect(integration::engine::NewAccount { info: a.info.clone(), provider: a.gmail.clone(), store: store.clone(), auth: a.auth.clone(), clock: w.clock.clone() });
+    w.tick();
+    assert!(!wiped.load(Ordering::SeqCst) && !w.is_back("dev"), "no second sync beside the first");
+    w.silent("dev", false);
+    w.meanwhile();
+    w.tick();
+    assert!(wiped.load(Ordering::SeqCst) && hub.removed.lock().unwrap().contains(&dev), "gone");
+    assert!(!w.is_back("dev") && !w.listed("dev-0"));
+    w.tick();
+    assert!(w.is_back("dev") && !hub.removed.lock().unwrap().contains(&dev), "connected again");
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert!(w.listed("dev-0"));
+    assert!(fini_sync::SyncStore::message(&*store, &dev, "dev-0").is_some(), "in its new store");
+    assert_eq!(w.gmail("dev").most_open.load(Ordering::SeqCst), 1);
+}
+
+/// A panic at the end of a long turn gives the account back, and it waits like any
+/// other account that panicked.
+#[test]
+fn prv_12_a_long_turn_that_panics_gives_the_account_back() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.silent("dev", false);
+    w.meanwhile();
+    let now = w.clock_ms();
+    w.rt.block_on(w.integ.tick(now));
+    assert!(w.is_back("dev"));
+    assert!(matches!(w.state("dev"), SyncState::Stopped { .. }), "{:?}", w.state("dev"));
+    let asked = w.gmail("dev").asked.load(Ordering::SeqCst);
+    w.rt.block_on(w.integ.tick(now + 500));
+    assert_eq!(w.gmail("dev").asked.load(Ordering::SeqCst), asked, "it waits first");
+    w.gmail("dev").panics.store(false, Ordering::SeqCst);
+    w.deliver("dev", "later", MailClass::Important);
+    w.tick();
+    w.tick();
+    assert!(w.listed("later"));
+    assert_eq!(w.state("dev"), SyncState::Ok);
+}
+
+/// Refresh asks the others at once, and the account that is away once it is back.
+/// Who waits for its poll is told when that poll is over, not before.
+#[test]
+fn prv_12_requests_for_an_account_that_is_away_run_when_it_is_back() {
+    use integration::engine::Cmd;
+    let mut w = dev_and_me();
+    let hub = w.hub();
+    let asked = |w: &World, a: &str| w.gmail(a).asked.load(Ordering::SeqCst);
+    for all in [true, false] {
+        // Nothing is asked by itself.
+        w.integ.set_poll_interval_ms(None);
+        w.silent("dev", true);
+        hub.request(Cmd::PollAccount(AccountId::new("dev")));
+        w.tick();
+        assert!(!w.is_back("dev"), "all {all}");
+        let (tell, mut told) = tokio::sync::oneshot::channel();
+        let (dev, me) = (asked(&w, "dev"), asked(&w, "me"));
+        if all {
+            hub.request(Cmd::PollNow);
+        } else {
+            hub.looks.lock().unwrap().push((AccountId::new("dev"), tell));
+            hub.request(Cmd::PollAccount(AccountId::new("dev")));
+        }
+        w.tick();
+        assert_eq!(asked(&w, "me"), me + all as usize, "all {all}");
+        assert_eq!(asked(&w, "dev"), dev, "all {all}: one turn at a time");
+        w.silent("dev", false);
+        w.meanwhile();
+        if !all {
+            assert!(told.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty), "not this turn's end");
+        }
+        w.tick();
+        w.meanwhile();
+        w.tick();
+        assert_eq!(asked(&w, "dev"), dev + 1, "all {all}: once more, when it is back");
+        if !all {
+            assert_eq!(told.try_recv(), Ok(()));
+        }
+    }
+    assert_eq!(w.gmail("dev").most_open.load(Ordering::SeqCst), 1);
+}
+
+/// The interval chosen while an account is away counts for it as well.
+#[test]
+fn prv_12_an_account_that_was_away_has_the_interval_chosen_meanwhile() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    w.integ.set_poll_interval_ms(None);
+    w.silent("dev", false);
+    w.meanwhile();
+    for _ in 0..3 {
+        w.tick();
+        w.meanwhile();
+    }
+    let asked = w.gmail("dev").asked.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        w.tick();
+        w.meanwhile();
+    }
+    assert_eq!(w.gmail("dev").asked.load(Ordering::SeqCst), asked, "Manually");
+}
+
+/// With the sync side goes every turn that still waits.
+#[test]
+fn prv_12_no_turn_outlives_the_sync_side() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    assert_eq!(w.gmail("dev").open.load(Ordering::SeqCst), 1);
+    w.integ = Integration::new(Triage::with_defaults());
+    w.meanwhile();
+    assert_eq!(w.gmail("dev").open.load(Ordering::SeqCst), 0);
+}
+
+/// Several accounts whose servers do not answer cost the others one wait each, not one
+/// in every round. Turns without a question in between change nothing about that; a
+/// quick answer does.
+#[test]
+fn prv_12_slow_accounts_do_not_add_up_in_every_round() {
+    let slow = ["a", "b", "c", "d"];
+    let mut w = patient_world(&[("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("me", "ME")]);
+    let hush = |w: &World, on| slow.iter().for_each(|a| w.silent(a, on));
+    hush(&w, true);
+    let first = w.timed_tick();
+    assert!(first >= SHORT * 4, "{first:?}");
+    for round in 0..3 {
+        hush(&w, false);
+        w.meanwhile();
+        let now = w.clock_ms();
+        for _ in 0..3 {
+            // Nothing is due.
+            w.rt.block_on(w.integ.tick(now));
+            w.meanwhile();
+        }
+        hush(&w, true);
+        w.deliver("me", &format!("n{round}"), MailClass::Important);
+        let took = w.timed_tick();
+        w.meanwhile();
+        assert!(took < SHORT, "round {round}: {took:?}");
+        assert!(w.listed(&format!("n{round}")), "round {round}");
+        assert!(slow.iter().all(|a| w.gmail(a).open.load(Ordering::SeqCst) == 1), "round {round}: each was asked");
+        // Long again: a silence shorter than a pass waits is a quick answer.
+        w.rt.block_on(async { tokio::time::sleep(SHORT).await });
+    }
+    hush(&w, false);
+    for _ in 0..3 {
+        w.meanwhile();
+        w.tick();
+    }
+    w.meanwhile();
+    w.tick();
+    assert!(slow.iter().all(|a| w.is_back(a)));
+    assert!(w.waits_for("a"), "in order again: waited for as before");
+}
+
+/// The sign-in page of one account may stay open as long as the person likes. The time
+/// it was open does not make the account a slow one.
+#[test]
+fn prv_12_an_open_sign_in_page_holds_up_no_other_account() {
+    let mut w = dev_and_me();
+    let auth = w.accts[0].auth.clone();
+    auth.page.store(true, Ordering::SeqCst);
+    w.hub().request(integration::engine::Cmd::Reauth(AccountId::new("dev")));
+    w.deliver("me", "n1", MailClass::Important);
+    w.tick();
+    assert!(!w.is_back("dev") && w.listed("n1"));
+    assert!(w.hub().reauth_log.lock().unwrap().is_empty());
+    auth.page.store(false, Ordering::SeqCst);
+    w.meanwhile();
+    assert_eq!(w.hub().reauth_log.lock().unwrap().len(), 1);
+    assert!(w.waits_for("dev"), "not a slow account");
+    assert_eq!(auth.flows.load(Ordering::SeqCst), 1, "one page");
+}
+
+/// Its notifications stay until its turn is over, when Fini knows what was deleted; what
+/// is deleted in Fini takes its notification along at once.
+#[test]
+fn prv_12_notifications_of_an_account_that_is_away_go_after_its_turn() {
+    let mut w = dev_and_me();
+    for id in ["n1", "n2"] {
+        w.deliver("me", id, MailClass::Important);
+    }
+    w.tick();
+    let shown = |w: &World| w.notes.0.lock().unwrap().iter().map(|n| n.message.to_string()).filter(|m| m.starts_with('n')).collect::<BTreeSet<_>>();
+    let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(shown(&w), ids(&["n1", "n2"]));
+    w.elsewhere("n1", &["TRASH"], &["INBOX"]);
+    w.silent("me", true);
+    w.tick();
+    assert!(!w.is_back("me"));
+    assert_eq!(shown(&w), ids(&["n1", "n2"]));
+    let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new("th-n2") };
+    w.hub().triage.lock().unwrap().act(TriageAction::Trash, &[k], w.clock_ms());
+    w.tick();
+    assert!(!w.is_back("me"));
+    assert_eq!(shown(&w), ids(&["n1"]));
+    w.silent("me", false);
+    w.meanwhile();
+    w.tick();
+    assert_eq!(shown(&w), ids(&[]));
+}
+
+/// The source of an opened message does not come: the pass goes on.
+#[test]
+fn prv_12_an_opened_message_without_an_answer_holds_up_no_account() {
+    let mut w = dev_and_me();
+    w.integ.hub.raw.install(Arc::new(fini_sync::MemoryRawCache::new()));
+    *w.gmail("dev").raw_only.lock().unwrap() = Some("none".into());
+    w.hub().request(integration::engine::Cmd::FetchBodies(vec![(AccountId::new("dev"), MessageId::new("dev-0"))]));
+    w.deliver("me", "n1", MailClass::Important);
+    let took = w.timed_tick();
+    assert!(took >= SHORT && took < SHORT * 10 && w.listed("n1"), "{took:?}");
+    assert!(w.hub().bodies_arrived.lock().unwrap().is_empty());
+    *w.gmail("dev").raw_only.lock().unwrap() = None;
+    w.meanwhile();
+    assert_eq!(w.hub().bodies_arrived.lock().unwrap().len(), 1);
 }
