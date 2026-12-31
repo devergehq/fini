@@ -847,3 +847,48 @@ fn tri_49_an_older_name_counts_again_and_a_list_has_one() {
     mail(&mut t, 3, "Studio News", &[("List-Id", "Studio <news.studio.example>")]);
     assert_eq!(name(&t, &list).as_deref(), Some("Studio News"));
 }
+
+/// Another account of the user wrote last: the sender is the other person, and
+/// that account's address only where nobody else wrote (D243).
+#[test]
+fn tri_19_a_sender_is_someone_else_before_another_own_account() {
+    let mut t = triage();
+    let mine = t.inbox.accounts.values().map(|a| a.account.email.clone()).find(|e| *e != t.inbox.accounts[&PERSONAL.into()].account.email).unwrap();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, from("ann@studio.example", "th", false, NOW - 3 * MIN), NOW);
+    let mut own = from(&mine, "th", false, NOW - 2 * MIN);
+    own.message.id = "own".into();
+    deliver(&mut t, &mut g, own, NOW);
+    deliver(&mut t, &mut g, from(&mine, "alone", false, NOW - MIN), NOW);
+    let of = |th: &str| t.inbox.sender_mail(&key(PERSONAL, th)).unwrap().from.email.clone();
+    assert_eq!((of("th"), of("alone")), ("ann@studio.example".to_string(), mine));
+}
+
+/// Bob is blocked, and Ann wrote last in his conversation: Unblock there ends
+/// Bob's block and stores nothing for Ann. Allow on Ann's mail in the inbox
+/// leaves him blocked.
+#[test]
+fn tri_48_unblock_ends_the_block_that_took_the_conversation() {
+    let (mut t, mut g, acct) = (triage(), Gmail::default(), PERSONAL.into());
+    let (ann, bob) = (addr("ann@studio.example"), addr("bob@studio.example"));
+    deliver(&mut t, &mut g, from("bob@studio.example", "th", false, NOW - 3 * MIN), NOW);
+    let mut anns = from("ann@studio.example", "th", false, NOW - 2 * MIN);
+    anns.message.id = "anns".into();
+    deliver(&mut t, &mut g, anns, NOW);
+    t.screen_out(&acct, &bob, NOW);
+    let blocked = all_state(&t);
+    let decided = |t: &Triage| (t.screener.decide(&acct, std::slice::from_ref(&ann)).map(|d| d.1), t.screener.decide(&acct, std::slice::from_ref(&bob)).map(|d| d.1));
+    assert_eq!(decided(&t), (None, Some(screener::Decision::Out)));
+
+    t.unblock_threads(&[key(PERSONAL, "th")], MailClass::Important, NOW);
+    assert_eq!(decided(&t), (None, Some(screener::Decision::In { class: MailClass::Important })));
+    assert!(all_state(&t).1.iter().all(|(_, l)| l.contains(&Label::Inbox) && !l.contains(&Label::ScreenedOut)));
+    t.undo(NOW).unwrap();
+    assert_eq!(all_state(&t), blocked);
+
+    let mut next = from("ann@studio.example", "th", false, NOW);
+    next.message.id = "next".into();
+    deliver(&mut t, &mut g, next, NOW);
+    t.screen_in_threads(&[key(PERSONAL, "th")], MailClass::Important, NOW);
+    assert_eq!(decided(&t), (Some(screener::Decision::In { class: MailClass::Important }), Some(screener::Decision::Out)));
+}

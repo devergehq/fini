@@ -142,7 +142,7 @@ The Screener's list has three tabs: New senders (the waiting mail, counted in se
 
 **Which accounts are screened (D35).** The Screener is on by default for accounts whose Ownership is Mine (personal Gmail and any account Patrick owns for himself), and off by default for Workspaces Patrick administers and for client Workspaces; the user can turn it on for any account in Settings (`inbox.screener_scope`, `12-settings.md`). On an account with the Screener off, mail from a first-time sender is classified as usual and goes straight to its class's view. D35 reconciles D53 (Screener default scope) with D2: D53's narrower default stands, and D2's "every account" is superseded.
 
-A **first-time sender** is an address (or, for mailing lists, a List-Id) that is not on the account's screened-in list, has no prior Screener decision, and is not matched by a user rule.
+A **first-time sender** is an address (or, for mailing lists, a List-Id) that is not on the account's screened-in list, has no prior Screener decision, and is not matched by a user rule. What the account sent, also to the user themselves, has none: it is never screened (D243).
 
 - **Seeding.** On first connection, Fini seeds the screened-in list from the last 24 months of the account's mail, using:
   1. every recipient of the account's Sent mail;

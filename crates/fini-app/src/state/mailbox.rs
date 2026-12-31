@@ -734,6 +734,13 @@ impl Mailbox {
         self.thread_messages(id).into_iter().filter(|m| !self.is_draft(m)).max_by_key(|m| m.date_ms)
     }
 
+    /// The message whose sender Copy Sender Address means: as for the commands
+    /// that decide about one (D243), else the newest that is not a draft.
+    pub fn sender_mail(&self, id: &ThreadId) -> Option<&Message> {
+        let own = |email: &str| self.accounts.iter().any(|a| a.account.email.trim().eq_ignore_ascii_case(email));
+        fini_core::mail::sender_mail(self.thread_messages(id).into_iter().filter(|m| !self.is_draft(m)), own).or_else(|| self.newest_mail(id))
+    }
+
     /// This mailbox is what a mirror of `now` would make it.
     pub(crate) fn is_mirror_of(&self, now: &crate::integration::mirror::Shown, marks: &DraftMarks) -> bool {
         self.shown.as_ref() == Some(now) && self.marks.as_ref() == Some(marks) && self.mirrored_at == self.stamp()

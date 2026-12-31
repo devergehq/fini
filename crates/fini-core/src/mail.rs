@@ -50,6 +50,11 @@ impl Message {
     pub fn in_inbox(&self) -> bool {
         self.labels.contains(&Label::Inbox)
     }
+    /// The account sent it: its provider says so, not the From line, which
+    /// anyone can write. What was decided about a sender is not for it (D243).
+    pub fn is_sent(&self) -> bool {
+        self.labels.contains(&Label::Sent)
+    }
     pub fn is_starred(&self) -> bool {
         self.labels.contains(&Label::Starred)
     }
@@ -72,6 +77,14 @@ impl Message {
             history_id: None,
         }
     }
+}
+
+/// The message of a conversation, its drafts left out, whose sender a command
+/// about a sender means (decisions.md D243): the newest the account did not
+/// send, one from an address of the user (`own`) only if there is no other.
+/// `None` when the user wrote all of it.
+pub fn sender_mail<'a>(mail: impl IntoIterator<Item = &'a Message>, own: impl Fn(&str) -> bool) -> Option<&'a Message> {
+    mail.into_iter().filter(|m| !m.is_sent()).max_by_key(|m| (!own(m.from.email.trim()), m.date_ms))
 }
 
 /// A thread: the unit every view lists (03).
