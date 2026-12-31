@@ -11,6 +11,7 @@
 use super::composer::Composer;
 use super::{addr, markdown, sig_images, signature};
 use base64::Engine as _;
+use fini_core::guard::caught_now;
 use mail_builder::mime::MimePart;
 use mail_builder::MessageBuilder;
 
@@ -23,6 +24,7 @@ fn recipients(field: &str) -> Option<String> {
 /// The `text/plain` part: body, signature, quote. The `-- ` delimiter
 /// precedes the signature only when nothing follows it (REQ-CMP-41).
 pub fn plain_part(c: &Composer) -> String {
+    fini_core::fault::at("plain", c.body.as_bytes());
     let mut out = c.body.trim_end().to_string();
     let quote = c.live_quote();
     if let Some(sig) = c.live_signature() {
@@ -49,6 +51,7 @@ pub fn plain_part(c: &Composer) -> String {
 
 /// The `text/html` part, also what the preview shows (REQ-CMP-18).
 pub fn html_part(c: &Composer) -> String {
+    fini_core::fault::at("html", c.body.as_bytes());
     let mut out = format!("<div dir=\"ltr\">{}</div>", markdown::to_html(&c.markdown()));
     if let Some(sig) = c.live_signature() {
         out.push_str(&format!("<br><div dir=\"ltr\" class=\"gmail_signature\">{}</div>", sig_images::to_cid(&signature::sanitize(sig))));
@@ -113,8 +116,18 @@ pub fn mailbox(name: Option<&str>, email: &str) -> String {
     format!("{}\r\n <{email}>", words.join("\r\n "))
 }
 
-/// The whole message.
-pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
+/// The whole message, or none: never a part of it (decisions.md D235).
+pub fn build(c: &Composer, date_secs: i64) -> Option<Vec<u8>> {
+    caught_now(|| written(c, date_secs)).unwrap_or_else(|place| {
+        // The place only: nothing of the message.
+        tracing::warn!(place, "compose: a message could not be built");
+        None
+    })
+}
+
+fn written(c: &Composer, date_secs: i64) -> Option<Vec<u8>> {
+    fini_core::fault::at("build", c.body.as_bytes());
+    fini_core::fault::at("from", c.from_name.as_deref().unwrap_or_default().as_bytes());
     let mut b = MessageBuilder::new()
         .subject(one_line(&c.subject))
         .message_id(one_line(c.message_id.trim_matches(['<', '>'])))
@@ -165,7 +178,7 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
         parts.extend(files);
         body = MimePart::new("multipart/mixed", parts);
     }
-    let Ok(rest) = b.body(body).write_to_vec() else { return vec![] };
+    let rest = b.body(body).write_to_vec().ok()?;
     let mut head = format!("From: {}\r\n", mailbox(c.from_name.as_deref(), &c.from));
     for (name, field) in [("To", &c.to), ("Cc", &c.cc), ("Bcc", &c.bcc)] {
         if let Some(v) = recipients(field) {
@@ -174,5 +187,5 @@ pub fn build(c: &Composer, date_secs: i64) -> Vec<u8> {
     }
     let mut out = head.into_bytes();
     out.extend(rest);
-    out
+    Some(out)
 }

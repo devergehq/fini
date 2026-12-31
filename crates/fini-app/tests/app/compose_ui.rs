@@ -674,7 +674,7 @@ fn ui_preview_renders_read_only_and_never_rewrites_the_body() {
         let e = eng.borrow();
         let comp = e.composers.values().find(|x| x.subject == "hi there mate").expect("the composer");
         assert_eq!(comp.body, "Hi there buddy!", "the draft's body is the plain text");
-        let raw = String::from_utf8(fini_app::compose::mime::build(comp, 0)).unwrap();
+        let raw = String::from_utf8(fini_app::compose::mime::build(comp, 0).unwrap()).unwrap();
         let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).expect("the MIME parses");
         let plain = parsed.body_text(0).expect("a text/plain part").to_string();
         let html = parsed.body_html(0).expect("a text/html part").to_string();

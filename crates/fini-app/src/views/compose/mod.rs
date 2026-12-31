@@ -22,6 +22,7 @@ use crate::state::text::TextBuffer;
 use crate::views::main::model::Pane;
 use crate::views::probe::Probe;
 use gpui::{canvas, deferred, div, fill, point, px, size, AnyElement, Bounds, ClickEvent, Context, ExternalPaths, Hsla, SharedString, StyledText};
+use fini_core::guard::caught_now;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -127,6 +128,7 @@ fn spelling_menu(t: &Theme, body: &str, m: SpellMenu, cx: &mut Context<MainView>
 
 thread_local! {
     static PREVIEW: RefCell<Option<PreviewCache>> = const { RefCell::new(None) };
+    static PREVIEW_FAILED: Cell<Option<(crate::compose::composer::ComposerId, u64)>> = const { Cell::new(None) };
     static PREVIEW_WIDTH: Cell<f32> = const { Cell::new(0.0) };
 }
 
@@ -142,7 +144,8 @@ struct PreviewCache {
 /// `text/plain` part when sending plain text only. Nothing is fetched: the
 /// signature's logo is a stored image (D175, D183), and the quote's remote
 /// content stays unloaded.
-fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
+/// What the preview shows: its HTML with the pictures, and its text.
+fn preview_parts(c: &Composer) -> (crate::compose::sig_render::Prepared, String) {
     let html = if c.plain_only {
         format!("<pre style=\"white-space:pre-wrap;font:14px -apple-system,sans-serif;margin:0\">{}</pre>", html_escape(&mime::plain_part(c)))
     } else {
@@ -159,18 +162,41 @@ fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
             cids.insert(cid.clone(), a.bytes.clone());
         }
     }
-    let prepared = crate::compose::sig_render::prepare(&html, &c.signature_parts, cids);
+    (crate::compose::sig_render::prepare(&html, &c.signature_parts, cids), mime::plain_part(c))
+}
+
+const NO_PREVIEW: &str = "Fini couldn't show the preview.";
+
+fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
+    let (prepared, plain) = match caught_now(|| preview_parts(c)) {
+        Ok(p) => p,
+        Err(place) => {
+            // Once for a text, not each time it is drawn.
+            if PREVIEW_FAILED.with(|f| f.replace(Some((c.id, c.rev)))) != Some((c.id, c.rev)) {
+                tracing::warn!(place, "compose: the preview could not be built");
+            }
+            return div()
+                .id("compose-preview")
+                .debug_selector(|| "compose-preview".into())
+                .role(Role::Alert)
+                .aria_label(NO_PREVIEW)
+                .w_full()
+                .pt(px(if tight { 10. } else { 20. }))
+                .pb(px(14.))
+                .child(label(t, NO_PREVIEW, "text.primary", "font.ui").debug_selector(|| "compose-no-preview".into()))
+                .into_any_element();
+        }
+    };
     let key = prepared.html.clone();
     let measured = PREVIEW_WIDTH.with(|w| w.get());
     let width = if measured > 0.0 { measured.floor() as u32 } else { 600 };
     let cached = PREVIEW.with(|p| p.borrow().as_ref().filter(|p| p.html == key && p.width == width).map(|p| (p.image.clone(), p.height)));
     let rendered = cached.or_else(|| {
         // The mail as it will be sent: the reader's own stylesheet (D166) is not part of it.
-        let (image, height) = crate::compose::sig_render::render(&prepared, width.max(200), fini_render::render::Scheme::Light, None)?;
+        let (image, height) = caught_now(|| crate::compose::sig_render::render(&prepared, width.max(200), fini_render::render::Scheme::Light, None)).ok()??;
         PREVIEW.with(|p| *p.borrow_mut() = Some(PreviewCache { html: key.clone(), width, image: image.clone(), height }));
         Some((image, height))
     });
-    let plain = mime::plain_part(c);
     let mut d = div()
         .id("compose-preview")
         .debug_selector(|| "compose-preview".into())
@@ -584,7 +610,8 @@ pub fn window_title(w: &WindowModel) -> Option<(String, Option<String>)> {
         }
     };
     let s = w.shared.borrow();
-    Some((title, c.save_status(s.tz_offset_min)))
+    let status = if e.tries_again(id) { Some(crate::compose::rest::TRIES_AGAIN.into()) } else { c.save_status(s.tz_offset_min) };
+    Some((title, status))
 }
 
 fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer, cx: &mut Context<MainView>) -> AnyElement {
