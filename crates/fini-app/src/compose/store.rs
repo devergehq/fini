@@ -13,6 +13,9 @@
 //! of 0.1.45 and before is taken over once. The new file names the old one it
 //! took by its hash until the old one is gone for good, so that no message
 //! counts twice, whatever cuts Fini off.
+//!
+//! A file that is out of date and cannot be written anew is marked by its
+//! permission (D223). A start asks about each of its messages.
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -27,6 +30,11 @@ pub const FILE: &str = "outbox-2.json";
 /// The one before it: a JSON list, with each message as a list of numbers.
 const OLD_FILE: &str = "outbox.json";
 const VERSION: u32 = 2;
+/// The permission of a file that is out of date. A change of permission needs
+/// no room on the disk, and an earlier Fini cannot read such a file.
+const OUT_OF_DATE: u32 = 0o200;
+/// The same, while a start opens it.
+const OPENING: u32 = 0o400;
 
 const SOME_READ: &str = "Fini could not read every message in its Outbox. The file was set aside, not deleted. The messages it could read are still in the Outbox. Any others will not be sent: check Sent in Gmail before you write them again.";
 const NONE_READ: &str = "Fini could not read its Outbox. The file was set aside, not deleted. Messages in it will not be sent: check Sent in Gmail before you write them again.";
@@ -200,6 +208,22 @@ struct Read {
     whole: bool,
 }
 
+/// A message as a file lists it.
+#[derive(PartialEq)]
+struct Listed {
+    account: String,
+    hash: String,
+}
+
+fn listed(s: &StoredSend) -> Listed {
+    Listed { account: s.account.clone(), hash: hash(&s.rfc822) }
+}
+
+/// The provider may have it.
+fn may_have_gone(s: &StoredSend) -> bool {
+    s.state == SendState::Sending || s.unsure_since_ms.is_some()
+}
+
 /// The file for this user only, written atomically (temp file then rename).
 pub struct JsonFileStore {
     path: PathBuf,
@@ -208,6 +232,13 @@ pub struct JsonFileStore {
     took: RefCell<Option<String>>,
     /// The file could be neither read nor set aside: this run does not touch it.
     left_alone: Cell<bool>,
+    /// What the files list, each with whether they say that it may have gone.
+    /// `None`: not known, which counts as out of date.
+    lists: RefCell<Option<Vec<(Listed, bool)>>>,
+    /// The files are marked as out of date.
+    marked: Cell<bool>,
+    /// Marks a file as out of date, for good.
+    pub mark_file: Rc<dyn Fn(&Path) -> io::Result<()>>,
     /// Makes a folder's renames and deletions last through a power cut.
     pub sync_folder: Rc<dyn Fn(&Path) -> io::Result<()>>,
 }
@@ -220,6 +251,9 @@ impl JsonFileStore {
             path,
             took: RefCell::default(),
             left_alone: Cell::default(),
+            lists: RefCell::default(),
+            marked: Cell::default(),
+            mark_file: Rc::new(mark),
             sync_folder: Rc::new(|d| std::fs::File::open(d)?.sync_all()),
         }
     }
@@ -280,6 +314,59 @@ impl JsonFileStore {
         Ok(())
     }
 
+    /// The files now say what the Outbox says.
+    fn up_to_date(&self, all: &[StoredSend]) {
+        *self.lists.borrow_mut() = Some(all.iter().map(|s| (listed(s), may_have_gone(s))).collect());
+        self.marked.set(false);
+        self.open_copies();
+    }
+
+    /// The files list a message that is not in the Outbox any more, or do not
+    /// say of one that it may have gone.
+    fn out_of_date(&self, all: &[StoredSend]) -> bool {
+        let lists = self.lists.borrow();
+        let Some(lists) = lists.as_ref() else { return true };
+        let now: Vec<(Listed, bool)> = all.iter().map(|s| (listed(s), may_have_gone(s))).collect();
+        lists.iter().any(|(m, said)| now.iter().find(|(n, _)| n == m).is_none_or(|(_, gone)| *gone && !said))
+    }
+
+    /// The save failed: mark the files if they are out of date. The old one is
+    /// first; with either marked, a start asks about the messages of both.
+    fn mark_files(&self, all: &[StoredSend]) {
+        if self.marked.get() || !self.out_of_date(all) {
+            return;
+        }
+        for p in [&self.old, &self.path] {
+            if !p.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            if let Err(e) = (self.mark_file)(p) {
+                // The next save that fails tries again.
+                tracing::warn!(kind = ?e.kind(), "outbox: the file is out of date and could not be marked");
+                return;
+            }
+        }
+        self.marked.set(true);
+        tracing::info!("outbox: the file is out of date, and marked");
+    }
+
+    /// A copy set aside is the same file as the damaged one, so it has its
+    /// mark too. Once it is a file of its own, the person can open it again.
+    fn open_copies(&self) {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| p.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+        let in_use = [id(&self.path), id(&self.old)];
+        for of in [&self.path, &self.old] {
+            for copy in super::kept::aside_names(of).take_while(|p| p.symlink_metadata().is_ok()) {
+                if is_marked(&copy) && !in_use.contains(&id(&copy)) {
+                    if let Err(e) = set_mode(&copy, 0o600) {
+                        tracing::warn!(kind = ?e.kind(), "outbox: a copy set aside keeps its mark");
+                    }
+                }
+            }
+        }
+    }
+
     /// The new file has the old one's messages: the old one goes, once the new
     /// one is sure to stay.
     fn drop_old(&self) -> io::Result<()> {
@@ -292,6 +379,9 @@ impl JsonFileStore {
 impl SendStore for JsonFileStore {
     fn load(&self) -> Loaded {
         self.left_alone.set(false);
+        self.marked.set(false);
+        *self.lists.borrow_mut() = None;
+        let marked = is_marked(&self.path) || is_marked(&self.old);
         let (new, old) = match (read(&self.path), read(&self.old)) {
             (Ok(new), Ok(old)) => (new, old),
             // It may be whole: the next start tries again.
@@ -310,15 +400,19 @@ impl SendStore for JsonFileStore {
             }
         }
 
-        let changed = new_damaged || old.is_some() || taken;
+        let changed = new_damaged || old.is_some() || taken || marked;
         let new_took = new.as_ref().and_then(|n| n.took.clone());
         // A whole new file that names no old one was done with the change: an
         // old file beside it is an older Fini's own, and is added. In any other
-        // case each file may list a message that was sent from the other.
-        let ask = old.is_some() && new.as_ref().is_some_and(|n| !n.whole || n.took.is_some());
+        // case each file may list a message that was sent from the other. One
+        // that is marked may list what was sent, or taken back, since.
+        let ask = marked || old.is_some() && new.as_ref().is_some_and(|n| !n.whole || n.took.is_some());
         let mut sends = new.map(|n| n.sends).unwrap_or_default();
         for s in old.map(|o| o.sends).unwrap_or_default() {
             add(&mut sends, s);
+        }
+        if !marked {
+            *self.lists.borrow_mut() = Some(sends.iter().map(|s| (listed(s), may_have_gone(s))).collect());
         }
         if ask {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -340,6 +434,7 @@ impl SendStore for JsonFileStore {
                 tracing::warn!(kind = ?e.kind(), "outbox: the file could not be written");
             }
         }
+        self.open_copies();
         let say = (new_damaged || old_damaged).then_some(if sends.is_empty() { NONE_READ } else { SOME_READ });
         Loaded { sends, say }
     }
@@ -350,7 +445,12 @@ impl SendStore for JsonFileStore {
         }
         if let Err(e) = self.write(all) {
             // No file says the same as one without a message.
-            return if all.is_empty() { self.delete(&e) } else { Err(e) };
+            let r = if all.is_empty() { self.delete(&e) } else { Err(e) };
+            match &r {
+                Ok(()) => self.up_to_date(all),
+                Err(_) => self.mark_files(all),
+            }
+            return r;
         }
         if self.took.borrow().is_some() {
             // The messages are saved. What fails from here on waits for the
@@ -363,6 +463,7 @@ impl SendStore for JsonFileStore {
                 tracing::warn!(kind = ?e.kind(), "outbox: the change from the old file is not finished");
             }
         }
+        self.up_to_date(all);
         Ok(())
     }
 
@@ -374,11 +475,36 @@ impl SendStore for JsonFileStore {
 
 /// `None` when there is no file.
 fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(b) => Ok(Some(b)),
+    let file = if is_marked(path) {
+        // It has its mark at every moment.
+        set_mode(path, OPENING)?;
+        let file = std::fs::File::open(path);
+        set_mode(path, OUT_OF_DATE)?;
+        file
+    } else {
+        std::fs::File::open(path)
+    };
+    let mut out = vec![];
+    match file.and_then(|mut f| io::Read::read_to_end(&mut f, &mut out)) {
+        Ok(_) => Ok(Some(out)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+}
+
+/// The file is marked as out of date (D223).
+fn is_marked(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && [OUT_OF_DATE, OPENING].contains(&(m.permissions().mode() & 0o777)))
+}
+
+fn mark(path: &Path) -> io::Result<()> {
+    set_mode(path, OUT_OF_DATE)?;
+    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 /// It is not there any more.

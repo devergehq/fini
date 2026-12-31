@@ -74,9 +74,22 @@ fn hash(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a file says, also when it is marked as out of date. It keeps its mark.
+pub(crate) fn bytes(p: &Path) -> Vec<u8> {
+    let had = mode_of(p);
+    mode(p, 0o600);
+    let b = std::fs::read(p).unwrap();
+    mode(p, had);
+    b
+}
+
+fn mode_of(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
 /// The old file the new one names now, if it does.
 fn took(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    let text = String::from_utf8(bytes(&dir.join(FILE))).unwrap();
     let head: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     head.get("took").map(|t| t.as_str().unwrap().to_string())
 }
@@ -674,7 +687,7 @@ fn cmp_31_a_file_is_not_deleted_while_a_message_is_left() {
     let store = full(dir.path(), &["one", "two"].map(message));
     let before = std::fs::read(dir.path().join(FILE)).unwrap();
     assert!(store.save(&[message("two")]).is_err());
-    assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), before);
+    assert_eq!(bytes(&dir.path().join(FILE)), before);
 }
 
 /// A file that is left alone is not deleted either.
@@ -755,4 +768,374 @@ fn cmp_31_a_deletion_that_fails_is_a_failed_save() {
     let mut store = full(dir.path(), &[message("one")]);
     store.sync_folder = Rc::new(|_| Err(std::io::Error::other("no sync")));
     assert!(store.save(&[]).is_err());
+}
+
+/// Two messages are read from `files`, no save works, and "one" is discarded.
+/// At the next start "two" is there, once, and "one" is not sent.
+fn discarded_before_the_next_start(files: &[&str], state: SendState) {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let all = ["one", "two"].map(|w| StoredSend { next_try_ms: NOW + 50_000, state: state.clone(), ..message(w) });
+    no_room(dir.path());
+    for f in files {
+        // With two files, each has one of the messages.
+        let part: &[StoredSend] = match (files.len(), *f) {
+            (1, _) => &all,
+            (_, OLD) => &all[..1],
+            _ => &all[1..],
+        };
+        let bytes = if *f == OLD { old_file(part) } else { new_file(part, None) };
+        std::fs::write(dir.path().join(f), bytes).unwrap();
+    }
+    let s = start(&env, dir.path(), NOW);
+    assert_eq!(sent(&env), Vec::<String>::new(), "{files:?}: nothing is due");
+    let key = s.eng.borrow().sends.iter().find(|m| m.snapshot.subject == "one").unwrap().key.clone();
+    s.eng.borrow_mut().outbox_action(&key, "discard");
+    assert_eq!(s.subjects(), ["two"], "{files:?}");
+    assert!(s.eng.borrow().save_failed, "{files:?}");
+    drop(s);
+    std::fs::remove_dir(dir.path().join("outbox-2.tmp")).unwrap();
+    let s = start(&env, dir.path(), NOW + 1_000);
+    for _ in 0..3 {
+        s.eng.borrow_mut().advance(120_000);
+        s.go(&env);
+    }
+    let sent = sent(&env);
+    let two = sent.iter().chain(&s.subjects()).filter(|w| *w == "two").count();
+    assert_eq!(two, 1, "{files:?}: the other message is there once");
+    assert!(!sent.contains(&"one".to_string()), "{files:?}: discarded, so not sent");
+}
+
+fn queued() -> SendState {
+    SendState::Queued { error: "Offline — will send".into() }
+}
+
+#[test]
+fn cmp_31_a_discard_holds_with_the_file_of_0_1_45() {
+    discarded_before_the_next_start(&[OLD], queued());
+}
+
+#[test]
+fn cmp_31_a_discard_holds_with_both_files() {
+    discarded_before_the_next_start(&[OLD, FILE], queued());
+}
+
+/// The same when the file has it as on its way.
+#[test]
+fn cmp_31_a_discard_holds_when_the_file_has_it_on_its_way() {
+    discarded_before_the_next_start(&[FILE], SendState::Sending);
+}
+
+// ------------------------- a file marked as out of date (D223)
+
+const MARK: u32 = 0o200;
+
+fn waits(w: &str) -> StoredSend {
+    StoredSend { next_try_ms: NOW + 50_000, state: queued(), ..message(w) }
+}
+
+fn room(dir: &Path) {
+    std::fs::remove_dir(dir.join("outbox-2.tmp")).unwrap();
+}
+
+/// A store that counts how often it marks a file, and fails to `fails` times.
+fn counting(dir: &Path, fails: usize) -> (JsonFileStore, Rc<Cell<usize>>) {
+    let mut store = JsonFileStore::new(dir.join(FILE));
+    let (calls, n) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (seen, does) = (calls.clone(), store.mark_file.clone());
+    store.mark_file = Rc::new(move |p| {
+        seen.set(seen.get() + 1);
+        n.set(n.get() + 1);
+        if n.get() <= fails { Err(std::io::Error::other("no")) } else { does(p) }
+    });
+    (store, calls)
+}
+
+/// Nothing is sent, however long Fini waits, and it asks about each message.
+fn asks_about(env: &Env, s: &Start, subjects: &[&str]) {
+    s.eng.borrow_mut().advance(1_000_000);
+    s.go(env);
+    assert_eq!(sent(env), Vec::<String>::new());
+    assert_eq!(s.subjects(), subjects);
+    assert_eq!(s.statuses(), vec![ASKS; subjects.len()]);
+    assert!(question::over(&s.window()).unwrap().name.starts_with("overdue-sheet "));
+}
+
+/// At every start until there is room, and after the file was written anew,
+/// also when nobody has answered.
+#[test]
+fn cmp_31_fini_asks_about_the_messages_of_a_marked_file() {
+    for m in [MARK, 0o400] {
+        for file in [OLD, FILE] {
+            let (env, dir) = (env(), tempfile::tempdir().unwrap());
+            let all = ["one", "two"].map(message);
+            let (path, content) = (dir.path().join(file), if file == OLD { old_file(&all) } else { new_file(&all, None) });
+            std::fs::write(&path, &content).unwrap();
+            mode(&path, m);
+            no_room(dir.path());
+            for at in [NOW, NOW + 1_000] {
+                asks_about(&env, &start(&env, dir.path(), at), &["one", "two"]);
+                assert_eq!((mode_of(&path), bytes(&path)), (MARK, content.clone()), "{file}: still marked, and as it was");
+            }
+            room(dir.path());
+            std::fs::write(dir.path().join("outbox-2.tmp"), "half of a new file").unwrap();
+            let s = start(&env, dir.path(), NOW + 2_000);
+            assert_eq!((names(dir.path()), mode_of(&dir.path().join(FILE))), (vec![FILE.to_string()], 0o600), "{file}: written anew at once");
+            asks_about(&env, &s, &["one", "two"]);
+            asks_about(&env, &start(&env, dir.path(), NOW + 3_000), &["one", "two"]);
+        }
+    }
+}
+
+/// Cut off between the two files: with either marked, Fini asks about both.
+#[test]
+fn cmp_31_one_marked_file_of_two_is_enough_to_ask() {
+    for file in [OLD, FILE] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join(FILE), new_file(&[message("one")], None)).unwrap();
+        std::fs::write(dir.path().join(OLD), old_file(&[message("two")])).unwrap();
+        mode(&dir.path().join(file), MARK);
+        asks_about(&env, &start(&env, dir.path(), NOW), &["one", "two"]);
+        assert_eq!(names(dir.path()), [FILE]);
+    }
+}
+
+/// The old file whose messages the new one has is not read, marked or not.
+#[test]
+fn cmp_31_a_marked_file_still_names_the_old_one() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let old = old_file(&["one", "two"].map(message));
+    std::fs::write(dir.path().join(OLD), &old).unwrap();
+    std::fs::write(dir.path().join(FILE), new_file(&[message("two")], Some(&old))).unwrap();
+    for f in [OLD, FILE] {
+        mode(&dir.path().join(f), MARK);
+    }
+    asks_about(&env, &start(&env, dir.path(), NOW), &["two"]);
+}
+
+/// A save that works writes a new file, without a mark.
+#[test]
+fn cmp_31_a_save_that_works_takes_the_mark_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(FILE);
+    let store = full(dir.path(), &["one", "two"].map(waits));
+    assert!(store.save(&[waits("two")]).is_err());
+    assert_eq!(mode_of(&file), MARK);
+    room(dir.path());
+    store.save(&[waits("two")]).unwrap();
+    assert_eq!(mode_of(&file), 0o600);
+    let loaded = JsonFileStore::new(file).load().sends;
+    assert_eq!(loaded, [waits("two")], "as it was saved");
+}
+
+/// A file that lists every message as it is stays unmarked: one was added, or
+/// the person went offline.
+#[test]
+fn cmp_31_a_file_that_lists_every_message_is_not_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = full(dir.path(), &[message("one"), StoredSend { state: SendState::Sending, ..message("two") }]);
+    let offline = StoredSend { state: queued(), ..message("one") };
+    let on_its_way = StoredSend { state: SendState::Sending, ..message("two") };
+    assert!(store.save(&[offline.clone(), on_its_way.clone(), message("three")]).is_err());
+    assert_ne!(mode_of(&dir.path().join(FILE)), MARK);
+    // It does not say that "one" is on its way.
+    assert!(store.save(&[StoredSend { state: SendState::Sending, ..offline }, on_its_way]).is_err());
+    assert_eq!(mode_of(&dir.path().join(FILE)), MARK);
+}
+
+/// What the file says is not known: it counts as out of date.
+#[test]
+fn cmp_31_a_file_that_was_not_read_counts_as_out_of_date() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), new_file(&[message("one")], None)).unwrap();
+    no_room(dir.path());
+    assert!(JsonFileStore::new(dir.path().join(FILE)).save(&[message("one")]).is_err());
+    assert_eq!(mode_of(&dir.path().join(FILE)), MARK);
+}
+
+/// The file has its mark before the provider gets the message.
+#[test]
+fn cmp_31_the_mark_comes_before_the_send() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join(FILE), new_file(&["one", "two"].map(waits), None)).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    no_room(dir.path());
+    s.eng.borrow_mut().advance(50_000);
+    compose::tick_engine(&s.shared, &s.eng);
+    assert_eq!((mode_of(&dir.path().join(FILE)), sent(&env).len()), (MARK, 0));
+    s.go(&env);
+    assert_eq!(sent(&env), ["one", "two"]);
+}
+
+/// Once is enough: later saves that fail leave the marked file alone.
+#[test]
+fn cmp_31_a_file_is_marked_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), new_file(&["one", "two", "three"].map(waits), None)).unwrap();
+    let (store, calls) = counting(dir.path(), 0);
+    store.load();
+    no_room(dir.path());
+    for left in [&["two", "three"][..], &["two", "three"], &["three"]] {
+        let left: Vec<StoredSend> = left.iter().map(|w| waits(w)).collect();
+        assert!(store.save(&left).is_err());
+    }
+    assert_eq!((calls.get(), mode_of(&dir.path().join(FILE))), (1, MARK));
+    // A new file needs a mark of its own.
+    room(dir.path());
+    store.save(&["two", "three"].map(waits)).unwrap();
+    no_room(dir.path());
+    assert!(store.save(&[waits("three")]).is_err());
+    assert_eq!((calls.get(), mode_of(&dir.path().join(FILE))), (2, MARK));
+}
+
+/// The mark fails: Fini goes on, sends, and tries again at the next save.
+#[test]
+fn cmp_31_a_mark_that_fails_is_tried_again() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let file = dir.path().join(FILE);
+    let later = StoredSend { next_try_ms: NOW + 500_000, ..waits("two") };
+    std::fs::write(&file, new_file(&[waits("one"), later], None)).unwrap();
+    let (store, calls) = counting(dir.path(), 1);
+    let s = start_with(&env, store, NOW);
+    no_room(dir.path());
+    s.eng.borrow_mut().advance(50_000);
+    compose::tick_engine(&s.shared, &s.eng);
+    assert_eq!((calls.get(), mode_of(&file)), (1, 0o600));
+    s.go(&env);
+    assert_eq!(sent(&env), ["one"], "the send goes on");
+    assert_eq!((calls.get(), mode_of(&file)), (2, MARK));
+    assert!(s.eng.borrow().save_failed);
+}
+
+/// A file left alone gets no mark, and permission 000 is none.
+#[test]
+fn cmp_31_a_file_left_alone_is_not_marked() {
+    for file in [OLD, FILE] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let path = dir.path().join(file);
+        let content = if file == OLD { old_file(&[message("one")]) } else { new_file(&[message("one")], None) };
+        std::fs::write(&path, &content).unwrap();
+        mode(&path, 0);
+        let (store, calls) = counting(dir.path(), 0);
+        let s = start_with(&env, store, NOW);
+        assert_eq!(s.told(), [LEFT]);
+        s.send("later");
+        s.go(&env);
+        s.eng.borrow_mut().save_failed = false;
+        let key = s.eng.borrow().sends[0].key.clone();
+        s.eng.borrow_mut().outbox_action(&key, "discard");
+        assert!(s.eng.borrow().save_failed);
+        assert_eq!((calls.get(), mode_of(&path), names(dir.path())), (0, 0, vec![file.to_string()]));
+        // Once it can be read, its message goes as ever.
+        mode(&path, 0o600);
+        start(&env, dir.path(), NOW + 1_000);
+        assert_eq!(sent(&env), ["one"], "{file}");
+    }
+}
+
+/// No message is left, and the file can be neither written nor deleted.
+#[test]
+fn cmp_31_a_file_that_cannot_be_deleted_is_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), new_file(&[waits("one")], None)).unwrap();
+    let store = JsonFileStore::new(dir.path().join(FILE));
+    store.load();
+    mode(dir.path(), 0o500);
+    let r = store.save(&[]);
+    mode(dir.path(), 0o700);
+    assert!(r.is_err());
+    assert_eq!(mode_of(&dir.path().join(FILE)), MARK);
+}
+
+/// The copy set aside of a marked file is the same file until there is a new
+/// one. From then on the person can open it.
+#[test]
+fn cmp_31_the_copy_of_a_marked_file_can_be_opened() {
+    for file in [OLD, FILE] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let whole = if file == OLD { old_file(&["one", "two"].map(message)) } else { new_file(&["one", "two"].map(message), None) };
+        let cut = &whole[..whole.len() - 40];
+        let path = dir.path().join(file);
+        std::fs::write(&path, cut).unwrap();
+        mode(&path, MARK);
+        no_room(dir.path());
+        let s = start(&env, dir.path(), NOW);
+        asks_about(&env, &s, &["one"]);
+        let copy = aside(dir.path())[0].clone();
+        assert_eq!((mode_of(&copy), mode_of(&path)), (MARK, MARK), "{file}: one file with two names");
+        room(dir.path());
+        asks_about(&env, &start(&env, dir.path(), NOW + 1_000), &["one"]);
+        assert_eq!(aside(dir.path()), [copy.clone()]);
+        assert_eq!((mode_of(&copy), std::fs::read(&copy).unwrap()), (0o600, cut.to_vec()), "{file}");
+    }
+}
+
+/// Cut off between the new file and that: the next start does it, and so does
+/// the next save.
+#[test]
+fn cmp_31_a_copy_that_kept_its_mark_is_opened_later() {
+    for at_start in [true, false] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        std::fs::write(dir.path().join(FILE), new_file(&[waits("one")], None)).unwrap();
+        let copy = dir.path().join("outbox-2.unreadable-1.json");
+        let make = || {
+            std::fs::write(&copy, "{ not json").unwrap();
+            mode(&copy, MARK);
+        };
+        if at_start {
+            make();
+        }
+        let store = JsonFileStore::new(dir.path().join(FILE));
+        store.load();
+        if !at_start {
+            make();
+            store.save(&[waits("one")]).unwrap();
+        }
+        assert_eq!(std::fs::read(&copy).unwrap(), b"{ not json", "at a start: {at_start}");
+        let s = start(&env, dir.path(), NOW);
+        assert_eq!((s.told(), s.statuses().len()), (vec![], 1), "the copy says nothing about the Outbox");
+        assert_ne!(s.statuses(), [ASKS]);
+    }
+}
+
+/// An account is removed while no save works: that is not done until a start
+/// has room, and then its messages are gone and the other account's are asked
+/// about.
+#[test]
+fn sec_29_a_removal_with_a_marked_file_is_finished_later() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let me = AccountId::new("me");
+    let other = StoredSend { account: "dev".into(), ..waits("two") };
+    std::fs::write(dir.path().join(FILE), new_file(&[waits("one"), other], None)).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    no_room(dir.path());
+    assert!(!s.eng.borrow_mut().remove_account(&me).written);
+    assert_eq!(mode_of(&dir.path().join(FILE)), MARK);
+    room(dir.path());
+    let s = start(&env, dir.path(), NOW + 1_000);
+    assert!(s.eng.borrow_mut().finish_removal(&me).written);
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    assert!(!text.contains("\"subject\":\"one\"") && names(dir.path()) == [FILE]);
+    asks_about(&env, &s, &["two"]);
+    assert!(env.sent(&env.dev).is_empty());
+}
+
+/// A start writes a marked file anew as it reads it. Without room the file
+/// has its mark all the time, not only once it is marked again.
+#[test]
+fn cmp_31_a_start_writes_a_marked_file_anew_or_leaves_its_mark() {
+    for has_room in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, new_file(&[waits("one")], None)).unwrap();
+        mode(&file, MARK);
+        if !has_room {
+            no_room(dir.path());
+        }
+        let (store, _) = counting(dir.path(), usize::MAX);
+        assert!(store.load().sends[0].asks_if_sent());
+        assert_eq!(mode_of(&file), if has_room { 0o600 } else { MARK });
+        if has_room {
+            assert!(JsonFileStore::new(file).load().sends[0].asks_if_sent(), "and says so");
+        }
+    }
 }

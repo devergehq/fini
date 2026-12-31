@@ -518,7 +518,7 @@ impl Synced {
         self.settings.save(&self.dir()).unwrap();
     }
     fn has(&self, words: &str) -> bool {
-        [self.outbox(), self.drafts()].iter().any(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(words)))
+        [self.outbox(), self.drafts()].iter().any(|p| p.exists() && String::from_utf8_lossy(&crate::outbox_file::bytes(p)).contains(words))
     }
     fn token(&self, a: &AccountId) -> bool {
         self.e.secrets.get(&fini_sync::google_refresh_token_key(a)).unwrap().is_some()
@@ -700,7 +700,14 @@ async fn sec_29_texts_that_could_not_be_deleted_keep_the_mark() {
     s.finish(&start, &s.e.connector).await;
     assert!(s.has("send-pat") && s.rows() == 0);
     assert_eq!(s.file().removing.len(), 1);
-    s.finish(&s.start(), &s.e.connector).await;
+    let start = s.start();
+    assert!(!s.has("send-pat"), "before anything can be sent");
+    // The Outbox's file was out of date (D223), so Fini says that it cannot
+    // tell what became of the message. The person reads it.
+    let lines = start.shared.borrow().mailbox.notices.clone();
+    assert_eq!(lines, ["Fini could not confirm that a message from pat@example.com was sent. Check Sent in Gmail."]);
+    leaving::read(&mut start.shared.borrow_mut().settings, &lines[0]);
+    s.finish(&start, &s.e.connector).await;
     s.all_gone("when the files can be written");
 }
 
