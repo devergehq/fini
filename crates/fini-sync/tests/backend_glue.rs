@@ -586,3 +586,28 @@ async fn tri_24_an_outbox_of_an_older_fini_is_sent_and_a_refusal_survives_a_rela
     let (_store, sync) = launch(&e, &mock, &clock, None);
     assert!(sync.rejections().is_empty(), "said once");
 }
+
+/// Mail a command takes in (D240): added where the account has none, with its row
+/// in the core store; what is here stays, and a removed account gets nothing.
+#[tokio::test]
+async fn src_11_messages_are_added_only_where_there_is_none() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let e = env();
+    let mock = mock_with_token(&e).await;
+    let (store, mut sync) = launch(&e, &mock, &ManualClock::new(T0), None);
+    sync.tick().await;
+    let (a, on) = (AccountId::new("pat"), Arc::new(AtomicBool::new(true)));
+    let held = SyncStore::messages(&*store, &a)[0].clone();
+    let mut other = held.clone();
+    other.snippet = "another".into();
+    let mut new = other.clone();
+    new.provider_message_id = "new-1".into();
+    store.add_messages(&a, vec![other, new.clone()], &on).unwrap();
+    assert_eq!(SyncStore::message(&*store, &a, &held.provider_message_id), Some(held));
+    assert_eq!(SyncStore::message(&*store, &a, "new-1"), Some(new.clone()));
+    assert!(store.message(&a, &"new-1".into()).unwrap().is_some());
+    on.store(false, Ordering::SeqCst);
+    new.provider_message_id = "new-2".into();
+    store.add_messages(&a, vec![new], &on).unwrap();
+    assert_eq!(SyncStore::message(&*store, &a, "new-2"), None);
+}

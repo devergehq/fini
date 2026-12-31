@@ -66,8 +66,8 @@ Key bindings are owned by `09-keyboard-commands.md` (D29), which is the single s
 | Command | Gmail effect | Reversal |
 |---|---|---|
 | Done | `threads.modify` remove `INBOX` | add `INBOX` |
-| Star | toggle `STARRED` on the latest message | toggle back |
-| Mark read / unread | toggle `UNREAD` (mark read removes it from every message of the thread; mark unread adds it to the latest message) | toggle back |
+| Star | toggle `STARRED` on the latest message that is not a draft (D241) | toggle back |
+| Mark read / unread | toggle `UNREAD` (mark read removes it from every message of the thread; mark unread adds it to the latest message that is not a draft, D241) | toggle back |
 | Snooze… | add `Fini/Snoozed`, remove `INBOX`; due time stored (see REQ-TRI-21) | remove `Fini/Snoozed`, add `INBOX` |
 | Mute thread | add `Fini/Muted`, remove `INBOX` | remove `Fini/Muted`, add `INBOX` |
 | Reclassify… (then choose class 1–4) | replace `Fini/<class>` | restore previous class label |

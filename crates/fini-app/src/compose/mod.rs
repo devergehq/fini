@@ -156,6 +156,7 @@ pub fn keep_drafts(cx: &mut gpui::App, shared: &SharedRef, path: std::path::Path
     let results = results(cx);
     let (at_quit, r) = (shared.clone(), results.clone());
     cx.on_app_quit(move |cx| {
+        at_quit.borrow().when_here.log_at_quit();
         if let Err(e) = quit::before_quit(cx, &at_quit, &r, quit::WAIT) {
             tracing::error!(kind = ?e.kind(), "quit: a draft was neither saved nor kept");
         }
@@ -1060,6 +1061,9 @@ impl ComposeArea {
         };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
         undoable(w, eng, &account, &key, release);
+        if let Some(t) = thread.as_ref().filter(|_| and_done && done.is_none()) {
+            crate::inbox::when_here::done_later(w, &account, t, &key);
+        }
         Self::clear_marker(w, &thread);
         self.close_host(w);
         countdown(w, eng, true);

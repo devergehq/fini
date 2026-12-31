@@ -1446,6 +1446,20 @@ impl AccountSync {
         }
     }
 
+    /// Asks for these again: they came past the history, which may have told
+    /// of a change to them while they were on their way.
+    pub fn ask_again(&mut self, ids: impl IntoIterator<Item = String>) {
+        let before = self.unlisted.len();
+        for id in ids {
+            if !self.unlisted.contains(&id) {
+                self.unlisted.push_back(id);
+            }
+        }
+        if self.unlisted.len() > before {
+            self.save_unlisted();
+        }
+    }
+
     /// The provider deleted a message: it leaves the store, and its source
     /// this Mac.
     fn forget_message(&mut self, id: String) {

@@ -145,7 +145,7 @@ pub fn ensure_all(cx: &mut gpui::App) {
     for win in cx.windows() {
         let Some(h) = win.downcast::<crate::views::main::MainView>() else { continue };
         let _ = h.update(cx, |v, window, cx| {
-            if super::reply::reply_when_here(&mut v.model) {
+            if super::reply::reply_when_here(&mut v.model) | crate::inbox::when_here::run_what_is_here(&mut v.model) {
                 v.after_change(window, cx);
             }
             if !matches!(v.model.view, crate::state::mailbox::View::Search(_)) {

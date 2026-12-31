@@ -19,6 +19,7 @@ pub mod offline;
 pub mod runtime;
 pub mod saved;
 pub mod search;
+pub mod take_in;
 pub mod waiting;
 
 pub use engine::{Cmd, Hub, Integration, Notifier, OutboxSink, PlatformNotifier, RecordingNotifier};

@@ -25,7 +25,7 @@ pub enum TriageAction {
     ToggleStar,
     /// Remove `UNREAD` from every message.
     MarkRead,
-    /// Add `UNREAD` to the latest message.
+    /// Add `UNREAD` to the latest message that is not a draft, if there is one.
     MarkUnread,
     /// Add `Fini/Snoozed`, remove `INBOX`.
     Snooze { until_ms: i64 },
@@ -72,7 +72,9 @@ impl TriageAction {
     /// Plan this action on one thread's messages (oldest first). Returns
     /// only effective deltas; an empty result means nothing changes.
     pub fn plan(&self, messages: &[Message]) -> Vec<LabelDelta> {
-        let latest = messages.iter().max_by_key(|m| m.date_ms);
+        // The newest that is not a draft, else the newest of all (D241).
+        let draft = |m: &Message| m.labels.contains(&Label::Draft) && !m.is_sent();
+        let latest = messages.iter().max_by_key(|m| (!draft(m), m.date_ms));
         let mut out = Vec::new();
         let mut each = |m: &Message, add: &[Label], remove: &[Label]| {
             let d = LabelDelta::effective(m, add, remove);
@@ -222,6 +224,40 @@ mod tests {
         let star = TriageAction::ToggleStar.plan(&msgs);
         assert_eq!(star.len(), 1);
         assert_eq!(star[0].message, MessageId::new("b"));
+    }
+
+    /// D241: a newer draft is not what Star and Mark unread mean; with nothing
+    /// but a draft, it is. Undo gives back exactly what was changed.
+    #[test]
+    fn star_and_unread_hit_the_newest_that_is_not_a_draft() {
+        let undone = |act: &TriageAction, before: &[Message]| {
+            let (mut msgs, plan) = (before.to_vec(), act.plan(before));
+            apply_all(&mut msgs, &plan);
+            let changed: Vec<String> = msgs.iter().zip(before).filter(|(a, b)| a != b).map(|(m, _)| m.id.to_string()).collect();
+            apply_all(&mut msgs, &plan.iter().map(LabelDelta::inverse).collect::<Vec<_>>());
+            assert_eq!(msgs, before, "{act:?}: undone");
+            changed
+        };
+        let mut mail = thread();
+        mail.iter_mut().for_each(|m| m.labels.retain(|l| *l != Label::Unread));
+        let newest = mail.iter().map(|m| m.date_ms).max().unwrap();
+        let mut draft = mail[0].clone();
+        (draft.id, draft.date_ms, draft.labels) = (MessageId::new("draft"), newest + 1, [Label::Draft].into());
+        for act in [TriageAction::ToggleStar, TriageAction::MarkUnread] {
+            let with_draft: Vec<Message> = mail.iter().cloned().chain([draft.clone()]).collect();
+            assert_eq!(undone(&act, &with_draft), ["b"], "{act:?}");
+            assert_eq!(undone(&act, std::slice::from_ref(&draft)), ["draft"], "{act:?}: nothing else there");
+            // Sent, and Gmail's DRAFT is still on it: it is mail.
+            let mut sent = draft.clone();
+            sent.labels.insert(Label::Sent);
+            assert_eq!(undone(&act, &[mail[0].clone(), sent]), ["draft"], "{act:?}: sent");
+        }
+        // A star on any message, a draft too, is taken off all.
+        let mut starred = draft.clone();
+        starred.labels.insert(Label::Starred);
+        let mut first = mail[0].clone();
+        first.labels.insert(Label::Starred);
+        assert_eq!(undone(&TriageAction::ToggleStar, &[first, starred]).len(), 2);
     }
 
     #[test]

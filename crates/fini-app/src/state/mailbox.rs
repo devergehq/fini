@@ -1325,7 +1325,14 @@ impl Mailbox {
         for id in threads {
             let Some(t) = self.thread(id) else { continue };
             let account = t.account_id.clone();
-            let msgs: Vec<Message> = self.thread_messages(id).into_iter().cloned().collect();
+            let mut msgs: Vec<Message> = self.thread_messages(id).into_iter().cloned().collect();
+            // Fini's own marker sits on received mail too: only a draft is planned as one.
+            for m in &mut msgs {
+                match self.is_draft(m) {
+                    true => drop(m.labels.insert(Label::Draft)),
+                    false => drop(m.labels.remove(&Label::Draft)),
+                }
+            }
             for d in plan(&msgs) {
                 deltas.push((account.clone(), d));
             }
@@ -1533,6 +1540,31 @@ mod newest_mail {
         assert_eq!(newest(&mb, &t), first, "ended here a moment ago");
         mb.messages.get_mut(&MessageId::new("mine")).unwrap().labels.insert(Label::Sent);
         assert_eq!(newest(&mb, &t), "mine", "sent");
+    }
+
+    /// Star and Mark unread mean the same message as the other commands (D241),
+    /// and one undo leaves the labels as they were.
+    #[test]
+    fn tri_22_the_marker_of_a_reply_does_not_decide_what_is_starred() {
+        for (action, label) in [(TriageAction::ToggleStar, Label::Starred), (TriageAction::MarkUnread, Label::Unread)] {
+            let hit = |mb: &mut Mailbox, t: &ThreadId| -> Vec<String> {
+                mb.thread(t).unwrap().messages.clone().iter().for_each(|m| mb.messages.get_mut(m).unwrap().labels.retain(|l| *l != label));
+                let before = mb.messages.clone();
+                assert!(mb.triage(action.clone(), std::slice::from_ref(t)));
+                let hit = mb.thread_messages(t).iter().filter(|m| m.labels.contains(&label)).map(|m| m.id.to_string()).collect();
+                mb.undo();
+                assert_eq!(mb.messages, before, "{action:?}: undone");
+                hit
+            };
+            let (mut mb, t) = two(&[]);
+            mb.mark_drafts(DraftMarks { ended: [].into(), replies: [(AccountId::new("a"), t.clone())].into() });
+            assert_eq!(hit(&mut mb, &t), ["mine"], "{action:?}: marked, and still mail");
+            let (mut mb, t) = two(&[Label::Draft]);
+            let first = mb.thread(&t).unwrap().messages[0].to_string();
+            assert_eq!(hit(&mut mb, &t), [first.clone()], "{action:?}: a draft");
+            mb.mark_drafts(DraftMarks { ended: [MessageId::new("mine")].into(), replies: [].into() });
+            assert_eq!(hit(&mut mb, &t), [first], "{action:?}: ended here a moment ago");
+        }
     }
 
     /// The menus' states are those of the message the commands act on.
