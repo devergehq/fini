@@ -4,7 +4,8 @@
 # target/drive.
 #
 #   scripts/drive.sh start [--fresh]     build and start the copy
-#   scripts/drive.sh menus               list its menu items: top|item|enabled
+#   scripts/drive.sh menus               list its menu items: top|item|enabled (most are
+#                                        off while it is not in front)
 #   scripts/drive.sh menu "File" "Close" click a menu item
 #   scripts/drive.sh keys cmd+shift+n    send one key (cmd, shift, alt, ctrl)
 #   scripts/drive.sh windows             list its windows: name|x,y|w,h
@@ -31,7 +32,7 @@ APP="$OUT/FiniDriver.app"
 HELPER="$APP/Contents/MacOS/FiniDriver"
 
 die() { echo "drive.sh: $*" >&2; exit 1; }
-usage() { sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 
 [[ -f "$ROOT/Cargo.toml" && -d "$ROOT/crates/fini-app" ]] || die "not in a Fini checkout"
 # A link here would send what is written, or deleted, somewhere else.
@@ -81,10 +82,11 @@ pid() {
 running() { pid || die "no copy of this checkout is running (scripts/drive.sh start)"; }
 
 # Through `open`, macOS judges the helper by its own grant, not the terminal's.
+# `open` warns when the helper ends at once; the answer says whether it worked.
 ask() {
   local out
   out="$(mktemp "$OUT/tmp/answer.XXXXXX")"
-  open -W -n -g --stdout "$out" --stderr "$out" "$APP" --args "$@" || true
+  open -W -n -g --stdout "$out" --stderr "$out" "$APP" --args "$@" 2>"$OUT/tmp/open.log" || true
   if [[ "$(tail -n 1 "$out")" == ok ]]; then sed '$d' "$out"; rm -f "$out"; return; fi
   local why
   why="$(cat "$out")"

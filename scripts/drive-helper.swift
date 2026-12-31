@@ -77,6 +77,8 @@ func element(_ e: AXUIElement, _ name: String) -> AXUIElement? {
 }
 func children(_ e: AXUIElement) -> [AXUIElement] { attribute(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
 func title(_ e: AXUIElement) -> String { attribute(e, kAXTitleAttribute) as? String ?? "" }
+/// Without the shortcut some titles carry after a tab: "Inbox\tG I".
+func name(_ e: AXUIElement) -> String { String(title(e).prefix { $0 != "\t" }) }
 func enabled(_ e: AXUIElement) -> Bool { attribute(e, kAXEnabledAttribute) as? Bool ?? false }
 
 /// The app's own menus: the first one is the system's Apple menu.
@@ -85,16 +87,14 @@ func menus(_ app: AXUIElement) -> [(String, [AXUIElement])] {
     return children(bar).dropFirst().map { (title($0), children($0).first.map(children) ?? []) }
 }
 
-func isFront(_ pid: pid_t) -> Bool {
-    var front: pid_t = 0
-    guard let app = element(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute), AXUIElementGetPid(app, &front) == .success else { return false }
-    return front == pid
-}
+/// Asks the copy itself: the system-wide focused application did not name it on
+/// macOS 26 while the copy was in front.
+func isFront(_ app: AXUIElement) -> Bool { attribute(app, kAXFrontmostAttribute) as? Bool ?? false }
 
-func bringToFront(_ app: AXUIElement, _ pid: pid_t) {
+func bringToFront(_ app: AXUIElement) {
     AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     for _ in 0..<40 {
-        if isFront(pid) { return }
+        if isFront(app) { return }
         usleep(50_000)
     }
     fail("the copy did not come to the front")
@@ -167,28 +167,31 @@ case "windows":
     }
 case "menus":
     for (top, items) in menus(app) {
-        for i in items where !title(i).isEmpty { print("\(top)|\(title(i))|\(enabled(i))") }
+        for i in items where !title(i).isEmpty { print("\(top)|\(name(i))|\(enabled(i))") }
     }
 case "menu":
-    let found = menus(app).filter { $0.0 == item!.0 }.flatMap { $0.1 }.filter { title($0) == item!.1 }
+    let found = menus(app).filter { $0.0 == item!.0 }.flatMap { $0.1 }.filter { name($0) == item!.1 }
     guard found.count == 1 else { fail("\(found.count) menu items with that title") }
-    guard enabled(found[0]) else { fail("the menu item is disabled") }
     // Services and other submenus reach outside the copy.
     guard children(found[0]).isEmpty else { fail("that is a submenu") }
-    bringToFront(app, pid)
+    bringToFront(app)
+    // Most items are off until the copy is in front, and a moment longer.
+    for _ in 0..<20 where !enabled(found[0]) { usleep(50_000) }
+    guard enabled(found[0]) else { fail("the menu item is disabled") }
     authorize(pid)
+    guard isFront(app) else { fail("the copy is no longer in front") }
     guard AXUIElementPerformAction(found[0], kAXPressAction as CFString) == .success else { fail("the click was refused") }
 case "keys":
-    bringToFront(app, pid)
+    bringToFront(app)
     for down in [true, false] {
         guard let e = CGEvent(keyboardEventSource: nil, virtualKey: key!.0, keyDown: down) else { fail("no key event") }
         e.flags = key!.1
         // Posted to this process and to no other, whatever is in front.
         authorize(pid)
-        if down && !isFront(pid) { fail("the copy is no longer in front") }
+        if down && !isFront(app) { fail("the copy is no longer in front") }
         e.postToPid(pid)
     }
 default:
-    bringToFront(app, pid)
+    bringToFront(app)
 }
 print("ok")
