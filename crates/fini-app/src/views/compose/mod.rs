@@ -872,7 +872,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     }
     let lines = c.original_line().map(str::to_string).into_iter().chain(c.warnings.iter().cloned());
     for (i, warn) in lines.enumerate() {
-        col = col.child(div().id(SharedString::from(format!("compose-warning-{i}"))).role(Role::Alert).aria_label(SharedString::from(warn.clone())).mt(px(8.)).p(px(SPACING[2])).rounded(px(RADIUS_INPUT)).bg(h(t, "bg.warning.tint")).child(label(t, warn.clone(), "warning.text", "font.ui")));
+        col = col.child(div().id(SharedString::from(format!("compose-warning-{i}"))).debug_selector(move || format!("compose-warning-{i}")).role(Role::Alert).aria_label(SharedString::from(warn.clone())).mt(px(8.)).p(px(SPACING[2])).rounded(px(RADIUS_INPUT)).bg(h(t, "bg.warning.tint")).child(label(t, warn.clone(), "warning.text", "font.ui")));
     }
     // A compose window has no footer to say why Send did not go ahead.
     if let Some((_, why)) = c.refused.as_ref().filter(|(rev, _)| window && *rev == c.rev) {
@@ -910,21 +910,26 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
         );
     }
     if let Some(conf) = &c.conflict {
+        use crate::compose::elsewhere::UNREAD_OTHER;
+        let (says, line) = match conf.unread {
+            true => (UNREAD_OTHER, UNREAD_OTHER.to_string()),
+            false => ("This draft was changed on another device", format!("Changed on another device: “{}”", conf.other_body.lines().next().unwrap_or(""))),
+        };
         col = col.child(
             div()
                 .id("compose-conflict")
                 .debug_selector(|| "compose-conflict".into())
                 .role(Role::Alert)
-                .aria_label("This draft was changed on another device")
+                .aria_label(says)
                 .flex()
                 .items_center()
                 .gap(px(SPACING[2]))
                 .mt(px(8.))
                 .p(px(SPACING[2]))
                 .bg(h(t, "bg.warning.tint"))
-                .child(div().flex_1().min_w(px(0.)).child(label(t, format!("Changed on another device: “{}”", conf.other_body.lines().next().unwrap_or("")), "text.primary", "font.ui").line_clamp(2)))
+                .child(div().flex_1().min_w(px(0.)).child(label(t, line, "text.primary", "font.ui").line_clamp(2)))
                 .child(div().flex_none().child(button(t, "conflict-keep", "Keep this", "fini.compose.keep_this", None, cx)))
-                .child(div().flex_none().child(button(t, "conflict-other", "Use other", "fini.compose.use_other", None, cx))),
+                .when(!conf.unread, |d| d.child(div().flex_none().child(button(t, "conflict-other", "Use other", "fini.compose.use_other", None, cx)))),
         );
     }
     // Body, or the preview of the message as it will be sent (REQ-CMP-18):

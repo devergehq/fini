@@ -15,6 +15,10 @@ use fini_core::guard::caught_now;
 use fini_core::ids::{AccountId, ThreadId};
 use fini_mime::message::InlinePart;
 
+/// Only the words came back. The line stays until the message is sent or
+/// discarded (D234).
+pub const WORDS_ONLY: &str = "Fini could bring back only the words of this message. Check its attachments and quoted text before you send it.";
+
 /// Longer messages (256 KB) are read beside the window's thread, at the start.
 pub const LONG: usize = 1 << 18;
 
@@ -38,6 +42,7 @@ pub fn composer(s: &StoredSend, id: ComposerId, now: i64) -> (Composer, bool) {
         c = whole;
     } else {
         tracing::warn!(account = %s.account, key = %s.key, "send: only the words came back");
+        c.warnings.push(WORDS_ONLY.into());
     }
     has_draft(&mut c, s, is_whole);
     c.touch(now);

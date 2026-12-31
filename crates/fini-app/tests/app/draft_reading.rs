@@ -365,7 +365,7 @@ fn cmp_56_an_entry_that_cannot_be_read_leaves_the_others() {
         std::fs::create_dir(w.dir.path().join("drafts.1.tmp")).unwrap();
         for _ in 0..2 {
             let r = w.start(false);
-            assert_eq!(r.said(), [kept::UNREADABLE]);
+            assert_eq!(r.said(), [kept::SOME_UNREADABLE]);
             r.with(TEXT);
             r.with("The third");
             assert_eq!(r.eng.borrow().composers.len(), 2);
@@ -453,7 +453,8 @@ fn cmp_10_a_version_that_cannot_be_read_changes_nothing_in_the_window() {
             r.wait(&w, 6);
         }
         let c = r.with(TEXT);
-        assert!(!c.dirty() && c.warnings.is_empty() && c.conflict.is_none());
+        assert!(!c.dirty() && c.conflict.is_none());
+        assert_eq!(c.warnings, [fini_app::compose::elsewhere::UNREAD]);
         assert_eq!(w.drafts(), theirs, "nothing is written");
 
         // An edit finds the other version: both stay, whatever is chosen.
@@ -465,7 +466,7 @@ fn cmp_10_a_version_that_cannot_be_read_changes_nothing_in_the_window() {
         assert!(w.drafts().contains(&theirs[0]));
         let id = r.with(TEXT).id;
         r.command(win, "fini.compose.use_other", None);
-        assert_eq!(r.said(), [not_shown()]);
+        assert!(r.with(TEXT).conflict.unwrap().unread, "the banner says so");
         assert!(r.with(TEXT).conflict.is_some(), "the question stays");
         r.wait(&w, 6);
         assert_eq!(w.drafts().len(), 2, "and so does the text here");
@@ -565,7 +566,7 @@ fn cmp_47_a_draft_that_cannot_be_read_is_not_opened() {
         assert_eq!(r.said(), vec![not_shown(); n + 1]);
         assert!(r.windows(WindowKind::Compose).is_empty());
     }
-    assert_eq!(not_shown(), "Fini couldn't show this message. It is still in Gmail.");
+    assert_eq!(not_shown(), "Fini couldn't open this draft. It is still in Gmail.");
     let id = w.add(plain("A good one"));
     let token = r.eng.borrow_mut().fetch_draft(&a, DraftRef::Id(id));
     r.answers(&w);

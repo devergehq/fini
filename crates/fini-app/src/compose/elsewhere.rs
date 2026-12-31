@@ -20,9 +20,14 @@ pub const CHANGED_AGAIN: &str = "The other version of a draft was changed again 
 pub const SENT: &str = "Sent. The draft was also changed on another device, so it is still in Drafts.";
 pub const DISCARDED: &str = "Discarded here. The draft was changed on another device, so it is still in Drafts.";
 pub const MOVED: &str = "The draft in the other account was changed on another device, so it is still in Drafts there.";
-/// A draft that can't be read, in the reader's words (D218).
+/// The version from another device can't be read (D224, D234).
+pub const UNREAD: &str = "This draft was changed on another device, and Fini couldn't show that version. It is still in Gmail.";
+/// The same in the banner that asks for a choice, which has no "Use other" then.
+pub const UNREAD_OTHER: &str = "Changed on another device. Fini couldn't show that version.";
+/// A draft that can't be opened, and where it still is.
+pub const NOT_OPENED: &str = "Fini couldn't open this draft.";
 pub fn not_shown() -> String {
-    format!("{} It is still in Gmail.", crate::views::reader::SHOW_FAILED)
+    format!("{NOT_OPENED} It is still in Gmail.")
 }
 /// A delete that failed is tried again after this long.
 const AGAIN_MS: i64 = 30_000;
@@ -73,7 +78,7 @@ impl Loser {
 
 /// At most one of this module's lines on a composer.
 pub(super) fn line(c: &mut Composer, text: &str) {
-    c.warnings.retain(|w| w != REPLACED && w != RECREATED);
+    c.warnings.retain(|w| ![REPLACED, RECREATED, UNREAD].contains(&w.as_str()));
     c.warnings.push(text.to_string());
 }
 
@@ -126,6 +131,8 @@ impl ComposeEngine {
         }
         let other_body = other_body.unwrap_or_default();
         c.conflict = Some(Conflict { account, draft: draft.provider_draft_id, message: draft.provider_message_id, thread: draft.thread_id, other_body, unread, raw });
+        // The banner says it now.
+        c.warnings.retain(|w| w != UNREAD);
         self.apart(id);
         tracing::info!("draft: changed here and elsewhere; both are kept");
         if closed {
@@ -198,7 +205,10 @@ impl ComposeEngine {
         }
         // Not to be read: the window stays as it is, and so does what its text
         // is based on. The next save finds that version, and both stay.
-        let Some(parts) = reopen::read(&raw) else { return };
+        let Some(parts) = reopen::read(&raw) else {
+            self.unread(id);
+            return;
+        };
         let f = Fetched { account, parts, draft, raw };
         if self.parked.values().any(|v| *v == id) {
             self.replace(id, f);
@@ -221,10 +231,18 @@ impl ComposeEngine {
 
     fn replace(&mut self, id: ComposerId, f: Fetched) -> bool {
         let put = self.put_version(id, f);
-        if let Some(c) = self.composers.get_mut(&id).filter(|_| put) {
+        if !put {
+            self.unread(id);
+        } else if let Some(c) = self.composers.get_mut(&id) {
             line(c, REPLACED);
         }
         put
+    }
+
+    fn unread(&mut self, id: ComposerId) {
+        if let Some(c) = self.composers.get_mut(&id) {
+            line(c, UNREAD);
+        }
     }
 
     /// Everything `f` holds, in the composer that is there already. `false`,
@@ -243,6 +261,8 @@ impl ComposeEngine {
         c.rev = old.rev + 1;
         c.saved_rev = c.rev;
         c.saving = old.saving;
+        // That version began with the same words.
+        c.warnings.extend(old.warnings.into_iter().filter(|w| w == super::back::WORDS_ONLY));
         if let Some(d) = c.draft_id.clone() {
             self.wanted(&c.account, &d);
         }

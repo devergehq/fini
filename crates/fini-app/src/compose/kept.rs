@@ -28,6 +28,8 @@ pub const NO_ACCOUNT: &str = "The account of this draft is no longer in Fini. Ch
 /// The account of a draft that has none here: no account gets this id.
 const NO_LONGER_HERE: &str = "removed";
 pub const UNREADABLE: &str = "Fini could not read the drafts it kept on this Mac. Their file was set aside, not deleted.";
+/// The same, when some of them opened.
+pub const SOME_UNREADABLE: &str = "Fini could not read every draft it kept on this Mac. The file was set aside, not deleted. The drafts it could read are open.";
 /// A look at Gmail that failed is tried again after this long.
 const AGAIN_MS: i64 = 30_000;
 
@@ -789,6 +791,6 @@ fn only_words(c: &Composer) -> bool {
 
 /// At most one of this module's lines on a composer.
 fn line(c: &mut Composer, text: Option<&str>) {
-    c.warnings.retain(|w| ![CHANGED, GONE, NO_ACCOUNT].contains(&w.as_str()));
+    c.warnings.retain(|w| ![CHANGED, GONE, NO_ACCOUNT, super::elsewhere::UNREAD].contains(&w.as_str()));
     c.warnings.extend(text.map(str::to_string));
 }
