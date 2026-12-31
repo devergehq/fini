@@ -4312,3 +4312,6 @@ fn cmp_04_mark_all_done_keeps_the_open_reply() {
 
 #[path = "whole_source.rs"]
 pub(crate) mod whole_source;
+
+#[path = "silent.rs"]
+mod silent;
