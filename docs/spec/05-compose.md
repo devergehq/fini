@@ -283,7 +283,7 @@ An approved draft that is sent or deleted in another client (Gmail web or iOS) e
 
 ### Attachments in compose
 
-- **REQ-CMP-22** Files can be attached by dragging onto the composer, by `Cmd-Shift-A` (file picker) or by paste. Pasted images are inserted inline as `cid:` parts (RFC 2392) at the cursor, and other pasted files become attachments.
+- **REQ-CMP-22** Files can be attached by dragging onto the composer, by `Cmd-Shift-A` (file picker) or by paste. Pasted images are inserted inline as `cid:` parts (RFC 2392) at the cursor, and other pasted files become attachments. A line break in pasted text, of any kind, is a line break in the message (D238).
   Acceptance: Pasting a screenshot shows it inline in the preview, and the recipient sees it inline rather than as a separate file.
 - **REQ-CMP-23** Compose shows the running encoded size and blocks Send when it exceeds the provider limit (Gmail 25 MB), naming the limit and the current size.
   Acceptance: Attaching files totalling 20 MB raw (about 27 MB encoded) disables Send and shows "27 MB of 25 MB limit".

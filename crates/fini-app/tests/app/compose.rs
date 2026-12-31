@@ -4225,6 +4225,38 @@ fn cmp_47_a_reply_is_not_opened_under_another_conversation() {
     assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Web reply");
 }
 
+/// A draft opens with its line breaks, of every kind, and opening it is no edit.
+#[test]
+fn cmp_47_a_draft_opens_with_its_line_breaks() {
+    let env = env();
+    let mut other = vec![];
+    for html in [false, true] {
+        for end in ["\r\n", "\n", "\r"] {
+            let text = ["One", "Two", "", "Three"].join(end);
+            let head = format!("From: pat@example.com\r\nTo: kate@client.example\r\nSubject: Lines {html} {}\r\nMIME-Version: 1.0\r\n", end.escape_debug());
+            let coded = text.replace('\r', "=0D").replace('\n', "=0A");
+            let part = format!("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{coded}\r\n");
+            let raw = if html {
+                format!("{head}Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\n{part}--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div dir=\"ltr\">{}</div>\r\n--b--\r\n", compose::markdown::to_html(&text))
+            } else {
+                format!("{head}{part}")
+            };
+            let d = env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: raw.into_bytes(), thread_id: None })).unwrap();
+            crate::compose::sync_all(&env.eng);
+            env.pump();
+            let before = env.drafts(&env.me);
+            let mut w = env.window();
+            env.open_draft(&mut w, &d.provider_draft_id);
+            let (body, dirty) = env.eng.borrow().composers.values().find(|c| c.draft_id.as_ref() == Some(&d.provider_draft_id)).map(|c| (c.body.clone(), c.dirty())).expect("it opens");
+            env.settle(&mut w);
+            if body.trim_end() != "One\nTwo\n\nThree" || dirty || env.drafts(&env.me) != before {
+                other.push((html, end, body, dirty, env.drafts(&env.me) != before));
+            }
+        }
+    }
+    assert!(other.is_empty(), "{other:#?}");
+}
+
 /// Undo Send while another reply is being written: both are kept, each with
 /// its own conversation.
 #[test]
