@@ -351,12 +351,13 @@ pub fn remote_arrived(thread: fini_core::ids::ThreadId, messages: Vec<fini_core:
     }
 }
 
-/// The newest message of `thread` that is not a draft, when it was fetched for
+/// The newest message of `thread` that counts and is not a draft, when it was fetched for
 /// a search result that never synced and its account is still here.
 pub fn fetched(w: &crate::views::main::model::SharedRef, thread: &fini_core::ids::ThreadId) -> Option<fini_core::mail::Message> {
     let sh = shared();
     let s = sh.borrow();
-    let m = s.remote.threads.get(thread)?.iter().filter(|m| !m.labels.contains(&fini_core::label::Label::Draft)).max_by_key(|m| m.date_ms)?;
+    let mail: Vec<_> = s.remote.threads.get(thread)?.iter().filter(|m| !m.labels.contains(&fini_core::label::Label::Draft)).collect();
+    let m = fini_core::mail::that_count(mail, |m| m.is_away()).into_iter().max_by_key(|m| m.date_ms)?;
     w.borrow().mailbox.account(&m.account_id).is_some().then(|| m.clone())
 }
 

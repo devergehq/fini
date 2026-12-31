@@ -145,7 +145,7 @@ pub fn render(area: &ReaderArea, w: &WindowModel, cx: &mut Context<MainView>) ->
         let mut s = area.state.borrow_mut();
         s.file_note = w.areas.iter().find_map(|a| a.as_any()?.downcast_ref::<crate::attachments::AttachmentsArea>()?.note.clone());
         let opened = s.thread != thread;
-        let mut marked = s.show(thread.clone(), messages, dark, now);
+        let mut marked = s.show_in(thread.clone(), messages, w.view.there(), dark, now);
         if opened && s.raw.is_none() && crate::reader::shared().borrow().raw_on_open {
             s.toggle_raw();
         }

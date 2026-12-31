@@ -4,7 +4,7 @@
 //! lines (the band as its card, or the No critical mail line, then the
 //! rows), so tests check the presentation without pixels.
 
-use crate::state::mailbox::{Mailbox, View};
+use crate::state::mailbox::{Mailbox, Row, View};
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
 use fini_core::ids::{AccountId, ThreadId};
@@ -64,9 +64,10 @@ impl Line {
 
 pub const NO_CRITICAL: &str = "No critical mail";
 
-/// Build one row from the mailbox.
-pub fn row_view(mb: &Mailbox, index: usize, thread: &ThreadId, account: &AccountId, critical: bool) -> RowView {
-    let msg = mb.latest(thread);
+/// Build one row of `view` from the mailbox.
+pub fn row_view(mb: &Mailbox, view: &View, index: usize, row: &Row) -> RowView {
+    let (thread, account, critical) = (&row.thread, &row.account, row.critical_band);
+    let msg = mb.shown_mail(view, thread);
     let acc = mb.account(account);
     RowView {
         index,
@@ -98,7 +99,7 @@ pub fn lines(w: &WindowModel) -> Vec<Line> {
         out.push(if band > 0 { Line::BandHeader { count: band } } else { Line::NoCritical });
     }
     for (i, r) in rows.iter().enumerate() {
-        out.push(Line::Row(row_view(mb, i, &r.thread, &r.account, r.critical_band)));
+        out.push(Line::Row(row_view(mb, &w.view, i, r)));
     }
     out
 }

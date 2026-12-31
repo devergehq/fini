@@ -422,7 +422,7 @@ impl Inbox {
     }
 
     pub fn is_unread(&self, k: &ThreadKey) -> bool {
-        self.thread_messages(k).iter().any(|m| m.is_unread())
+        self.counting(k, None).iter().any(|m| m.is_unread())
     }
 
     pub fn is_starred(&self, k: &ThreadKey) -> bool {
@@ -442,15 +442,31 @@ impl Inbox {
         latest.max(self.threads.get(k).and_then(|t| t.resurfaced_ms).unwrap_or(i64::MIN))
     }
 
+    /// The messages of the thread that count (decisions.md D249).
+    fn counting(&self, k: &ThreadKey, there: Option<Label>) -> Vec<&Message> {
+        let mut mail = self.thread_messages(k);
+        let counts = fini_core::mail::Counts::of(mail.iter().copied(), there);
+        mail.retain(|m| counts.has(m));
+        mail
+    }
+
     pub fn latest_message(&self, k: &ThreadKey) -> Option<&Message> {
-        self.thread_messages(k).into_iter().max_by_key(|m| m.date_ms)
+        self.counting(k, None).into_iter().max_by_key(|m| m.date_ms)
     }
 
     /// The message whose sender a command about the thread's sender means
     /// (decisions.md D243).
     pub fn sender_mail(&self, k: &ThreadKey) -> Option<&Message> {
+        self.sender_mail_in(k, None)
+    }
+
+    /// [`Inbox::sender_mail`] in the view of Trash or Spam (`there`).
+    pub fn sender_mail_in(&self, k: &ThreadKey, there: Option<&Label>) -> Option<&Message> {
         let own = |email: &str| self.accounts.values().any(|a| a.account.email.trim().eq_ignore_ascii_case(email));
-        fini_core::mail::sender_mail(self.thread_messages(k).into_iter().filter(|m| !m.labels.contains(&Label::Draft)), own)
+        let mut mail = self.thread_messages(k);
+        mail.retain(|m| !m.labels.contains(&Label::Draft));
+        let counts = fini_core::mail::Counts::of(mail.iter().copied(), there.cloned());
+        fini_core::mail::sender_mail(mail.iter().copied().filter(|m| counts.has(m)), own)
     }
 
     pub fn meta_for_thread(&self, k: &ThreadKey) -> Vec<(&Message, &MessageMeta)> {

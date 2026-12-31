@@ -905,7 +905,7 @@ impl ComposeArea {
             self.show(w, eng, id, Some(t));
             return true;
         }
-        let msg = w.shared.borrow().mailbox.newest_mail(&t).cloned();
+        let msg = w.shared.borrow().mailbox.newest_mail_in(&t, w.view.there()).cloned();
         let Some(msg) = msg.or_else(|| crate::reader::fetched(&w.shared, &t)) else { return crate::search::reply::ask_first(w, kind, arg) };
         // A sender the provider could not confirm: ask first (REQ-SEC-15).
         let confirmed = w.reply_anyway.take();

@@ -16,6 +16,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The message is in Trash or Spam at the provider.
+pub(crate) fn away(m: &MessageMeta) -> bool {
+    m.mailboxes.contains("TRASH") || m.mailboxes.contains("SPAM")
+}
+
 /// How long to wait for a poll that may bring the conversation as new mail.
 const POLL_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -105,7 +110,6 @@ async fn get(hub: &Arc<Hub>, account: &AccountId, thread: &ThreadId, have: Vec<(
         }
     };
     // As a first sync does: nothing from Trash or Spam, unless all of it is there.
-    let away = |m: &MessageMeta| m.mailboxes.contains("TRASH") || m.mailboxes.contains("SPAM");
     metas = fini_core::mail::that_count(metas, away);
     let inbox = |m: &MessageMeta| m.mailboxes.contains("INBOX");
     // What came a moment ago is new mail, and sync brings it as that: screened

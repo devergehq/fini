@@ -108,6 +108,15 @@ pub enum View {
 }
 
 impl View {
+    /// The label of the mail this view is about, if that is Trash or Spam.
+    pub fn there(&self) -> Option<Label> {
+        match self {
+            View::Folder { folder, .. } if folder == "Trash" => Some(Label::Trash),
+            View::Folder { folder, .. } if folder == "Spam" => Some(Label::Spam),
+            _ => None,
+        }
+    }
+
     /// 03's sidebar views in order (Snoozed is hidden until snooze ships).
     /// Screened Out is the Screener's Blocked tab in the design frames, not a
     /// sidebar row (D136); Go › Screened Out still opens it. Every list is its
@@ -731,14 +740,23 @@ impl Mailbox {
     /// The newest message that is not a draft: the one Reply, Forward and the
     /// commands about a sender act on (decisions.md D241).
     pub fn newest_mail(&self, id: &ThreadId) -> Option<&Message> {
-        self.thread_messages(id).into_iter().filter(|m| !self.is_draft(m)).max_by_key(|m| m.date_ms)
+        self.newest_mail_in(id, None)
+    }
+
+    /// [`Mailbox::newest_mail`] in the view of Trash or Spam (`there`).
+    pub fn newest_mail_in(&self, id: &ThreadId, there: Option<Label>) -> Option<&Message> {
+        self.no_drafts(id, there).into_iter().max_by_key(|m| m.date_ms)
+    }
+
+    fn no_drafts(&self, id: &ThreadId, there: Option<Label>) -> Vec<&Message> {
+        Self::counting(self.thread_messages(id).into_iter().filter(|m| !self.is_draft(m)).collect(), there)
     }
 
     /// The message whose sender Copy Sender Address means: as for the commands
     /// that decide about one (D243), else the newest that is not a draft.
-    pub fn sender_mail(&self, id: &ThreadId) -> Option<&Message> {
+    pub fn sender_mail(&self, id: &ThreadId, there: Option<Label>) -> Option<&Message> {
         let own = |email: &str| self.accounts.iter().any(|a| a.account.email.trim().eq_ignore_ascii_case(email));
-        fini_core::mail::sender_mail(self.thread_messages(id).into_iter().filter(|m| !self.is_draft(m)), own).or_else(|| self.newest_mail(id))
+        fini_core::mail::sender_mail(self.no_drafts(id, there.clone()), own).or_else(|| self.newest_mail_in(id, there))
     }
 
     /// This mailbox is what a mirror of `now` would make it.
@@ -807,8 +825,23 @@ impl Mailbox {
         self.thread(id).map(|t| t.messages.iter().filter_map(|m| self.messages.get(m)).collect()).unwrap_or_default()
     }
 
+    /// The newest message that counts, drafts included.
     pub fn latest(&self, id: &ThreadId) -> Option<&Message> {
-        self.thread_messages(id).into_iter().max_by_key(|m| m.date_ms)
+        Self::counting(self.thread_messages(id), None).into_iter().max_by_key(|m| m.date_ms)
+    }
+
+    /// Those of a conversation's messages that count, in the view of Trash or
+    /// Spam (`there`) or in any other (decisions.md D249).
+    fn counting(mut mail: Vec<&Message>, there: Option<Label>) -> Vec<&Message> {
+        let counts = fini_core::mail::Counts::of(mail.iter().copied(), there);
+        mail.retain(|m| counts.has(m));
+        mail
+    }
+
+    /// The message a conversation shows its name and text from, in `view` and
+    /// wherever it is spoken, marked or titled there: the newest that counts.
+    pub fn shown_mail(&self, view: &View, id: &ThreadId) -> Option<&Message> {
+        view.there().and_then(|l| self.newest_mail_in(id, Some(l))).or_else(|| self.latest(id))
     }
 
     fn has(&self, id: &ThreadId, l: &Label) -> bool {
@@ -845,7 +878,11 @@ impl Mailbox {
         self.has(id, &Label::Starred)
     }
     pub fn is_unread(&self, id: &ThreadId) -> bool {
-        self.has(id, &Label::Unread)
+        Self::unread(&self.thread_messages(id))
+    }
+    fn unread(mail: &[&Message]) -> bool {
+        let counts = fini_core::mail::Counts::of(mail.iter().copied(), None);
+        mail.iter().any(|m| m.is_unread() && counts.has(m))
     }
     pub fn is_muted(&self, id: &ThreadId) -> bool {
         self.has(id, &Label::Muted)
@@ -903,6 +940,7 @@ impl Mailbox {
         let msgs: Vec<&Message> = t.messages.iter().filter_map(|m| self.messages.get(m)).collect();
         let class = thread_view_class(t.class_override, msgs.iter().copied(), |m| self.unsorted.contains(&m.id));
         let labels = msgs.iter().flat_map(|m| &m.labels).filter_map(bit).fold(0, |all, b| all | b);
+        let labels = if Self::unread(&msgs) { labels } else { labels & !UNREAD };
         Facts { class, labels }
     }
 

@@ -735,15 +735,15 @@ impl Triage {
     /// stage-3 sender-memory entry for the sender or List-Id.
     pub fn reclassify(&mut self, k: &ThreadKey, class: MailClass, always: bool, now_ms: i64) -> Toast {
         let mut x = Extras::default();
-        if let Some(sender) = self.latest_sender_key(k).filter(|_| always) {
+        if let Some(sender) = self.latest_sender_key(k, None).filter(|_| always) {
             let prev = self.pipeline.memory.remember(&k.account, sender.clone(), class);
             x.memory.push((k.account.clone(), sender, prev));
         }
         self.act_with(x, TriageAction::Reclassify(class), std::slice::from_ref(k), now_ms)
     }
 
-    fn latest_sender_key(&self, k: &ThreadKey) -> Option<SenderKey> {
-        let latest = self.inbox.sender_mail(k)?;
+    fn latest_sender_key(&self, k: &ThreadKey, there: Option<&Label>) -> Option<SenderKey> {
+        let latest = self.inbox.sender_mail_in(k, there)?;
         self.inbox.meta(&MessageKey { account: k.account.clone(), message: latest.id.clone() }).map(|m| m.sender_key.clone())
     }
 
@@ -908,21 +908,27 @@ impl Triage {
     /// newest mail: the block that did it ends, where its sender has none. For
     /// the user's own address nothing is stored instead (D243).
     pub fn screen_in_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
-        self.let_in(threads, false, class, now_ms)
+        self.let_in(threads, false, None, class, now_ms)
     }
 
     /// [`Triage::screen_in_threads`] for threads chosen in the Blocked tab: also
     /// one that is in the inbox again is there for its blocked mail.
     pub fn unblock_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
-        self.let_in(threads, true, class, now_ms)
+        self.let_in(threads, true, None, class, now_ms)
     }
 
-    fn let_in(&mut self, threads: &[ThreadKey], blocked: bool, class: MailClass, now_ms: i64) -> Toast {
+    /// [`Triage::screen_in_threads`] in the view of Trash or Spam: for the senders
+    /// of the mail that is there (D249).
+    pub fn screen_in_threads_there(&mut self, threads: &[ThreadKey], there: &Label, class: MailClass, now_ms: i64) -> Toast {
+        self.let_in(threads, false, Some(there), class, now_ms)
+    }
+
+    fn let_in(&mut self, threads: &[ThreadKey], blocked: bool, there: Option<&Label>, class: MailClass, now_ms: i64) -> Toast {
         let mut own: Vec<(AccountId, SenderKey)> = vec![];
         let mut other: HashMap<&ThreadKey, SenderKey> = HashMap::new();
         let mut waiting: Vec<ThreadKey> = vec![];
         for k in threads {
-            let theirs = self.latest_sender_key(k);
+            let theirs = self.latest_sender_key(k, there);
             let is_out = |a: &SenderKey| self.screener.account(&k.account).and_then(|s| s.decision(a)) == Some(Decision::Out);
             let out = |s: &SenderKey| is_out(s) || self.address_in(k, s).is_some_and(|a| is_out(&a));
             let taken = blocked || !self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
@@ -945,7 +951,7 @@ impl Triage {
         let of = |k: &ThreadKey| match other.get(k) {
             Some(s) => Some((k.account.clone(), s.clone())),
             None if waiting.contains(k) => None,
-            None => Some((k.account.clone(), self.latest_sender_key(k)?)),
+            None => Some((k.account.clone(), self.latest_sender_key(k, there)?)),
         };
         let senders: Vec<_> = threads.iter().filter_map(of).collect();
         let on_list = |k: &ThreadKey| {

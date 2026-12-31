@@ -160,7 +160,8 @@ impl Inbox {
         let mut add = |figure: usize, yes: bool| adds |= Adds::from(yes) << figure;
         // Read or unread.
         add(SCREENER_CRITICAL, screener && messages.iter().filter(|m| m.in_inbox()).any(possibly_critical));
-        if messages.iter().any(|m| m.is_unread()) {
+        let counts = fini_core::mail::Counts::of(messages.iter().copied(), None);
+        if messages.iter().any(|m| m.is_unread() && counts.has(m)) {
             add(OF_ACCOUNT, class.is_some());
             add(CRITICAL, class == Some(MailClass::Critical));
             let starred = labelled(&Label::Starred);

@@ -201,11 +201,11 @@ impl AttachmentsArea {
         self.strip.dmarc_failed = m.and_then(|m| crate::reader::sender::facts_here(&m)).is_some_and(|f| f.auth == fini_core::security::phishing::Auth::Fail);
     }
 
-    /// Load the strip for the focused thread's newest message: from its raw
+    /// Load the strip for the message the focused thread is shown from: from its raw
     /// source in memory, else from the store, when nothing was shown for it yet.
     fn load(&mut self, w: &WindowModel) {
         if let Some(t) = w.focused_thread() {
-            let newest = w.shared.borrow().mailbox.thread(&t).and_then(|th| th.messages.last().cloned());
+            let newest = w.shared.borrow().mailbox.shown_mail(&w.view, &t).map(|m| m.id.clone());
             if let Some(id) = newest {
                 if self.strip.records.first().is_some_and(|r| r.message == id) {
                     return;
@@ -218,7 +218,7 @@ impl AttachmentsArea {
         let Some(t) = w.focused_thread() else { return };
         let msg = {
             let s = w.shared.borrow();
-            s.mailbox.thread(&t).and_then(|th| Some((th.account_id.clone(), th.messages.last()?.clone())))
+            s.mailbox.shown_mail(&w.view, &t).map(|m| (m.account_id.clone(), m.id.clone()))
         };
         let (Some((account, message)), Some(s)) = (msg, self.services.as_ref()) else { return };
         if self.strip.records.first().is_some_and(|r| r.message == message) {

@@ -13,6 +13,7 @@ use fini_app::attachments::{self as att, cloud, drawing, meta, names, preview, r
 use fini_app::keymap::{Keymap, Platform, Preset, Stroke};
 use fini_app::state::fixture::Builder;
 use fini_app::state::layout::WindowKind;
+use fini_app::state::mailbox::View;
 use fini_app::views::main::model::{Overlay, Pane, Request, Shared, SharedRef, WindowModel};
 use fini_app::search::source::ProviderSource;
 use fini_core::class::MailClass;
@@ -887,6 +888,26 @@ fn att_27_strip_focus_next_open_leave_by_key_and_palette() {
         assert_eq!(focused(&mut r.w), None, "no chip focused");
         assert_eq!(r.w.focus, Pane::Reader);
         assert_eq!(r.w.context(), "Reader", "back in the body");
+    }
+}
+
+/// The files are those of the message the conversation is shown from: not of a
+/// deleted one, but in the Trash of the one that is there (D249).
+#[test]
+fn att_27_the_strip_has_the_files_of_the_message_that_counts() {
+    let mut r = reader(&[("deleted.pdf", pdf("1"))]);
+    let cache = r.env.cache(cache::DEFAULT_CAP);
+    cache.put(&mut record("r9", "t1-r1", "kept.pdf", 9), &pdf("2"), NOW).unwrap();
+    let mut mb = Builder::default().account("a", "A", "pat@a.example").thread("a", "t1", "billing@vendor.example", "Invoice", MailClass::Important, &[]).at("t1", 2_000).earlier("t1", 1, "Old", "old@vendor.example", "text", 1_000).build();
+    mb.messages.get_mut(&"t1-m1".into()).unwrap().labels.insert(fini_core::label::Label::Trash);
+    mb.touch();
+    r.w.shared.borrow_mut().mailbox = mb;
+    for (view, file) in [(View::Inbox, "kept.pdf"), (View::Folder { account: "a".into(), folder: "Trash".into() }, "deleted.pdf")] {
+        r.w.go(view);
+        r.w.focus = Pane::Reader;
+        key(&mut r.w, "tab");
+        let files = att::area(&mut r.w, |a, _| a.strip.records.iter().map(|r| r.filename.clone()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(files, [file]);
     }
 }
 
