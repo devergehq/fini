@@ -502,35 +502,45 @@ impl AccountSync {
     /// provider (REQ-PLT-16). Works offline and in every auth state; nothing is dropped.
     /// Answers each operation's number in the outbox.
     pub fn apply_local(&mut self, ops: Vec<LabelOp>) -> Vec<u64> {
-        let shape = self.provider.mailbox_shape();
-        let names = self.store.label_names(&self.account);
-        let mut seqs = Vec::with_capacity(ops.len());
-        for op in ops {
-            let mut unchanged = vec![];
-            for m in op.message_ids.iter().filter_map(|id| self.store.message(&self.account, id)) {
-                let same = op.add.iter().filter(|l| has_label(&m, l, &names)).chain(op.remove.iter().filter(|l| !has_label(&m, l, &names)));
-                unchanged.extend(same.map(|l| (m.provider_message_id.clone(), l.clone())));
-            }
-            // Queued first: a quit in between leaves a change that is sent, not
-            // a cache that says it was.
-            seqs.push(self.store.enqueue(&self.account, QueuedOp { op: op.clone(), unchanged, refused: None }));
-            for id in &op.message_ids {
-                if let Some(mut m) = self.store.message(&self.account, id) {
-                    for l in &op.remove {
-                        take_label(&mut m, l, &names);
-                    }
-                    for l in &op.add {
-                        if shape == MailboxShape::Folder {
-                            m.mailboxes = Memberships::new(shape);
-                        }
-                        let _ = m.mailboxes.insert(l.clone());
-                    }
-                    self.store.put_message(&self.account, m);
-                }
-            }
-        }
+        let seqs = ops.into_iter().map(|op| self.apply_one(op, |store, a, op| Ok(store.enqueue(a, op))).unwrap_or(0)).collect();
         self.refresh_pending();
         seqs
+    }
+
+    /// [`AccountSync::apply_local`] for one operation, which keeps `value` under
+    /// `key` in the store together with it. An error: nothing was changed.
+    pub fn apply_local_with(&mut self, op: LabelOp, key: &str, value: &[u8]) -> Result<u64, String> {
+        let seq = self.apply_one(op, |store, a, op| store.enqueue_with(a, op, key, value))?;
+        self.refresh_pending();
+        Ok(seq)
+    }
+
+    fn apply_one(&mut self, op: LabelOp, enqueue: impl FnOnce(&dyn SyncStore, &AccountId, QueuedOp) -> Result<u64, String>) -> Result<u64, String> {
+        let shape = self.provider.mailbox_shape();
+        let names = self.store.label_names(&self.account);
+        let mut unchanged = vec![];
+        for m in op.message_ids.iter().filter_map(|id| self.store.message(&self.account, id)) {
+            let same = op.add.iter().filter(|l| has_label(&m, l, &names)).chain(op.remove.iter().filter(|l| !has_label(&m, l, &names)));
+            unchanged.extend(same.map(|l| (m.provider_message_id.clone(), l.clone())));
+        }
+        // Queued first: a quit in between leaves a change that is sent, not
+        // a cache that says it was.
+        let seq = enqueue(&*self.store, &self.account, QueuedOp { op: op.clone(), unchanged, refused: None })?;
+        for id in &op.message_ids {
+            if let Some(mut m) = self.store.message(&self.account, id) {
+                for l in &op.remove {
+                    take_label(&mut m, l, &names);
+                }
+                for l in &op.add {
+                    if shape == MailboxShape::Folder {
+                        m.mailboxes = Memberships::new(shape);
+                    }
+                    let _ = m.mailboxes.insert(l.clone());
+                }
+                self.store.put_message(&self.account, m);
+            }
+        }
+        Ok(seq)
     }
 
     /// What waits for the provider of the labels `these` names, oldest first: each

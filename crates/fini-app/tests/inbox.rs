@@ -3583,10 +3583,12 @@ fn tri_47_an_action_saves_only_the_local_only_labels_it_changed() {
     w.go(View::Notifications);
     put_cursor_on(&mut w, "th-l1");
     w.run("fini.mute");
+    assert!(hub.finish_waiting(std::time::Instant::now() + std::time::Duration::from_secs(10)));
     let after = all_saved(&world);
     let changed: Vec<&String> = after.iter().filter(|(k, v)| before.get(*k) != Some(v)).map(|(k, _)| k).collect();
-    assert_eq!(changed, ["triage.labels:l1"], "one message's record, and no decision");
-    assert_eq!(after.len(), before.len());
+    // The list is what waits for Gmail: the mail leaves the inbox there (D242).
+    assert_eq!(changed, ["triage.labels:l1", "triage.waiting"], "one message's record, and no decision");
+    assert_eq!(after.len(), before.len() + 1);
     integration::runtime::uninstall();
 }
 

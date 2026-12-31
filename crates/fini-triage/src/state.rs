@@ -222,6 +222,7 @@ impl Triage {
 
     /// Forget everything decided for an account that is being removed.
     pub(crate) fn forget_account(&mut self, account: &AccountId) {
+        self.queue.drop_account(account);
         self.snoozes.due.retain(|_, (k, _)| &k.account != account);
         self.screener.remove_account(account);
         for e in self.pipeline.memory.entries().into_iter().filter(|e| e.account == account.0) {

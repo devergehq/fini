@@ -124,6 +124,18 @@ impl Store {
         })
     }
 
+    /// [`Store::outbox_push`] that also keeps `value` under `key` in the
+    /// account's state: both, or neither.
+    pub fn outbox_push_with(&self, account: &AccountId, payload: &[u8], now_ms: i64, key: &str, value: &[u8]) -> Result<u64, StoreError> {
+        let (a, p, k, v) = (account.clone(), payload.to_vec(), key.to_owned(), value.to_vec());
+        self.writer().transaction(move |tx| {
+            tx.execute("INSERT INTO outbox (account_id, payload, created_ms) VALUES (?1,?2,?3)", params![a.as_str(), p, now_ms])?;
+            let seq = tx.last_insert_rowid() as u64;
+            tx.execute("INSERT INTO account_state VALUES (?1,?2,?3) ON CONFLICT(account_id,key) DO UPDATE SET value=?3", params![a.as_str(), k, v])?;
+            Ok(seq)
+        })
+    }
+
     /// The account's outbox, oldest first.
     pub fn outbox(&self, account: &AccountId) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
         let a = account.clone();

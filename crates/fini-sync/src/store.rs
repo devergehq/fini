@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use fini_provider::AccountId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Why a full sync is running.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +123,9 @@ pub trait SyncStore: Send + Sync {
 
     /// Appends to the outbox and returns the entry's sequence number.
     fn enqueue(&self, account: &AccountId, op: QueuedOp) -> u64;
+    /// [`SyncStore::enqueue`] that also keeps `value` under `key`: both are on
+    /// disk when this returns, or neither.
+    fn enqueue_with(&self, account: &AccountId, op: QueuedOp, key: &str, value: &[u8]) -> Result<u64, String>;
     /// The outbox, oldest first.
     fn outbox(&self, account: &AccountId) -> Vec<OutboxEntry>;
     /// Gives entries another operation, in their place, or takes them out
@@ -157,6 +160,9 @@ pub trait SyncStore: Send + Sync {
     fn save_state(&self, account: &AccountId, key: &str, value: Option<&[u8]>) -> Result<(), String> {
         self.save_states(account, vec![(key.into(), value.map(<[u8]>::to_vec))])
     }
+    /// [`SyncStore::save_state`], unless `on` is off by the time the store comes
+    /// to it: turn it off, wipe the account, and no write lands after that.
+    fn save_state_while(&self, account: &AccountId, key: &str, value: Option<Vec<u8>>, on: &Arc<AtomicBool>) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -173,6 +179,9 @@ struct AccountData {
     saved: BTreeMap<String, Vec<u8>>,
 }
 
+/// See [`MemorySyncStore::before_state_while`].
+pub type BeforeSave = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 /// In-memory `SyncStore`. Shared through an `Arc`, it outlives any one engine.
 #[derive(Default)]
 pub struct MemorySyncStore {
@@ -181,6 +190,8 @@ pub struct MemorySyncStore {
     panics: Mutex<Option<&'static str>>,
     /// How many more times the outbox can be saved, and whether it panics after that.
     outbox_saves: Mutex<Option<(usize, bool)>>,
+    pushes_fail: AtomicBool,
+    before_state_while: Mutex<Option<BeforeSave>>,
 }
 
 impl MemorySyncStore {
@@ -214,6 +225,16 @@ impl MemorySyncStore {
     fn trip(&self, method: &str) {
         let hit = *self.panics.lock().unwrap() == Some(method);
         assert!(!hit, "the store stopped in {method}");
+    }
+
+    /// Every [`SyncStore::enqueue_with`] fails, until this is turned off.
+    pub fn fail_pushes(&self, on: bool) {
+        self.pushes_fail.store(on, Ordering::SeqCst);
+    }
+
+    /// Run `f` first in every [`SyncStore::save_state_while`]: it may wait, fail or panic.
+    pub fn before_state_while(&self, f: Option<BeforeSave>) {
+        *self.before_state_while.lock().unwrap() = f;
     }
 
     /// The keys saved for one account.
@@ -265,6 +286,14 @@ impl SyncStore for MemorySyncStore {
             d.outbox.push_back(OutboxEntry { seq, queued: op });
             seq
         })
+    }
+    fn enqueue_with(&self, a: &AccountId, op: QueuedOp, key: &str, value: &[u8]) -> Result<u64, String> {
+        if self.pushes_fail.load(Ordering::SeqCst) {
+            return Err("database or disk is full".into());
+        }
+        let seq = self.enqueue(a, op);
+        self.with(a, |d| d.saved.insert(key.into(), value.to_vec()));
+        Ok(seq)
     }
     fn outbox(&self, a: &AccountId) -> Vec<OutboxEntry> {
         self.with(a, |d| d.outbox.iter().cloned().collect())
@@ -330,6 +359,19 @@ impl SyncStore for MemorySyncStore {
             return Err("saved state unavailable".into());
         }
         Ok(self.with(a, |d| d.saved.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()))
+    }
+    fn save_state_while(&self, a: &AccountId, key: &str, value: Option<Vec<u8>>, on: &Arc<AtomicBool>) -> Result<(), String> {
+        let before = self.before_state_while.lock().unwrap().clone();
+        if let Some(f) = before {
+            f()?;
+        }
+        if on.load(Ordering::SeqCst) {
+            self.with(a, |d| match value {
+                Some(v) => d.saved.insert(key.into(), v),
+                None => d.saved.remove(key),
+            });
+        }
+        Ok(())
     }
     fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
         self.trip("save_states");

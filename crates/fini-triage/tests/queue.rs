@@ -170,3 +170,45 @@ fn tri_47_waiting_changes_lose_fini_labels_and_keep_their_order() {
     }
     assert!(g.has(PERSONAL, "mute-m", &Label::Muted) && g.has(PERSONAL, "class-m", &Label::Class(fini_core::MailClass::Marketing)));
 }
+
+/// What waits comes back after a quit in its order (D242): without what the sink
+/// took since, before what waits already, and with numbers that go on rising.
+#[test]
+fn tri_24_waiting_changes_come_back_in_order_and_only_once() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for th in ["a", "b", "c", "d"] {
+        deliver(&mut t, &mut g, important(DEVERGE, th, NOW), NOW);
+    }
+    assert!(!t.queue.is_idle() && t.queue.to_keep(&DEVERGE.into()).is_empty(), "sorting is worked out again");
+    drain(&mut t, &mut g, NOW);
+    for th in ["a", "b", "c"] {
+        t.act(TriageAction::Done, &[key(DEVERGE, th)], NOW);
+    }
+    t.undo(NOW);
+    let kept = t.queue.to_keep(&DEVERGE.into());
+    let ids = |k: &[Kept]| k.iter().map(|k| k.ids[0].0.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&kept), ["a-m", "b-m", "c-m", "c-m"]);
+    assert!(t.queue.to_keep(&PERSONAL.into()).is_empty());
+
+    let mut next = triage();
+    deliver(&mut next, &mut g, important(DEVERGE, "d", NOW), NOW);
+    next.act(TriageAction::Done, &[key(DEVERGE, "d")], NOW);
+    next.queue.put_back(&DEVERGE.into(), kept.clone(), kept[0].number);
+    let now = next.queue.to_keep(&DEVERGE.into());
+    assert_eq!(ids(&now), ["b-m", "c-m", "c-m", "d-m"], "the first was taken");
+    assert!(now.windows(2).all(|w| w[0].number < w[1].number), "{now:?}");
+    drain(&mut next, &mut g, NOW);
+    assert!(next.queue.is_idle() && next.queue.waiting_changes() == 0);
+    let inbox = |th: &str| g.has(DEVERGE, &format!("{th}-m"), &Label::Inbox);
+    assert_eq!([inbox("a"), inbox("b"), inbox("c"), inbox("d")], [true, false, true, false]);
+
+    // With nothing put back, a new change is still newer than the last one taken.
+    let mut later = triage();
+    later.queue.put_back(&DEVERGE.into(), vec![], 900);
+    deliver(&mut later, &mut g, important(DEVERGE, "d", NOW), NOW);
+    later.act(TriageAction::ToggleStar, &[key(DEVERGE, "d")], NOW);
+    assert!(later.queue.to_keep(&DEVERGE.into())[0].number > 900);
+    later.queue.drop_account(&DEVERGE.into());
+    assert!(later.queue.is_idle() && later.queue.waiting_changes() == 0);
+}
