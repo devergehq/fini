@@ -332,7 +332,7 @@ fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
     let o = Original::parse(AccountId::new("me"), MessageId::new("m"), ThreadId::new("t"), raw);
     assert!(o.subject.contains('\n'), "the fixture has a line break: {:?}", o.subject);
     let check = |c: &Composer, what: &str| {
-        let sent = mime::build(c, 1_765_700_000);
+        let sent = mime::build(c, 1_765_700_000).unwrap();
         let m = mail_parser::MessageParser::new().parse(&sent).unwrap();
         assert!(m.bcc().is_none(), "{what}: {}", String::from_utf8_lossy(&sent));
         assert!(m.subject().unwrap().ends_with("Hi Bcc: other@example.net"), "{what}: {:?}", m.subject());
@@ -1056,7 +1056,7 @@ fn cmp_26_recipient_names_are_sent_as_any_mail_app_reads_them() {
             "Cc" => &mut c.cc,
             _ => &mut c.bcc,
         } = field.clone();
-        let raw = compose::mime::build(c, 0);
+        let raw = compose::mime::build(c, 0).unwrap();
         let text = String::from_utf8_lossy(&raw);
         let head = text.split("\r\n\r\n").next().unwrap();
         assert!(!head.contains("\"=?"), "{which}: no encoded word inside quotes\n{head}");
@@ -1089,7 +1089,7 @@ fn cmp_26_a_recipient_name_with_line_breaks_adds_no_header() {
     for name in ["Kate\r\nBcc: x@evil.example", "Zoë\r\nBcc: x@evil.example", "Kate\"\r\nBcc: x@evil.example, \""] {
         c.to = compose::addr::join(&[Address { name: Some(name.into()), email: "kate@client.example".into() }]);
         assert_eq!(c.tokens(Field::To).len(), 1, "one recipient in the field: {:?}", c.to);
-        let raw = compose::mime::build(c, 0);
+        let raw = compose::mime::build(c, 0).unwrap();
         let m = mail_parser::MessageParser::new().parse(&raw[..]).unwrap();
         assert!(m.bcc().is_none(), "{}", String::from_utf8_lossy(&raw));
         let to: Vec<_> = m.to().unwrap().mailboxes().map(|a| a.address().unwrap().to_string()).collect();
@@ -2778,7 +2778,7 @@ fn cmp_50_links_are_read_as_written() {
     // A line break adds no recipient, in the window or in the mail.
     let (_, c) = linked(&env, &mut w, "mailto:a@x.com?subject=Hi%0D%0ABcc:%20e@x.com&bcc=d@x.com&body=two");
     assert_eq!((c.subject.as_str(), c.bcc.as_str(), c.show_bcc), ("Hi Bcc: e@x.com", "d@x.com", true));
-    let raw = String::from_utf8(compose::mime::build(&c, 0)).unwrap();
+    let raw = String::from_utf8(compose::mime::build(&c, 0).unwrap()).unwrap();
     assert_eq!(raw.lines().filter(|l| l.starts_with("Bcc")).collect::<Vec<_>>(), ["Bcc: <d@x.com>"]);
     // Too long, or another kind of link: no window.
     let n = env.eng.borrow().composers.len();
@@ -4223,6 +4223,38 @@ fn cmp_47_a_reply_is_not_opened_under_another_conversation() {
     assert!(w.compose.is_none());
     let cw = env.compose_window(&mut w);
     assert_eq!(cw.compose.as_ref().unwrap().draft.body.text, "Web reply");
+}
+
+/// A draft opens with its line breaks, of every kind, and opening it is no edit.
+#[test]
+fn cmp_47_a_draft_opens_with_its_line_breaks() {
+    let env = env();
+    let mut other = vec![];
+    for html in [false, true] {
+        for end in ["\r\n", "\n", "\r"] {
+            let text = ["One", "Two", "", "Three"].join(end);
+            let head = format!("From: pat@example.com\r\nTo: kate@client.example\r\nSubject: Lines {html} {}\r\nMIME-Version: 1.0\r\n", end.escape_debug());
+            let coded = text.replace('\r', "=0D").replace('\n', "=0A");
+            let part = format!("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{coded}\r\n");
+            let raw = if html {
+                format!("{head}Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\n{part}--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div dir=\"ltr\">{}</div>\r\n--b--\r\n", compose::markdown::to_html(&text))
+            } else {
+                format!("{head}{part}")
+            };
+            let d = env.rt.block_on(env.me.provider.create_draft(&DraftContent { rfc822: raw.into_bytes(), thread_id: None })).unwrap();
+            crate::compose::sync_all(&env.eng);
+            env.pump();
+            let before = env.drafts(&env.me);
+            let mut w = env.window();
+            env.open_draft(&mut w, &d.provider_draft_id);
+            let (body, dirty) = env.eng.borrow().composers.values().find(|c| c.draft_id.as_ref() == Some(&d.provider_draft_id)).map(|c| (c.body.clone(), c.dirty())).expect("it opens");
+            env.settle(&mut w);
+            if body.trim_end() != "One\nTwo\n\nThree" || dirty || env.drafts(&env.me) != before {
+                other.push((html, end, body, dirty, env.drafts(&env.me) != before));
+            }
+        }
+    }
+    assert!(other.is_empty(), "{other:#?}");
 }
 
 /// Undo Send while another reply is being written: both are kept, each with

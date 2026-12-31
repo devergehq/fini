@@ -11,7 +11,7 @@
 //! before the shell does.
 
 pub mod addr;
-mod back;
+pub mod back;
 pub mod composer;
 pub mod contacts;
 pub mod elsewhere;
@@ -150,7 +150,8 @@ pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
 pub fn keep_drafts(cx: &mut gpui::App, shared: &SharedRef, path: std::path::PathBuf) -> Rc<quit::Results> {
     let read = engine(shared).borrow_mut().keep_drafts_in(path);
     if !read {
-        crate::views::main::model::notice(shared, kept::UNREADABLE.into());
+        let some = !engine(shared).borrow().kept.is_empty();
+        crate::views::main::model::notice(shared, if some { kept::SOME_UNREADABLE } else { kept::UNREADABLE }.into());
     }
     let results = results(cx);
     let (at_quit, r) = (shared.clone(), results.clone());
@@ -318,11 +319,27 @@ pub struct ComposeArea {
 struct Asked {
     token: u64,
     find: DraftRef,
+    account: AccountId,
+    /// Its conversation in Gmail.
+    thread: Option<String>,
     /// The conversation that was in focus.
     from: Option<ThreadId>,
 }
 
 const OPENING: &str = "Opening draft…";
+
+/// Say that a draft can't be opened, with the way to its conversation in
+/// Gmail. An account of another kind has none (D218).
+fn not_opened(shared: &SharedRef, account: &AccountId, thread: Option<&str>) {
+    let (gmail, link) = {
+        let s = shared.borrow();
+        let a = s.mailbox.account(account).map(|a| &a.account);
+        let gmail = a.is_some_and(|a| a.provider == fini_core::account::ProviderKind::Gmail);
+        (gmail, a.zip(thread).and_then(|(a, t)| crate::views::main::copy::gmail_link(a, &ThreadId::new(t))))
+    };
+    shared.borrow_mut().not_opened = link;
+    crate::views::main::model::notice(shared, if gmail { elsewhere::not_shown() } else { elsewhere::NOT_OPENED.into() });
+}
 
 /// This window's composer waits for the answer about a draft's formatting.
 pub fn asks(w: &WindowModel) -> bool {
@@ -769,8 +786,12 @@ impl ComposeArea {
         if self.asked.borrow().iter().any(|a| a.find == find) {
             return;
         }
+        let thread = match &find {
+            DraftRef::Message { thread, .. } => Some(thread.clone()),
+            DraftRef::Id(d) => eng.borrow().known_drafts.iter().find(|k| k.account == *account && k.draft == *d).and_then(|k| k.thread.clone()),
+        };
         let token = eng.borrow_mut().fetch_draft(account, find.clone());
-        self.asked.borrow_mut().push(Asked { token, find, from });
+        self.asked.borrow_mut().push(Asked { token, find, account: account.clone(), thread, from });
     }
 
     /// Show a draft whose composer is here already.
@@ -791,7 +812,7 @@ impl ComposeArea {
         self.asked.borrow_mut().retain(|a| {
             let mut e = eng.borrow_mut();
             if let Some(r) = e.take_opened(a.token) {
-                here.push((a.from.clone(), r));
+                here.push((a.from.clone(), (a.account.clone(), a.thread.clone()), r));
                 return false;
             }
             // One dropped (the Mac slept) can be asked for again.
@@ -806,9 +827,13 @@ impl ComposeArea {
         if w.toast.as_ref().is_some_and(|t| t.parts().0 == OPENING) {
             w.toast = None;
         }
-        for (from, r) in here {
+        for (from, (account, thread), r) in here {
             let fetched = match r {
                 Ok(f) => f,
+                Err(line) if line == elsewhere::not_shown() => {
+                    not_opened(&w.shared, &account, thread.as_deref());
+                    continue;
+                }
                 Err(line) => {
                     crate::views::main::model::notice(&w.shared, line);
                     continue;
@@ -841,7 +866,7 @@ impl ComposeArea {
                 OpenDraft::Show(id, thread) => self.show(w, eng, id, thread),
                 OpenDraft::AlreadyOpen(id) => self.open_here(w, eng, id),
                 OpenDraft::BeingSent => crate::views::main::model::notice(&w.shared, "This draft is being sent. Its message is in the Outbox.".into()),
-                OpenDraft::Unread => crate::views::main::model::notice(&w.shared, elsewhere::not_shown()),
+                OpenDraft::Unread => not_opened(&w.shared, &account, thread.as_deref()),
             }
         }
     }
@@ -1024,7 +1049,13 @@ impl ComposeArea {
             and_done && crate::inbox::act_live(w, TriageAction::Done, t).unwrap_or_else(|| w.shared.borrow_mut().mailbox.triage(TriageAction::Done, t))
         });
         let held = eng.borrow_mut().hold(id, done.clone());
-        let Some((key, release)) = held else { return true };
+        let Some((key, release)) = held else {
+            if let Some(c) = eng.borrow_mut().get_mut(id) {
+                c.refused = Some((c.rev, engine::NOT_PREPARED.into()));
+            }
+            w.hint = Some(engine::NOT_PREPARED.into());
+            return true;
+        };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
         undoable(w, eng, &account, &key, release);
         Self::clear_marker(w, &thread);
@@ -1523,12 +1554,10 @@ impl ComposeArea {
             }
             "fini.compose.keep_this" | "fini.compose.use_other" => {
                 let Some(id) = self.active.get() else { return false };
-                let done = eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this"));
-                if !done {
-                    crate::views::main::model::notice(&w.shared, elsewhere::not_shown());
-                    return true;
+                // Else the other one can't be read, and the banner says so now.
+                if eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this")) {
+                    self.show_version(w, &eng);
                 }
-                self.show_version(w, &eng);
                 true
             }
             "fini.compose.spelling" => {
@@ -1623,20 +1652,16 @@ impl ComposeArea {
                     crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
                     return true;
                 }
-                eng.borrow_mut().save_again();
-                let held = !eng.borrow().held_keys().is_empty();
-                if held {
-                    eng.borrow_mut().quit = Some(QuitState::Asking);
-                    return true;
-                }
-                false
+                let mut e = eng.borrow_mut();
+                e.save_again();
+                e.ask_to_quit()
             }
             "fini.quit.send_now" => {
                 let released = {
                     let mut e = eng.borrow_mut();
                     let until = e.now() + engine::QUIT_WAIT_MS;
                     e.quit = Some(QuitState::Sending { until_ms: until });
-                    e.release_due(true)
+                    e.send_before_quit()
                 };
                 let mut s = w.shared.borrow_mut();
                 for k in released {
@@ -1651,6 +1676,12 @@ impl ComposeArea {
                 }
                 eng.borrow_mut().quit = None;
                 w.requests.push(Request::Quit);
+                true
+            }
+            "fini.quit.keep_draft" => {
+                if eng.borrow_mut().keep_as_drafts() {
+                    w.requests.push(Request::Quit);
+                }
                 true
             }
             "fini.quit.cancel" => {

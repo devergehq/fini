@@ -379,3 +379,6 @@ fn cmp_56_a_message_on_its_way_is_written_once() {
     assert_eq!(w.inode(), ino);
     r.ended();
 }
+
+#[path = "quit_question.rs"]
+mod quit_question;

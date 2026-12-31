@@ -59,7 +59,7 @@ fn parts(raw: &[u8]) -> Parts {
         references: first("References").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
         message_id: first("Message-ID"),
         original: first(super::whole::HEADER),
-        text: p.text_bodies.iter().map(|t| t.text.replace("\r\n", "\n")).collect::<Vec<_>>().join("\n"),
+        text: p.text_bodies.iter().map(|t| t.text.replace("\r\n", "\n").replace('\r', "\n")).collect::<Vec<_>>().join("\n"),
         subject: p.subject.unwrap_or_default(),
         html,
         files,

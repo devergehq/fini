@@ -674,7 +674,7 @@ fn ui_preview_renders_read_only_and_never_rewrites_the_body() {
         let e = eng.borrow();
         let comp = e.composers.values().find(|x| x.subject == "hi there mate").expect("the composer");
         assert_eq!(comp.body, "Hi there buddy!", "the draft's body is the plain text");
-        let raw = String::from_utf8(fini_app::compose::mime::build(comp, 0)).unwrap();
+        let raw = String::from_utf8(fini_app::compose::mime::build(comp, 0).unwrap()).unwrap();
         let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).expect("the MIME parses");
         let plain = parsed.body_text(0).expect("a text/plain part").to_string();
         let html = parsed.body_html(0).expect("a text/html part").to_string();
@@ -1270,6 +1270,17 @@ fn cmp_10_the_banner_fits_a_narrow_window() {
                     assert!(b.right() <= banner.right() && b.size.width > px(60.) && b.size.height < px(32.), "{w}: {b:?} in {banner:?}");
                 }
             }
+        }
+        // A version that can't be shown: its line whole, and one button.
+        eng.borrow_mut().get_mut(id).unwrap().conflict.as_mut().unwrap().unread = true;
+        for (w, lines) in [(821., 1.), (520., 2.)] {
+            c.simulate_resize(size(px(w), px(721.)));
+            c.update(|w, _| w.refresh());
+            c.run_until_parked();
+            let (banner, keep) = (bounds(&mut c, "compose-conflict"), bounds(&mut c, "conflict-keep"));
+            assert!(!drawn(&mut c, "conflict-other"));
+            assert!(banner.right() <= px(w) && keep.right() <= banner.right(), "{w}: {keep:?} in {banner:?}");
+            assert!(banner.size.height > px(18. * lines) && banner.size.height <= px(60.), "{w}: {banner:?}");
         }
         click(&mut c, "conflict-keep");
         assert!(!drawn(&mut c, "compose-conflict"));

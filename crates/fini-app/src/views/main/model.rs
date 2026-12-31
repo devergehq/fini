@@ -52,6 +52,8 @@ pub struct Shared {
     pub tz_offset_min: i32,
     /// The self-updater (REQ-PLT-14).
     pub update: crate::update::UpdateState,
+    /// The last draft that could not be opened, in Gmail.
+    pub not_opened: Option<String>,
 }
 
 impl Shared {
@@ -77,6 +79,7 @@ impl Shared {
             windows_open: 1,
             tz_offset_min: 0,
             update: crate::update::UpdateState::default(),
+            not_opened: None,
         }
     }
 

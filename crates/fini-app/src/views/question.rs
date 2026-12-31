@@ -9,6 +9,7 @@
 //! have their keys from the system.
 
 use crate::areas::area_ref;
+use crate::compose::engine::{QuitCase, QuitState};
 use crate::keymap::keystroke::Stroke;
 use crate::theme::{AccentRole, Theme, RADIUS_INPUT};
 use crate::views::main::model::{Dialog, WindowModel};
@@ -106,13 +107,14 @@ impl Ring {
 pub fn over(w: &WindowModel) -> Option<Question> {
     let eng = crate::compose::engine(&w.shared);
     let e = eng.borrow();
-    if e.quit == Some(crate::compose::engine::QuitState::Asking) {
-        let mut q = Question::new("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"], Some("quit-cancel"), "quit-cancel");
-        if e.save_failed {
-            // The next launch would find nothing to send.
-            q.buttons.retain(|b| *b != "quit-later");
-        }
-        return Some(q);
+    if e.quit == Some(QuitState::Asking) {
+        // The next launch sends only what the Outbox's file has (D237).
+        let (name, buttons): (_, &[&'static str]) = match e.quit_case() {
+            QuitCase::Later => ("quit-sheet", &["quit-cancel", "quit-later", "quit-send-now"]),
+            QuitCase::Drafts => ("quit-sheet drafts", &["quit-cancel", "quit-keep-draft", "quit-send-now"]),
+            QuitCase::Lost => ("quit-sheet lost", &["quit-cancel", "quit-send-now"]),
+        };
+        return Some(Question::new(name, buttons, Some("quit-cancel"), "quit-cancel"));
     }
     if let Some(d) = &w.dialog {
         let (name, default) = match d {
@@ -177,7 +179,12 @@ pub fn asked(w: &WindowModel) -> Option<Question> {
 
 /// Whether the question over the panes is `name`, and so is drawn.
 pub fn draws(w: &WindowModel, name: &str) -> bool {
-    over(w).is_some_and(|q| q.name.split(' ').next() == Some(name))
+    over(w).is_some_and(|q| sheet(&q.name) == name)
+}
+
+/// The dialog of a question: its name without what it asks about.
+pub fn sheet(name: &str) -> &str {
+    name.split(' ').next().unwrap_or(name)
 }
 
 /// `button` in the frame that shows the focus ring when `on`. The frame always
@@ -195,7 +202,7 @@ pub fn ringed(t: &Theme, w: &WindowModel, id: &'static str, button: impl IntoEle
 
 /// Press a question's button, by mouse or key.
 pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<MainView>) {
-    if !v.question_drawn() {
+    if !v.question_drawn(cx) {
         return cx.notify();
     }
     v.model.ring.clear();
@@ -204,6 +211,7 @@ pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<M
     let command = match id {
         "quit-cancel" => "fini.quit.cancel",
         "quit-later" => "fini.quit.later",
+        "quit-keep-draft" => "fini.quit.keep_draft",
         "quit-send-now" => "fini.quit.send_now",
         "overdue-discard" | "draft-gone-discard" => "fini.outbox.discard",
         "overdue-edit" | "draft-gone-edit" => "fini.outbox.edit",

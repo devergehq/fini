@@ -8,7 +8,7 @@
 
 use crate::areas::Slot;
 use crate::compose::composer::{Composer, Field, SigState};
-use crate::compose::engine::{PickerKind, QuitState};
+use crate::compose::engine::{PickerKind, QuitCase, QuitState};
 use crate::views::question;
 use crate::compose::store::SendState;
 use crate::compose::{addr, engine, mime, spell, ComposeArea, EngineRef};
@@ -22,6 +22,7 @@ use crate::state::text::TextBuffer;
 use crate::views::main::model::Pane;
 use crate::views::probe::Probe;
 use gpui::{canvas, deferred, div, fill, point, px, size, AnyElement, Bounds, ClickEvent, Context, ExternalPaths, Hsla, SharedString, StyledText};
+use fini_core::guard::caught_now;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -127,6 +128,7 @@ fn spelling_menu(t: &Theme, body: &str, m: SpellMenu, cx: &mut Context<MainView>
 
 thread_local! {
     static PREVIEW: RefCell<Option<PreviewCache>> = const { RefCell::new(None) };
+    static PREVIEW_FAILED: Cell<Option<(crate::compose::composer::ComposerId, u64)>> = const { Cell::new(None) };
     static PREVIEW_WIDTH: Cell<f32> = const { Cell::new(0.0) };
 }
 
@@ -142,7 +144,8 @@ struct PreviewCache {
 /// `text/plain` part when sending plain text only. Nothing is fetched: the
 /// signature's logo is a stored image (D175, D183), and the quote's remote
 /// content stays unloaded.
-fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
+/// What the preview shows: its HTML with the pictures, and its text.
+fn preview_parts(c: &Composer) -> (crate::compose::sig_render::Prepared, String) {
     let html = if c.plain_only {
         format!("<pre style=\"white-space:pre-wrap;font:14px -apple-system,sans-serif;margin:0\">{}</pre>", html_escape(&mime::plain_part(c)))
     } else {
@@ -159,18 +162,41 @@ fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
             cids.insert(cid.clone(), a.bytes.clone());
         }
     }
-    let prepared = crate::compose::sig_render::prepare(&html, &c.signature_parts, cids);
+    (crate::compose::sig_render::prepare(&html, &c.signature_parts, cids), mime::plain_part(c))
+}
+
+const NO_PREVIEW: &str = "Fini couldn't show the preview.";
+
+fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
+    let (prepared, plain) = match caught_now(|| preview_parts(c)) {
+        Ok(p) => p,
+        Err(place) => {
+            // Once for a text, not each time it is drawn.
+            if PREVIEW_FAILED.with(|f| f.replace(Some((c.id, c.rev)))) != Some((c.id, c.rev)) {
+                tracing::warn!(place, "compose: the preview could not be built");
+            }
+            return div()
+                .id("compose-preview")
+                .debug_selector(|| "compose-preview".into())
+                .role(Role::Alert)
+                .aria_label(NO_PREVIEW)
+                .w_full()
+                .pt(px(if tight { 10. } else { 20. }))
+                .pb(px(14.))
+                .child(label(t, NO_PREVIEW, "text.primary", "font.ui").debug_selector(|| "compose-no-preview".into()))
+                .into_any_element();
+        }
+    };
     let key = prepared.html.clone();
     let measured = PREVIEW_WIDTH.with(|w| w.get());
     let width = if measured > 0.0 { measured.floor() as u32 } else { 600 };
     let cached = PREVIEW.with(|p| p.borrow().as_ref().filter(|p| p.html == key && p.width == width).map(|p| (p.image.clone(), p.height)));
     let rendered = cached.or_else(|| {
         // The mail as it will be sent: the reader's own stylesheet (D166) is not part of it.
-        let (image, height) = crate::compose::sig_render::render(&prepared, width.max(200), fini_render::render::Scheme::Light, None)?;
+        let (image, height) = caught_now(|| crate::compose::sig_render::render(&prepared, width.max(200), fini_render::render::Scheme::Light, None)).ok()??;
         PREVIEW.with(|p| *p.borrow_mut() = Some(PreviewCache { html: key.clone(), width, image: image.clone(), height }));
         Some((image, height))
     });
-    let plain = mime::plain_part(c);
     let mut d = div()
         .id("compose-preview")
         .debug_selector(|| "compose-preview".into())
@@ -364,7 +390,7 @@ pub fn tick_app(cx: &mut gpui::App, shared: &crate::views::main::model::SharedRe
             // (here or between ticks), its composer, or its toast.
             let waiting = {
                 let e = eng.borrow();
-                Some((e.sends.iter().map(|s| (s.key.clone(), s.state.clone())).collect(), e.quit.clone()))
+                Some((e.sends.iter().map(|s| (s.key.clone(), s.state.clone())).collect(), e.quit.clone().map(|q| (q, e.quit_case()))))
             };
             let changed = waiting != v.waiting;
             v.waiting = waiting;
@@ -584,7 +610,8 @@ pub fn window_title(w: &WindowModel) -> Option<(String, Option<String>)> {
         }
     };
     let s = w.shared.borrow();
-    Some((title, c.save_status(s.tz_offset_min)))
+    let status = if e.tries_again(id) { Some(crate::compose::rest::TRIES_AGAIN.into()) } else { c.save_status(s.tz_offset_min) };
+    Some((title, status))
 }
 
 fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer, cx: &mut Context<MainView>) -> AnyElement {
@@ -845,7 +872,7 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
     }
     let lines = c.original_line().map(str::to_string).into_iter().chain(c.warnings.iter().cloned());
     for (i, warn) in lines.enumerate() {
-        col = col.child(div().id(SharedString::from(format!("compose-warning-{i}"))).role(Role::Alert).aria_label(SharedString::from(warn.clone())).mt(px(8.)).p(px(SPACING[2])).rounded(px(RADIUS_INPUT)).bg(h(t, "bg.warning.tint")).child(label(t, warn.clone(), "warning.text", "font.ui")));
+        col = col.child(div().id(SharedString::from(format!("compose-warning-{i}"))).debug_selector(move || format!("compose-warning-{i}")).role(Role::Alert).aria_label(SharedString::from(warn.clone())).mt(px(8.)).p(px(SPACING[2])).rounded(px(RADIUS_INPUT)).bg(h(t, "bg.warning.tint")).child(label(t, warn.clone(), "warning.text", "font.ui")));
     }
     // A compose window has no footer to say why Send did not go ahead.
     if let Some((_, why)) = c.refused.as_ref().filter(|(rev, _)| window && *rev == c.rev) {
@@ -883,21 +910,26 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
         );
     }
     if let Some(conf) = &c.conflict {
+        use crate::compose::elsewhere::UNREAD_OTHER;
+        let (says, line) = match conf.unread {
+            true => (UNREAD_OTHER, UNREAD_OTHER.to_string()),
+            false => ("This draft was changed on another device", format!("Changed on another device: “{}”", conf.other_body.lines().next().unwrap_or(""))),
+        };
         col = col.child(
             div()
                 .id("compose-conflict")
                 .debug_selector(|| "compose-conflict".into())
                 .role(Role::Alert)
-                .aria_label("This draft was changed on another device")
+                .aria_label(says)
                 .flex()
                 .items_center()
                 .gap(px(SPACING[2]))
                 .mt(px(8.))
                 .p(px(SPACING[2]))
                 .bg(h(t, "bg.warning.tint"))
-                .child(div().flex_1().min_w(px(0.)).child(label(t, format!("Changed on another device: “{}”", conf.other_body.lines().next().unwrap_or("")), "text.primary", "font.ui").line_clamp(2)))
+                .child(div().flex_1().min_w(px(0.)).child(label(t, line, "text.primary", "font.ui").line_clamp(2)))
                 .child(div().flex_none().child(button(t, "conflict-keep", "Keep this", "fini.compose.keep_this", None, cx)))
-                .child(div().flex_none().child(button(t, "conflict-other", "Use other", "fini.compose.use_other", None, cx))),
+                .when(!conf.unread, |d| d.child(div().flex_none().child(button(t, "conflict-other", "Use other", "fini.compose.use_other", None, cx)))),
         );
     }
     // Body, or the preview of the message as it will be sent (REQ-CMP-18):
@@ -1298,7 +1330,13 @@ fn outbox_list(t: &Theme, eng: &EngineRef, cx: &mut Context<MainView>) -> AnyEle
 fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainView>) -> Option<AnyElement> {
     let e = eng.borrow();
     if question::draws(w, "quit-sheet") {
-        let n = e.held_keys().len();
+        let n = e.quit_waits();
+        let case = e.quit_case();
+        let why = match case {
+            QuitCase::Later => None,
+            QuitCase::Drafts => Some(QUIT_AS_DRAFTS),
+            QuitCase::Lost => Some(QUIT_NOT_SAVED),
+        };
         let sheet = div()
             .id("quit-sheet")
             .debug_selector(|| "quit-sheet".into())
@@ -1312,14 +1350,15 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
             .bg(h(t, "bg.raised"))
             .border_1()
             .border_color(h(t, "border.subtle"))
-            .child(label(t, format!("{n} message{} waiting to send.", if n == 1 { " is" } else { "s are" }), "text.primary", "font.ui"))
-            .when(e.save_failed, |d| d.child(label(t, QUIT_NOT_SAVED, "text.primary", "font.ui").debug_selector(|| "quit-not-saved".into())))
+            .child(label(t, quit_title(n), "text.primary", "font.ui"))
+            .children(why.map(|text| label(t, text, "text.primary", "font.ui").debug_selector(move || if case == QuitCase::Lost { "quit-not-saved" } else { "quit-as-drafts" }.into())))
             .child(
                 div()
                     .flex()
                     .gap(px(SPACING[2]))
                     .child(choice(t, w, "quit-cancel", "Cancel", cx))
-                    .when(!e.save_failed, |d| d.child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx)))
+                    .when(case == QuitCase::Later, |d| d.child(choice(t, w, "quit-later", "Quit and Send at Next Launch", cx)))
+                    .when(case == QuitCase::Drafts, |d| d.child(choice(t, w, "quit-keep-draft", "Quit and Keep as Draft", cx)))
                     .child(choice(t, w, "quit-send-now", "Send Now and Quit", cx)),
             );
         return Some(sheet.into_any_element());
@@ -1395,8 +1434,14 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
     None
 }
 
-/// Under the quit question while the Outbox cannot be saved (REQ-CMP-38).
-const QUIT_NOT_SAVED: &str = "Fini could not save its Outbox, so a message that has not gone when Fini closes is lost.";
+/// Under the quit question while the Outbox cannot be saved (REQ-CMP-38, D237).
+pub const QUIT_AS_DRAFTS: &str =
+    "Fini could not save its Outbox. A message that has not gone when Fini closes will not be sent. It opens as a draft next time.";
+pub const QUIT_NOT_SAVED: &str = "Fini could not save its Outbox, so a message that has not gone when Fini closes is lost.";
+
+pub fn quit_title(n: usize) -> String {
+    format!("{n} message{} waiting to send.", if n == 1 { " is" } else { "s are" })
+}
 
 /// A button of the quit or the overdue question.
 fn choice(t: &Theme, w: &WindowModel, id: &'static str, text: &'static str, cx: &mut Context<MainView>) -> gpui::Div {

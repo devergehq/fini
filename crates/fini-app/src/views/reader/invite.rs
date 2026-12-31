@@ -331,6 +331,8 @@ pub fn for_message(state: &mut ReaderState, at: usize, w: &SharedRef, t: &Theme,
     }))
 }
 
+const NOT_PREPARED: &str = "Fini couldn't prepare your answer, so it was not sent.";
+
 /// "Email my answer" (REQ-ATT-41): into the undo-send hold, like any send.
 fn email_answer(w: &mut WindowModel, key: &invite::Key, i: &Invite, mail: &Who, sent_to: &str, a: Answer) {
     let me = if sent_to.is_empty() { mail.address.clone() } else { sent_to.to_string() };
@@ -340,7 +342,10 @@ fn email_answer(w: &mut WindowModel, key: &invite::Key, i: &Invite, mail: &Who, 
     let name = name.or_else(|| eng.borrow().identities.account(&key.account).map(|x| x.display_name.clone())).unwrap_or_default();
     let Some(letter) = invite::letter(i, &Person { name, email: me.clone() }, a, now, &zone) else { return };
     let held = eng.borrow_mut().hold_invite_reply(&key.account, &me, letter);
-    let Some((send, release)) = held else { return };
+    let Some((send, release)) = held else {
+        w.toast = Some(NOT_PREPARED.into());
+        return;
+    };
     invite::desk().borrow_mut().mailed(key, a, send.clone());
     crate::compose::held(w, &eng, &key.account, &send, release);
 }

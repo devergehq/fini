@@ -21,7 +21,7 @@ use crate::keymap::keystroke::Stroke;
 use crate::views::question;
 use model::{account_and_address, Dialog, Overlay, Pane, Placement, WindowModel, AUTH_MARK};
 
-pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<crate::compose::engine::QuitState>);
+pub type Waiting = (Vec<(String, crate::compose::store::SendState)>, Option<(crate::compose::engine::QuitState, crate::compose::engine::QuitCase)>);
 
 pub struct MainView {
     pub model: WindowModel,
@@ -54,6 +54,9 @@ pub struct MainView {
     question: Option<(String, std::time::Instant)>,
     /// Enter is down: a key held since before a question came must not answer it.
     enter_down: bool,
+    /// That question is the quit question before it with other buttons: a press
+    /// that was meant for the old ones does not count.
+    question_turned: bool,
     /// Where key presses go while the reply typed here gets its own window.
     pub reply_keys: Option<app::ReplyKeys>,
     /// Frames drawn, for tests.
@@ -156,6 +159,7 @@ impl MainView {
             minimised: false,
             question: None,
             enter_down: false,
+            question_turned: false,
             reply_keys: None,
             frames: 0,
             _subs: vec![appearance, bounds, activation],
@@ -300,14 +304,21 @@ impl MainView {
         let name = question::asked(&self.model).map(|q| q.name);
         if name != self.question.as_ref().map(|q| q.0.clone()) {
             self.model.ring.clear();
+            let before = self.question.as_ref().map(|q| question::sheet(&q.0).to_string());
+            self.question_turned = before.as_deref() == Some("quit-sheet") && name.as_deref().map(question::sheet) == Some("quit-sheet");
             self.question = name.map(|n| (n, cx.background_executor().now()));
         }
     }
 
     /// Whether the question asked now is the one on screen. An answer is for
     /// what the person saw, never for one that has just taken its place.
-    pub fn question_drawn(&self) -> bool {
-        question::asked(&self.model).map(|q| q.name) == self.question.as_ref().map(|q| q.0.clone())
+    pub fn question_drawn(&self, cx: &gpui::App) -> bool {
+        let name = question::asked(&self.model).map(|q| q.name);
+        name == self.question.as_ref().map(|q| q.0.clone()) && !(self.question_turned && self.question_new(cx))
+    }
+
+    fn question_new(&self, cx: &gpui::App) -> bool {
+        self.question.as_ref().is_some_and(|q| cx.background_executor().now().duration_since(q.1) < question::SETTLE)
     }
 
     /// Give a key to the question on screen. `None` when there is none, or the
@@ -322,8 +333,8 @@ impl MainView {
         }
         // The rest of a chord begun before the question came is void.
         self.model.chord.cancel();
-        let since = self.question.as_ref().filter(|d| d.0 == q.name).map(|d| d.1);
-        let new = since.is_none_or(|t| q.by_itself && cx.background_executor().now().duration_since(t) < question::SETTLE);
+        let drawn = self.question.as_ref().is_some_and(|d| d.0 == q.name);
+        let new = !drawn || (q.by_itself || self.question_turned) && self.question_new(cx);
         if held || new {
             cx.notify();
             return Some(());
@@ -467,6 +478,16 @@ impl Render for MainView {
         };
         for (i, b) in self.model.banners().into_iter().enumerate() {
             let is_update = update_banner.as_ref() == Some(&b.text);
+            // A draft that can't be opened: the way to it (REQ-CMP-47).
+            let link = self.model.shared.borrow().not_opened.clone().filter(|_| b.text == crate::compose::elsewhere::not_shown());
+            let open = link.map(|url| {
+                crate::views::reader::button(&t, ("banner-open-in-gmail", i), "banner-open-in-gmail".into(), "Open in Gmail".into()).flex_none().on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                    this.model.click_banner();
+                    this.after_change(window, cx);
+                }))
+            });
             let tok = if b.critical { "banner.critical" } else { "banner.warning" };
             let (_, bg) = crate::theme::tokens::COMPOSITES.iter().find(|c| c.0 == tok).map(|c| (c.1, c.2)).unwrap_or((&[], "bg.raised"));
             let focused = self.model.focus == Pane::Banner;
@@ -480,7 +501,11 @@ impl Render for MainView {
                     .py(px(SPACING[2]))
                     .bg(h(&t, bg))
                     .when(focused, |d| d.border_2().border_color(t.accent_hsla(AccentRole::FocusRing)))
-                    .child(label(&t, b.text, if b.critical { "critical.text" } else { "warning.text" }, "font.ui"))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACING[2]))
+                    .child(label(&t, b.text, if b.critical { "critical.text" } else { "warning.text" }, "font.ui").flex_1().min_w_0())
+                    .children(open)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if is_update {
                             if let Some(h) = window.window_handle().downcast::<MainView>() {

@@ -237,7 +237,7 @@ fn cmp_29_the_message_that_comes_back_is_the_one_that_was_sent() {
             let was = c.clone();
             let (mut e, stored) = sent(dir.path(), c.clone());
             let now = back(&mut e, edit);
-            let (a, b) = (said(&stored.rfc822), said(&mime::build(&now, 9)));
+            let (a, b) = (said(&stored.rfc822), said(&mime::build(&now, 9).unwrap()));
             assert_eq!(a.0, b.0, "{case}: recipients, subject and reply headers");
             assert_eq!(a.1, b.1, "{case}: its text part");
             assert_eq!(a.2, b.2, "{case}: its HTML part");
@@ -274,7 +274,7 @@ fn cmp_29_a_message_of_another_version_comes_back_whole() {
         let html = &mut e.sends[0].rfc822;
         swap(html, "<p style=", "<p  style=");
         let now = back(&mut e, false);
-        assert_eq!(said(&stored.rfc822), said(&mime::build(&now, 9)), "{name}");
+        assert_eq!(said(&stored.rfc822), said(&mime::build(&now, 9).unwrap()), "{name}");
     }
 }
 
@@ -363,6 +363,7 @@ fn cmp_29_a_message_that_is_not_whole_gives_its_words_and_leaves_gmails_draft() 
             assert_eq!((now.to, now.bcc, now.subject), (base().to, base().bcc, base().subject), "{name}");
             assert_eq!((now.draft_id.clone(), now.base.clone(), now.unanswered.clone()), (None, None, vec![]), "{name}: Gmail's draft is not its own");
             assert!(now.rev != now.saved_rev && now.attachments.is_empty() && now.formatted.is_none(), "{name}");
+            assert_eq!(now.warnings, [fini_app::compose::back::WORDS_ONLY], "{name}");
         }
     }
 }
@@ -622,3 +623,6 @@ fn cmp_54_edit_from_a_question_keeps_what_it_says() {
         r.ended();
     }
 }
+
+#[path = "draft_texts.rs"]
+mod draft_texts;
