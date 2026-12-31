@@ -536,6 +536,37 @@ fn tri_49_allowed_lists_senders_with_their_lane_and_moves_or_blocks_them() {
     assert_eq!(t.allowed_senders(&AccountFilter::All).len(), 2, "undo puts the sender back on Allowed");
 }
 
+/// The Allowed tab says where a sender's mail goes, also when "Always for this
+/// sender" was chosen after they were allowed to another place.
+#[test]
+fn tri_49_allowed_says_where_mail_goes_after_always_for_this_sender() {
+    let (mut t, mut g) = (triage(), Gmail::default());
+    let (acct, ann) = (PERSONAL.into(), addr("ann@studio.example"));
+    deliver(&mut t, &mut g, from("ann@studio.example", "n1", false, NOW), NOW);
+    t.screen_in(&acct, &ann, MailClass::Important, NOW);
+    let lane = |t: &Triage| t.allowed_senders(&AccountFilter::All).into_iter().map(|s| (s.key, s.lane, s.decided)).collect::<Vec<_>>();
+    assert_eq!(lane(&t), [(ann.clone(), Some(MailClass::Important), true)]);
+
+    let rev = t.senders_rev();
+    t.reclassify(&key(PERSONAL, "n1"), MailClass::Marketing, true, NOW);
+    let next = deliver(&mut t, &mut g, from("ann@studio.example", "n2", false, NOW + 1), NOW);
+    assert_eq!(next.class, MailClass::Marketing, "their next mail");
+    assert_eq!(lane(&t), [(ann.clone(), Some(MailClass::Marketing), true)]);
+    assert_ne!(t.senders_rev(), rev, "the tab is drawn again");
+
+    t.undo(NOW).unwrap();
+    let next = deliver(&mut t, &mut g, from("ann@studio.example", "n3", false, NOW + 2), NOW);
+    assert_eq!(next.class, MailClass::Important, "undone");
+    assert_eq!(lane(&t), [(ann.clone(), Some(MailClass::Important), true)]);
+
+    // Nothing remembered: the rules sort their mail, whatever the decision named.
+    t.screener.account_mut(&acct).set_decision(ann.clone(), Some(Decision::In { class: MailClass::Marketing }));
+    t.pipeline.memory.forget(&acct, &ann);
+    let next = deliver(&mut t, &mut g, from("ann@studio.example", "n4", false, NOW + 3), NOW);
+    assert_eq!(next.class, MailClass::Important, "by the rules");
+    assert_eq!(lane(&t), [(ann, None, true)]);
+}
+
 /// D171: the Screener's count is the senders waiting for a decision, read or
 /// unread, one per sender however many threads they sent.
 #[test]

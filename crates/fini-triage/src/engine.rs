@@ -122,8 +122,8 @@ pub struct AllowedSender {
     pub key: SenderKey,
     /// The name on their latest mail Fini holds, if it carried one.
     pub name: Option<String>,
-    /// Where their mail goes: the decision's lane, else sender memory's;
-    /// `None` when the rules sort it.
+    /// Where their mail goes: sender memory's lane, which every Allow, Move
+    /// and "Always for this sender" sets; `None` when the rules sort it.
     pub lane: Option<MailClass>,
     /// Allowed by a Screen in or Move decision, not seeded from history.
     pub decided: bool,
@@ -837,17 +837,14 @@ impl Triage {
 
     /// Every allowed sender on the accounts `filter` allows, by name (the
     /// Screener's Allowed tab, D171). Name comes from their latest mail Fini
-    /// holds; the lane is the decision's, else sender memory's, else `None`:
-    /// the rules sort their mail.
+    /// holds; the lane is sender memory's, as for their mail, else `None`:
+    /// the rules sort it. A decision only says that they are let in.
     pub fn allowed_senders(&self, filter: &AccountFilter) -> Vec<AllowedSender> {
         let kept = self.inbox.senders();
         let mut out = vec![];
         for a in self.inbox.accounts.keys().filter(|a| filter.allows(a)) {
             for (key, d) in self.screener.allowed(a) {
-                let lane = match d {
-                    Some(Decision::In { class }) => Some(class),
-                    _ => self.pipeline.memory.get(a, &key),
-                };
+                let lane = self.pipeline.memory.get(a, &key);
                 let name = kept.name(a, &key);
                 out.push(AllowedSender { account: a.clone(), key, name, lane, decided: d.is_some() });
             }
