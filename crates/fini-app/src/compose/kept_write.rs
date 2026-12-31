@@ -168,6 +168,8 @@ impl ComposeEngine {
             }
             self.kept_revs.extend(revs);
             self.filed = ids.into_iter().collect();
+            self.sent_told = self.sent_here();
+            self.sent_filed = self.sent_told.clone();
         }
         r
     }

@@ -299,3 +299,6 @@ fn cmp_56_a_draft_of_the_last_quit_that_was_sent_is_not_opened() {
 
 #[path = "taken_back.rs"]
 mod taken_back;
+
+#[path = "outbox_text.rs"]
+mod outbox_text;

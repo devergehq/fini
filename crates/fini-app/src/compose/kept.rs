@@ -1,6 +1,7 @@
 //! Drafts kept on this Mac (REQ-CMP-56): what a quit could not save to
 //! Gmail, and the saved drafts that were open, whole, in `drafts.json`
 //! beside the Outbox. Nothing here is ever sent or handed to the Outbox.
+//! While the Outbox can't be saved, its messages are here too (D233).
 //!
 //! At the next start each opens in a window of its own. Before Fini saves
 //! one, it looks at the draft in Gmail. Changed or gone there since, it is
@@ -8,7 +9,8 @@
 //! person edits, saves or closes it, and the window of any other closes.
 
 use super::composer::{Composer, ComposerId};
-use super::engine::{ComposeEngine, Job, KnownDraft};
+use super::engine::{ComposeEngine, Job, KnownDraft, MAYBE_SENT};
+use super::store::{SendState, StoredSend, Was};
 use super::{addr, mime};
 use fini_core::guard::caught_now;
 use fini_core::ids::AccountId;
@@ -43,6 +45,18 @@ struct Entry {
     /// Gmail has this text, as the message `based_on`: it is here because
     /// its window was open.
     saved: bool,
+    /// It is a message whose Send was pressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<Sent>,
+}
+
+/// A message of the Outbox that the Outbox's file does not have (D233).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Sent {
+    /// Which Send it was: each one is a message of its own.
+    was: Was,
+    /// The end of its undo time; 0 once it was released.
+    release_at_ms: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +105,7 @@ pub(super) struct Kept {
     strange: bool,
     /// Its revision and last edit in the file it was opened from.
     filed: Option<(u64, Option<i64>)>,
+    sent: Option<Sent>,
 }
 
 /// Bytes as base64 in the file.
@@ -344,7 +359,7 @@ impl ComposeEngine {
                 }
             }
             let check = if e.ask { Check::Ask } else { Check::Due(now) };
-            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check, strange: false, filed });
+            self.kept.insert(id, Kept { based_on: e.based_on, tried: e.tried, opened_rev: c.rev, check, strange: false, filed, sent: e.sent });
             self.kept_revs.insert(id, c.rev);
             self.composers.insert(id, c);
         }
@@ -360,6 +375,7 @@ impl ComposeEngine {
     /// At the start: a kept draft that is a message in the Outbox leaves the
     /// file (D227), if Undo and Edit can give the whole message back or the
     /// draft is nothing but words. One that was edited after that Send stays.
+    /// A message that only this file has opens as a draft (D233).
     pub(super) fn kept_or_sent(&mut self) {
         let mut any = false;
         for i in 0..self.sends.len() {
@@ -367,6 +383,10 @@ impl ComposeEngine {
             let found = self.kept.iter().find_map(|(id, k)| {
                 let (rev, edited) = k.filed?;
                 let c = self.composers.get(id)?;
+                if let Some(sent) = &k.sent {
+                    // As it is here, it is the whole message.
+                    return (sent.was == was).then_some((*id, was.rev, true));
+                }
                 (c.message_id == was.message_id && c.awaits.is_none() && rev <= was.rev && edited.is_none_or(|t| t <= was.at_ms)).then(|| (*id, rev, only_words(c)))
             });
             let Some((id, rev, only_words)) = found else { continue };
@@ -391,6 +411,59 @@ impl ComposeEngine {
             tracing::info!("kept drafts: one that is in the Outbox is not opened");
             self.keep_kept_now();
         }
+        let now = self.now();
+        for (id, k) in &mut self.kept {
+            let Some(sent) = k.sent.take() else { continue };
+            tracing::info!(released = sent.release_at_ms <= now, "kept drafts: a message the Outbox does not have is opened");
+            if let Some(c) = self.composers.get_mut(id).filter(|_| sent.release_at_ms <= now) {
+                c.warnings.retain(|w| w != MAYBE_SENT);
+                c.warnings.push(MAYBE_SENT.into());
+            }
+        }
+    }
+
+    /// The messages the Outbox's file does not have, each with its composer.
+    fn only_here(&self) -> impl Iterator<Item = (Sent, &Composer)> {
+        self.sends.iter().filter_map(|s| {
+            let was = s.was.clone().filter(|w| !self.in_outbox.contains(w))?;
+            // "Email my answer" is never a draft.
+            let c = self.held.get(&s.key).filter(|c| c.calendar_reply.is_none())?;
+            Some((Sent { was, release_at_ms: if s.state == SendState::Held { s.release_at_ms } else { 0 } }, c))
+        })
+    }
+
+    pub(super) fn sent_here(&self) -> Vec<Sent> {
+        self.only_here().map(|(s, _)| s).collect()
+    }
+
+    /// After each save of the Outbox: this file has what that one has not,
+    /// and nothing of it any more once it is saved, sent or discarded.
+    pub(super) fn follow_outbox(&mut self) {
+        let now = self.sent_here();
+        let done = now.is_empty() && !self.sent_filed.is_empty();
+        if now != self.sent_told || done {
+            self.sent_told = now;
+            self.keep_kept_now();
+        }
+    }
+
+    /// The messages that are in neither file, by key.
+    pub fn unsaved_sends(&self) -> Vec<String> {
+        let nowhere = |w: &Was| !self.in_outbox.contains(w) && !self.sent_filed.iter().any(|s| s.was == *w);
+        self.sends.iter().filter(|s| s.was.as_ref().is_some_and(nowhere)).map(|s| s.key.clone()).collect()
+    }
+
+    /// A message that was only here is a draft again, and stays here until
+    /// Gmail has it. Before the Outbox is saved without it.
+    pub(super) fn stays_kept(&mut self, id: ComposerId, s: &StoredSend) {
+        let here = s.was.as_ref().is_some_and(|w| !self.in_outbox.contains(w));
+        if let Some(rev) = self.composers.get(&id).map(|c| c.rev).filter(|_| here && self.unsaved().contains(&id)) {
+            self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false, filed: None, sent: None });
+        }
+    }
+
+    fn nothing_kept(&self, ids: &[ComposerId]) -> bool {
+        ids.is_empty() && self.losers.is_empty() && self.only_here().next().is_none()
     }
 
     /// Drafts Gmail does not have as they are here.
@@ -438,7 +511,7 @@ impl ComposeEngine {
         c.thread = None;
         line(c, Some(NO_ACCOUNT));
         let opened_rev = c.rev;
-        self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev, check: Check::NoAccount, strange: false, filed: None }).check = Check::NoAccount;
+        self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev, check: Check::NoAccount, strange: false, filed: None, sent: None }).check = Check::NoAccount;
     }
 
     /// Write every unsaved draft to the file, and the saved ones a window
@@ -467,7 +540,7 @@ impl ComposeEngine {
             return false;
         }
         if self.kept_revs.get(&id) != Some(&rev) {
-            self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false, filed: None });
+            self.kept.entry(id).or_insert(Kept { based_on: None, tried: vec![], opened_rev: rev, check: Check::Clear, strange: false, filed: None, sent: None });
             self.kept_revs.insert(id, rev);
             self.keep_kept();
         }
@@ -477,7 +550,7 @@ impl ComposeEngine {
     /// The file follows its own drafts while Fini runs, a moment later.
     pub(super) fn keep_kept(&mut self) {
         let ids = self.kept_ids();
-        if ids.is_empty() && self.losers.is_empty() {
+        if self.nothing_kept(&ids) {
             // Nothing to write: the file goes at once.
             self.keep_kept_now();
         } else {
@@ -502,7 +575,7 @@ impl ComposeEngine {
     }
 
     fn keep(&mut self, ids: Vec<ComposerId>, gone: bool) -> io::Result<()> {
-        if self.kept_file.is_none() && !(ids.is_empty() && self.losers.is_empty()) {
+        if self.kept_file.is_none() && !self.nothing_kept(&ids) {
             return Err(io::Error::other("no file for kept drafts"));
         }
         self.write_now(ids, gone)
@@ -510,7 +583,7 @@ impl ComposeEngine {
 
     /// The file with these drafts, unless there is nothing to keep.
     pub(super) fn file_of(&self, ids: &[ComposerId]) -> Option<File> {
-        if ids.is_empty() && self.losers.is_empty() {
+        if self.nothing_kept(ids) {
             return None;
         }
         let drafts = ids
@@ -529,8 +602,13 @@ impl ComposeEngine {
                     tried.push(of_composer(c));
                     tried.dedup();
                 }
-                Entry { composer: c.clone(), based_on, tried, ask: k.is_some_and(|k| k.check == Check::Ask), saved }
+                Entry { composer: c.clone(), based_on, tried, ask: k.is_some_and(|k| k.check == Check::Ask), saved, sent: None }
             })
+            .chain(self.only_here().map(|(sent, c)| {
+                let based_on = c.base.clone().filter(|_| c.draft_id.is_some());
+                let tried = c.unanswered.iter().cloned().chain([of_composer(c)]).collect();
+                Entry { composer: c.clone(), based_on, tried, ask: false, saved: false, sent: Some(sent) }
+            }))
             .collect();
         Some(File::new(drafts, self.losers.clone()))
     }

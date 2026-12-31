@@ -406,7 +406,7 @@ fn waiting(what: What, bytes: usize) -> (World, Run) {
 }
 
 impl Run {
-    fn take(&self, edit: bool) -> ComposerId {
+    pub(super) fn take(&self, edit: bool) -> ComposerId {
         let mut e = self.eng.borrow_mut();
         let key = e.sends[0].key.clone();
         if edit { e.outbox_action(&key, "edit").unwrap() } else { e.cancel_hold(&key).unwrap().0 }

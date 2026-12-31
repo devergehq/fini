@@ -8,7 +8,7 @@ use super::composer::{AsWritten, Composer, ComposerId, Field, Formatted, Kind};
 use super::elsewhere::{Seen, Why};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
-use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
+use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend, Was};
 use super::{addr, contacts::ContactBook, mime};
 use crate::state::mailbox::DraftMarks;
 use crate::state::toast::Toast;
@@ -306,6 +306,12 @@ pub struct ComposeEngine {
     pub notices: Vec<String>,
     /// The last save of the Outbox failed: what waits is only in memory.
     pub save_failed: bool,
+    /// The messages the Outbox's file has.
+    pub(super) in_outbox: Vec<Was>,
+    /// The other ones: what the file of kept drafts was last to have, and
+    /// what it has.
+    pub(super) sent_told: Vec<super::kept::Sent>,
+    pub(super) sent_filed: Vec<super::kept::Sent>,
     /// The person has clicked the banner about it away.
     pub save_failure_read: bool,
     /// The send-as list each account's provider last returned, kept even
@@ -364,6 +370,7 @@ impl ComposeEngine {
     pub fn set_store(&mut self, store: Box<dyn SendStore>) -> Option<&'static str> {
         let loaded = store.load();
         self.sends = loaded.sends;
+        self.in_outbox = self.sends.iter().filter_map(|s| s.was.clone()).collect();
         self.from_file = self.sends.iter().map(|s| s.key.clone()).collect();
         self.store = store;
         self.recovered = false;
@@ -374,6 +381,7 @@ impl ComposeEngine {
 
     pub fn with_store(store: Box<dyn SendStore>) -> ComposeEngine {
         let sends = store.load().sends;
+        let in_outbox = sends.iter().filter_map(|s| s.was.clone()).collect();
         let from_file = sends.iter().map(|s| s.key.clone()).collect();
         ComposeEngine {
             identities: Identities::default(),
@@ -424,6 +432,9 @@ impl ComposeEngine {
             focus_requests: vec![],
             notices: vec![],
             save_failed: false,
+            in_outbox,
+            sent_told: vec![],
+            sent_filed: vec![],
             save_failure_read: false,
             fetched: HashMap::new(),
             signatures: vec![],
@@ -1142,6 +1153,10 @@ impl ComposeEngine {
         // Each failure after a save that worked is news.
         self.save_failure_read &= self.save_failed;
         self.save_failed = r.is_err();
+        if r.is_ok() {
+            self.in_outbox = self.sends.iter().filter_map(|s| s.was.clone()).collect();
+        }
+        self.follow_outbox();
         r
     }
 
@@ -1196,13 +1211,13 @@ impl ComposeEngine {
         // A draft's key comes back when it is cancelled and sent again.
         self.confirmed.retain(|k| *k != key);
         self.sends.push(entry);
+        self.held.insert(key.clone(), c);
         self.persist();
-        fini_mime::fault::at("hold", c.body.as_bytes());
-        if self.unkeep(id) {
+        fini_mime::fault::at("hold", self.held[&key].body.as_bytes());
+        if self.unkeep(id) && !self.save_failed {
             // At once: only the Outbox has it at the next start.
             self.keep_kept_now();
         }
-        self.held.insert(key.clone(), c);
         Some((key, release))
     }
 
@@ -1210,11 +1225,12 @@ impl ComposeEngine {
     pub fn cancel_hold(&mut self, key: &str) -> Option<(ComposerId, Option<ThreadId>)> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state == SendState::Held)?;
         let s = self.sends.remove(pos);
-        self.persist();
         let c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
         let id = c.id;
         self.closed.remove(&id);
         self.composers.insert(id, c);
+        self.stays_kept(id, &s);
+        self.persist();
         Some((id, s.done_thread.as_deref().map(ThreadId::new)))
     }
 
@@ -1417,7 +1433,6 @@ impl ComposeEngine {
                 let homeless = self.cannot_go(&self.sends[pos]);
                 let s = self.sends.remove(pos);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
-                self.persist();
                 let mut c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
                 let id = c.id;
                 if s.unsure_since_ms.is_some() {
@@ -1434,6 +1449,8 @@ impl ComposeEngine {
                 if homeless {
                     self.lose_account(id);
                 }
+                self.stays_kept(id, &s);
+                self.persist();
                 self.save_now(id);
                 Some(id)
             }
