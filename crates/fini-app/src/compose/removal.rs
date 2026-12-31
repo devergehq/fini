@@ -105,6 +105,7 @@ impl ComposeEngine {
             Job::OpenDraft { .. } => true,
             // It does not land any more once the file is written below.
             Job::WriteKept(_) => true,
+            Job::ReadBack { entry, .. } => entry.account != account.as_str(),
             Job::SaveDraft { account: a, .. }
             | Job::DropDraft { account: a, .. }
             | Job::Send { account: a, .. }

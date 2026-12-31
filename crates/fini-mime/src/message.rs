@@ -222,6 +222,49 @@ pub fn contents(raw: &[u8]) -> Contents {
     Contents { html, text, files }
 }
 
+/// The parts of a message that Fini built.
+#[derive(Debug, Clone, Default)]
+pub struct Built {
+    pub text: String,
+    pub html: Option<String>,
+    pub calendar: Option<String>,
+    /// Every other part, in order.
+    pub files: Vec<AttachmentPart>,
+}
+
+/// Take a message that Fini built apart, from one parse. `None` when it ends
+/// early or has a part that Fini does not write there.
+pub fn built(raw: &[u8]) -> Option<Built> {
+    crate::fault::at("parts", raw);
+    let m = MessageParser::new().parse(raw)?;
+    let root = m.root();
+    if root.parts().any(|p| p.is_multipart()) && !raw.trim_ascii_end().ends_with(b"--") {
+        return None;
+    }
+    let mut out = Built::default();
+    let mut text = None;
+    for p in root.parts().filter(|p| !p.is_multipart()) {
+        if p.content_disposition().is_some() {
+            out.files.push(attachment_part(&p));
+            continue;
+        }
+        let place = if p.is_content_type("text", "html") {
+            &mut out.html
+        } else if p.is_content_type("text", "calendar") {
+            &mut out.calendar
+        } else if p.is_content_type("text", "plain") {
+            &mut text
+        } else {
+            return None;
+        };
+        if place.replace(p.text()?.into_owned()).is_some() {
+            return None;
+        }
+    }
+    out.text = text?;
+    Some(out)
+}
+
 fn escape(t: &str) -> String {
     t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -263,6 +306,24 @@ mod attachment_tests {
 
     /// A made-up Teams-style invite: HTML, an unnamed `text/calendar` part, and a PDF.
     const INVITE: &str = "From: Org <org@example.com>\r\nTo: me@example.com\r\nSubject: Sync\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Join</p>\r\n--a\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n--a--\r\n--m\r\nContent-Type: application/pdf; name=\"agenda.pdf\"\r\nContent-Disposition: attachment; filename=\"agenda.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--m--\r\n";
+
+    #[test]
+    fn a_message_is_taken_apart_only_if_each_part_is_known() {
+        let parts = |list: &[&str]| {
+            let body: String = list.iter().map(|p| format!("--m\r\n{p}\r\n")).collect();
+            format!("Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n{body}--m--\r\n")
+        };
+        let text = "Content-Type: text/plain\r\n\r\nHi";
+        let html = "Content-Type: text/html\r\n\r\n<p>Hi</p>";
+        let pdf = "Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\n\r\n%PDF";
+        let b = built(parts(&[text, html, pdf]).as_bytes()).expect("all are known");
+        assert_eq!((b.text.trim(), b.html.as_deref().map(str::trim), b.files.len()), ("Hi", Some("<p>Hi</p>"), 1));
+        let whole = parts(&[text, pdf]);
+        assert!(built(&whole.as_bytes()[..whole.len() - 6]).is_none(), "it ends early");
+        for list in [&[text, text][..], &[text, html, html], &[html, pdf], &[text, "Content-Type: application/pdf\r\n\r\n%PDF"]] {
+            assert!(built(parts(list).as_bytes()).is_none(), "{list:?}");
+        }
+    }
 
     #[test]
     fn unnamed_calendar_part_is_a_calendar_invite_with_an_ics_name() {

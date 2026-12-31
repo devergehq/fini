@@ -4,7 +4,7 @@
 //! [`Job`]s and run by [`pump`], so the engine itself is synchronous and
 //! testable step by step.
 
-use super::composer::{AsWritten, Composer, ComposerId, Field, Formatted, Kind, SigState};
+use super::composer::{AsWritten, Composer, ComposerId, Field, Formatted, Kind};
 use super::elsewhere::{Seen, Why};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
@@ -107,6 +107,8 @@ pub enum Job {
     /// `open`: the drafts that are open here, each with the message its text
     /// is based on. Only these are downloaded, and only when changed.
     ListDrafts { account: AccountId, since: u64, open: Vec<(String, String)> },
+    /// Read a message of the Outbox back, for Undo and Edit (D228).
+    ReadBack { entry: Box<StoredSend>, id: ComposerId, now: i64 },
     /// Delete this draft if it is still what Fini knows of it.
     DropDraft { account: AccountId, draft: String, seen: Seen },
     OpenDraft { token: u64, account: AccountId, find: DraftRef },
@@ -174,6 +176,8 @@ pub enum Done {
     DraftDropped { account: AccountId, draft: String, result: Result<bool, ProviderError> },
     DraftFetched { token: u64, result: Result<Box<Fetched>, ProviderError> },
     KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
+    /// `None`: it is read when the person asks for it.
+    BackRead { key: String, composer: Option<Box<Composer>> },
     OriginalRead { composer: ComposerId, message: MessageId, read: super::whole::Read },
     /// `false`: something newer is in the file.
     KeptWritten { no: u64, result: Result<bool, String> },
@@ -363,6 +367,7 @@ impl ComposeEngine {
         self.store = store;
         self.recovered = false;
         self.kept_or_sent();
+        self.read_back();
         loaded.say
     }
 
@@ -614,7 +619,7 @@ impl ComposeEngine {
                 let c = &self.composers[&id];
                 (c.from.clone(), c.account.clone())
             };
-            if account.is_some_and(|a| *a != acc) {
+            if account.is_some_and(|a| *a != acc) || self.composers[&id].signature_as_sent {
                 continue;
             }
             let (sig, parts) = self.signature_with_parts(&from);
@@ -635,6 +640,7 @@ impl ComposeEngine {
         c.from = al.email.clone();
         c.from_name = self.name_for(al);
         (c.signature_html, c.signature_parts) = self.signature_with_parts(&al.email);
+        c.signature_as_sent = false;
     }
 
     /// A new message from an account's default send-as (05 D6).
@@ -748,6 +754,7 @@ impl ComposeEngine {
         c.from_name = from_name;
         c.signature_html = sig;
         c.signature_parts = parts;
+        c.signature_as_sent = false;
         if acc.account != c.account {
             let old_account = std::mem::replace(&mut c.account, acc.account.clone());
             if c.thread.take().is_some() {
@@ -1203,33 +1210,28 @@ impl ComposeEngine {
         let pos = self.sends.iter().position(|s| s.key == key && s.state == SendState::Held)?;
         let s = self.sends.remove(pos);
         self.persist();
-        let c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
+        let c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
         let id = c.id;
         self.closed.remove(&id);
         self.composers.insert(id, c);
         Some((id, s.done_thread.as_deref().map(ThreadId::new)))
     }
 
-    pub(super) fn from_snapshot(&mut self, s: &StoredSend) -> Composer {
+    /// A message of the Outbox in a composer after a start (D228), and whether
+    /// it is all of it.
+    pub(super) fn taken_back(&mut self, s: &StoredSend) -> (Composer, bool) {
         let id = self.alloc();
-        let now = self.now();
-        let mut c = Composer::new(id, Kind::New, AccountId::new(s.account.clone()), s.snapshot.from.clone(), now);
-        c.to = s.snapshot.to.clone();
-        c.cc = s.snapshot.cc.clone();
-        c.bcc = s.snapshot.bcc.clone();
-        c.subject = s.snapshot.subject.clone();
-        c.body = s.snapshot.body.clone();
-        c.as_written = s.snapshot.as_written.clone();
-        c.cursor = c.body.chars().count();
-        c.draft_id = s.draft.clone();
-        c.base = s.seen.message.clone();
-        c.unanswered = s.seen.tried.clone();
-        c.thread = s.thread.as_deref().map(ThreadId::new);
-        c.reply_thread = s.snapshot.reply_thread.as_deref().map(ThreadId::new);
-        c.sig = SigState::Converted;
-        c.calendar_reply = s.snapshot.calendar_reply.clone();
-        c.plain_only = c.calendar_reply.is_some();
-        c
+        super::back::composer(s, id, self.now())
+    }
+
+    /// At the start: read the long messages beside the window's thread, so
+    /// that Undo and Edit find them read.
+    fn read_back(&mut self) {
+        let long: Vec<StoredSend> = self.sends.iter().filter(|s| s.rfc822.len() > super::back::LONG && !self.held.contains_key(&s.key)).cloned().collect();
+        for s in long {
+            let id = self.alloc();
+            self.jobs.push(Job::ReadBack { entry: Box::new(s), id, now: self.now() });
+        }
     }
 
     /// The newest send in its hold that can still go out.
@@ -1415,7 +1417,7 @@ impl ComposeEngine {
                 let s = self.sends.remove(pos);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
                 self.persist();
-                let mut c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
+                let mut c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
                 let id = c.id;
                 if s.unsure_since_ms.is_some() {
                     c.warnings.retain(|w| w != MAYBE_SENT);
@@ -1706,6 +1708,11 @@ impl ComposeEngine {
             Done::DraftDropped { account, draft, result } => self.draft_dropped(&account, &draft, result),
             Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
             Done::KeptWritten { no, result } => self.kept_written(no, result),
+            Done::BackRead { key, composer } => {
+                if let Some(c) = composer.filter(|_| self.sends.iter().any(|s| s.key == key)) {
+                    self.held.entry(key).or_insert(*c);
+                }
+            }
             Done::OriginalRead { composer, message, read } => self.original_read(composer, &message, read),
             Done::Sent { key, result } => {
                 let now = self.now();
@@ -2062,6 +2069,7 @@ fn stopped_answer(job: &Job) -> Done {
         Job::ListSendAs { account } => Done::SendAs { account: account.clone(), result: Err(stopped()) },
         Job::OpenDraft { token, .. } => Done::DraftFetched { token: *token, result: Err(stopped()) },
         Job::CheckKept { composer, account, .. } => Done::KeptChecked { composer: *composer, account: account.clone(), result: Err(stopped()) },
+        Job::ReadBack { entry, .. } => Done::BackRead { key: entry.key.clone(), composer: None },
         Job::ReadOriginal { composer, message, .. } => Done::OriginalRead { composer: *composer, message: message.clone(), read: super::whole::Read::Unreadable },
         Job::ListDrafts { account, since, .. } => Done::Drafts { account: account.clone(), since: *since, result: Err(stopped()) },
         Job::WriteKept(w) => Done::KeptWritten { no: w.no(), result: Err(STOPPED.into()) },
@@ -2159,6 +2167,7 @@ async fn work_on(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
             };
             Done::KeptChecked { composer, account, result }
         }
+        Job::ReadBack { entry, id, now } => Done::BackRead { composer: Some(Box::new(super::back::composer(&entry, id, now).0)), key: entry.key },
         Job::ReadOriginal { composer, account, message, store } => {
             let read = super::whole::read_original(store, account, message.clone()).await;
             Done::OriginalRead { composer, message, read }

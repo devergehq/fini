@@ -358,31 +358,33 @@ impl ComposeEngine {
     }
 
     /// At the start: a kept draft that is a message in the Outbox leaves the
-    /// file (D227). One that was edited after that Send stays, and so does one
-    /// with parts besides its words. Undo and Edit give back what was sent,
-    /// as a text that Gmail does not have.
+    /// file (D227), if Undo and Edit can give the whole message back or the
+    /// draft is nothing but words. One that was edited after that Send stays.
     pub(super) fn kept_or_sent(&mut self) {
         let mut any = false;
-        for s in self.sends.clone() {
-            let Some(was) = &s.was else { continue };
+        for i in 0..self.sends.len() {
+            let Some(was) = self.sends[i].was.clone() else { continue };
             let found = self.kept.iter().find_map(|(id, k)| {
                 let (rev, edited) = k.filed?;
                 let c = self.composers.get(id)?;
-                (c.message_id == was.message_id && only_words(c) && rev <= was.rev && edited.is_none_or(|t| t <= was.at_ms)).then_some((*id, rev))
+                (c.message_id == was.message_id && c.awaits.is_none() && rev <= was.rev && edited.is_none_or(|t| t <= was.at_ms)).then(|| (*id, rev, only_words(c)))
             });
-            let Some((id, rev)) = found else { continue };
+            let Some((id, rev, only_words)) = found else { continue };
+            let s = self.sends[i].clone();
+            let (mut c, whole) = self.taken_back(&s);
+            if !whole && !only_words {
+                continue;
+            }
             self.kept.remove(&id);
             self.kept_revs.remove(&id);
             let Some(filed) = self.composers.remove(&id) else { continue };
             any = true;
-            let now = self.now();
-            let mut c = self.from_snapshot(&s);
             if rev == was.rev {
                 // The very text that was sent.
-                c = Composer { id: c.id, message_id: c.message_id, draft_id: c.draft_id, base: c.base, unanswered: c.unanswered, ..filed };
+                c = Composer { id: c.id, message_id: c.message_id, draft_id: s.draft.clone(), base: s.seen.message.clone(), unanswered: s.seen.tried.clone(), draft_gone: s.draft_gone, ..filed };
+                c.signature_as_sent = c.live_signature().is_some();
+                c.touch(self.now());
             }
-            c.draft_gone = s.draft_gone;
-            c.touch(now);
             self.held.insert(s.key.clone(), c);
         }
         if any {
