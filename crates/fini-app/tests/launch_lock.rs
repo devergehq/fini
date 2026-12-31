@@ -137,6 +137,7 @@ fn on_its_way() -> StoredSend {
         send_anyway: false,
         seen: Default::default(),
         unsure_since_ms: None,
+        was: None,
     }
 }
 

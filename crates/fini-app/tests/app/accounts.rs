@@ -465,6 +465,7 @@ fn message(account: &str, words: &str, state: SendState) -> StoredSend {
         send_anyway: false,
         seen: Default::default(),
         unsure_since_ms: None,
+        was: None,
     }
 }
 

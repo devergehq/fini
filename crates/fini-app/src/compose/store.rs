@@ -99,6 +99,18 @@ pub struct StoredSend {
     /// of it. Until Fini has looked in Sent, the message may have gone.
     #[serde(default)]
     pub unsure_since_ms: Option<i64>,
+    /// The draft this message was, for the file of kept drafts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<Was>,
+}
+
+/// A draft as it was when Send was pressed. Its Message-ID is its own: Send,
+/// and so an Undo too, gives the message another one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Was {
+    pub message_id: String,
+    pub rev: u64,
+    pub at_ms: i64,
 }
 
 /// The provider may still be working on a request it was cut off from, so a

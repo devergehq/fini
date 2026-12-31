@@ -355,12 +355,14 @@ fn snapshot(c: &Composer) -> Snapshot {
 impl ComposeEngine {
     /// Use another store (the app's file store at startup). Entries it holds are loaded.
     /// Returns what the person has to know about it.
+    /// A kept draft that is one of them is in the Outbox only (D227).
     pub fn set_store(&mut self, store: Box<dyn SendStore>) -> Option<&'static str> {
         let loaded = store.load();
         self.sends = loaded.sends;
         self.from_file = self.sends.iter().map(|s| s.key.clone()).collect();
         self.store = store;
         self.recovered = false;
+        self.kept_or_sent();
         loaded.say
     }
 
@@ -1159,6 +1161,7 @@ impl ComposeEngine {
         c.saving = false;
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-{}-{}", now, self.seq));
+        let was = Some(super::store::Was { message_id: c.message_id.clone(), rev: c.rev, at_ms: now });
         // Each press of Send is its own message, whatever its draft was
         // called: a retry is recognised in Sent by this id (REQ-CMP-31).
         c.message_id = Composer::new_message_id(&c.from, now, &format!("s{}", self.seq));
@@ -1179,12 +1182,14 @@ impl ComposeEngine {
             send_anyway: false,
             seen: self.seen(&c),
             unsure_since_ms: None,
+            was,
         };
         tracing::info!(account = %entry.account, key = %key, release_in_ms = release - now, "send: held");
         // A draft's key comes back when it is cancelled and sent again.
         self.confirmed.retain(|k| *k != key);
         self.sends.push(entry);
         self.persist();
+        fini_mime::fault::at("hold", c.body.as_bytes());
         if self.unkeep(id) {
             // At once: only the Outbox has it at the next start.
             self.keep_kept_now();
@@ -1205,7 +1210,7 @@ impl ComposeEngine {
         Some((id, s.done_thread.as_deref().map(ThreadId::new)))
     }
 
-    fn from_snapshot(&mut self, s: &StoredSend) -> Composer {
+    pub(super) fn from_snapshot(&mut self, s: &StoredSend) -> Composer {
         let id = self.alloc();
         let now = self.now();
         let mut c = Composer::new(id, Kind::New, AccountId::new(s.account.clone()), s.snapshot.from.clone(), now);
