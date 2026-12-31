@@ -363,6 +363,8 @@ pub struct WindowModel {
     pub frame: Option<Frame>,
     /// Feature areas, asked before the shell (see `crate::areas`).
     pub areas: Vec<Box<dyn crate::areas::Area>>,
+    /// The list an area owns, while the areas are detached.
+    held: Option<HeldRows>,
     reply_place: Option<ReplyPlace>,
     /// The view's list, and the same with the open reply's row: see
     /// [`WindowModel::list`].
@@ -397,6 +399,14 @@ pub fn notice(shared: &SharedRef, line: String) {
         hub.triage.lock().unwrap().banners.push(line.clone());
     }
     shared.borrow_mut().mailbox.notices.push(line);
+}
+
+/// What an area's list held when the areas were detached, and of which view.
+struct HeldRows {
+    view: View,
+    filter: Vec<AccountId>,
+    /// `None`: no area owns the list of that view.
+    rows: Option<Rc<Vec<Row>>>,
 }
 
 /// One account of the filter, as the tag beside the view title shows it.
@@ -470,6 +480,7 @@ impl WindowModel {
             key_window: true,
             frame: None,
             areas: crate::areas::all(),
+            held: None,
             reply_place: None,
             with_reply: Default::default(),
         }
@@ -573,6 +584,10 @@ impl WindowModel {
         if let Some(rows) = self.areas.iter().find_map(|a| a.rows(&self.view, self)) {
             return Rc::new(rows);
         }
+        // While one of them works, the list stays the one on screen.
+        if let Some(rows) = self.held.as_ref().filter(|h| h.view == self.view && h.filter == self.filter).and_then(|h| h.rows.clone()) {
+            return rows;
+        }
         let s = self.shared.borrow();
         if self.unread_only && self.view.has_read_filter() {
             // Unread cuts the list to its unread threads; the band above
@@ -586,6 +601,37 @@ impl WindowModel {
 
     pub fn rows(&self) -> Vec<Row> {
         (*self.list()).clone()
+    }
+
+    /// Run `f` with the areas detached from the window, and put them back,
+    /// also when it panics. Inside another one there are none to give.
+    pub(crate) fn with_areas<R>(&mut self, f: impl FnOnce(&mut Vec<Box<dyn crate::areas::Area>>, &mut Self) -> R) -> R {
+        if self.held.is_some() {
+            return f(&mut vec![], self);
+        }
+        let rows = self.areas.iter().find_map(|a| a.rows(&self.view, self)).map(Rc::new);
+        self.held = Some(HeldRows { view: self.view.clone(), filter: self.filter.clone(), rows });
+        let mut areas = std::mem::take(&mut self.areas);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut areas, self)));
+        self.areas = areas;
+        self.held = None;
+        r.unwrap_or_else(|p| std::panic::resume_unwind(p))
+    }
+
+    /// The area at work changed its list: these are its rows now.
+    pub(crate) fn rows_are(&mut self, rows: Option<Vec<Row>>) {
+        if self.held.is_some() {
+            self.held = Some(HeldRows { view: self.view.clone(), filter: self.filter.clone(), rows: rows.map(Rc::new) });
+        }
+    }
+
+    /// An area is at work and the conversation the cursor was put on is not in
+    /// the list: a command then acts on none, never on the one that has its
+    /// number. Between commands the cursor goes to the next row, as after Done.
+    pub(crate) fn row_is_gone(&self) -> bool {
+        self.held.is_some()
+            && self.thread.is_none()
+            && self.anchor.as_ref().is_some_and(|(at, id)| *at == self.cursor && !self.list().iter().any(|r| r.thread == *id))
     }
 
     /// The conversation that the reply open in the reader is for.
@@ -721,6 +767,9 @@ impl WindowModel {
     pub fn targets(&self) -> Vec<ThreadId> {
         if !self.selection.is_empty() {
             return self.selection.iter().cloned().collect();
+        }
+        if self.row_is_gone() {
+            return vec![];
         }
         self.focused_thread().into_iter().collect()
     }
@@ -1571,9 +1620,7 @@ impl WindowModel {
         if cmd != "fini.compose.tick" {
             self.hint = None;
         }
-        let mut areas = std::mem::take(&mut self.areas);
-        let handled = areas.iter_mut().any(|a| a.run(self, cmd, arg));
-        self.areas = areas;
+        let handled = self.with_areas(|areas, w| areas.iter_mut().any(|a| a.run(w, cmd, arg)));
         if handled {
             return true;
         }

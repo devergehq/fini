@@ -72,10 +72,7 @@ pub trait Area {
 /// Run `f` on the window's area of type `T`, with the areas detached from
 /// `w` while it runs (as during [`Area::run`]).
 pub fn with_area<T: 'static, R>(w: &mut WindowModel, f: impl FnOnce(&mut T, &mut WindowModel) -> R) -> Option<R> {
-    let mut areas = std::mem::take(&mut w.areas);
-    let r = areas.iter_mut().find_map(|a| a.as_any_mut().and_then(|x| x.downcast_mut::<T>())).map(|a| f(a, w));
-    w.areas = areas;
-    r
+    w.with_areas(|areas, w| areas.iter_mut().find_map(|a| a.as_any_mut().and_then(|x| x.downcast_mut::<T>())).map(|a| f(a, w)))
 }
 
 /// The window's area of type `T`, read-only.

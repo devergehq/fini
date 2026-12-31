@@ -2565,6 +2565,268 @@ fn cmp_30_send_and_done_archives_the_thread_in_gmail() {
     integration::runtime::uninstall();
 }
 
+// ───────────────────────── commands in search results ─────────────────────────
+
+const FOUND: [&str; 3] = ["first", "middle", "last"];
+
+/// Three synced conversations, newest first. The server finds "ledger" in all
+/// of them; "middle" has it in its text only.
+fn found_mail() -> World {
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver_text("dev", "last", "Ledger two", "bye");
+    world.deliver_text("dev", "middle", "Hello", "the ledger is attached");
+    world.deliver_text("dev", "first", "Ledger one", "hi");
+    world.tick();
+    // Fini writes each one's class to Gmail; what follows is the command's.
+    for _ in 0..5 {
+        let was = state_of(&world);
+        world.tick();
+        if state_of(&world) == was {
+            return world;
+        }
+    }
+    panic!("Gmail never settled: {:?}", state_of(&world));
+}
+
+fn answer_of(ids: &[&str]) -> fini_app::search::merge::Merge {
+    use fini_app::search::source::{Hit, Page};
+    let a = AccountId::new("dev");
+    let hit = |(i, id): (usize, &&str)| Hit {
+        account: a.clone(),
+        thread: fini_core::ids::ThreadId::new(format!("th-{id}")),
+        message: MessageId::new(*id),
+        date_ms: 1_000 - i as i64,
+        subject: id.to_string(),
+        from: "s@senders.example".into(),
+        snippet: String::new(),
+    };
+    let mut m = fini_app::search::merge::Merge::new([a.clone()]);
+    m.page(&a, Page { hits: ids.iter().enumerate().map(hit).collect(), next: None });
+    m
+}
+
+/// The results of "ledger" on screen, with the cursor on `id`.
+fn search_on(hub: &Arc<Hub>, id: &str) -> WindowModel {
+    let mut w = viewer(hub);
+    w.run("fini.search");
+    w.edit(Some("ledger"));
+    w.run("fini.search.run");
+    fini_app::search::deliver(&mut w, "ledger", &answer_of(&FOUND));
+    assert_eq!(row_ids(&w), ["th-first", "th-middle", "th-last"]);
+    w.put_cursor(FOUND.iter().position(|x| *x == id).unwrap());
+    assert_eq!(on_screen(&w), id);
+    w
+}
+
+fn on_screen(w: &WindowModel) -> String {
+    w.focused_thread().unwrap().as_str().trim_start_matches("th-").to_string()
+}
+
+/// What Gmail, the sender's lane and the Screener hold for each conversation.
+fn state_of(world: &World) -> BTreeMap<&'static str, String> {
+    let hub = world.hub();
+    let t = hub.triage.lock().unwrap();
+    let a = AccountId::new("dev");
+    FOUND
+        .into_iter()
+        .map(|id| {
+            let key = SenderKey::Address(format!("person-{id}@senders.example"));
+            let decision = t.screener.account(&a).and_then(|s| s.decision(&key));
+            (id, format!("{:?} {:?} {decision:?}", world.gmail("dev").label_names(id), t.pipeline.memory.get(&a, &key)))
+        })
+        .collect()
+}
+
+fn changed(before: &BTreeMap<&'static str, String>, after: &BTreeMap<&'static str, String>) -> Vec<&'static str> {
+    FOUND.into_iter().filter(|id| before[id] != after[id]).collect()
+}
+
+/// A command on a search result changes that conversation, in Gmail too, and
+/// no other: the first, a middle and the last row, whichever way it is given.
+#[test]
+fn src_11_a_command_in_search_results_changes_the_selected_conversation() {
+    let _shared = timing_shared();
+    let run = |cmd: &'static str| Box::new(move |w: &mut WindowModel| { w.run(cmd); }) as Box<dyn Fn(&mut WindowModel)>;
+    let key = |k: &'static str| Box::new(move |w: &mut WindowModel| keys(w, k)) as Box<dyn Fn(&mut WindowModel)>;
+    let menu = |title: &'static str| {
+        Box::new(move |w: &mut WindowModel| {
+            w.open_row_menu(w.cursor, (10., 10.));
+            let i = w.row_menu.as_ref().unwrap().items.iter().position(|i| i.as_ref().is_some_and(|i| i.title == title));
+            w.choose_row_menu(i.unwrap_or_else(|| panic!("{title} is offered")), None);
+        }) as Box<dyn Fn(&mut WindowModel)>
+    };
+    let palette = |title: &'static str| {
+        Box::new(move |w: &mut WindowModel| {
+            keys(w, "cmd-k");
+            w.palette_type(title);
+            keys(w, "enter");
+        }) as Box<dyn Fn(&mut WindowModel)>
+    };
+    let ways: Vec<(&str, Box<dyn Fn(&mut WindowModel)>)> = vec![
+        ("E", key("e")),
+        ("#", key("#")),
+        ("!", key("!")),
+        ("S", key("s")),
+        ("Shift-U", key("shift-u")),
+        ("Shift-M", key("shift-m")),
+        ("Done", run("fini.done")),
+        ("Trash", run("fini.trash")),
+        ("Spam", run("fini.spam")),
+        ("Star", run("fini.star")),
+        ("Mute", run("fini.mute")),
+        ("Read", run("fini.toggle_read")),
+        ("Marketing", run("fini.classify.marketing")),
+        ("Always for this sender", Box::new(|w| { w.run("fini.classify.marketing"); w.run("fini.classify.sender"); })),
+        ("Allow", run("fini.screener.allow")),
+        ("Block", run("fini.screener.block")),
+        ("right-click Done", menu("Done")),
+        ("right-click Star", menu("Star")),
+        ("palette Done", palette("Done")),
+    ];
+    let mut wrong = vec![];
+    for (name, act) in &ways {
+        for id in FOUND {
+            let mut world = found_mail();
+            let before = state_of(&world);
+            let mut w = search_on(&world.hub(), id);
+            act(&mut w);
+            world.tick();
+            let got = changed(&before, &state_of(&world));
+            if got != [id] {
+                wrong.push(format!("{name} on {id} changed {got:?}"));
+            }
+        }
+    }
+    integration::runtime::uninstall();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Done twice in a row, then Undo twice: each acts on the conversation on
+/// screen at that moment, and Gmail is as it was in the end.
+#[test]
+fn src_11_done_again_and_undo_in_search_results() {
+    let _shared = timing_shared();
+    let mut world = found_mail();
+    let start = state_of(&world);
+    let mut w = search_on(&world.hub(), "middle");
+    w.run("fini.done");
+    world.tick();
+    let one = state_of(&world);
+    assert_eq!(changed(&start, &one), ["middle"]);
+    w.run("fini.next");
+    let second = on_screen(&w);
+    assert_ne!(second, "middle");
+    w.run("fini.done");
+    world.tick();
+    let two = state_of(&world);
+    assert_eq!(changed(&one, &two), [second.as_str()]);
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!(state_of(&world), one, "the last Done is undone");
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!(state_of(&world), start, "then the first");
+    integration::runtime::uninstall();
+}
+
+/// Reply, Reply all, Forward and Open in window take the selected result, and
+/// Send and Done archives it. Nothing is sent: the reply stays in its hold.
+#[test]
+fn src_11_replies_and_windows_from_search_results() {
+    let _shared = timing_shared();
+    fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+    let mut wrong = vec![];
+    for id in FOUND {
+        let mut world = found_mail();
+        let thread = fini_core::ids::ThreadId::new(format!("th-{id}"));
+        for cmd in ["fini.reply", "fini.reply_all", "fini.forward"] {
+            let mut w = search_on(&world.hub(), id);
+            w.run(cmd);
+            let to = w.compose.as_ref().and_then(|c| c.draft.reply_to.clone());
+            if to.as_ref() != Some(&thread) {
+                wrong.push(format!("{cmd} on {id} answers {to:?}"));
+            }
+        }
+        let mut w = search_on(&world.hub(), id);
+        w.run("fini.open_in_window");
+        if !w.requests.iter().any(|r| matches!(r, Request::OpenThread(t) if *t == thread)) {
+            wrong.push(format!("Open in window on {id}"));
+        }
+        let before = state_of(&world);
+        let mut w = search_on(&world.hub(), id);
+        w.run("fini.open");
+        w.run("fini.reply");
+        arrive::arrive(&w.shared);
+        if let Some(h) = w.compose.as_mut() {
+            h.draft.focus = fini_app::state::compose::ComposeFocus::Body;
+        }
+        w.edit(Some("Thanks, all done"));
+        w.run("fini.compose.tick");
+        w.run("fini.send_and_done");
+        world.tick();
+        let got = changed(&before, &state_of(&world));
+        if got != [id] || w.compose.is_some() || w.focused_thread().is_none() {
+            wrong.push(format!("Send and Done on {id} changed {got:?}, {:?}", w.toast));
+        }
+    }
+    integration::runtime::uninstall();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// While an area works, the window's list is the one on screen: it follows new
+/// results, a tab and another view at once, also in a nested call, and is
+/// whole again after a panic. A command whose row has gone takes no other.
+#[test]
+fn src_11_the_list_stays_the_one_on_screen_while_an_area_works() {
+    use fini_app::search::{area, deliver_into};
+    let _shared = timing_shared();
+    let world = found_mail();
+    let hub = world.hub();
+    let middle = fini_core::ids::ThreadId::new("th-middle");
+    let mut w = search_on(&hub, "middle");
+    area(&mut w, |_, w| {
+        assert_eq!((w.targets(), w.focused_thread()), (vec![middle.clone()], Some(middle.clone())));
+        assert!(area(w, |_, _| ()).is_none(), "the areas are out already");
+        assert_eq!(w.targets(), [middle.clone()], "after a nested call");
+    })
+    .unwrap();
+    area(&mut w, |a, w| {
+        deliver_into(a, w, "ledger", &answer_of(&["middle", "last"]));
+        assert_eq!(row_ids(w), ["th-middle", "th-last"], "new results show at once");
+        assert_eq!(w.targets(), [middle.clone()]);
+    })
+    .unwrap();
+    area(&mut w, |_, w| {
+        let search = w.view.clone();
+        w.view = View::Marketing;
+        assert!(w.rows().is_empty(), "another view has its own rows");
+        w.view = search;
+        w.filter = vec![AccountId::new("other")];
+        assert!(w.rows().is_empty(), "and so has another account");
+        w.filter.clear();
+    })
+    .unwrap();
+    // The row the cursor was put on is no longer among the results.
+    w.place_cursor(0, Some(fini_core::ids::ThreadId::new("th-first")));
+    area(&mut w, |_, w| assert!(w.targets().is_empty(), "no other conversation takes its place")).unwrap();
+    use fini_app::areas::{with_area, Area};
+    for cmd in ["fini.reply", "fini.reply_all", "fini.forward"] {
+        let handled = with_area(&mut w, |a: &mut fini_app::compose::ComposeArea, w| a.run(w, cmd, None));
+        assert_eq!((handled, w.compose.is_none()), (Some(true), true), "{cmd} opens nothing");
+    }
+    assert_eq!(on_screen(&w), "middle", "between commands the cursor goes to the next row");
+    assert_eq!(w.targets(), [middle.clone()], "and the menus are for that one");
+    w.put_cursor(0);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| area(&mut w, |_, _| panic!("in an area"))));
+    std::panic::set_hook(hook);
+    assert!(r.is_err());
+    assert_eq!(row_ids(&w), ["th-middle", "th-last"], "the areas are back");
+    assert_eq!(area(&mut w, |_, w| w.targets()), Some(vec![middle]));
+    integration::runtime::uninstall();
+}
+
 // ───────────────────────── the Screener's quarantine and unblock (D171) ─────────────────────────
 
 /// The five mail lists a first-time sender must stay out of until decided.

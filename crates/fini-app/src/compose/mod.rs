@@ -896,6 +896,9 @@ impl ComposeArea {
     }
 
     fn reply(&self, w: &mut WindowModel, eng: &EngineRef, kind: Kind, arg: Option<&str>) -> bool {
+        if w.row_is_gone() {
+            return true; // no other conversation is answered in its place
+        }
         let Some(t) = w.focused_thread() else { return false };
         let parked = eng.borrow().parked.get(&t).copied();
         if let Some(id) = parked {
