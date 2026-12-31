@@ -313,6 +313,37 @@ fn win_33_old_months_go_without_google(cx: &mut TestAppContext) {
     assert_eq!(kept("client", "calendar:month|"), ["calendar:month|2026-12-01|primary"], "on the 1st");
 }
 
+/// The months on screen come back within 30 s of the connection, though no mail was asked
+/// for (REQ-SET-21, D247).
+#[gpui::test]
+fn set_21_offline_months_come_back_without_the_mail(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    quiet_mail();
+    let start = clock("10:00");
+    r.tick(cx, start);
+    tries(&r.cal);
+    // The calendar itself was read a moment ago and is not due.
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    let window = live::window();
+    window.borrow_mut().months = vec![FEB];
+    let mut at = vec![];
+    for s in (1..=71).step_by(5) {
+        r.tick(cx, start + s * 1000);
+        let (calendars, months) = tries(&r.cal);
+        assert_eq!(calendars, 0);
+        at.extend(std::iter::repeat_n(s, months));
+    }
+    assert_eq!(at, [1, 31, 61], "one try every 30 s, no more");
+    assert!(kept("client", "calendar:month|").is_empty());
+    *r.cal.failing.lock().unwrap() = None;
+    r.tick(cx, start + 91_000);
+    assert_eq!(tries(&r.cal).1, 1);
+    assert_eq!(kept("client", "calendar:month|"), ["calendar:month|2027-02-01|primary"]);
+    r.tick(cx, start + 125_000);
+    assert_eq!(tries(&r.cal).1, 0, "read, so not asked for again");
+}
+
 /// Off or removed: the months go too, and one that comes after is not stored.
 #[gpui::test]
 fn sec_29_months_do_not_outlive_the_calendar_or_the_account(cx: &mut TestAppContext) {

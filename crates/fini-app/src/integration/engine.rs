@@ -794,7 +794,7 @@ pub fn wait_ms(n: u32) -> i64 {
 
 impl Integration {
     pub fn new(triage: Triage) -> Self {
-        Integration { hub: Hub::new(triage), accounts: BTreeMap::new(), dns: Arc::new(NoDns), notifier: Box::new(RecordingNotifier::default()), poll_ms: None, failures: BTreeMap::new(), stopped: BTreeMap::new() }
+        Integration { hub: Hub::new(triage), accounts: BTreeMap::new(), dns: Arc::new(NoDns), notifier: Box::new(RecordingNotifier::default()), poll_ms: Some(fini_sync::DEFAULT_POLL_MS), failures: BTreeMap::new(), stopped: BTreeMap::new() }
     }
 
     /// The TXT source sync verifies DKIM/DMARC with, at sync time
@@ -815,7 +815,7 @@ impl Integration {
     pub fn set_poll_interval_ms(&mut self, ms: Option<u64>) {
         self.poll_ms = ms;
         for l in self.accounts.values_mut() {
-            l.sync.set_poll_interval_ms(ms.unwrap_or(MANUAL_POLL_MS));
+            l.sync.set_poll_interval_ms(ms.unwrap_or(fini_sync::NEVER_MS));
         }
     }
 
@@ -833,9 +833,7 @@ impl Integration {
         let mut sync = AccountSync::new(id.clone(), info.account.display_name.clone(), provider.clone(), store.clone(), auth, clock)
             .with_local_auth(self.dns.clone())
             .with_raw_cache(self.hub.raw.clone());
-        if let Some(ms) = self.poll_ms {
-            sync.set_poll_interval_ms(ms);
-        }
+        sync.set_poll_interval_ms(self.poll_ms.unwrap_or(fini_sync::NEVER_MS));
         self.hub.status.lock().unwrap().insert(id.clone(), sync.status().clone());
         self.hub.removed.lock().unwrap().remove(&id);
         // Connecting an account again: what is not written yet goes first.
@@ -1186,7 +1184,8 @@ impl Integration {
         }
         // 1. Refused changes: raise a banner.
         Self::tell_refused(&self.hub, l);
-        if l.sync.status().pending == 0 {
+        // What was sent in a round that asked for no mail is still to be read once.
+        if l.sync.status().pending == 0 && !l.sync.unread_since_send() {
             l.age_pending();
         }
         // 2. Status for the sidebar and the inbox-zero state.
@@ -1552,10 +1551,6 @@ pub(super) fn log_stopped(account: &AccountId, places: Vec<String>) {
         tracing::warn!(account = %account.as_str(), %place, "inbox: a message could not be read; it is listed by its row");
     }
 }
-
-/// "Manually": no scheduled poll; a day stands in for never, and Refresh
-/// (`Cmd::PollNow`) still syncs at once.
-pub const MANUAL_POLL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// What a refused change was, for its notice: "Couldn't apply Mark as Read…".
 fn change_name(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> &'static str {

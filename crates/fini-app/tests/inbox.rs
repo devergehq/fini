@@ -1359,47 +1359,114 @@ fn integration_new_mail_posts_notifications_per_class_policy() {
 
 // ───────────────────── REQ-SET-21, REQ-TRI-42 (app wiring) ─────────────────────
 
-/// Settings › General › Check for new mail reaches every account's sync and
-/// rules while the window is hidden (focused, the 30 s focus poll is sooner),
-/// is re-applied when it changes, carries over to an
-/// account added later, and Manually stops scheduled polls (REQ-SET-21).
-#[test]
-fn set_21_app_applies_settings_poll_interval_to_every_account_focused_or_not() {
-    let _shared = timing_shared();
-    use fini_app::integration::engine::MANUAL_POLL_MS;
-    use fini_app::integration::runtime::apply_settings;
-    use fini_app::settings::Settings;
-    let mut w = World::new(&[("dev", "DEV"), ("me", "ME")]);
-    let mut s = Settings::default();
-    s.set("general.sync_interval_secs", serde_json::json!(120)).unwrap();
-    apply_settings(&w.hub(), &s);
-    w.tick();
-    assert_eq!(w.integ.poll_interval_ms(), Some(120_000));
-    for (id, l) in w.integ.accounts.iter_mut() {
-        // Focused, the 30 s focus poll is sooner (REQ-PRV-12); hidden or
-        // closed, the chosen interval rules.
-        assert_eq!(l.sync.poll_interval_ms(), 30_000, "{id:?} focused");
-        l.sync.set_focused(false);
-        assert_eq!(l.sync.poll_interval_ms(), 120_000, "{id:?} hidden: the chosen interval");
+/// One pass a second, as the app's loop makes them, for `secs`; when each account was
+/// asked for new mail.
+fn asked_at(w: &mut World, account: &str, secs: u64) -> Vec<u64> {
+    let mut at = vec![];
+    for s in 1..=secs {
+        let before = w.gmail(account).asked.load(Ordering::SeqCst);
+        w.clock.advance(1_000);
+        let now = w.clock_ms();
+        w.rt.block_on(w.integ.tick(now));
+        if w.gmail(account).asked.load(Ordering::SeqCst) > before {
+            at.push(s);
+        }
     }
-    // A change is re-applied.
-    s.set("general.sync_interval_secs", serde_json::json!(300)).unwrap();
-    apply_settings(&w.hub(), &s);
-    w.tick();
-    assert!(w.integ.accounts.values().all(|l| l.sync.poll_interval_ms() == 300_000), "hidden accounts");
-    // An account added afterwards syncs at the same interval.
+    at
+}
+
+fn choose(w: &World, secs: u32) {
+    let mut s = fini_app::settings::Settings::default();
+    s.set("general.sync_interval_secs", serde_json::json!(secs)).unwrap();
+    integration::runtime::apply_settings(&w.hub(), &s);
+}
+
+/// "Check for new mail": the app asks at the interval that was chosen, for every account,
+/// also one added later. Manually asks only on Refresh (REQ-SET-21, D247).
+#[test]
+fn set_21_the_app_asks_for_new_mail_at_the_chosen_interval() {
+    let _shared = timing_shared();
+    for secs in [30u32, 60, 120, 300] {
+        let mut w = World::new(&[("dev", "DEV"), ("me", "ME")]);
+        choose(&w, secs);
+        assert!(!asked_at(&mut w, "dev", 40).is_empty(), "{secs}: the first question after the start");
+        let of = |w: &mut World, a| {
+            let at = asked_at(w, a, 3 * secs as u64 + 5);
+            at.windows(2).map(|p| p[1] - p[0]).collect::<Vec<_>>()
+        };
+        for a in ["dev", "me"] {
+            let gaps = of(&mut w, a);
+            assert!(gaps.len() >= 2 && gaps.iter().all(|g| *g == secs as u64), "{a} at {secs} s: {gaps:?}");
+        }
+    }
+    // Manually, with an account that is connected after the choice.
+    let mut w = World::new(&[("dev", "DEV")]);
+    choose(&w, 0);
+    asked_at(&mut w, "dev", 40);
     let gmail = Arc::new(FakeGmail::default());
     let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
-    w.integ.add_account(account("new", "NEW"), gmail, Arc::new(MemorySyncStore::new()), auth, w.clock.clone());
-    let n = w.integ.accounts.get_mut(&AccountId::new("new")).unwrap();
-    n.sync.set_focused(false);
-    assert_eq!(n.sync.poll_interval_ms(), 300_000);
-    // Manually: no scheduled poll.
-    s.set("general.sync_interval_secs", serde_json::json!(0)).unwrap();
-    apply_settings(&w.hub(), &s);
-    w.tick();
-    assert_eq!(w.integ.poll_interval_ms(), None);
-    assert!(w.integ.accounts.values().all(|l| l.sync.poll_interval_ms() == MANUAL_POLL_MS));
+    let (info, store) = (account("new", "NEW"), Arc::new(MemorySyncStore::new()));
+    w.integ.add_account(info.clone(), gmail.clone(), store.clone(), auth.clone(), w.clock.clone());
+    w.accts.push(Acct { id: AccountId::new("new"), gmail, auth, store, info });
+    w.deliver("new", "first", MailClass::Important);
+    asked_at(&mut w, "new", 40);
+    assert!(row_ids(&viewer(&w.hub())).contains(&"th-first".to_string()), "it loads without a Refresh");
+    w.deliver("new", "later", MailClass::Important);
+    assert_eq!(asked_at(&mut w, "new", 1_000), [0u64; 0]);
+    w.hub().request(integration::Cmd::PollNow);
+    assert_eq!(asked_at(&mut w, "new", 100), [1], "Refresh");
+    assert!(row_ids(&viewer(&w.hub())).contains(&"th-later".to_string()));
+    w.hub().request(integration::Cmd::PollAccount(AccountId::new("dev")));
+    assert_eq!(asked_at(&mut w, "dev", 100), [1], "one account");
+    integration::runtime::uninstall();
+}
+
+/// Under Manually a Done and Fini's own class still reach Gmail within 30 s, no new mail is
+/// asked for with them, and a stale answer to the next Refresh does not undo the Done.
+#[test]
+fn set_21_changes_reach_gmail_manually_too() {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("dev", "DEV")]);
+    choose(&w, 0);
+    w.deliver("dev", "a", MailClass::Important);
+    asked_at(&mut w, "dev", 70);
+    assert!(w.gmail("dev").label_names("a").iter().any(|n| n.starts_with("Fini/")), "sorted: {:?}", w.gmail("dev").label_names("a"));
+    let hub = w.hub();
+    let mut v = viewer(&hub);
+    put_cursor_on(&mut v, "th-a");
+    assert!(v.run("fini.trash"));
+    let mut took = 0;
+    while ops_adding(w.gmail("dev"), "a", "TRASH") == 0 {
+        assert_eq!(asked_at(&mut w, "dev", 1), [0u64; 0], "sending asks for no mail");
+        took += 1;
+        assert!(took <= 31, "the change waits");
+    }
+    println!("Manually: the change reached Gmail after {took} s");
+    asked_at(&mut w, "dev", 200);
+    stale_echo(w.gmail("dev"), "a", "TRASH");
+    hub.request(integration::Cmd::PollNow);
+    asked_at(&mut w, "dev", 1);
+    assert!(!row_ids(&viewer(&hub)).contains(&"th-a".to_string()), "a stale answer does not bring it back");
+    integration::runtime::uninstall();
+}
+
+/// A snooze that has ended goes to Gmail within 30 s, without a Refresh.
+#[test]
+fn set_21_the_end_of_a_snooze_reaches_gmail_manually_too() {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("dev", "DEV")]);
+    choose(&w, 0);
+    w.deliver("dev", "a", MailClass::Important);
+    asked_at(&mut w, "dev", 70);
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: "th-a".into() };
+    let now = w.clock_ms();
+    w.hub().triage.lock().unwrap().act(TriageAction::Snooze { until_ms: now + 100_000 }, std::slice::from_ref(&k), now);
+    assert_eq!(asked_at(&mut w, "dev", 99), [0u64; 0]);
+    assert!(!w.gmail("dev").label_names("a").contains("INBOX"), "snoozed in Gmail");
+    assert_eq!(w.hub().triage.lock().unwrap().wake_snoozed(now + 100_000).len(), 1);
+    assert_eq!(asked_at(&mut w, "dev", 31), [0u64; 0]);
+    assert!(w.gmail("dev").label_names("a").contains("INBOX"), "back in Gmail");
+    integration::runtime::uninstall();
 }
 
 /// A Critical fixture arriving at sync posts one platform notification with

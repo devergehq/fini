@@ -288,6 +288,9 @@ struct ShowSheet {
     reopened: bool,
 }
 
+/// A calendar that Google could not be reached for is tried again after this long.
+const OFFLINE_AGAIN_MS: i64 = fini_sync::ROUND_MS as i64;
+
 /// Invite banners and meeting reminders (REQ-SET-28), a step of the UI loop,
 /// so they run with the window closed too. The clock is given, for tests.
 pub struct CalendarLoop {
@@ -303,8 +306,9 @@ pub struct CalendarLoop {
     reading: std::collections::BTreeMap<fini_core::AccountId, Arc<std::sync::atomic::AtomicUsize>>,
     /// Why each account's last read ended early.
     failed: std::collections::BTreeMap<fini_core::AccountId, fini_provider::calendar::CalendarError>,
-    /// When the mail of a failed account had last come through by then.
-    mail_was: std::collections::BTreeMap<fini_core::AccountId, Option<u64>>,
+    /// When the mail of a failed account had last come through by then, and when
+    /// it failed.
+    mail_was: std::collections::BTreeMap<fini_core::AccountId, (Option<u64>, i64)>,
     /// Failed accounts whose Retry has not ended, and when it did.
     retrying: std::collections::BTreeSet<fini_core::AccountId>,
     tried: std::collections::BTreeMap<fini_core::AccountId, i64>,
@@ -314,9 +318,9 @@ pub struct CalendarLoop {
     /// The minute the windows were last drawn for: the now line moves, and
     /// "in 25 min" changes.
     minute: i64,
-    /// Accounts whose months stopped for want of a connection, and when their
-    /// mail had last come through by then.
-    months_off: std::collections::BTreeMap<fini_core::AccountId, Option<u64>>,
+    /// Accounts whose months stopped for want of a connection, when their mail
+    /// had last come through by then, and when they stopped.
+    months_off: std::collections::BTreeMap<fini_core::AccountId, (Option<u64>, i64)>,
     /// The mails of opened events, as they are found.
     mails: Mails,
 }
@@ -402,7 +406,7 @@ impl CalendarLoop {
                     self.center.months_ended(&account, failed.is_some(), now);
                     if matches!(failed, Some(CalendarError::Offline(_))) {
                         let ok = hub.status.lock().unwrap().get(&account).and_then(|s| s.last_ok_ms);
-                        self.months_off.insert(account.clone(), ok);
+                        self.months_off.insert(account.clone(), (ok, now));
                     }
                     match failed {
                         None => {}
@@ -442,7 +446,7 @@ impl CalendarLoop {
             match self.failed.contains_key(&account) {
                 true => {
                     let ok = hub.status.lock().unwrap().get(&account).and_then(|s| s.last_ok_ms);
-                    self.mail_was.insert(account.clone(), ok);
+                    self.mail_was.insert(account.clone(), (ok, now));
                     answers::unreached(&account);
                 }
                 false => {
@@ -485,13 +489,15 @@ impl CalendarLoop {
         if let Some(older) = crate::calendar::live::take_ask() {
             self.center.read_again(now, older, |a| self.reading.contains_key(a));
         }
-        // The mail came through again: so will the calendar.
+        // The mail came through again: so will the calendar. New mail may be asked for
+        // seldom or never (REQ-SET-21), so it is also tried every 30 s (D247).
+        let again = |was: &(Option<u64>, i64), mail: Option<u64>| was.0 != mail || !(0..OFFLINE_AGAIN_MS).contains(&(now - was.1));
         for (a, s) in hub.status.lock().unwrap().iter() {
-            let back = matches!(self.failed.get(a), Some(CalendarError::Offline(_))) && self.mail_was.get(a).is_some_and(|was| *was != s.last_ok_ms);
+            let back = matches!(self.failed.get(a), Some(CalendarError::Offline(_))) && self.mail_was.get(a).is_some_and(|was| again(was, s.last_ok_ms));
             if back {
                 self.center.read_again(now, 0, |x| x != a || self.reading.contains_key(x));
             }
-            if self.months_off.get(a).is_some_and(|was| *was != s.last_ok_ms) {
+            if self.months_off.get(a).is_some_and(|was| again(was, s.last_ok_ms)) {
                 self.months_off.remove(a);
                 self.center.resume_months(a);
             }
@@ -880,8 +886,8 @@ fn exchange_sources(hub: &Hub, shared: &SharedRef, cx: &mut gpui::App) -> bool {
     settled
 }
 
-/// Run the sync loop: one tick a second (each account syncs on its own
-/// 30/60 s schedule inside `tick`; the queue drains every second).
+/// Run the sync loop: one tick a second (each account has its own
+/// schedule inside `tick`; the queue drains every second).
 ///
 /// Messages the user opens are fetched beside it: a pass can take seconds, and an opened
 /// message does not wait for it (REQ-PRV-39).

@@ -177,7 +177,7 @@ async fn prv_42_new_mail_arrives_during_backfill() {
     assert!(loaded.is_empty(), "first-sync mail is not new mail: {}", loaded.len());
     let new = h.mock.add_synthetic(1, "example.org").remove(0);
     let mut seen = None;
-    for s in 1..=FOCUSED_POLL_MS / 1000 + 1 {
+    for s in 1..=DEFAULT_POLL_MS / 1000 + 1 {
         h.tick().await;
         if h.store.message(&h.account(), &new).is_some() {
             seen = Some(s);
@@ -242,7 +242,7 @@ async fn prv_42_first_sync_saved_before_phases_resumes_and_keeps_a_cursor() {
     assert!(h.store.full_sync(&h.account()).is_none(), "never finished");
     assert!(h.store.cursor(&h.account()).is_some(), "finished without a cursor");
     h.mock.clear_requests();
-    h.clock.advance(FOCUSED_POLL_MS);
+    h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
     assert_eq!(h.metadata_gets(), 0, "started the first sync over");
 }
@@ -266,7 +266,7 @@ async fn prv_12_a_deleted_message_takes_its_source() {
         if expired {
             h.mock.expire_history();
         }
-        h.clock.advance(FOCUSED_POLL_MS);
+        h.clock.advance(DEFAULT_POLL_MS);
         for _ in 0..20 {
             h.tick().await;
         }
@@ -588,4 +588,32 @@ async fn prv_40_a_row_is_stored_before_its_source() {
     .await;
     assert!(recent[..12].iter().chain(&older[..12]).all(|id| cache.contains(&h.account(), id)));
     assert_eq!(*cache.early.lock().unwrap(), Vec::<String>::new());
+}
+
+/// With new mail asked for only by Refresh, a first sync still loads everything: the older
+/// mail, the sources that come later, and one that failed at first (REQ-SET-21, D247).
+#[tokio::test]
+async fn set_21_a_first_sync_is_finished_manually_too() {
+    let mock = MockGmail::start_empty().await;
+    let (_, older) = old_and_new(&mock, 25);
+    mock.add_mailbox(1500, 20, now_ms());
+    let mut h = harness(mock).await;
+    h.sync.set_poll_interval_ms(NEVER_MS);
+    h.until("the marks", |h| h.marks().len() >= 25).await;
+    let broken = &older[11];
+    h.mock.script(Some("GET"), &format!("messages/{broken}"), 400, "{}", None, 2);
+    let mut late = vec![];
+    for _ in 0..400 {
+        h.tick().await;
+        late.extend(h.work_in());
+    }
+    assert!(h.store.full_sync(&h.account()).is_none(), "every row is in");
+    assert!(h.marks().is_empty(), "{:?}", h.marks());
+    assert!(late.iter().any(|id| id == broken), "the source that failed twice came");
+    // It has nothing left to do: quiet.
+    h.mock.clear_requests();
+    for _ in 0..600 {
+        h.tick().await;
+    }
+    assert_eq!(h.api_calls(), 0);
 }

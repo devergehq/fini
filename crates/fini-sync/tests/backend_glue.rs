@@ -432,48 +432,42 @@ async fn sec_28_revoke_failure_is_reported_and_wipe_still_runs() {
 
 // ---------------- REQ-SET-21 ----------------
 
-/// REQ-SET-21: the chosen polling interval is a parameter of the engine, and it is the
-/// interval used while the window is not focused (hidden or closed), not a fixed 60 s; a
-/// focused window still polls at least every 30 s (REQ-PRV-12).
+/// REQ-SET-21: the chosen interval is a parameter of the engine: new mail is asked for that
+/// often, and a round between two questions asks Google for nothing.
 #[tokio::test]
-async fn set_21_configured_poll_interval_used_while_unfocused() {
+async fn set_21_configured_poll_interval_is_the_interval() {
     let e = env();
     let mock = mock_with_token(&e).await;
     let clock = ManualClock::new(T0);
     let (_store, sync) = launch(&e, &mock, &clock, None);
     let mut sync = sync.with_poll_interval_ms(120_000);
-    sync.set_focused(false);
+    assert_eq!(sync.poll_interval_ms(), 120_000);
     sync.tick().await; // first cycle runs at once
-    let mut ran = vec![];
-    for _ in 0..360 {
+    let mut asked = vec![];
+    for _ in 0..400 {
         clock.advance(1000);
-        if sync.tick().await {
-            ran.push(clock.now_ms());
+        let before = mock.count("GET", "/history");
+        sync.tick().await;
+        if mock.count("GET", "/history") > before {
+            asked.push(clock.now_ms());
         }
     }
-    let gaps: Vec<u64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
-    assert_eq!(ran.len(), 3, "{ran:?}");
-    assert!(gaps.iter().all(|g| *g == 120_000), "{gaps:?}");
-    assert_eq!(sync.poll_interval_ms(), 120_000);
+    let gaps: Vec<u64> = asked.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, [120_000; 2], "{asked:?}");
     // A shorter interval chosen in Settings applies at once: the next poll is pulled in.
     sync.set_poll_interval_ms(15_000);
     let start = clock.now_ms();
     let mut first = None;
     for _ in 0..20 {
         clock.advance(1000);
-        if sync.tick().await {
+        let before = mock.count("GET", "/history");
+        sync.tick().await;
+        if mock.count("GET", "/history") > before {
             first = Some(clock.now_ms() - start);
             break;
         }
     }
     assert!(first.is_some_and(|t| t <= 15_000), "{first:?}");
-    // Focused: 30 s at most, or the chosen interval when shorter.
-    sync.set_focused(true);
-    assert_eq!(sync.poll_interval_ms(), 15_000);
-    sync.set_poll_interval_ms(300_000);
-    assert_eq!(sync.poll_interval_ms(), FOCUSED_POLL_MS);
-    sync.set_focused(false);
-    assert_eq!(sync.poll_interval_ms(), 300_000);
 }
 
 /// The app's saved state (D187) is on disk when `save_state` returns, comes back

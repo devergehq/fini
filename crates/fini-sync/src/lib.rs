@@ -20,7 +20,7 @@ pub mod test_support;
 pub use auth::{AccountAuth, Clock, GmailAuth, ManualClock, SystemClock};
 pub use fini_gmail::pace::{with_priority, Priority};
 pub use fini_gmail::provider::fill_from_source;
-pub use engine::{is_rejection, AccountSync, ReauthOutcome, RejectedOp, SharedTxtSource, SyncManager, FOCUSED_POLL_MS, UNFOCUSED_POLL_MS};
+pub use engine::{is_rejection, AccountSync, ReauthOutcome, RejectedOp, SharedTxtSource, SyncManager, DEFAULT_POLL_MS, NEVER_MS, ROUND_MS};
 /// The production DNS TXT source for local DKIM/DMARC verification (REQ-SEC-14).
 pub use fini_mime::localauth::{SystemTxtSource, TxtSource};
 pub use google::{

@@ -1292,6 +1292,79 @@ fn win_28_one_calendar_in_trouble_does_not_stop_the_others(cx: &mut TestAppConte
     assert_eq!(kept("client", "calendar:"), ["calendar:events|later|primary", "calendar:events|near|primary", "calendar:list", "calendar:times"]);
 }
 
+/// How often the calendar and the months were read since the last look. A read asks for
+/// the list of calendars, the events of the next days, or both.
+fn tries(cal: &OfflineCalendar) -> (usize, usize) {
+    let all = std::mem::take(&mut *cal.background.lock().unwrap());
+    let of = |what: &str| all.iter().filter(|c| c.starts_with(what)).count();
+    let events = std::mem::take(&mut *cal.calls.lock().unwrap()).iter().filter(|c| *c == "upcoming").count();
+    (events.max(of("calendars")), of("month"))
+}
+
+/// The mail is there and stays as it was: it is only asked for by Refresh.
+fn quiet_mail() {
+    let hub = fini_app::integration::hub().unwrap();
+    hub.status.lock().unwrap().entry(AccountId::new("client")).or_default().last_ok_ms = Some(1);
+}
+
+/// "Check for new mail" does not hold the calendar back: without a connection it is tried
+/// every 30 s, and it comes back though no mail was asked for (REQ-SET-21, D247).
+#[gpui::test]
+fn set_21_an_offline_calendar_comes_back_without_the_mail(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    quiet_mail();
+    let start = clock("10:00");
+    r.tick(cx, start);
+    assert_eq!(tries(&r.cal).0, 1);
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    let off = start + 6 * 60_000;
+    r.tick(cx, off);
+    assert_eq!(tries(&r.cal).0, 1, "the read that failed");
+    let mut at = vec![];
+    for s in (5..=100).step_by(5) {
+        r.tick(cx, off + s * 1000);
+        at.extend(std::iter::repeat_n(s, tries(&r.cal).0));
+    }
+    assert_eq!(at, [30, 60, 90], "one try every 30 s, no more");
+    *r.cal.failing.lock().unwrap() = None;
+    let mut at = vec![];
+    for s in (105..=240).step_by(5) {
+        r.tick(cx, off + s * 1000);
+        at.extend(std::iter::repeat_n(s, tries(&r.cal).0));
+    }
+    assert_eq!(at, [120], "back, and then as ever");
+    // Google's own errors wait as they did.
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Other("503".into()));
+    let bad = off + 10 * 60_000;
+    r.tick(cx, bad);
+    assert_eq!(tries(&r.cal).0, 1);
+    r.tick(cx, bad + 35_000);
+    r.tick(cx, bad + 70_000);
+    assert_eq!(tries(&r.cal).0, 0);
+}
+
+/// A read that takes long is not asked for a second time.
+#[gpui::test]
+fn set_21_an_offline_calendar_is_read_once_at_a_time(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    quiet_mail();
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    let off = clock("10:00");
+    r.tick(cx, off);
+    assert_eq!(tries(&r.cal).0, 1);
+    let cal = r.cal.clone();
+    // The fake looks here before it answers, so it gives no answer now.
+    let hangs = cal.failing.lock().unwrap();
+    for s in [30, 60, 90, 120] {
+        r.tick(cx, off + s * 1000);
+    }
+    assert_eq!(tries(&cal).0, 1);
+    drop(hangs);
+    r.tick(cx, off + 121_000);
+}
+
 /// Launched without a connection: the stored events remind, those of an
 /// earlier version too. A row that cannot be read is as if it were not there.
 #[gpui::test]

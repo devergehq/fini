@@ -43,10 +43,14 @@ pub fn is_rejection(e: &ProviderError) -> Option<(u16, String)> {
     }
 }
 
-/// Poll interval with the window focused (REQ-PRV-12).
-pub const FOCUSED_POLL_MS: u64 = 30_000;
-/// Poll interval otherwise, until the user chooses one (Settings → General, REQ-SET-21).
-pub const UNFOCUSED_POLL_MS: u64 = 60_000;
+/// How often new mail is asked for until the user chooses (Settings → General, REQ-SET-21).
+pub const DEFAULT_POLL_MS: u64 = 30_000;
+/// The interval of an account whose new mail is only asked for by Refresh ("Manually").
+pub const NEVER_MS: u64 = u64::MAX / 4;
+/// A round runs at least this often, however seldom new mail is asked for: it sends what
+/// waits, tries again after an error and goes on with what is still to come (D247). One
+/// with nothing to do asks the provider for nothing.
+pub const ROUND_MS: u64 = 30_000;
 /// Send-as refresh interval (REQ-PRV-23).
 pub const SEND_AS_REFRESH_MS: u64 = 24 * 3600 * 1000;
 /// `messages.list` page size while a first sync lists the inbox and recent mail: small,
@@ -141,7 +145,6 @@ pub struct AccountSync {
     auth: Arc<dyn AccountAuth>,
     clock: Arc<dyn Clock>,
     status: AccountStatus,
-    focused: bool,
     next_due_ms: u64,
     backoff: Backoff,
     /// Pages a full sync processes per cycle (resumability is per page either way).
@@ -180,10 +183,13 @@ pub struct AccountSync {
     names_checked: bool,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
+    /// The provider took a change, and nothing was read from it since.
+    unread_since_send: bool,
+    /// This round asked the provider for mail.
+    asked: bool,
     /// Local DKIM/DMARC re-verification at sync (REQ-SEC-14); `None` turns it off.
     local_auth: Option<SharedTxtSource>,
-    /// The user's chosen polling interval (REQ-SET-21): used whenever the window is not
-    /// focused (hidden, closed, or in the background).
+    /// How often new mail is asked for, as the user chose (REQ-SET-21).
     poll_ms: u64,
 }
 
@@ -243,7 +249,6 @@ impl AccountSync {
             auth,
             clock,
             status: AccountStatus::default(),
-            focused: true,
             next_due_ms: 0,
             backoff: Backoff::new(1_000, 5 * 60_000, seed),
             pages_per_cycle: u32::MAX,
@@ -264,7 +269,9 @@ impl AccountSync {
             names_checked: false,
             next_poll_ms: 0,
             local_auth: None,
-            poll_ms: UNFOCUSED_POLL_MS,
+            poll_ms: DEFAULT_POLL_MS,
+            unread_since_send: false,
+            asked: false,
         };
         s.refresh_pending();
         s.unlisted = s.store.saved_state(&s.account, UNLISTED).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -290,7 +297,7 @@ impl AccountSync {
         let mut s = Self::new(self.account.clone(), self.display_name.clone(), self.provider.clone(), self.store.clone(), self.auth.clone(), self.clock.clone());
         s.raw = self.raw.take();
         s.local_auth = self.local_auth.take();
-        (s.focused, s.poll_ms) = (self.focused, self.poll_ms);
+        s.poll_ms = self.poll_ms;
         (s.pages_per_cycle, s.fetch_per_cycle) = (self.pages_per_cycle, self.fetch_per_cycle);
         s.new_mail = std::mem::take(&mut self.new_mail);
         s.arrived = std::mem::take(&mut self.arrived);
@@ -445,35 +452,46 @@ impl AccountSync {
         banner_for(&self.status.state, &self.display_name, &self.auth.client_id())
     }
 
-    pub fn set_focused(&mut self, focused: bool) {
-        if focused && !self.focused {
-            // Pull the next poll in to the shorter interval.
-            let now = self.clock.now_ms();
-            self.next_due_ms = self.next_due_ms.min(now + FOCUSED_POLL_MS.min(self.poll_ms));
-            self.next_poll_ms = self.next_poll_ms.min(self.next_due_ms);
-            self.status.next_due_ms = Some(self.next_due_ms);
-        }
-        self.focused = focused;
-    }
-
-    /// The interval between polls: the chosen interval (REQ-SET-21), or 30 s while the
-    /// window is focused if that is sooner (REQ-PRV-12).
+    /// How often new mail is asked for: the chosen interval, whether the window is shown,
+    /// hidden or closed (REQ-SET-21).
     pub fn poll_interval_ms(&self) -> u64 {
-        if self.focused {
-            FOCUSED_POLL_MS.min(self.poll_ms)
-        } else {
-            self.poll_ms
+        self.poll_ms
+    }
+
+    /// Sets the chosen interval (fini-app passes `settings.general.poll_interval_ms()`).
+    /// It counts from now on: a shorter one pulls the next question for new mail in, a
+    /// longer one puts it off. What was asked for already is still asked.
+    pub fn set_poll_interval_ms(&mut self, ms: u64) {
+        let was = std::mem::replace(&mut self.poll_ms, ms.max(1_000));
+        if was == self.poll_ms {
+            return;
+        }
+        let next = self.clock.now_ms() + self.poll_ms;
+        if self.next_poll_ms > 0 {
+            self.next_poll_ms = if self.poll_ms < was { self.next_poll_ms.min(next) } else { next };
+        }
+        if self.status.state == SyncState::Ok {
+            self.next_due_ms = self.next_due_ms.min(next);
+            self.say_next();
         }
     }
 
-    /// Sets the chosen polling interval (fini-app passes
-    /// `settings.general.poll_interval_ms()`). It applies whether the window is shown,
-    /// hidden or closed (REQ-SET-21); a shorter interval pulls the next poll in.
-    pub fn set_poll_interval_ms(&mut self, ms: u64) {
-        self.poll_ms = ms.max(1_000);
-        let now = self.clock.now_ms();
-        self.next_due_ms = self.next_due_ms.min(now + self.poll_interval_ms());
-        self.status.next_due_ms = Some(self.next_due_ms);
+    fn round_ms(&self) -> u64 {
+        ROUND_MS.min(self.poll_ms)
+    }
+
+    /// What the status shows as the next sync: when new mail is asked for next, or when
+    /// the next round comes while an account is not in order or still loads.
+    fn say_next(&mut self) {
+        let quiet = self.status.state == SyncState::Ok && self.next_due_ms < self.next_poll_ms && self.store.full_sync(&self.account).is_none() && !self.late_waits();
+        let next = if quiet { self.next_poll_ms } else { self.next_due_ms };
+        self.status.next_due_ms = (next < NEVER_MS).then_some(next);
+    }
+
+    /// Whether the provider took a change after it was last asked what is new: its next
+    /// answer can still have the labels from before.
+    pub fn unread_since_send(&self) -> bool {
+        self.unread_since_send
     }
 
     /// Builder form of [`AccountSync::set_poll_interval_ms`].
@@ -623,6 +641,7 @@ impl AccountSync {
         }
         let started = now;
         self.progressed = false;
+        self.asked = false;
         // What the user waits for goes ahead of all this (REQ-PRV-39).
         let result = with_priority(Priority::Sync, self.cycle()).await;
         let now = self.clock.now_ms();
@@ -636,13 +655,20 @@ impl AccountSync {
                 self.status.catching_up = false;
                 // A full sync still going, or sources still to come, carry on at the next tick.
                 let more = self.store.full_sync(&self.account).is_some() || self.late_waits();
-                self.next_due_ms = if more { now } else { now + self.poll_interval_ms() };
-                self.status.last_ok_ms = Some(now);
+                let poll = match self.next_poll_ms.saturating_sub(now) {
+                    0 => self.poll_ms,
+                    ms => ms,
+                };
+                self.next_due_ms = if more { now } else { now + self.round_ms().min(poll) };
+                // A round that asked for no mail says nothing about how current it is.
+                if self.asked {
+                    self.status.last_ok_ms = Some(now);
+                }
             }
             Err(e) => self.on_error(e, now),
         }
         self.refresh_pending();
-        self.status.next_due_ms = Some(self.next_due_ms);
+        self.say_next();
         // One line per cycle, so the log and the Sync Activity window show sync working,
         // not only failing (0.1.5 logged nothing while it worked).
         let full = self.store.full_sync(&self.account).map(|p| p.messages_fetched);
@@ -653,6 +679,7 @@ impl AccountSync {
             account = %self.account.as_str(),
             state = ?self.status.state,
             ms = now.saturating_sub(started),
+            asked_for_mail = self.asked,
             pending = self.status.pending,
             set_aside = self.status.set_aside,
             full_sync_fetched = ?full,
@@ -679,14 +706,21 @@ impl AccountSync {
         let progress = self.store.full_sync(&self.account);
         if !backfilling(&progress) {
             match progress {
-                Some(_) => fetched = self.full_sync_step(budget).await?,
-                None if self.store.cursor(&self.account).is_none() => fetched = self.full_sync_step(budget).await?,
-                // While sources are still to come a cycle follows on the last at once: new
-                // mail is asked for as often as ever.
-                None if self.late_waits() && self.clock.now_ms() < self.next_poll_ms => {}
+                Some(_) => {
+                    fetched = self.full_sync_step(budget).await?;
+                    self.asked = true;
+                }
+                None if self.store.cursor(&self.account).is_none() => {
+                    fetched = self.full_sync_step(budget).await?;
+                    self.asked = true;
+                }
+                // New mail is asked for as often as the user chose. The rounds between do
+                // the rest, also sources that were put off after an error.
+                None if self.clock.now_ms() < self.next_poll_ms => self.late_paused = false,
                 None => {
-                    self.incremental().await?;
-                    self.next_poll_ms = self.clock.now_ms() + self.poll_interval_ms();
+                    let resync = self.incremental().await?;
+                    (self.asked, self.unread_since_send) = (true, false);
+                    self.next_poll_ms = if resync { 0 } else { self.clock.now_ms() + self.poll_interval_ms() };
                     self.late_paused = false;
                 }
             }
@@ -703,8 +737,9 @@ impl AccountSync {
             }
             let now = self.clock.now_ms();
             if now >= self.next_poll_ms && self.store.cursor(&self.account).is_some() {
-                self.incremental().await?;
-                self.next_poll_ms = now + self.poll_interval_ms();
+                let resync = self.incremental().await?;
+                (self.asked, self.unread_since_send) = (true, false);
+                self.next_poll_ms = if resync { 0 } else { now + self.poll_interval_ms() };
             }
             if backfilling(&self.store.full_sync(&self.account)) {
                 with_priority(Priority::Backfill, self.full_sync_step(budget - fetched)).await?;
@@ -752,21 +787,30 @@ impl AccountSync {
             }
             ProviderError::Offline(_) => {
                 self.status.state = SyncState::Offline;
-                self.next_due_ms = now + self.poll_interval_ms();
+                self.try_again_at(now + self.round_ms());
             }
             ProviderError::CursorExpired | ProviderError::NotFound => {
                 // Handled inside the cycle; reaching here means a retry is due.
-                self.next_due_ms = now + self.poll_interval_ms();
+                self.try_again_at(now + self.round_ms());
             }
             ProviderError::Http { status, message } => {
                 self.status.state = SyncState::Error { reason: format!("{status} {message}") };
-                self.next_due_ms = now + self.backoff.next_delay(None).max(self.poll_interval_ms());
+                let wait = self.backoff.next_delay(None).max(self.round_ms());
+                self.try_again_at(now + wait);
             }
             ProviderError::Protocol(m) => {
                 self.status.state = SyncState::Error { reason: m };
-                self.next_due_ms = now + self.backoff.next_delay(None).max(self.poll_interval_ms());
+                let wait = self.backoff.next_delay(None).max(self.round_ms());
+                self.try_again_at(now + wait);
             }
         }
+    }
+
+    /// The next round comes at `at` and asks for new mail, whatever interval was chosen:
+    /// only an answer shows that the trouble is over.
+    fn try_again_at(&mut self, at: u64) {
+        self.next_due_ms = at;
+        self.next_poll_ms = 0;
     }
 
     /// Replays the outbox in order. Consecutive identical operations go out as one bulk
@@ -876,6 +920,7 @@ impl AccountSync {
             self.store.rewrite_outbox(&self.account, changes).map_err(|why| ProviderError::Protocol(format!("could not save the outbox: {why}")))?;
         }
         self.status.set_aside += refused.len();
+        self.unread_since_send |= !accepted.is_empty();
         Ok(())
     }
 
@@ -1497,12 +1542,13 @@ impl AccountSync {
         Ok(p)
     }
 
-    async fn incremental(&mut self) -> Result<(), ProviderError> {
+    /// Whether it had to begin a resync: what changed while that ran is asked for after it.
+    async fn incremental(&mut self) -> Result<bool, ProviderError> {
         let cursor = self.store.cursor(&self.account).expect("checked by caller");
         let cs = match self.provider.changes_since(&cursor).await {
             Err(ProviderError::CursorExpired) => {
                 self.begin_full_sync(FullSyncReason::CursorExpired).await?;
-                return self.full_sync_step(self.fetch_per_cycle.saturating_mul(WITH_SOURCE)).await.map(|_| ());
+                return self.full_sync_step(self.fetch_per_cycle.saturating_mul(WITH_SOURCE)).await.map(|_| true);
             }
             other => other?,
         };
@@ -1562,7 +1608,7 @@ impl AccountSync {
             self.refresh_labels().await?;
         }
         self.store.set_cursor(&self.account, Some(cs.new_cursor));
-        Ok(())
+        Ok(false)
     }
 
     /// Imports the send-as list (on add, daily, and from the Refresh button).
@@ -1582,7 +1628,7 @@ impl AccountSync {
             Ok(()) => {
                 self.status.state = SyncState::Syncing;
                 self.backoff.reset();
-                self.next_due_ms = 0;
+                self.poll_now();
                 self.tick().await;
                 ReauthOutcome::Completed
             }
@@ -1631,10 +1677,6 @@ impl SyncManager {
 
     pub fn get_mut(&mut self, id: &AccountId) -> Option<&mut AccountSync> {
         self.accounts.iter_mut().find(|a| &a.account == id)
-    }
-
-    pub fn set_focused(&mut self, focused: bool) {
-        self.accounts.iter_mut().for_each(|a| a.set_focused(focused));
     }
 
     /// The chosen polling interval for every account (REQ-SET-21).
