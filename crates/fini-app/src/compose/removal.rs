@@ -103,6 +103,9 @@ impl ComposeEngine {
         self.jobs.retain(|j| match j {
             // Its window waits for an answer, and gets one.
             Job::OpenDraft { .. } => true,
+            // It does not land any more once the file is written below.
+            Job::WriteKept(_) => true,
+            Job::ReadBack { entry, .. } => entry.account != account.as_str(),
             Job::SaveDraft { account: a, .. }
             | Job::DropDraft { account: a, .. }
             | Job::Send { account: a, .. }
@@ -112,12 +115,12 @@ impl ComposeEngine {
             | Job::ListDrafts { account: a, .. } => a != account,
         });
 
-        let sends = self.store.save(&self.sends);
-        if let Err(e) = &sends {
-            tracing::warn!(kind = ?e.kind(), "account removal: the Outbox could not be written");
+        let sends = self.save_sends().is_ok() && self.store.is_all();
+        if !sends {
+            tracing::warn!("account removal: the Outbox could not be written, or an older file of it is left");
         }
-        let drafts = self.keep_kept();
-        Removed { unsent, written: sends.is_ok() && drafts }
+        let drafts = self.keep_kept_now();
+        Removed { unsent, written: sends && drafts }
     }
 
     /// A message of this account is in the Outbox: on its way, or found there

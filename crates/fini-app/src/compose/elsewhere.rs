@@ -6,6 +6,7 @@
 use super::composer::{Composer, ComposerId, Conflict};
 use super::engine::{strip_added, ComposeEngine, Fetched, Job, KnownDraft};
 use super::reopen;
+use fini_core::guard::caught_now;
 use fini_core::ids::AccountId;
 use fini_provider::model::Draft as ProviderDraft;
 use fini_provider::ProviderError;
@@ -19,6 +20,10 @@ pub const CHANGED_AGAIN: &str = "The other version of a draft was changed again 
 pub const SENT: &str = "Sent. The draft was also changed on another device, so it is still in Drafts.";
 pub const DISCARDED: &str = "Discarded here. The draft was changed on another device, so it is still in Drafts.";
 pub const MOVED: &str = "The draft in the other account was changed on another device, so it is still in Drafts there.";
+/// A draft that can't be read, in the reader's words (D218).
+pub fn not_shown() -> String {
+    format!("{} It is still in Gmail.", crate::views::reader::SHOW_FAILED)
+}
 /// A delete that failed is tried again after this long.
 const AGAIN_MS: i64 = 30_000;
 
@@ -106,12 +111,21 @@ impl ComposeEngine {
 
     /// Both changed: Fini's text goes on in a draft of its own, saved at
     /// once, so nothing typed from here on can reach the other version.
+    /// While a question is open, a version that can't be read starts no other
+    /// one and no further draft: the text waits here.
     fn conflict(&mut self, id: ComposerId, account: AccountId, draft: ProviderDraft, raw: Vec<u8>) {
         let closed = self.closed.contains(&id);
         let Some(c) = self.composers.get_mut(&id) else { return };
-        let p = fini_mime::ParsedMessage::parse(&raw);
-        let other_body = p.text_bodies.first().map(|t| strip_added(&t.text)).unwrap_or_default();
-        c.conflict = Some(Conflict { account, draft: draft.provider_draft_id, message: draft.provider_message_id, thread: draft.thread_id, other_body, raw });
+        let text = || fini_mime::ParsedMessage::parse(&raw).text_bodies.first().map(|t| strip_added(&t.text)).unwrap_or_default();
+        let other_body = caught_now(text).ok();
+        let unread = other_body.is_none() || reopen::read(&raw).is_none();
+        if unread && c.conflict.is_some() {
+            let rev = c.rev;
+            self.rest(id, rev, false);
+            return;
+        }
+        let other_body = other_body.unwrap_or_default();
+        c.conflict = Some(Conflict { account, draft: draft.provider_draft_id, message: draft.provider_message_id, thread: draft.thread_id, other_body, unread, raw });
         self.apart(id);
         tracing::info!("draft: changed here and elsewhere; both are kept");
         if closed {
@@ -125,6 +139,9 @@ impl ComposeEngine {
     /// one counts, or the two would be taken for each other.
     pub(super) fn apart(&mut self, id: ComposerId) {
         self.seq += 1;
+        self.rests.remove(&id);
+        // The file has it in its old place.
+        self.kept_revs.remove(&id);
         let (now, seq) = (self.now(), self.seq);
         let Some(c) = self.composers.get_mut(&id) else { return };
         c.draft_id = None;
@@ -158,7 +175,8 @@ impl ComposeEngine {
         self.jobs.retain(|j| !matches!(j, Job::DropDraft { account: a, draft: d, .. } if a == account && d == draft));
         if self.losers.iter().any(|l| l.is(account, draft)) {
             self.losers.retain(|l| !l.is(account, draft));
-            self.keep_kept();
+            // At once: the next start would delete it.
+            self.keep_kept_now();
         }
     }
 
@@ -178,7 +196,10 @@ impl ComposeEngine {
             self.kept_done(id);
             return;
         }
-        let f = Fetched { account, parts: reopen::read(&raw), draft, raw };
+        // Not to be read: the window stays as it is, and so does what its text
+        // is based on. The next save finds that version, and both stay.
+        let Some(parts) = reopen::read(&raw) else { return };
+        let f = Fetched { account, parts, draft, raw };
         if self.parked.values().any(|v| *v == id) {
             self.replace(id, f);
             return;
@@ -195,21 +216,22 @@ impl ComposeEngine {
         if self.composers.get(&id).is_none_or(|c| c.dirty() || c.draft_id.as_ref() != Some(&f.draft.provider_draft_id)) {
             return false;
         }
-        self.replace(id, f);
-        true
+        self.replace(id, f)
     }
 
-    fn replace(&mut self, id: ComposerId, f: Fetched) {
-        self.put_version(id, f);
-        if let Some(c) = self.composers.get_mut(&id) {
+    fn replace(&mut self, id: ComposerId, f: Fetched) -> bool {
+        let put = self.put_version(id, f);
+        if let Some(c) = self.composers.get_mut(&id).filter(|_| put) {
             line(c, REPLACED);
         }
+        put
     }
 
-    /// Everything `f` holds, in the composer that is there already.
-    fn put_version(&mut self, id: ComposerId, f: Fetched) {
-        let Some(old) = self.composers.get(&id).cloned() else { return };
-        let mut c = self.from_draft(id, f, old.reply_thread.clone());
+    /// Everything `f` holds, in the composer that is there already. `false`,
+    /// with nothing changed, when that can't be done.
+    fn put_version(&mut self, id: ComposerId, f: Fetched) -> bool {
+        let Some(old) = self.composers.get(&id).cloned() else { return false };
+        let Some(mut c) = self.from_draft(id, f, old.reply_thread.clone()) else { return false };
         c.kind = old.kind;
         c.field = old.field;
         c.cursor = old.cursor.min(c.body.chars().count());
@@ -224,29 +246,45 @@ impl ComposeEngine {
         if let Some(d) = c.draft_id.clone() {
             self.wanted(&c.account, &d);
         }
+        self.rests.remove(&id);
         self.composers.insert(id, c);
+        true
     }
 
     /// The user chose a version after a conflict (REQ-CMP-10). The other one
-    /// is deleted once Gmail has the chosen one.
-    pub fn resolve_conflict(&mut self, id: ComposerId, keep_mine: bool) {
-        let Some(c) = self.composers.get_mut(&id) else { return };
-        let Some(other) = c.conflict.take() else { return };
+    /// is deleted once Gmail has the chosen one, unless it can't be read.
+    /// `false`: the other one was chosen and can't be read; the question stays.
+    pub fn resolve_conflict(&mut self, id: ComposerId, keep_mine: bool) -> bool {
+        let Some(c) = self.composers.get_mut(&id) else { return true };
+        let Some(other) = c.conflict.clone() else { return true };
         if keep_mine {
+            c.conflict = None;
             let after = Some(c.message_id.clone());
+            self.rests.remove(&id);
             self.save_now(id);
-            self.drop_later(other.account, other.draft, Seen { message: Some(other.message), tried: vec![] }, Why::Other, after);
+            if other.unread {
+                tracing::info!("draft: the version that can't be read stays in Drafts");
+            } else {
+                self.drop_later(other.account, other.draft, Seen { message: Some(other.message), tried: vec![] }, Why::Other, after);
+            }
         } else {
             let mine = c.draft_id.clone().map(|d| (c.account.clone(), d));
             let seen = self.seen(&self.composers[&id]);
             let draft = ProviderDraft { provider_draft_id: other.draft, provider_message_id: other.message, thread_id: other.thread };
-            self.put_version(id, Fetched { account: other.account, parts: reopen::read(&other.raw), draft, raw: other.raw });
+            let read = reopen::read(&other.raw);
+            if !read.is_some_and(|parts| self.put_version(id, Fetched { account: other.account, parts, draft, raw: other.raw })) {
+                if let Some(x) = self.composers.get_mut(&id).and_then(|c| c.conflict.as_mut()) {
+                    x.unread = true;
+                }
+                return false;
+            }
             // One still on its way is deleted when it arrives.
             if let Some((account, d)) = mine {
                 self.drop_later(account, d, seen, Why::Other, None);
             }
         }
         self.wake();
+        true
     }
 
     /// What Fini knows of the draft of `c`, a save still out included.
@@ -269,7 +307,8 @@ impl ComposeEngine {
         self.losers.retain(|l| !l.is(&account, &draft));
         self.losers.push(Loser { account, draft, seen, why, after, due_ms, asked: false, told: false });
         self.drop_losers();
-        self.keep_kept();
+        // At once: else a draft that was sent or discarded could stay.
+        self.keep_kept_now();
     }
 
     /// It can be deleted now, or once its time comes.

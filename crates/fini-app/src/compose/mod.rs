@@ -11,12 +11,14 @@
 //! before the shell does.
 
 pub mod addr;
+mod back;
 pub mod composer;
 pub mod contacts;
 pub mod elsewhere;
 pub mod engine;
 pub mod identity;
 pub mod kept;
+pub mod kept_write;
 pub mod markdown;
 pub mod mime;
 pub mod original;
@@ -25,6 +27,7 @@ pub mod quote;
 pub mod quote_remote;
 pub mod removal;
 pub mod reopen;
+pub mod rest;
 pub mod signature;
 pub mod sig_fetch;
 pub mod sig_images;
@@ -81,8 +84,9 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
     if let Some(h) = human {
         install_human(h);
     }
-    use_file_store(shared, crate::settings::support_dir().join("outbox.json"));
     let results = keep_drafts(cx, shared, crate::settings::support_dir().join("drafts.json"));
+    // After the drafts: of two lines, the banner shows the last.
+    use_file_store(shared, crate::settings::support_dir().join(store::FILE));
     let acx = cx.to_async();
     let weak = Rc::downgrade(shared);
     crate::views::compose::set_driver(Rc::new(move |eng: &EngineRef| {
@@ -196,7 +200,15 @@ pub fn kept_key(shared: &SharedRef, host: &HostDraft) -> Option<String> {
 }
 
 pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
-    engine(shared).borrow_mut().set_store(Box::new(store::JsonFileStore { path }));
+    use_store(shared, store::JsonFileStore::new(path));
+}
+
+/// Take up the messages of this Outbox, and say what could not be read.
+pub fn use_store(shared: &SharedRef, store: store::JsonFileStore) {
+    let say = engine(shared).borrow_mut().set_store(Box::new(store));
+    if let Some(line) = say {
+        crate::views::main::model::notice(shared, line.into());
+    }
 }
 
 /// The engine's side of the periodic tick, needing no window and no
@@ -829,6 +841,7 @@ impl ComposeArea {
                 OpenDraft::Show(id, thread) => self.show(w, eng, id, thread),
                 OpenDraft::AlreadyOpen(id) => self.open_here(w, eng, id),
                 OpenDraft::BeingSent => crate::views::main::model::notice(&w.shared, "This draft is being sent. Its message is in the Outbox.".into()),
+                OpenDraft::Unread => crate::views::main::model::notice(&w.shared, elsewhere::not_shown()),
             }
         }
     }
@@ -1293,6 +1306,7 @@ impl ComposeArea {
                 }
                 let mut e = eng.borrow_mut();
                 e.person_saves(id);
+                e.try_again(id);
                 e.save_now(id);
                 false
             }
@@ -1509,7 +1523,11 @@ impl ComposeArea {
             }
             "fini.compose.keep_this" | "fini.compose.use_other" => {
                 let Some(id) = self.active.get() else { return false };
-                eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this"));
+                let done = eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this"));
+                if !done {
+                    crate::views::main::model::notice(&w.shared, elsewhere::not_shown());
+                    return true;
+                }
                 self.show_version(w, &eng);
                 true
             }
@@ -1605,6 +1623,7 @@ impl ComposeArea {
                     crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
                     return true;
                 }
+                eng.borrow_mut().save_again();
                 let held = !eng.borrow().held_keys().is_empty();
                 if held {
                     eng.borrow_mut().quit = Some(QuitState::Asking);
@@ -1626,6 +1645,10 @@ impl ComposeArea {
                 true
             }
             "fini.quit.later" => {
+                // Nothing would be sent at the next launch.
+                if eng.borrow().save_failed {
+                    return true;
+                }
                 eng.borrow_mut().quit = None;
                 w.requests.push(Request::Quit);
                 true

@@ -4,14 +4,15 @@
 //! [`Job`]s and run by [`pump`], so the engine itself is synchronous and
 //! testable step by step.
 
-use super::composer::{AsWritten, Composer, ComposerId, Field, Formatted, Kind, SigState};
+use super::composer::{AsWritten, Composer, ComposerId, Field, Formatted, Kind};
 use super::elsewhere::{Seen, Why};
 use super::identity::{subject, AccountIdentity, Identities};
 use super::original::{Attachment, Original};
-use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend};
+use super::store::{MemoryStore, SendState, SendStore, Snapshot, StoredSend, Was};
 use super::{addr, contacts::ContactBook, mime};
 use crate::state::mailbox::DraftMarks;
 use crate::state::toast::Toast;
+use fini_core::guard::{caught, caught_now};
 use fini_core::ids::{AccountId, MessageId, ThreadId};
 use fini_core::{HumanCaller, OutgoingMessage, SendError, SendProvider, SendReceipt};
 use fini_platform::mailto::Mailto;
@@ -38,6 +39,7 @@ const WILL_RETRY: &str = " — will retry";
 pub const UNREACHED: &str = "Could not reach Gmail — will retry";
 /// The provider may have the message or not (REQ-CMP-31).
 pub const UNSURE: &str = "Not sure this was sent. Fini will check Sent before trying again.";
+const NOT_SAVED: &str = "Could not save the Outbox.";
 const SIGN_IN: &str = "Sign in again to send";
 /// On the composer *Edit* opens for such a message, and after its *Discard*.
 pub const MAYBE_SENT: &str = "This message may already have been sent. Check Sent before you send it again.";
@@ -47,6 +49,9 @@ const DRAFT_GONE: &str = "Not sent: its draft is no longer in Gmail. It may have
 /// A draft that could not be fetched is not opened at all.
 const OPEN_OFFLINE: &str = "The draft was not opened: Gmail could not be reached.";
 const OPEN_GONE: &str = "This draft is no longer in Gmail. It may have been sent or deleted on another device.";
+/// In an error: the work on a provider call stopped. It says nothing of what
+/// the provider did.
+const STOPPED: &str = "the work on it stopped";
 /// A fetched draft waits this long for its window, and a fetch this long
 /// for its answer.
 const OPEN_KEPT_MS: i64 = 10_000;
@@ -102,6 +107,8 @@ pub enum Job {
     /// `open`: the drafts that are open here, each with the message its text
     /// is based on. Only these are downloaded, and only when changed.
     ListDrafts { account: AccountId, since: u64, open: Vec<(String, String)> },
+    /// Read a message of the Outbox back, for Undo and Edit (D228).
+    ReadBack { entry: Box<StoredSend>, id: ComposerId, now: i64 },
     /// Delete this draft if it is still what Fini knows of it.
     DropDraft { account: AccountId, draft: String, seen: Seen },
     OpenDraft { token: u64, account: AccountId, find: DraftRef },
@@ -110,6 +117,8 @@ pub enum Job {
     CheckKept { composer: ComposerId, account: AccountId, draft: Option<String>, message_id: String },
     /// Read the message a composer answers or forwards from the store.
     ReadOriginal { composer: ComposerId, account: AccountId, message: MessageId, store: super::whole::Sources },
+    /// Write the file of kept drafts.
+    WriteKept(Box<super::kept_write::Write>),
 }
 
 /// What a save knows of its draft before it writes.
@@ -150,6 +159,8 @@ pub enum OpenDraft {
     Show(ComposerId, Option<ThreadId>),
     AlreadyOpen(ComposerId),
     BeingSent,
+    /// It can't be put in a composer. Nothing changed.
+    Unread,
 }
 
 #[derive(Debug)]
@@ -165,7 +176,12 @@ pub enum Done {
     DraftDropped { account: AccountId, draft: String, result: Result<bool, ProviderError> },
     DraftFetched { token: u64, result: Result<Box<Fetched>, ProviderError> },
     KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
+    /// And whether it is the whole message. `None`: it is read when the
+    /// person asks for it.
+    BackRead { key: String, composer: Option<(Box<Composer>, bool)> },
     OriginalRead { composer: ComposerId, message: MessageId, read: super::whole::Read },
+    /// `false`: something newer is in the file.
+    KeptWritten { no: u64, result: Result<bool, String> },
 }
 
 /// A draft known at the provider, for the Drafts view and remote edits (REQ-CMP-10/47).
@@ -248,7 +264,13 @@ pub struct ComposeEngine {
     pub(super) open: HashSet<ComposerId>,
     /// The text of each save that is under way ([`super::kept::of_composer`]).
     pub(super) out: HashMap<ComposerId, String>,
-    /// The revision of each waiting draft that the file has.
+    /// Texts whose save failed, and until when each is left alone.
+    pub(super) rests: HashMap<ComposerId, super::rest::Rest>,
+    /// When each account with a draft here was last back.
+    pub(super) back: HashMap<AccountId, i64>,
+    /// The writes of that file.
+    pub(super) writer: super::kept_write::Writer,
+    /// The revision of each kept draft that the file has or is getting.
     pub(super) kept_revs: HashMap<ComposerId, u64>,
     /// Composers whose original came since their window last looked.
     pub(super) filled: HashMap<ComposerId, super::whole::Filled>,
@@ -282,6 +304,16 @@ pub struct ComposeEngine {
     pub focus_requests: Vec<ComposerId>,
     /// Errors to show (failed provider writes).
     pub notices: Vec<String>,
+    /// The last save of the Outbox failed: what waits is only in memory.
+    pub save_failed: bool,
+    /// The messages the Outbox's file has.
+    pub(super) in_outbox: Vec<Was>,
+    /// The other ones: what the file of kept drafts was last to have, and
+    /// what it has.
+    pub(super) sent_told: Vec<super::kept::Sent>,
+    pub(super) sent_filed: Vec<super::kept::Sent>,
+    /// The person has clicked the banner about it away.
+    pub save_failure_read: bool,
     /// The send-as list each account's provider last returned, kept even
     /// when it arrives before the engine knows the account (D174: at launch
     /// it used to be dropped, so every composer had no signature).
@@ -333,15 +365,23 @@ fn snapshot(c: &Composer) -> Snapshot {
 
 impl ComposeEngine {
     /// Use another store (the app's file store at startup). Entries it holds are loaded.
-    pub fn set_store(&mut self, store: Box<dyn SendStore>) {
-        self.sends = store.load();
+    /// Returns what the person has to know about it.
+    /// A kept draft that is one of them is in the Outbox only (D227).
+    pub fn set_store(&mut self, store: Box<dyn SendStore>) -> Option<&'static str> {
+        let loaded = store.load();
+        self.sends = loaded.sends;
+        self.in_outbox = self.sends.iter().filter_map(|s| s.was.clone()).collect();
         self.from_file = self.sends.iter().map(|s| s.key.clone()).collect();
         self.store = store;
         self.recovered = false;
+        self.kept_or_sent();
+        self.read_back();
+        loaded.say
     }
 
     pub fn with_store(store: Box<dyn SendStore>) -> ComposeEngine {
-        let sends = store.load();
+        let sends = store.load().sends;
+        let in_outbox = sends.iter().filter_map(|s| s.was.clone()).collect();
         let from_file = sends.iter().map(|s| s.key.clone()).collect();
         ComposeEngine {
             identities: Identities::default(),
@@ -370,6 +410,9 @@ impl ComposeEngine {
             filed: HashSet::new(),
             open: HashSet::new(),
             out: HashMap::new(),
+            rests: HashMap::new(),
+            back: HashMap::new(),
+            writer: Default::default(),
             kept_revs: HashMap::new(),
             filled: HashMap::new(),
             arrived: vec![],
@@ -388,6 +431,11 @@ impl ComposeEngine {
             jobs: vec![],
             focus_requests: vec![],
             notices: vec![],
+            save_failed: false,
+            in_outbox,
+            sent_told: vec![],
+            sent_filed: vec![],
+            save_failure_read: false,
             fetched: HashMap::new(),
             signatures: vec![],
             from_names: vec![],
@@ -421,6 +469,7 @@ impl ComposeEngine {
             || self.awaits_originals()
             || self.looks()
             || self.drops()
+            || self.writes_wait()
             || self.newer.keys().any(|id| self.composers.contains_key(id))
             || self.quit.is_some()
             || !self.recovered
@@ -485,6 +534,12 @@ impl ComposeEngine {
     /// The banner for failed alias fetches (D174), if any account's failed.
     pub fn signature_notice(&self) -> Option<String> {
         self.signature_failures.values().next().cloned()
+    }
+
+    /// The banner while the Outbox cannot be saved (REQ-CMP-31): until it can,
+    /// or until a click.
+    pub fn save_notice(&self) -> Option<String> {
+        (self.save_failed && !self.save_failure_read).then(|| NOT_SAVED.into())
     }
 
     fn label_of(&self, account: &AccountId) -> String {
@@ -576,7 +631,7 @@ impl ComposeEngine {
                 let c = &self.composers[&id];
                 (c.from.clone(), c.account.clone())
             };
-            if account.is_some_and(|a| *a != acc) {
+            if account.is_some_and(|a| *a != acc) || self.composers[&id].signature_as_sent {
                 continue;
             }
             let (sig, parts) = self.signature_with_parts(&from);
@@ -597,6 +652,7 @@ impl ComposeEngine {
         c.from = al.email.clone();
         c.from_name = self.name_for(al);
         (c.signature_html, c.signature_parts) = self.signature_with_parts(&al.email);
+        c.signature_as_sent = false;
     }
 
     /// A new message from an account's default send-as (05 D6).
@@ -710,6 +766,7 @@ impl ComposeEngine {
         c.from_name = from_name;
         c.signature_html = sig;
         c.signature_parts = parts;
+        c.signature_as_sent = false;
         if acc.account != c.account {
             let old_account = std::mem::replace(&mut c.account, acc.account.clone());
             if c.thread.take().is_some() {
@@ -739,7 +796,7 @@ impl ComposeEngine {
     /// Queue a provider write of this composer now (blur, close, first edit).
     pub fn save_now(&mut self, id: ComposerId) {
         let now = self.now();
-        let Some(c) = self.composers.get_mut(&id) else { return };
+        let Some(c) = self.composers.get(&id) else { return };
         if !c.has_content() && c.draft_id.is_none() {
             return;
         }
@@ -749,14 +806,23 @@ impl ComposeEngine {
         if c.waits_for_original() && self.keep_waiting(id) {
             return;
         }
-        let Some(c) = self.composers.get_mut(&id) else { return };
+        let Some(c) = self.composers.get(&id) else { return };
         if !self.backends.contains_key(&c.account) || self.kept.get(&id).is_some_and(|k| k.check != super::kept::Check::Clear) {
             return;
         }
+        if self.rests_now(id) {
+            return;
+        }
+        if self.kept.contains_key(&id) && (self.rests.contains_key(&id) || !self.kept_revs.contains_key(&id)) {
+            // The file follows the text until Gmail has it (D226).
+            self.keep_waiting(id);
+        }
+        let Some(c) = self.composers.get_mut(&id) else { return };
         c.saving = true;
         self.out.insert(id, super::kept::of_composer(c));
         let job = Job::SaveDraft { composer: id, account: c.account.clone(), draft: c.draft_id.clone(), content: Self::content(c, now), rev: if c.formatted.is_some() { c.saved_rev } else { c.rev }, base: Base::of(c) };
         self.jobs.push(job);
+        self.rest_used(id);
     }
 
     /// Debounced autosave: 2 s after typing stops (REQ-CMP-09).
@@ -764,6 +830,7 @@ impl ComposeEngine {
         self.ask_originals();
         self.check_kept();
         self.drop_losers();
+        self.tidy_rests();
         let now = self.now();
         let due: Vec<ComposerId> = self
             .composers
@@ -827,7 +894,7 @@ impl ComposeEngine {
     pub fn discard(&mut self, id: ComposerId) -> Option<String> {
         let unchecked = self.unchecked(id);
         let mut c = self.composers.remove(&id)?;
-        self.kept_done(id);
+        let was_kept = self.unkeep(id);
         if unchecked {
             // Gmail's draft may be another one by now: it stays.
             c.draft_id = None;
@@ -837,6 +904,9 @@ impl ComposeEngine {
         if let Some(d) = &c.draft_id {
             let seen = self.seen(&c);
             self.drop_later(c.account.clone(), d.clone(), seen, Why::Discarded, None);
+        } else if was_kept {
+            // At once: it does not come back at the next start.
+            self.keep_kept_now();
         }
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-discard-{}", self.seq));
@@ -922,28 +992,41 @@ impl ComposeEngine {
         if let Some(id) = self.draft_here(&did) {
             return if self.closed.remove(&id) { OpenDraft::Show(id, self.composers[&id].reply_thread.clone()) } else { OpenDraft::AlreadyOpen(id) };
         }
+        let mut older = None;
         if let Some((id, same)) = self.composers.values().find(|c| c.draft_id.as_ref() == Some(&did)).map(|c| (c.id, c.base.as_ref() == Some(&draft.provider_message_id))) {
-            self.closed.remove(&id);
             if same {
                 // Closed here, and still what the provider has.
+                self.closed.remove(&id);
                 return OpenDraft::Show(id, self.composers[&id].reply_thread.clone());
             }
-            self.composers.remove(&id);
-            self.parked.retain(|_, v| *v != id);
-            self.hosts.retain(|_, v| *v != id);
+            older = Some(id);
         }
         let id = self.alloc();
         let thread = synced_thread(draft.thread_id.as_deref().unwrap_or(""), parts.in_reply_to.as_deref());
-        self.remember(KnownDraft { account: account.clone(), draft: did, message: draft.provider_message_id.clone(), thread: draft.thread_id.clone() });
-        self.wanted(&account, &draft.provider_draft_id);
-        let c = self.from_draft(id, Fetched { account, draft, raw, parts }, thread.clone());
+        let known = KnownDraft { account: account.clone(), draft: did, message: draft.provider_message_id.clone(), thread: draft.thread_id.clone() };
+        let Some(c) = self.from_draft(id, Fetched { account, draft, raw, parts }, thread.clone()) else { return OpenDraft::Unread };
+        if let Some(old) = older {
+            self.closed.remove(&old);
+            self.composers.remove(&old);
+            self.parked.retain(|_, v| *v != old);
+            self.hosts.retain(|_, v| *v != old);
+        }
+        let (account, draft) = (known.account.clone(), known.draft.clone());
+        self.remember(known);
+        self.wanted(&account, &draft);
         self.composers.insert(id, c);
         self.ask_originals();
         OpenDraft::Show(id, thread)
     }
 
-    /// A composer with everything a fetched draft holds.
-    pub(super) fn from_draft(&self, id: ComposerId, f: Fetched, thread: Option<ThreadId>) -> Composer {
+    /// A composer with everything a fetched draft holds, or none: never one
+    /// with a part of it.
+    pub(super) fn from_draft(&self, id: ComposerId, f: Fetched, thread: Option<ThreadId>) -> Option<Composer> {
+        let account = f.account.clone();
+        caught_now(|| self.filled_from(id, f, thread)).map_err(|place| tracing::warn!(account = %account.as_str(), place, "draft: it could not be put in a composer")).ok()
+    }
+
+    fn filled_from(&self, id: ComposerId, f: Fetched, thread: Option<ThreadId>) -> Composer {
         let Fetched { account, draft, raw, parts } = f;
         let (from, name) = parts.from.clone();
         let mut c = Composer::new(id, Kind::New, account.clone(), from.clone(), self.now());
@@ -1061,10 +1144,31 @@ impl ComposeEngine {
         Ok(None)
     }
 
-    pub(super) fn persist(&mut self) {
-        if let Err(e) = self.store.save(&self.sends) {
-            self.notices.push(format!("Could not save the Outbox: {e}"));
+    pub(super) fn save_sends(&mut self) -> std::io::Result<()> {
+        let r = self.store.save(&self.sends);
+        if let Err(e) = &r {
+            // The error's kind only: its text may quote the file.
+            tracing::warn!(kind = ?e.kind(), "outbox: could not be saved");
         }
+        // Each failure after a save that worked is news.
+        self.save_failure_read &= self.save_failed;
+        self.save_failed = r.is_err();
+        if r.is_ok() {
+            self.in_outbox = self.sends.iter().filter_map(|s| s.was.clone()).collect();
+        }
+        self.follow_outbox();
+        r
+    }
+
+    /// Fini is about to end: an Outbox whose last save failed is saved again.
+    pub(super) fn save_again(&mut self) {
+        if self.save_failed {
+            let _ = self.save_sends();
+        }
+    }
+
+    pub(super) fn persist(&mut self) {
+        let _ = self.save_sends();
         self.wake();
     }
 
@@ -1073,12 +1177,14 @@ impl ComposeEngine {
     /// toast. Returns the key and release time.
     pub fn hold(&mut self, id: ComposerId, done_thread: Option<ThreadId>) -> Option<(String, i64)> {
         let mut c = self.composers.remove(&id)?;
+        self.rests.remove(&id);
         self.parked.retain(|_, v| *v != id);
         let now = self.now();
         // Pending draft writes would race the send: the draft is superseded.
         c.saving = false;
         self.seq += 1;
         let key = c.draft_id.clone().unwrap_or_else(|| format!("local-{}-{}", now, self.seq));
+        let was = Some(super::store::Was { message_id: c.message_id.clone(), rev: c.rev, at_ms: now });
         // Each press of Send is its own message, whatever its draft was
         // called: a retry is recognised in Sent by this id (REQ-CMP-31).
         c.message_id = Composer::new_message_id(&c.from, now, &format!("s{}", self.seq));
@@ -1099,14 +1205,19 @@ impl ComposeEngine {
             send_anyway: false,
             seen: self.seen(&c),
             unsure_since_ms: None,
+            was,
         };
         tracing::info!(account = %entry.account, key = %key, release_in_ms = release - now, "send: held");
         // A draft's key comes back when it is cancelled and sent again.
         self.confirmed.retain(|k| *k != key);
         self.sends.push(entry);
-        self.persist();
-        self.kept_done(id);
         self.held.insert(key.clone(), c);
+        self.persist();
+        fini_mime::fault::at("hold", self.held[&key].body.as_bytes());
+        if self.unkeep(id) && !self.save_failed {
+            // At once: only the Outbox has it at the next start.
+            self.keep_kept_now();
+        }
         Some((key, release))
     }
 
@@ -1114,34 +1225,30 @@ impl ComposeEngine {
     pub fn cancel_hold(&mut self, key: &str) -> Option<(ComposerId, Option<ThreadId>)> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state == SendState::Held)?;
         let s = self.sends.remove(pos);
-        self.persist();
-        let c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
+        let c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
         let id = c.id;
         self.closed.remove(&id);
         self.composers.insert(id, c);
+        self.stays_kept(id, &s);
+        self.persist();
         Some((id, s.done_thread.as_deref().map(ThreadId::new)))
     }
 
-    fn from_snapshot(&mut self, s: &StoredSend) -> Composer {
+    /// A message of the Outbox in a composer after a start (D228), and whether
+    /// it is all of it.
+    pub(super) fn taken_back(&mut self, s: &StoredSend) -> (Composer, bool) {
         let id = self.alloc();
-        let now = self.now();
-        let mut c = Composer::new(id, Kind::New, AccountId::new(s.account.clone()), s.snapshot.from.clone(), now);
-        c.to = s.snapshot.to.clone();
-        c.cc = s.snapshot.cc.clone();
-        c.bcc = s.snapshot.bcc.clone();
-        c.subject = s.snapshot.subject.clone();
-        c.body = s.snapshot.body.clone();
-        c.as_written = s.snapshot.as_written.clone();
-        c.cursor = c.body.chars().count();
-        c.draft_id = s.draft.clone();
-        c.base = s.seen.message.clone();
-        c.unanswered = s.seen.tried.clone();
-        c.thread = s.thread.as_deref().map(ThreadId::new);
-        c.reply_thread = s.snapshot.reply_thread.as_deref().map(ThreadId::new);
-        c.sig = SigState::Converted;
-        c.calendar_reply = s.snapshot.calendar_reply.clone();
-        c.plain_only = c.calendar_reply.is_some();
-        c
+        super::back::composer(s, id, self.now())
+    }
+
+    /// At the start: read the long messages beside the window's thread, so
+    /// that Undo and Edit find them read.
+    fn read_back(&mut self) {
+        let long: Vec<StoredSend> = self.sends.iter().filter(|s| s.rfc822.len() > super::back::LONG && !self.held.contains_key(&s.key)).cloned().collect();
+        for s in long {
+            let id = self.alloc();
+            self.jobs.push(Job::ReadBack { entry: Box::new(s), id, now: self.now() });
+        }
     }
 
     /// The newest send in its hold that can still go out.
@@ -1263,7 +1370,12 @@ impl ComposeEngine {
                 _ => {}
             }
         }
-        self.persist();
+        if self.sends.is_empty() {
+            // Nothing to write: a file left alone is not said twice.
+            self.wake();
+        } else {
+            self.persist();
+        }
         self.release_due(false);
         resume
     }
@@ -1300,6 +1412,9 @@ impl ComposeEngine {
                 let s = &mut self.sends[pos];
                 if s.unsure_since_ms.is_some() {
                     // As soon as a look in Sent can tell, and not before.
+                    if s.asks_if_sent() {
+                        s.state = SendState::Queued { error: UNSURE.into() };
+                    }
                     s.next_try_ms = now;
                     self.persist();
                     self.release_due(false);
@@ -1318,14 +1433,13 @@ impl ComposeEngine {
                 let homeless = self.cannot_go(&self.sends[pos]);
                 let s = self.sends.remove(pos);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
-                self.persist();
-                let mut c = self.held.remove(key).unwrap_or_else(|| self.from_snapshot(&s));
+                let mut c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
                 let id = c.id;
                 if s.unsure_since_ms.is_some() {
                     c.warnings.retain(|w| w != MAYBE_SENT);
                     c.warnings.push(MAYBE_SENT.into());
                 }
-                if s.asks_about_draft() {
+                if s.state == SendState::Overdue && s.draft_gone {
                     // The person knows: from here it is a new message.
                     c.draft_gone = false;
                     c.touch(self.now());
@@ -1335,6 +1449,8 @@ impl ComposeEngine {
                 if homeless {
                     self.lose_account(id);
                 }
+                self.stays_kept(id, &s);
+                self.persist();
                 self.save_now(id);
                 Some(id)
             }
@@ -1391,6 +1507,7 @@ impl ComposeEngine {
             }
             SendState::Queued { error } => format!("Not sent: {error}"),
             SendState::Sending => "Sending…".into(),
+            SendState::Overdue if unsure => "May already have been sent. Send now, Edit or Discard".into(),
             SendState::Overdue if s.draft_gone => DRAFT_GONE.into(),
             SendState::Overdue => "Overdue — not sent. Send now, Edit or Discard".into(),
         }
@@ -1403,8 +1520,8 @@ impl ComposeEngine {
         let subject = if s.snapshot.subject.trim().is_empty() { "(no subject)".to_string() } else { s.snapshot.subject.trim().to_string() };
         let more = self.sends.len() - 1;
         let what = match &s.state {
+            SendState::Overdue | SendState::Queued { .. } if s.unsure_since_ms.is_some() => "may already have been sent and is waiting in the Outbox",
             SendState::Overdue => "was not sent and is waiting in the Outbox",
-            SendState::Queued { .. } if s.unsure_since_ms.is_some() => "may already have been sent and is waiting in the Outbox",
             SendState::Queued { .. } => "has not been sent and is waiting in the Outbox",
             _ => "is waiting to send",
         };
@@ -1444,6 +1561,10 @@ impl ComposeEngine {
                 s.next_try_ms = now;
             }
         }
+        let back: Vec<AccountId> = self.unreachable.difference(&gone).cloned().collect();
+        for a in &back {
+            self.drafts_due(Some(a));
+        }
         self.unreachable = gone;
     }
 
@@ -1458,6 +1579,7 @@ impl ComposeEngine {
                     s.next_try_ms = now;
                 }
             }
+            self.drafts_due(None);
         }
     }
 
@@ -1502,8 +1624,7 @@ impl ComposeEngine {
         };
         s.state = SendState::Queued { error };
         // Backoff: 30 s doubling, at most 15 minutes (REQ-CMP-31).
-        let delay = (30_000i64 << s.attempts.min(5)).min(15 * 60 * 1000);
-        s.next_try_ms = now + delay;
+        s.next_try_ms = now + super::rest::growing(s.attempts, 15 * 60 * 1000);
     }
 
     /// Apply a finished provider call.
@@ -1537,6 +1658,7 @@ impl ComposeEngine {
                 c.saving = false;
                 match result {
                     Ok(d) => {
+                        self.rests.remove(&composer);
                         if c.account != account {
                             // Moved meanwhile: drop the copy in the old account.
                             self.drop_draft(account, d, Why::Moved);
@@ -1580,18 +1702,36 @@ impl ComposeEngine {
                         c.draft_id = None;
                         c.draft_gone = true;
                         super::elsewhere::line(c, super::elsewhere::RECREATED);
+                        self.kept_revs.remove(&composer);
                     }
                     Err(e) => {
                         // It may have arrived all the same.
                         c.unanswered.extend(sent);
                         c.unanswered.dedup();
-                        self.notices.push(format!("Draft not saved: {e}"));
+                        if c.account != account {
+                            // It moved meanwhile: that says nothing of the new place.
+                            return;
+                        }
+                        // A formatted draft is saved as it was opened: `rev` is not its own.
+                        let at = if c.formatted.is_some() { c.rev } else { rev };
+                        if self.rest(composer, at, e != stopped()) {
+                            self.notices.push(format!("Draft not saved: {e}"));
+                        }
+                        // On this Mac too until Gmail has it (D226).
+                        self.keep_waiting(composer);
                     }
                 }
             }
             Done::DraftElsewhere { composer, account, draft, raw } => self.found_elsewhere(composer, account, draft, raw),
             Done::DraftDropped { account, draft, result } => self.draft_dropped(&account, &draft, result),
             Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
+            Done::KeptWritten { no, result } => self.kept_written(no, result),
+            Done::BackRead { key, composer } => {
+                if let (Some((mut c, whole)), Some(s)) = (composer, self.sends.iter().find(|s| s.key == key)) {
+                    super::back::has_draft(&mut c, s, whole);
+                    self.held.entry(key).or_insert(*c);
+                }
+            }
             Done::OriginalRead { composer, message, read } => self.original_read(composer, &message, read),
             Done::Sent { key, result } => {
                 let now = self.now();
@@ -1638,8 +1778,15 @@ impl ComposeEngine {
                     Err(e) => {
                         // Every try after an unconfirmed one begins with a look in
                         // Sent, so only what this one says counts now.
+                        let again = self.sends[pos].unsure_since_ms.is_some();
                         self.sends[pos].unsure_since_ms = matches!(e, SendError::Unconfirmed(_)).then_some(now);
+                        // As when it was released: this try began with a look in Sent.
+                        let looked = self.sends[pos].attempts > 1 || again;
                         self.wait_after(pos, &e);
+                        if looked && matches!(&e, SendError::Unconfirmed(m) if m == STOPPED) {
+                            // Another look would stop too: the person decides.
+                            self.sends[pos].state = SendState::Overdue;
+                        }
                     }
                 }
                 self.persist();
@@ -1677,6 +1824,7 @@ impl ComposeEngine {
                     ProviderError::NotFound => OPEN_GONE.to_string(),
                     ProviderError::Offline(_) => OPEN_OFFLINE.to_string(),
                     ProviderError::Auth(_) => "The draft was not opened: sign in to the account again.".to_string(),
+                    e if e == stopped() => super::elsewhere::not_shown(),
                     e => format!("The draft was not opened: {e}"),
                 });
                 self.opened.push((token, self.now(), result));
@@ -1926,9 +2074,39 @@ async fn drop_draft(b: &Backend, draft: &str, seen: &Seen) -> Result<bool, Provi
     b.drafts.delete_draft(draft).await.map(|()| true)
 }
 
+fn stopped() -> ProviderError {
+    ProviderError::Protocol(STOPPED.into())
+}
+
+/// The answer of a call whose work stopped: every call has one.
+fn stopped_answer(job: &Job) -> Done {
+    match job {
+        Job::SaveDraft { composer, account, rev, .. } => Done::DraftSaved { composer: *composer, account: account.clone(), rev: *rev, result: Err(stopped()) },
+        Job::DropDraft { account, draft, .. } => Done::DraftDropped { account: account.clone(), draft: draft.clone(), result: Err(stopped()) },
+        // Not known, wherever it stopped: Fini looks in Sent before another try.
+        Job::Send { key, .. } => Done::Sent { key: key.clone(), result: Err(SendError::Unconfirmed(STOPPED.into())) },
+        Job::ListSendAs { account } => Done::SendAs { account: account.clone(), result: Err(stopped()) },
+        Job::OpenDraft { token, .. } => Done::DraftFetched { token: *token, result: Err(stopped()) },
+        Job::CheckKept { composer, account, .. } => Done::KeptChecked { composer: *composer, account: account.clone(), result: Err(stopped()) },
+        Job::ReadBack { entry, .. } => Done::BackRead { key: entry.key.clone(), composer: None },
+        Job::ReadOriginal { composer, message, .. } => Done::OriginalRead { composer: *composer, message: message.clone(), read: super::whole::Read::Unreadable },
+        Job::ListDrafts { account, since, .. } => Done::Drafts { account: account.clone(), since: *since, result: Err(stopped()) },
+        Job::WriteKept(w) => Done::KeptWritten { no: w.no(), result: Err(STOPPED.into()) },
+    }
+}
+
 async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Done> {
+    let answer = stopped_answer(&job);
+    caught(work_on(job, backends)).await.unwrap_or_else(|place| {
+        tracing::warn!(place, "compose: the work on a provider call stopped");
+        Some(answer)
+    })
+}
+
+async fn work_on(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Done> {
     let missing = || ProviderError::Protocol("account has no provider".into());
     Some(match job {
+        Job::WriteKept(w) => Done::KeptWritten { no: w.no(), result: w.land_beside().await },
         Job::SaveDraft { composer, account, draft, content, rev, base } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
@@ -1994,7 +2172,10 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
         Job::OpenDraft { token, account, find } => {
             let result = match backends.get(&account) {
                 None => Err(missing()),
-                Some(b) => fetch_draft(b, find).await.map(|(draft, raw)| Box::new(Fetched { parts: super::reopen::read(&raw), account, draft, raw })),
+                Some(b) => fetch_draft(b, find).await.and_then(|(draft, raw)| {
+                    let parts = super::reopen::read(&raw).ok_or_else(stopped)?;
+                    Ok(Box::new(Fetched { parts, account, draft, raw }))
+                }),
             };
             Done::DraftFetched { token, result }
         }
@@ -2004,6 +2185,10 @@ async fn run_job(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
                 Some(b) => find_kept(b, draft.as_deref(), &message_id).await,
             };
             Done::KeptChecked { composer, account, result }
+        }
+        Job::ReadBack { entry, id, now } => {
+            let (c, whole) = super::back::composer(&entry, id, now);
+            Done::BackRead { key: entry.key, composer: Some((Box::new(c), whole)) }
         }
         Job::ReadOriginal { composer, account, message, store } => {
             let read = super::whole::read_original(store, account, message.clone()).await;

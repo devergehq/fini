@@ -161,6 +161,7 @@ fn cmp_10_the_other_version_goes_only_once_the_chosen_one_is_saved() {
     assert!(env.c(id).dirty());
     assert_eq!(env.texts(), ["Mine too", "Theirs"]);
     env.me.gmail.with(|s| s.clear_scripts());
+    env.advance(30_000); // the first wait after a failure (D225)
     env.settle(&mut w);
     env.settle(&mut w);
     assert_eq!(env.texts(), ["Mine too unsaved"]);
@@ -223,6 +224,7 @@ fn cmp_10_a_look_that_fails_writes_nothing() {
     env.type_body(&mut w, " too");
     env.settle(&mut w);
     env.me.gmail.with(|s| s.clear_scripts());
+    env.advance(30_000); // the first wait after a failure (D225)
     assert_eq!(env.ids(), before);
     assert!(env.c(id).dirty() && env.c(id).conflict.is_none() && env.c(id).draft_id.is_some());
     env.settle(&mut w);
@@ -403,6 +405,7 @@ fn cmp_10_the_second_draft_has_an_id_of_its_own() {
     env.pump();
     assert!(env.c(id).draft_id.is_none());
     env.me.gmail.with(|s| s.clear_scripts());
+    env.advance(30_000); // the first wait after a failure (D225)
     env.settle(&mut w);
     assert_eq!(env.ids().len(), 2, "the next try saves it");
     assert!(env.ids().contains(&theirs));

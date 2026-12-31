@@ -7,6 +7,7 @@ use super::markdown;
 use super::original::{field_text, Attachment};
 use super::quote::{cid_refs, Kept, Quote};
 use super::signature::html_to_text;
+use fini_core::guard::caught_now;
 use fini_mime::message::InlinePart;
 use fini_render::form::{quote_start, Form};
 
@@ -30,8 +31,13 @@ pub struct Parts {
     files: Vec<(Option<String>, Attachment)>,
 }
 
-/// Read a draft's raw message.
-pub fn read(raw: &[u8]) -> Parts {
+/// Read a draft's raw message. `None` when that can't be done: never an empty
+/// draft, which a save would write over the real one.
+pub fn read(raw: &[u8]) -> Option<Parts> {
+    caught_now(|| parts(raw)).map_err(|place| tracing::warn!(place, "draft: it could not be read")).ok()
+}
+
+fn parts(raw: &[u8]) -> Parts {
     let p = fini_mime::ParsedMessage::parse(raw);
     let first = |n: &str| p.headers.iter().find(|h| h.name.eq_ignore_ascii_case(n)).map(|h| h.value.trim().to_string());
     let field = |n: &str| first(n).map(|v| field_text(&v)).unwrap_or_default();
@@ -138,26 +144,38 @@ fn own_text(text: &str, signature: Option<&str>) -> String {
     }
 }
 
+const FORWARDED: &str = "---------- Forwarded message";
+
+/// Where the quoted mail begins in a text part: the byte its first line is at.
+pub(super) fn quote_line(text: &str) -> Option<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    let i = (0..lines.len()).find(|&i| lines[i].starts_with(FORWARDED) || (lines[i].ends_with("wrote:") && lines[i + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with('>'))))?;
+    Some(lines[i].as_ptr() as usize - text.as_ptr() as usize)
+}
+
 /// The quoted mail exactly as the draft has it.
 fn kept(html: &str, text: &str, from: &str) -> Quote {
-    let forwarded = |l: &str| l.starts_with("---------- Forwarded message");
-    let lines: Vec<&str> = text.lines().collect();
-    let start = (0..lines.len()).find(|&i| forwarded(lines[i]) || (lines[i].ends_with("wrote:") && lines[i + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with('>'))));
-    let plain = match start {
-        Some(i) => lines[i..].join("\n"),
+    let plain = match quote_line(text) {
+        Some(at) => text[at..].lines().collect::<Vec<_>>().join("\n"),
         None => html_to_text(html),
     };
-    let plain = plain.trim_end().to_string();
-    let (attribution, rest) = plain.split_once('\n').unwrap_or((plain.as_str(), ""));
-    Quote {
-        inner_html: html.to_string(),
-        attribution: attribution.to_string(),
-        text: rest.trim().to_string(),
-        forward: forwarded(attribution),
-        from_plain: false,
-        cids: vec![],
-        sender: from.to_string(),
-        expanded: false,
-        kept: Some(Kept { html: html.to_string(), plain }),
+    Quote::kept(html.to_string(), plain.trim_end().to_string(), from)
+}
+
+impl Quote {
+    /// Quoted mail that is written back as it is.
+    pub(super) fn kept(html: String, plain: String, from: &str) -> Quote {
+        let (attribution, rest) = plain.split_once('\n').unwrap_or((plain.as_str(), ""));
+        Quote {
+            inner_html: html.clone(),
+            attribution: attribution.to_string(),
+            text: rest.trim().to_string(),
+            forward: attribution.starts_with(FORWARDED),
+            from_plain: false,
+            cids: vec![],
+            sender: from.to_string(),
+            expanded: false,
+            kept: Some(Kept { html, plain }),
+        }
     }
 }

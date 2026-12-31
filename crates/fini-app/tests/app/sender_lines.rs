@@ -454,6 +454,7 @@ fn sec_16_known_means_written_to(cx: &mut TestAppContext) {
         send_anyway: false,
         seen: Default::default(),
         unsure_since_ms: None,
+        was: None,
     };
     fini_app::compose::engine(&o.shared).borrow_mut().sends.push(send);
     o.vcx.update(|w, _| w.refresh());

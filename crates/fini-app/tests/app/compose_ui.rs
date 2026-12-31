@@ -1187,7 +1187,7 @@ fn open_formatted(cx: &mut TestAppContext) -> (AnyWindowHandle, fini_app::compos
     let eng = model(&view, &mut m, |m| fini_app::compose::engine(&m.shared));
     let raw = b"From: patrick@deverge.example\r\nTo: kate@client.example\r\nSubject: Plan\r\nContent-Type: text/html\r\n\r\n<div>Hello <font color=\"#cc0000\">there</font></div>\r\n".to_vec();
     let draft = fini_provider::model::Draft { provider_draft_id: "r-1".into(), provider_message_id: "m-1".into(), thread_id: None };
-    let f = Fetched { account: fini_core::ids::AccountId::new("deverge"), draft, parts: fini_app::compose::reopen::read(&raw), raw };
+    let f = Fetched { account: fini_core::ids::AccountId::new("deverge"), draft, parts: fini_app::compose::reopen::read(&raw).expect("reads"), raw };
     let OpenDraft::Show(id, None) = eng.borrow_mut().open_draft(f, |_, _| None) else { panic!("opens") };
     // No window shows it: it gets one, and once only.
     for _ in 0..2 {
@@ -1257,7 +1257,7 @@ fn cmp_10_the_banner_fits_a_narrow_window() {
             {
                 let mut e = eng.borrow_mut();
                 let d = e.get_mut(id).unwrap();
-                d.conflict = Some(Conflict { account: d.account.clone(), draft: "r-2".into(), message: "m-2".into(), thread: None, other_body: words, raw: vec![] });
+                d.conflict = Some(Conflict { account: d.account.clone(), draft: "r-2".into(), message: "m-2".into(), thread: None, other_body: words, unread: false, raw: vec![] });
             }
             for w in [821., 520.] {
                 c.simulate_resize(size(px(w), px(721.)));
@@ -1323,6 +1323,66 @@ fn the_quit_sheet_answers_to_enter_escape_and_tab() {
         assert!(drawn(&mut m, "ring-quit-send-now"));
         keys(&mut m, "enter");
         assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1, "chosen with Tab, Enter sends it now");
+    });
+}
+
+/// A store that has these messages and takes no save.
+struct FullDisk(Vec<fini_app::compose::store::StoredSend>);
+
+impl fini_app::compose::store::SendStore for FullDisk {
+    fn load(&self) -> fini_app::compose::store::Loaded {
+        fini_app::compose::store::Loaded { sends: self.0.clone(), say: None }
+    }
+    fn save(&self, _: &[fini_app::compose::store::StoredSend]) -> std::io::Result<()> {
+        Err(std::io::Error::other("full"))
+    }
+}
+
+/// While the Outbox cannot be saved, nothing would be sent at the next launch:
+/// the quit sheet says so and does not offer it (REQ-CMP-38).
+#[test]
+fn cmp_38_the_quit_sheet_does_not_offer_the_next_launch_when_the_outbox_is_not_saved() {
+    real_text(|cx| {
+        let (main, eng) = send_from_compose_window(cx, "hi there mate");
+        let v = main_view(cx, main);
+        let mut m = vcx(cx, main);
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-later") && !drawn(&mut m, "quit-not-saved"));
+        keys(&mut m, "escape");
+        {
+            let mut e = eng.borrow_mut();
+            let sends = e.sends.clone();
+            e.set_store(Box::new(FullDisk(sends)));
+            e.save_failed = true;
+        }
+        keys(&mut m, "cmd-q");
+        assert!(drawn(&mut m, "quit-sheet") && drawn(&mut m, "quit-not-saved"));
+        assert!(!drawn(&mut m, "quit-later"));
+        assert!(drawn(&mut m, "ring-quit-cancel"), "Cancel stays the default");
+        keys(&mut m, "tab");
+        assert!(drawn(&mut m, "ring-quit-send-now"), "Tab goes to the one that is left");
+        keys(&mut m, "enter");
+        assert_eq!(ran(&v, &mut m, "fini.quit.send_now"), 1);
+    });
+}
+
+/// A message that may have gone asks that, whatever else is to be asked.
+#[test]
+fn cmp_31_a_message_that_may_have_been_sent_asks_that_first() {
+    real_text(|cx| {
+        let (main, eng) = overdue(cx);
+        let mut m = vcx(cx, main);
+        {
+            let mut e = eng.borrow_mut();
+            let s = &mut e.sends[0];
+            (s.unsure_since_ms, s.draft_gone) = (Some(1), true);
+        }
+        assert!(drawn(&mut m, "overdue-sheet") && !drawn(&mut m, "draft-gone-sheet"));
+        for b in ["overdue-discard", "overdue-edit", "overdue-send"] {
+            assert!(drawn(&mut m, b), "{b}");
+        }
+        eng.borrow_mut().sends[0].unsure_since_ms = None;
+        assert!(drawn(&mut m, "draft-gone-sheet") && !drawn(&mut m, "overdue-sheet"));
     });
 }
 

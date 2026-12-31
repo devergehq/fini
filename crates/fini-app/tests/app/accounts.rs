@@ -465,6 +465,7 @@ fn message(account: &str, words: &str, state: SendState) -> StoredSend {
         send_anyway: false,
         seen: Default::default(),
         unsure_since_ms: None,
+        was: None,
     }
 }
 
@@ -484,7 +485,7 @@ impl Synced {
         self.e._dir.path().to_path_buf()
     }
     fn outbox(&self) -> std::path::PathBuf {
-        self.dir().join("outbox.json")
+        self.dir().join("outbox-2.json")
     }
     fn drafts(&self) -> std::path::PathBuf {
         self.dir().join("drafts.json")
@@ -511,14 +512,14 @@ impl Synced {
         c.keep_unsaved().unwrap();
         let mut all = sends.to_vec();
         all.push(message(OTHER, "send-sam", waiting()));
-        JsonFileStore { path: self.outbox() }.save(&all).unwrap();
+        JsonFileStore::new(self.outbox()).save(&all).unwrap();
         assert!(self.has("draft-pat") && self.has("draft-sam"));
 
         self.settings.remove_account(self.account.as_str()).unwrap();
         self.settings.save(&self.dir()).unwrap();
     }
     fn has(&self, words: &str) -> bool {
-        [self.outbox(), self.drafts()].iter().any(|p| std::fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(words)))
+        [self.outbox(), self.drafts()].iter().any(|p| p.exists() && String::from_utf8_lossy(&crate::outbox_file::bytes(p)).contains(words))
     }
     fn token(&self, a: &AccountId) -> bool {
         self.e.secrets.get(&fini_sync::google_refresh_token_key(a)).unwrap().is_some()
@@ -597,6 +598,40 @@ async fn sec_29_a_removal_cut_off_after_any_step_is_finished_at_the_next_start()
     }
 }
 
+/// The account's mail in an earlier version's Outbox and in half-written
+/// files goes too, also when a removal was cut off between the two files.
+#[tokio::test]
+async fn sec_29_an_earlier_outbox_goes_with_the_account() {
+    for both in [true, false] {
+        let mut s = synced().await;
+        s.cut_off(&[message(s.account.as_str(), "send-pat", waiting())]);
+        let old = s.dir().join("outbox.json");
+        let all = [message(s.account.as_str(), "older-pat", waiting()), message(OTHER, "older-sam", waiting())];
+        let list: Vec<_> = all
+            .iter()
+            .map(|m| {
+                let mut v = serde_json::to_value(m).unwrap();
+                v["rfc822"] = serde_json::json!(m.rfc822);
+                v
+            })
+            .collect();
+        std::fs::write(&old, serde_json::to_vec(&list).unwrap()).unwrap();
+        if !both {
+            std::fs::remove_file(s.outbox()).unwrap();
+        }
+        for tmp in ["outbox.tmp", "outbox-2.tmp"] {
+            std::fs::write(s.dir().join(tmp), "half of send-pat").unwrap();
+        }
+        let start = s.start();
+        for f in std::fs::read_dir(s.dir()).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("send-pat") && !text.contains("older-pat"), "both: {both}, {f:?}");
+        }
+        assert!(!old.exists() && s.has("older-sam"), "the other account keeps its own");
+        assert!(start.left.is_empty(), "nothing is left to do");
+    }
+}
+
 /// Offline at the next start: the token is deleted, and the person is told
 /// that the access is still there.
 #[tokio::test]
@@ -666,7 +701,14 @@ async fn sec_29_texts_that_could_not_be_deleted_keep_the_mark() {
     s.finish(&start, &s.e.connector).await;
     assert!(s.has("send-pat") && s.rows() == 0);
     assert_eq!(s.file().removing.len(), 1);
-    s.finish(&s.start(), &s.e.connector).await;
+    let start = s.start();
+    assert!(!s.has("send-pat"), "before anything can be sent");
+    // The Outbox's file was out of date (D223), so Fini says that it cannot
+    // tell what became of the message. The person reads it.
+    let lines = start.shared.borrow().mailbox.notices.clone();
+    assert_eq!(lines, ["Fini could not confirm that a message from pat@example.com was sent. Check Sent in Gmail."]);
+    leaving::read(&mut start.shared.borrow_mut().settings, &lines[0]);
+    s.finish(&start, &s.e.connector).await;
     s.all_gone("when the files can be written");
 }
 
