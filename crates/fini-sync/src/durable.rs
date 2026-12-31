@@ -21,6 +21,8 @@ use fini_store::{Store, StoreError};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 const CURSOR: &str = "sync.cursor";
 const FULL_SYNC: &str = "sync.full_sync";
@@ -134,6 +136,11 @@ impl SyncStore for Store {
         }
     }
 
+    fn enqueue_with(&self, a: &AccountId, op: QueuedOp, key: &str, value: &[u8]) -> Result<u64, String> {
+        let payload = serde_json::to_vec(&op).expect("serialisable");
+        self.outbox_push_with(a, &payload, now_ms(), key, value).map_err(|e| e.to_string())
+    }
+
     fn outbox(&self, a: &AccountId) -> Vec<OutboxEntry> {
         match Store::outbox(self, a) {
             Ok(rows) => rows
@@ -188,6 +195,10 @@ impl SyncStore for Store {
     fn saved_states(&self, a: &AccountId, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         self.state_with_prefix(a, prefix).map_err(|e| e.to_string())
     }
+    fn save_state_while(&self, a: &AccountId, key: &str, value: Option<Vec<u8>>, on: &Arc<AtomicBool>) -> Result<(), String> {
+        self.put_state_while(a, key, value, on).map_err(|e| e.to_string())
+    }
+
     fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
         self.put_states(a, changes).map_err(|e| e.to_string())
     }

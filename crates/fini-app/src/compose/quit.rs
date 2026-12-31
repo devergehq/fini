@@ -1,7 +1,8 @@
 //! Quitting (REQ-CMP-56): every way Fini ends runs [`before_quit`] in GPUI's
 //! quit hook, log out and shut down included. It keeps the unsaved drafts on
-//! this Mac first, saves them to Gmail next, and waits [`WAIT`] at most. It
-//! runs draft saves only: nothing is sent by quitting.
+//! this Mac first, saves them to Gmail next, and waits [`WAIT`] at most. In the
+//! same time the changes that wait for sync's outbox are saved on this Mac
+//! (D242). It runs draft saves only: nothing is sent by quitting.
 
 use super::composer::ComposerId;
 use super::engine::{futures_of, Done, EngineRef, Job, QuitState};
@@ -13,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-/// The longest a quit waits for Gmail, for all drafts together.
+/// The longest a quit waits, for all drafts and changes together.
 pub const WAIT: Duration = Duration::from_secs(5);
 
 /// Where finished provider calls arrive. The quit hook reads it while it
@@ -107,6 +108,21 @@ fn gather(cx: &mut gpui::App, shared: &SharedRef, eng: &EngineRef) {
 /// that ends Fini during the wait loses nothing. An error: some draft is
 /// neither in Gmail nor on this Mac.
 pub fn before_quit(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wait: Duration) -> std::io::Result<()> {
+    let until = Instant::now() + wait;
+    let hub = crate::integration::hub();
+    // Written beside the drafts, which may have to wait for Gmail. They don't
+    // wait for it: if sync has the model now, `finish_waiting` asks again.
+    if let Some(h) = &hub {
+        h.try_keep_waiting();
+    }
+    let drafts = keep_and_save(cx, shared, results, wait);
+    if let Some(h) = &hub {
+        h.finish_waiting(until);
+    }
+    drafts
+}
+
+fn keep_and_save(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wait: Duration) -> std::io::Result<()> {
     let eng = super::engine(shared);
     // Before the drafts, which may have to wait for Gmail.
     eng.borrow_mut().save_again();

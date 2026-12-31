@@ -341,6 +341,7 @@ pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::Th
         }
     }
     drop(t);
+    hub.keep_waiting();
     hub.update_badge();
     true
 }

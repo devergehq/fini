@@ -22,7 +22,7 @@ use fini_provider::{Provider, ProviderError};
 use fini_sync::auth::{AccountAuth, Clock};
 use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, SharedTxtSource, SyncState, SyncStore};
 use fini_sync::status::stopped_text;
-use fini_triage::queue::{LabelSink, ProviderError as QueueError, Rejection};
+use fini_triage::queue::{Batch, LabelSink, ProviderError as QueueError, Rejection};
 use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,12 +182,14 @@ pub struct NewAccount {
     pub clock: Arc<dyn Clock>,
 }
 
-/// State both halves read. Lock order: `saved`, then `triage`, then `badge`,
-/// then `badged_invites`.
+/// State both halves read. Lock order: `saved`, then `triage`, then `waiting`
+/// or `badge`, then `badged_invites`.
 pub struct Hub {
     pub triage: Mutex<Triage>,
     /// Where each account's triage state is kept (D187).
     pub saved: Mutex<super::saved::SavedStates>,
+    /// The changes the outbox does not have yet, in each account's store (D242).
+    pub waiting: super::waiting::Waiting,
     pub badge: Mutex<Option<BadgeController>>,
     /// Each account's sync status, for the sidebar and banners (REQ-USR-14).
     pub status: Mutex<BTreeMap<AccountId, AccountStatus>>,
@@ -280,6 +282,7 @@ impl Hub {
         Arc::new(Hub {
             triage: Mutex::new(triage),
             saved: Mutex::default(),
+            waiting: Default::default(),
             badge: Mutex::new(None),
             status: Mutex::default(),
             local_auth: Mutex::default(),
@@ -355,6 +358,7 @@ impl Hub {
     pub fn disconnect(&self, id: AccountId) {
         self.raw.close(&id);
         self.saved.lock().unwrap().remove(&id);
+        self.waiting.close(&id);
         self.adds.lock().unwrap().retain(|a| a.info.account.id != id);
         self.removes.lock().unwrap().push(id);
     }
@@ -526,9 +530,23 @@ impl Linked {
 
     /// Hand one change of many messages to the outbox.
     fn queue_change(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) {
+        let queued = self.queue_with(ids, add, remove, |sync, op| Ok(sync.apply_local(vec![op])[0]));
+        debug_assert!(queued.is_ok());
+    }
+
+    /// [`Linked::queue_change`] for a batch of triage's queue: the store has its
+    /// number from the moment the outbox has it, so no start hands it over again
+    /// (D242). An error: the outbox does not have it.
+    fn queue_batch(&mut self, b: &Batch) -> Result<(), String> {
+        let number = serde_json::to_vec(&b.number).expect("serialisable");
+        self.queue_with(&b.ids, &b.add, &b.remove, |sync, op| sync.apply_local_with(op, super::waiting::TAKEN_KEY, &number))
+    }
+
+    fn queue_with(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>, queue: impl FnOnce(&mut AccountSync, LabelOp) -> Result<u64, String>) -> Result<(), String> {
         let probe = LabelDelta { message: ids[0].clone(), add: add.clone(), remove: remove.clone() };
         let mut op = self.sync.op_for_delta(&probe);
         op.message_ids = ids.iter().map(|m| m.0.clone()).collect();
+        let seq = queue(&mut self.sync, op)?;
         // One line per change handed to the provider; "sync: change accepted"
         // follows when Gmail takes it, "sync: change refused" when it does not.
         tracing::info!(
@@ -538,10 +556,10 @@ impl Linked {
             remove = ?remove.iter().map(Label::name).collect::<Vec<_>>(),
             "triage: change queued"
         );
-        let seq = self.sync.apply_local(vec![op])[0];
         for m in ids {
             self.pending.push(Pending { seq, message: m.clone(), add: add.clone(), remove: remove.clone(), since_accepted: 0 });
         }
+        Ok(())
     }
 
     /// Once the outbox is empty every pending change has been accepted: each
@@ -585,10 +603,29 @@ pub struct OutboxSink<'a> {
     pub accounts: &'a mut BTreeMap<AccountId, Linked>,
     /// The accounts that panicked taking a change, and where.
     pub stopped: &'a mut BTreeMap<AccountId, String>,
+    /// The changes the last quit kept were read for these; the others wait,
+    /// so that no change overtakes an older one.
+    pub waiting: &'a super::waiting::Waiting,
 }
 
 impl LabelSink for OutboxSink<'_> {
     fn batch_modify(&mut self, account: &AccountId, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> Result<(), QueueError> {
+        self.hand(account, ids, |l| {
+            l.queue_change(ids, add, remove);
+            Ok(())
+        })
+    }
+
+    fn take(&mut self, b: &Batch) -> Result<(), QueueError> {
+        if self.accounts.contains_key(&b.account) && !self.waiting.is_open(&b.account) {
+            return Err(QueueError::RateLimited { retry_after_ms: 0 });
+        }
+        self.hand(&b.account, &b.ids, |l| l.queue_batch(b))
+    }
+}
+
+impl OutboxSink<'_> {
+    fn hand(&mut self, account: &AccountId, ids: &[MessageId], queue: impl FnOnce(&mut Linked) -> Result<(), String>) -> Result<(), QueueError> {
         let Some(l) = self.accounts.get_mut(account) else {
             return Err(QueueError::Rejected { status: 404, message: format!("no account {account:?}") });
         };
@@ -598,14 +635,23 @@ impl LabelSink for OutboxSink<'_> {
         // Caught here, so that triage's queue stays whole: it keeps the change and
         // hands it over again later. Handing one over twice changes nothing.
         let handed = caught_now(|| {
-            l.queue_change(ids, add, remove);
-            let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).collect();
+            queue(l)?;
+            // Mail that has not loaded yet must still look new to the load.
+            let ids: Vec<String> = ids.iter().map(|m| m.0.clone()).filter(|m| l.seen.contains_key(m)).collect();
             l.refresh_seen(&ids);
+            Ok(())
         });
-        handed.map_err(|place| {
-            self.stopped.insert(account.clone(), place);
-            QueueError::Transient("Fini stopped".into())
-        })
+        match handed {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(why)) => {
+                tracing::error!(account = %account.as_str(), %why, "triage: the outbox did not take a change; Fini will try again");
+                Err(QueueError::Transient(why))
+            }
+            Err(place) => {
+                self.stopped.insert(account.clone(), place);
+                Err(QueueError::Transient("Fini stopped".into()))
+            }
+        }
     }
 }
 
@@ -804,6 +850,7 @@ impl Integration {
         self.failures.remove(id);
         self.stopped.remove(id);
         self.hub.saved.lock().unwrap().remove(id);
+        self.hub.waiting.close(id);
         self.hub.providers.lock().unwrap().remove(id);
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
@@ -971,12 +1018,13 @@ impl Integration {
     /// Drain triage's provider queue into sync's outboxes.
     pub fn flush(&mut self, now_ms: i64) {
         let mut t = self.hub.triage.lock().unwrap();
-        let mut sink = OutboxSink { accounts: &mut self.accounts, stopped: &mut self.stopped };
+        let mut sink = OutboxSink { accounts: &mut self.accounts, stopped: &mut self.stopped, waiting: &self.hub.waiting };
         let r = t.sync_queue(now_ms, &mut sink, usize::MAX);
+        drop(t);
         if !r.rejections.is_empty() {
-            drop(t);
             self.hub.bump();
         }
+        self.hub.keep_waiting();
     }
 
     /// An account that was Local only gets the `Fini/*` labels saved on this Mac,

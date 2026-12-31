@@ -5,7 +5,7 @@
 use crate::model::{AccountInfo, Inbox, MessageKey, MessageMeta, ThreadKey};
 use crate::notify::{NotificationRequest, NotifyPolicy, HIDDEN_TITLE};
 use crate::counts::BadgeSource;
-use crate::queue::{DrainReport, LabelSink, OpQueue};
+use crate::queue::{DrainReport, LabelSink, OpQueue, CLASSIFY};
 use crate::screener::{Decision, ScreenerBook};
 use crate::snooze::{SnoozePreset, Snoozes};
 use crate::view::{AccountFilter, View};
@@ -399,7 +399,7 @@ impl Triage {
             let pd = provider_delta(&delta, self.local_only(&acct));
             let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
             self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
-            self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
+            self.queue.enqueue(CLASSIFY, vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
         }
         self.enter(it, &key, d);
         IngestOutcome { key, class, delta, screened, quiet, notification }
@@ -596,7 +596,7 @@ impl Triage {
             let pd = provider_delta(&delta, self.local_only(&acct));
             let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key)].into_iter().collect();
             self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
-            self.queue.enqueue("Classify", vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
+            self.queue.enqueue(CLASSIFY, vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
         }
         let new_sender = c.class == MailClass::Critical && first_time;
         let meta = MessageMeta { sender_key, classification: c, possibly_critical: possibly_critical.unwrap_or_default(), new_sender, unsorted: false };

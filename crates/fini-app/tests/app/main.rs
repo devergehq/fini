@@ -34,6 +34,7 @@ mod pixels;
 mod privacy;
 mod remote_pictures;
 mod quit;
+mod quit_done;
 mod reopen;
 mod find;
 mod reader;
