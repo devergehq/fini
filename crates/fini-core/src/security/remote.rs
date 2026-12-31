@@ -379,7 +379,8 @@ mod tests {
             let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, "/".into()));
             let port = authority.rsplit(':').next().unwrap();
             let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-            write!(s, "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").unwrap();
+            // In one write: the server answers and closes after the first line.
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
             let mut buf = vec![];
             let _ = s.read_to_end(&mut buf);
         }
