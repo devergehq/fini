@@ -118,29 +118,174 @@ impl H {
 
 // ---------------- REQ-PRV-12 ----------------
 
+/// The seconds, from now on, at which `history.list` was asked.
+async fn polls(h: &mut H, secs: u64) -> Vec<u64> {
+    let mut at = vec![];
+    for s in 1..=secs {
+        let before = h.mock.count("GET", "/history");
+        h.run(1).await;
+        if h.mock.count("GET", "/history") > before {
+            at.push(s);
+        }
+    }
+    at
+}
+
 #[tokio::test]
-async fn prv_12_history_list_every_30s_focused_60s_unfocused_and_label_within_35s() {
+async fn prv_12_history_list_at_the_chosen_interval_and_label_within_35s() {
+    for secs in [30, 60, 120, 300] {
+        let mut h = harness().await;
+        h.sync.set_poll_interval_ms(secs * 1000);
+        assert!(h.sync.tick().await, "initial full sync");
+        assert_eq!(h.sync.status().state, SyncState::Ok);
+        assert_eq!(h.mock.count("GET", "/history"), 1, "the first sync ends with a question");
+        h.mock.clear_requests();
+        assert_eq!(polls(&mut h, 4 * secs).await, [secs, 2 * secs, 3 * secs, 4 * secs]);
+        assert_eq!(h.mock.requests().len(), 4, "each poll is one history.list, and nothing else is asked");
+    }
+    // A label added in Gmail web appears within 35 s at 30 s.
     let mut h = harness().await;
-    assert!(h.sync.tick().await, "initial full sync");
-    assert_eq!(h.sync.status().state, SyncState::Ok);
-    h.mock.clear_requests();
-    let ran = h.run(120).await;
-    let gaps: Vec<u64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
-    assert_eq!(ran.len(), 4, "focused: a poll every 30 s");
-    assert!(gaps.iter().all(|g| *g == FOCUSED_POLL_MS), "{gaps:?}");
-    assert_eq!(h.mock.count("GET", "/history"), 4, "each poll is one history.list");
-    h.sync.set_focused(false);
-    h.mock.clear_requests();
-    let ran = h.run(240).await;
-    let gaps: Vec<u64> = ran.windows(2).map(|w| w[1] - w[0]).collect();
-    assert!(gaps.iter().all(|g| *g == UNFOCUSED_POLL_MS), "unfocused: {gaps:?}");
-    assert_eq!(h.mock.count("GET", "/history"), ran.len());
-    // A label added in Gmail web appears within 35 s with the window focused.
-    h.sync.set_focused(true);
+    h.sync.tick().await;
     h.run(7).await;
     h.mock.external_modify("18c1a0000000a005", &["Label_2"], &[]);
     let took = h.until(60, |h| h.cached_labels("18c1a0000000a005").contains(&"Label_2".to_string())).await;
     assert!(took <= 35, "label took {took}s");
+}
+
+// ---------------- REQ-SET-21, D247: what does not wait for the poll ----------------
+
+/// Synced, with new mail asked for only by Refresh, and no request counted yet.
+async fn manually() -> H {
+    let mut h = harness().await;
+    h.sync.set_poll_interval_ms(NEVER_MS);
+    h.sync.tick().await;
+    h.run(31).await;
+    assert_eq!(h.sync.status().state, SyncState::Ok);
+    h.mock.clear_requests();
+    h
+}
+
+#[tokio::test]
+async fn set_21_manually_asks_for_nothing_until_refresh() {
+    let mut h = manually().await;
+    let synced = h.sync.status().last_ok_ms;
+    h.run(3 * 3600).await;
+    assert!(h.mock.requests().is_empty(), "{:?}", h.mock.requests().len());
+    assert_eq!(h.sync.status().last_ok_ms, synced, "nothing was read, so it is no newer");
+    assert_eq!(h.sync.status().next_due_ms, None, "no next sync");
+    h.sync.poll_now();
+    assert_eq!(polls(&mut h, 120).await, [1], "Refresh asks once, at once");
+    assert!(h.sync.status().last_ok_ms > synced);
+}
+
+#[tokio::test]
+async fn set_21_a_change_is_sent_within_30s_at_every_interval() {
+    for ms in [60_000, 300_000, NEVER_MS] {
+        let mut h = manually().await;
+        h.sync.set_poll_interval_ms(ms);
+        h.run(7).await;
+        h.mock.clear_requests();
+        h.sync.apply_local(vec![h.done("18c1a0000000a005")]);
+        let took = h.until(40, |h| h.sync.status().pending == 0).await;
+        assert!(took <= 30, "{ms}: {took} s");
+        assert_eq!(h.mock.count("POST", "batchModify"), 1);
+        assert_eq!(h.mock.count("GET", "/history"), 0, "{ms}: sending asks for no mail");
+        assert!(h.sync.unread_since_send(), "a stale answer can still come");
+        h.sync.poll_now();
+        h.run(1).await;
+        assert!(!h.sync.unread_since_send());
+    }
+}
+
+#[tokio::test]
+async fn set_21_trouble_is_tried_again_at_every_interval() {
+    // Offline, found by Refresh or by a change: back within 30 s of the network, then quiet.
+    for change in [false, true] {
+        let mut h = manually().await;
+        h.mock.go_offline();
+        match change {
+            true => drop(h.sync.apply_local(vec![h.done("18c1a0000000a005")])),
+            false => h.sync.poll_now(),
+        }
+        h.until(31, |h| h.sync.status().state == SyncState::Offline).await;
+        h.run(100).await;
+        assert_eq!(h.sync.status().state, SyncState::Offline, "a round alone does not make it well");
+        let new = h.mock.add_synthetic(1, "example.org").remove(0);
+        h.mock.go_online().await;
+        let took = h.until(40, |h| h.sync.status().state == SyncState::Ok).await;
+        assert!(took <= 30, "{took} s");
+        assert_eq!(h.sync.status().pending, 0);
+        assert!(h.store.message(&h.account(), &new).is_some(), "with what came meanwhile");
+        h.mock.clear_requests();
+        h.run(600).await;
+        assert!(h.mock.requests().is_empty());
+    }
+    // A server error: the same waits as at 30 s.
+    let mut h = manually().await;
+    h.mock.script(Some("GET"), "/history", 500, "{}", None, 2);
+    h.sync.poll_now();
+    h.run(1).await;
+    assert!(matches!(h.sync.status().state, SyncState::Error { .. }), "{:?}", h.sync.status());
+    let took = h.until(200, |h| h.sync.status().state == SyncState::Ok).await;
+    assert!(took <= 65, "{took} s");
+}
+
+/// A resync ends with a question for what changed while it ran, however long it took; a
+/// sign-in begins with one.
+#[tokio::test]
+async fn set_21_a_resync_and_a_sign_in_are_finished_manually_too() {
+    // Done within one round.
+    let mut h = manually().await;
+    h.mock.expire_history();
+    h.sync.poll_now();
+    assert_eq!(polls(&mut h, 600).await, [1, 31], "the one that failed, and the one at the end");
+
+    // Page by page.
+    let mock = MockGmail::start().await;
+    mock.add_synthetic(1600, "example.org");
+    let mut h = harness_with(mock, "pat", ManualClock::new(T0)).await;
+    h.sync.set_poll_interval_ms(NEVER_MS);
+    h.sync.tick().await;
+    h.mock.expire_history();
+    h.sync.pages_per_cycle = 1;
+    h.sync.poll_now();
+    h.run(1).await;
+    assert!(matches!(h.sync.status().state, SyncState::FullResync { .. }));
+    h.mock.clear_requests();
+    h.until(200, |h| h.store.full_sync(&h.account()).is_none()).await;
+    assert_eq!(h.mock.count("GET", "/history"), 0, "not while it runs");
+    assert_eq!(polls(&mut h, 600).await, [30], "once at the end");
+
+    // Google refused a change, long after the last question.
+    let mut h = manually().await;
+    h.mock.revoke_grant();
+    h.sync.apply_local(vec![h.done("18c1a0000000a005")]);
+    h.until(90, |h| matches!(h.sync.status().state, SyncState::NeedsReauth { .. })).await;
+    let new = h.mock.add_synthetic(1, "example.org").remove(0);
+    assert_eq!(h.sync.reauthenticate().await, ReauthOutcome::Completed);
+    assert!(h.store.message(&h.account(), &new).is_some(), "asked at once after the sign-in");
+}
+
+#[tokio::test]
+async fn set_21_a_changed_interval_counts_from_the_change() {
+    let mut h = harness().await;
+    h.sync.set_poll_interval_ms(120_000);
+    h.sync.tick().await;
+    polls(&mut h, 30).await;
+    // Longer: put off. The same again: nothing moves.
+    h.run(100).await;
+    h.sync.set_poll_interval_ms(300_000);
+    h.run(50).await;
+    h.sync.set_poll_interval_ms(300_000);
+    assert_eq!(polls(&mut h, 300).await, [250]);
+    // Shorter: pulled in, and never put off.
+    h.sync.set_poll_interval_ms(60_000);
+    assert_eq!(polls(&mut h, 100).await, [60]);
+    // Manually and back.
+    h.sync.set_poll_interval_ms(NEVER_MS);
+    assert_eq!(polls(&mut h, 1000).await, [0u64; 0]);
+    h.sync.set_poll_interval_ms(30_000);
+    assert_eq!(polls(&mut h, 70).await, [30, 60]);
 }
 
 // ---------------- REQ-PRV-13 ----------------
@@ -155,7 +300,7 @@ async fn prv_13_history_404_runs_resumable_full_resync_with_triage_working() {
     // The stored historyId ages out of the retention window.
     h.mock.expire_history();
     h.sync.pages_per_cycle = 1;
-    h.clock.advance(FOCUSED_POLL_MS);
+    h.clock.advance(DEFAULT_POLL_MS);
     h.mock.clear_requests();
     h.sync.tick().await;
     assert!(h.mock.count("GET", "/history") >= 1);
@@ -171,7 +316,7 @@ async fn prv_13_history_404_runs_resumable_full_resync_with_triage_working() {
     // The cache stays readable during the resync.
     assert!(!h.sync.inbox().is_empty());
     // Second page, then quit.
-    h.clock.advance(FOCUSED_POLL_MS);
+    h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
     let progress = h.store.full_sync(&h.account()).unwrap();
     assert_eq!(progress.pages_done, 2);
@@ -225,7 +370,7 @@ impl H {
     /// The next sync finds the history gone, and lists all mail.
     async fn back(&mut self) {
         self.mock.expire_history();
-        self.clock.advance(FOCUSED_POLL_MS);
+        self.clock.advance(DEFAULT_POLL_MS);
         self.sync.tick().await;
     }
 
@@ -336,7 +481,7 @@ async fn prv_13_trash_and_spam_are_told_from_deleted_mail() {
     h.mock.external_modify(&ids[0], &["TRASH"], &["INBOX"]);
     h.mock.external_modify(&ids[1], &["SPAM"], &["INBOX"]);
     h.mock.external_modify(&ids[4], &["SPAM"], &["INBOX"]);
-    h.clock.advance(FOCUSED_POLL_MS);
+    h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
     assert!(h.cached_labels(&ids[0]).contains(&"TRASH".to_string()));
     // While Fini is away: one more each, and one is deleted from Trash for good.
@@ -372,7 +517,7 @@ async fn prv_13_a_list_of_trash_adds_nothing() {
 async fn prv_13_a_list_of_trash_that_fails_removes_nothing() {
     let (mut h, ids) = away(10).await;
     h.mock.external_modify(&ids[0], &["TRASH"], &["INBOX"]);
-    h.clock.advance(FOCUSED_POLL_MS);
+    h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
     h.mock.external_delete(&ids[1]);
     h.mock.clear_requests();
@@ -601,7 +746,7 @@ async fn prv_28_bulk_done_batches_and_429_backs_off_then_completes_without_error
     // The first batchModify is rate limited.
     h.mock.script(Some("POST"), "batchModify", 429, fixtures::ERROR_429, Some(3), 1);
     h.mock.clear_requests();
-    h.clock.advance(FOCUSED_POLL_MS);
+    h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
     let st = h.sync.status().clone();
     assert!(st.catching_up, "shows catching up");
@@ -610,7 +755,7 @@ async fn prv_28_bulk_done_batches_and_429_backs_off_then_completes_without_error
     assert_eq!(st.status_line(), "Catching up · 2000 pending");
     let retry_at = h.sync.next_due_ms();
     assert!(retry_at >= h.clock.now_ms() + 3000, "honours Retry-After");
-    assert!(retry_at < h.clock.now_ms() + FOCUSED_POLL_MS, "backoff, not the poll interval");
+    assert!(retry_at < h.clock.now_ms() + DEFAULT_POLL_MS, "backoff, not the poll interval");
     // After the backoff the operation completes.
     h.until(60, |h| h.sync.status().pending == 0).await;
     assert!(!h.sync.status().catching_up);
@@ -623,7 +768,7 @@ async fn prv_28_bulk_done_batches_and_429_backs_off_then_completes_without_error
 #[tokio::test]
 async fn prv_09_revoked_grant_shows_needs_reauth_within_90s_and_no_retry_loop() {
     let mut h = harness().await;
-    h.sync.set_focused(false);
+    h.sync.set_poll_interval_ms(60_000);
     h.sync.tick().await;
     h.run(13).await;
     h.mock.revoke_grant(); // the user revokes at myaccount.google.com
@@ -777,7 +922,7 @@ async fn prv_10_reauth_installs_only_this_accounts_tokens() {
         // The stored refresh token is the old one too: Google still takes it.
         h.creds.invalidate().await;
         h.mock.clear_requests();
-        h.clock.advance(FOCUSED_POLL_MS);
+        h.clock.advance(DEFAULT_POLL_MS);
         h.sync.tick().await;
         assert_eq!(h.sync.status().state, SyncState::Ok);
         assert_eq!(h.creds.grant_info(), before.1);
@@ -875,7 +1020,7 @@ async fn prv_22_message_in_two_accounts_shows_once_each_with_marker_and_done_is_
     assert_eq!(idx.also_in(&b.account(), rb.rfc822_message_id.as_deref().unwrap()), vec![a.account()]);
     // E on A's row leaves B's copy in its inbox.
     a.sync.apply_local(vec![a.done(&ida)]);
-    clock.advance(FOCUSED_POLL_MS);
+    clock.advance(DEFAULT_POLL_MS);
     a.sync.tick().await;
     b.sync.tick().await;
     assert!(!a.mock.labels_of(&ida).contains("INBOX"));
@@ -994,7 +1139,7 @@ async fn prv_44_mail_sync_goes_on_after_a_silent_server() {
 #[tokio::test]
 async fn plt_16_offline_done_applies_at_once_and_replays_in_order_on_reconnect() {
     let mut h = harness().await;
-    h.sync.set_focused(false);
+    h.sync.set_poll_interval_ms(60_000);
     h.sync.tick().await;
     let five: Vec<String> = h.sync.inbox().iter().take(5).map(|m| m.provider_message_id.clone()).collect();
     assert_eq!(five.len(), 5);
