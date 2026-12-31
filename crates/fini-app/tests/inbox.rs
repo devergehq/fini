@@ -8761,6 +8761,201 @@ fn tri_51_a_label_brings_nothing_back_to_the_inbox() {
     integration::runtime::uninstall();
 }
 
+/// `V` on these conversations, the label's name, Return.
+fn move_to(w: &mut WindowModel, threads: &[&str], name: &str) {
+    w.go(View::Important);
+    w.selection = threads.iter().map(|t| fini_core::ids::ThreadId::new(*t)).collect();
+    w.key(fini_app::keymap::Stroke::key("v"), std::time::Instant::now());
+    assert_eq!(label_list(w).title(), "Move to…");
+    w.palette_type(name);
+    w.key(fini_app::keymap::Stroke::key("enter"), std::time::Instant::now());
+    assert!(w.overlay.is_none(), "choosing closes the list");
+}
+
+/// What Gmail has of a message: the label, and the inbox.
+fn at_gmail(world: &World, id: &str, label: &str) -> (bool, bool) {
+    let there = world.gmail("dev").label_names(id);
+    (there.contains(label), there.contains("INBOX"))
+}
+
+/// D249: of a conversation with a deleted message, all leaves the inbox, and only what is
+/// not deleted gets the label. Undo gives each message back what it had.
+#[test]
+fn tri_52_a_deleted_message_leaves_the_inbox_too_and_gets_no_label() {
+    let _shared = timing_shared();
+    let mut world = labelled_world(&[("dev", "DEV")], |_| {});
+    for id in ["e1", "e2"] {
+        world.deliver("dev", id, MailClass::Important);
+        world.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().thread = "talk".into();
+    }
+    world.gmail("dev").s.lock().unwrap().messages.get_mut("e2").unwrap().labels.insert("TRASH".into());
+    world.tick();
+    let on = |world: &World, name: &str| ["e1", "e2"].map(|id| world.gmail("dev").label_names(id).contains(name));
+    let mut w = viewer(&world.hub());
+    w.go(View::Important);
+    w.selection = [fini_core::ids::ThreadId::new("talk")].into();
+    w.run("fini.move");
+    w.palette_type("Travel");
+    w.run("palette.run");
+    world.tick();
+    assert_eq!((on(&world, "Travel"), on(&world, "INBOX"), on(&world, "TRASH")), ([true, false], [false; 2], [false, true]));
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!((on(&world, "Travel"), on(&world, "INBOX"), on(&world, "TRASH")), ([false; 2], [true; 2], [false, true]));
+    integration::runtime::uninstall();
+}
+
+/// Two conversations move with one change each at Gmail, which adds the label and takes
+/// the inbox away together. One Undo gives back both, Redo moves them again.
+#[test]
+fn tri_52_a_move_labels_and_takes_out_of_the_inbox_with_one_undo() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    // One has the label already: it keeps it after Undo.
+    label(&mut w, &["th-d2"], "Travel");
+    world.tick();
+    move_to(&mut w, &["th-d1", "th-d2"], "Travel");
+    assert_eq!(toast_of(&w), "Moved to Travel · 2 threads · U to undo");
+    assert_eq!(fini_app::inbox::undo_title(&w), "Undo Move");
+    assert!(w.selection.is_empty());
+    assert_eq!(row_ids(&w), ["th-d3"]);
+    world.tick();
+    assert_eq!([at_gmail(&world, "d1", "Travel"), at_gmail(&world, "d2", "Travel")], [(true, false); 2]);
+    let sent: Vec<_> = world.gmail("dev").accepted.lock().unwrap().iter().filter(|o| o.message_ids.iter().any(|m| m == "d1") && (o.add.iter().any(|l| l == "Label_73") || o.remove.iter().any(|l| l == "INBOX"))).map(|o| (o.add.clone(), o.remove.clone())).collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].0.iter().any(|l| l == "Label_73") && sent[0].1.iter().any(|l| l == "INBOX"), "{sent:?}");
+    w.run("fini.undo");
+    assert_eq!(row_ids(&w).len(), 3);
+    world.tick();
+    assert_eq!([at_gmail(&world, "d1", "Travel"), at_gmail(&world, "d2", "Travel")], [(false, true), (true, true)]);
+    w.run("fini.redo");
+    world.tick();
+    assert_eq!([at_gmail(&world, "d1", "Travel"), at_gmail(&world, "d2", "Travel")], [(true, false); 2]);
+    assert_eq!(world.gmail("dev").made_others(), Vec::<String>::new());
+    integration::runtime::uninstall();
+}
+
+/// The list has no marks, and choosing a label that a conversation has never takes it off.
+#[test]
+fn tri_52_the_list_shows_no_marks_and_never_takes_a_label_off() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    label(&mut w, &["th-d1"], "receipts");
+    world.tick();
+    w.go(View::Important);
+    w.selection = [fini_core::ids::ThreadId::new("th-d1")].into_iter().collect();
+    w.run("fini.move");
+    assert_eq!(label_list(&w).names(), ["Clients/Acme", "receipts", "Travel"]);
+    assert_eq!(label_list(&w).on("receipts"), Some(On::None));
+    w.run("palette.close");
+    move_to(&mut w, &["th-d1"], "receipts");
+    world.tick();
+    assert_eq!(at_gmail(&world, "d1", "receipts"), (true, false));
+    // It has the label and is out of the inbox: nothing changes, nothing is said.
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new("th-d1") };
+    let hub = world.hub();
+    let mut t = hub.triage.lock().unwrap();
+    let before = t.peek_undo_id();
+    t.act(TriageAction::Move("receipts".into()), &[k], 0);
+    assert_eq!(t.peek_undo_id(), before);
+    drop(t);
+    integration::runtime::uninstall();
+}
+
+/// Settings lets Done keep mail in the inbox. A move takes it out all the same.
+#[test]
+fn tri_52_a_move_leaves_the_inbox_also_when_done_does_not() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    w.shared.borrow_mut().settings.inbox.done_action = "label".into();
+    assert_eq!(w.shared.borrow().settings.done_action(), TriageAction::DoneLabel);
+    move_to(&mut w, &["th-d1"], "Travel");
+    world.tick();
+    assert_eq!(at_gmail(&world, "d1", "Travel"), (true, false));
+    assert!(!world.gmail("dev").label_names("d1").contains("Fini/Done"));
+    integration::runtime::uninstall();
+}
+
+/// A refused move, and one to a label deleted while it waited offline over a quit: the
+/// conversation is back in the inbox without the label, and the banner says Move.
+#[test]
+fn tri_52_a_refused_move_gives_back_the_inbox_and_the_label() {
+    let _shared = timing_shared();
+    for gone in [false, true] {
+        let mut world = dev_with_labels();
+        world.gmail("dev").offline.store(true, Ordering::SeqCst);
+        let mut w = viewer(&world.hub());
+        move_to(&mut w, &["th-d1"], "Travel");
+        world.tick();
+        world.relaunch();
+        world.tick();
+        assert!(!row_ids(&viewer(&world.hub())).contains(&"th-d1".to_string()), "it waits over the quit");
+        if gone {
+            world.gmail("dev").delete_label("Label_73");
+        } else {
+            world.gmail("dev").s.lock().unwrap().refuse.insert("Travel".into());
+        }
+        world.gmail("dev").offline.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            world.tick();
+        }
+        let w = viewer(&world.hub());
+        let status = if gone { 404 } else { 403 };
+        assert_eq!(said(&w), [format!("Couldn't apply Move to 1 thread: the server refused it ({status})")]);
+        assert!(row_ids(&w).contains(&"th-d1".to_string()), "back in the inbox, gone {gone}");
+        assert_eq!(at_gmail(&world, "d1", "Travel"), (false, true), "gone {gone}");
+        assert!(!world.integ.cached_labels(&AccountId::new("dev"), "d1").iter().any(|l| ["Travel", "Label_73"].contains(&l.name().as_str())));
+        assert_eq!(world.gmail("dev").made_others(), Vec::<String>::new());
+        integration::runtime::uninstall();
+    }
+}
+
+/// A move in a thread window closes it like Done, and gives the focus back; a label does not.
+#[test]
+fn tri_52_a_move_closes_the_thread_window() {
+    let _shared = timing_shared();
+    let world = dev_with_labels();
+    let shared = viewer(&world.hub()).shared.clone();
+    for (cmd, closes) in [("fini.label", false), ("fini.move", true)] {
+        let mut w = WindowModel::thread_window(shared.clone(), "th-d1".into());
+        w.run(cmd);
+        w.palette_type("Travel");
+        w.run("palette.run");
+        assert!(!toast_of(&w).is_empty(), "{cmd}");
+        assert_eq!(w.requests == [Request::Close, Request::FocusOrigin], closes, "{cmd}: {:?}", w.requests);
+    }
+    integration::runtime::uninstall();
+}
+
+/// Mail in the Trash, in Spam or muted gets the label and stays there, and Undo too.
+#[test]
+fn tri_52_a_move_brings_nothing_back_to_the_inbox() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let hub = world.hub();
+    let k = |id: &str| fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    let away = [("d1", TriageAction::Trash, "TRASH"), ("d2", TriageAction::Spam, "SPAM"), ("d3", TriageAction::Mute, "Fini/Muted")];
+    for (id, action, _) in &away {
+        let mut t = hub.triage.lock().unwrap();
+        t.act(action.clone(), &[k(id)], 0);
+        t.act(TriageAction::Move("Travel".into()), &[k(id)], 0);
+    }
+    world.tick();
+    for (id, _, place) in &away {
+        assert_eq!(at_gmail(&world, id, "Travel"), (true, false), "{id}");
+        assert!(world.gmail("dev").label_names(id).contains(*place), "{id}");
+    }
+    // The last move, of the muted one, undone.
+    hub.triage.lock().unwrap().undo(0);
+    world.tick();
+    assert_eq!(at_gmail(&world, "d3", "Travel"), (false, false));
+    assert!(world.gmail("dev").label_names("d3").contains("Fini/Muted"));
+    integration::runtime::uninstall();
+}
+
 /// A click on a row chooses that row, and a list longer than the panel follows the cursor.
 #[gpui::test]
 fn tri_51_rows_take_a_click_and_the_list_follows_the_cursor(cx: &mut TestAppContext) {

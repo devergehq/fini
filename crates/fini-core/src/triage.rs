@@ -53,6 +53,8 @@ pub enum TriageAction {
     AddLabel(String),
     /// Take that label off every message.
     RemoveLabel(String),
+    /// Add that label and remove `INBOX`, in one change (Move to…).
+    Move(String),
 }
 
 /// The label [`TriageAction::DoneLabel`] adds.
@@ -77,6 +79,7 @@ impl TriageAction {
             TriageAction::Spam => "Reported spam".into(),
             TriageAction::AddLabel(l) => format!("Labelled {l}"),
             TriageAction::RemoveLabel(l) => format!("Label removed: {l}"),
+            TriageAction::Move(l) => format!("Moved to {l}"),
         }
     }
 
@@ -136,6 +139,7 @@ impl TriageAction {
             TriageAction::Spam => messages.iter().for_each(|m| each(m, &on(m, &[Label::Spam]), &[Label::Inbox])),
             TriageAction::AddLabel(l) => messages.iter().for_each(|m| each(m, &on(m, &[Label::parse(l)]), &[])),
             TriageAction::RemoveLabel(l) => messages.iter().for_each(|m| each(m, &[], &[Label::parse(l)])),
+            TriageAction::Move(l) => messages.iter().for_each(|m| each(m, &on(m, &[Label::parse(l)]), &[Label::Inbox])),
         }
         out
     }
@@ -231,6 +235,7 @@ mod tests {
             TriageAction::Spam,
             TriageAction::AddLabel("Receipts".into()),
             TriageAction::RemoveLabel("Clients/Acme".into()),
+            TriageAction::Move("Receipts".into()),
         ];
         for act in actions {
             let original = thread();

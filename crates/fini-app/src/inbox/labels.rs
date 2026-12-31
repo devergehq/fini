@@ -3,6 +3,9 @@
 //! them, or takes it off when all of them have it. It shows at once what Fini
 //! last read, and asks Gmail for the account's labels when it opens. It makes
 //! no label.
+//!
+//! `fini.move` opens the same list without the marks (D230): the label chosen
+//! goes on the conversations and they leave the inbox, in one change.
 
 use crate::integration::engine::{key_for, Cmd};
 use crate::palette::{self, Entry, EntryKind, Usage};
@@ -28,6 +31,8 @@ pub enum On {
 
 #[derive(Clone, Debug)]
 pub struct LabelList {
+    /// Opened by Move to….
+    pub moves: bool,
     pub query: TextBuffer,
     /// The conversations the list opened for.
     pub threads: Vec<ThreadKey>,
@@ -60,6 +65,15 @@ impl LabelList {
 
     fn at(&self, row: usize) -> Option<(&str, On)> {
         self.results.get(row).map(|&e| (self.entries[e].title.as_str(), self.on[e]))
+    }
+
+    /// The search field's text while it is empty, and the list's name.
+    pub fn title(&self) -> &'static str {
+        if self.moves {
+            "Move to…"
+        } else {
+            "Label as…"
+        }
     }
 
     /// What the list says when it has no row. Of an account whose labels are not read yet
@@ -118,6 +132,7 @@ impl LabelList {
             .1
             .iter()
             .map(|n| match count.get(n) {
+                _ if self.moves => On::None,
                 None => On::None,
                 Some(c) if *c == self.threads.len() => On::All,
                 Some(_) => On::Some,
@@ -142,9 +157,9 @@ fn shared_names(of: &BTreeMap<AccountId, BTreeSet<String>>, threads: &[ThreadKey
     names
 }
 
-/// `fini.label`: open the list for the selection, or the conversation at the
-/// cursor. Without one, nothing opens.
-pub fn open(w: &mut WindowModel) {
+/// `fini.label` and `fini.move`: open the list for the selection, or the
+/// conversation at the cursor. Without one, nothing opens.
+pub fn open(w: &mut WindowModel, moves: bool) {
     let Some(hub) = super::live_hub() else { return };
     let targets = w.targets();
     // A search result that is not on this Mac waits for its mail once a label is chosen (D240).
@@ -156,7 +171,7 @@ pub fn open(w: &mut WindowModel) {
         return;
     }
     let accounts: BTreeSet<AccountId> = threads.iter().map(|k| k.account.clone()).collect();
-    let mut list = LabelList { query: TextBuffer::default(), threads, entries: vec![], on: vec![], results: vec![], cursor: 0, top: 0, from: Default::default() };
+    let mut list = LabelList { moves, query: TextBuffer::default(), threads, entries: vec![], on: vec![], results: vec![], cursor: 0, top: 0, from: Default::default() };
     list.read(&hub.labels.lock().unwrap(), &t);
     drop(t);
     accounts.into_iter().for_each(|a| hub.request(Cmd::RefreshLabels(a)));
@@ -172,11 +187,16 @@ pub fn settle(w: &mut WindowModel) {
 }
 
 /// Choose the row at the cursor, or the one clicked: it goes on every
-/// conversation, and off when the list showed it on all of them.
+/// conversation, and off when the list showed it on all of them. Move to…
+/// always puts it on.
 pub fn choose(w: &mut WindowModel, row: Option<usize>) {
     let (Some(Overlay::Labels(l)), Some(hub)) = (&w.overlay, super::live_hub()) else { return };
     let Some((name, on)) = l.at(row.unwrap_or(l.cursor)) else { return };
-    let cmd = if on == On::All { super::LABEL_OFF } else { super::LABEL_ON };
+    let cmd = match on {
+        _ if l.moves => super::MOVE_TO,
+        On::All => super::LABEL_OFF,
+        _ => super::LABEL_ON,
+    };
     let name = name.to_string();
     let threads: Vec<ThreadId> = l.threads.iter().map(|k| k.thread.clone()).collect();
     w.overlay = None;

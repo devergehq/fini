@@ -279,7 +279,7 @@ pub struct ShortcutOverlay {
 #[derive(Clone, Debug)]
 pub enum Overlay {
     Palette(Box<PaletteState>),
-    /// The Label list (D229). It takes the palette's keys.
+    /// The Label list (D229), also for Move to… (D230). It takes the palette's keys.
     Labels(Box<crate::inbox::labels::LabelList>),
     Shortcuts(ShortcutOverlay),
 }
@@ -2253,7 +2253,7 @@ impl WindowModel {
         }
     }
 
-    /// Done, Mute, Block, Delete or Spam took the open thread away: a thread
+    /// Done, Move to…, Mute, Block, Delete or Spam took the open thread away: a thread
     /// window closes, and the window it came from has the focus again
     /// (REQ-WIN-10). Every path that runs one of these comes here. Returns
     /// whether the window closes.

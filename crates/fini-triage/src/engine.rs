@@ -725,7 +725,7 @@ impl Triage {
             }
             _ => {}
         }
-        if matches!(action, TriageAction::Done | TriageAction::DoneLabel | TriageAction::Reclassify(_) | TriageAction::ScreenIn | TriageAction::ScreenOut | TriageAction::Trash | TriageAction::Spam) {
+        if matches!(action, TriageAction::Done | TriageAction::DoneLabel | TriageAction::Move(_) | TriageAction::Reclassify(_) | TriageAction::ScreenIn | TriageAction::ScreenOut | TriageAction::Trash | TriageAction::Spam) {
             for k in keys {
                 self.clear_markers(k, &mut x);
             }

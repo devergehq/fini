@@ -1351,15 +1351,18 @@ fn src_11_done_on_a_mixed_selection_is_one_command(cx: &mut TestAppContext) {
     assert_eq!(c.at_gmail("INBOX"), [true; 3], "one undo");
 }
 
+/// The account has a label of its own at Gmail, and Fini knows it.
+fn travel(w: &mut World) {
+    w.mock("a").with(|s| s.labels.push(serde_json::from_value(serde_json::json!({"id": "Label_7", "name": "Travel", "type": "user"})).unwrap()));
+    w.integ.hub.request(integration::Cmd::RefreshLabels(AccountId::new("a")));
+    integration::runtime::runtime().block_on(w.integ.tick(8));
+}
+
 /// `L` on results of which two never synced: the list opens with the account's labels,
 /// and the label chosen waits for the mail, then goes on all of them, with one undo.
 #[gpui::test]
 fn src_11_a_label_goes_on_results_that_never_synced(cx: &mut TestAppContext) {
-    let mut c = commands_with(cx, |w| {
-        w.mock("a").with(|s| s.labels.push(serde_json::from_value(serde_json::json!({"id": "Label_7", "name": "Travel", "type": "user"})).unwrap()));
-        w.integ.hub.request(integration::Cmd::RefreshLabels(AccountId::new("a")));
-        integration::runtime::runtime().block_on(w.integ.tick(8));
-    });
+    let mut c = commands_with(cx, travel);
     c.on(1);
     c.select(&["here", "one", "two"]);
     let choose = |c: &mut Commands| {
@@ -1378,6 +1381,21 @@ fn src_11_a_label_goes_on_results_that_never_synced(cx: &mut TestAppContext) {
     c.keys("u");
     c.settle();
     assert_eq!(c.at_gmail("Label_7"), [false; 3], "one undo");
+}
+
+/// `V` on such a result: labelled and out of the inbox once its mail is here.
+#[gpui::test]
+fn src_11_move_to_works_on_a_result_that_never_synced(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, travel);
+    c.on(1);
+    c.keys("v");
+    c.keys("enter");
+    assert_eq!((c.said(), c.at_gmail("INBOX")), (vec!["Downloading…".into()], [true; 3]));
+    c.settle();
+    assert_eq!((c.at_gmail("Label_7"), c.at_gmail("INBOX")), ([false, true, false], [true, false, true]));
+    c.keys("u");
+    c.settle();
+    assert_eq!((c.at_gmail("Label_7"), c.at_gmail("INBOX")), ([false; 3], [true; 3]));
 }
 
 #[gpui::test]
