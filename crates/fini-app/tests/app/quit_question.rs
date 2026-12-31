@@ -13,9 +13,11 @@ impl Mail {
         let m = Mail::held(false);
         let key = m.key(0);
         let id = m.r.eng.borrow_mut().cancel_hold(&key).unwrap().0;
+        crate::outbox_beside::disk(&mut m.r.eng.borrow_mut());
         let _ = std::fs::remove_file(m.w.file());
         m.w.blocked(true);
         m.r.eng.borrow_mut().hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut m.r.eng.borrow_mut());
         assert_eq!(m.r.eng.borrow().unsaved_sends().len(), 1);
         m
     }
@@ -36,6 +38,7 @@ impl Mail {
         let c = e.get_mut(id).unwrap();
         (c.to, c.subject, c.body) = ("kate@example.net".into(), "Other".into(), "Other words".into());
         e.hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut e);
     }
 
     fn sent(&self) -> usize {
@@ -62,6 +65,7 @@ impl Mail {
 
     /// What Gmail is asked to send.
     fn asked(&self) -> Vec<compose::JobFuture> {
+        crate::outbox_beside::disk(&mut self.r.eng.borrow_mut());
         self.r.eng.borrow_mut().jobs.retain(|j| matches!(j, Job::Send { .. }));
         job_futures(&self.r.eng)
     }
@@ -258,6 +262,7 @@ fn cmp_38_the_next_launch_is_offered_once_the_outbox_is_saved() {
         assert_eq!(m.case(), QuitCase::Drafts);
         m.w.disk_full(false);
         m.r.eng.borrow_mut().release_due(false);
+        crate::outbox_beside::disk(&mut m.r.eng.borrow_mut());
         // The press finds out: it is no answer to what the question says now.
         m.press("tab enter");
         assert!(!m.ended() && m.asks() && m.case() == QuitCase::Later);
@@ -363,6 +368,7 @@ fn cmp_38_an_answer_after_quit_and_keep_as_draft() {
         let case = format!("gone {gone}, room {room}");
         let mut m = Mail::held(false);
         m.r.eng.borrow_mut().release_due(true);
+        crate::outbox_beside::disk(&mut m.r.eng.borrow_mut());
         let asked = m.asked();
         m.other();
         m.press("cmd-q");
@@ -377,6 +383,7 @@ fn cmp_38_an_answer_after_quit_and_keep_as_draft() {
             let Done::Sent { result, .. } = &done else { panic!("{case}") };
             assert_eq!(result.is_ok(), gone, "{case}: {result:?}");
             m.r.eng.borrow_mut().apply(done);
+            crate::outbox_beside::disk(&mut m.r.eng.borrow_mut());
         }
         assert_eq!(m.w.kept().len(), 2 - usize::from(gone), "{case}");
         m.drafts_next(2 - usize::from(gone), usize::from(!gone), 1, &case);
@@ -417,7 +424,7 @@ fn cmp_38_the_drafts_stay_when_the_outbox_is_only_perhaps_emptied() {
     for then in ["crash", "sent", "saved"] {
         let mut m = Mail::held(true);
         let mut store = compose::store::JsonFileStore::new(m.w.outbox());
-        store.sync_folder = std::rc::Rc::new(|_| Err(std::io::Error::other("no sync")));
+        store.sync_folder = std::sync::Arc::new(|_| Err(std::io::Error::other("no sync")));
         compose::use_store(&m.r.shared, store);
         m.r.eng.borrow_mut().recovered = true;
         m.w.disk_full(true);
@@ -437,6 +444,7 @@ fn cmp_38_the_drafts_stay_when_the_outbox_is_only_perhaps_emptied() {
         if then == "sent" {
             // Gmail is asked, and Fini ends before the answer.
             assert_eq!(m.r.eng.borrow_mut().release_due(true).len(), 2);
+            m.r.disk();
             maybe = 2;
         }
         if then == "saved" {
@@ -467,8 +475,10 @@ fn cmp_38_an_answer_to_an_invitation_is_never_kept_as_a_draft() {
         {
             let mut e = m.r.eng.borrow_mut();
             let id = e.cancel_hold(&key).unwrap().0;
+            crate::outbox_beside::disk(&mut e);
             e.get_mut(id).unwrap().calendar_reply = Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into());
             e.hold(id, None).unwrap();
+            crate::outbox_beside::disk(&mut e);
         }
         if listed {
             m.w.disk_full(true);
@@ -496,6 +506,7 @@ fn cmp_38_a_message_from_an_earlier_start_is_kept_whole() {
         let account = AccountId::new(r.eng.borrow().sends[0].account.clone());
         let id = r.another(&account);
         r.eng.borrow_mut().hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         assert!(!r.cx.update(compose::quit::quit));
         assert_eq!(r.eng.borrow().quit_case(), if whole { QuitCase::Drafts } else { QuitCase::Lost });
         r.ended();
@@ -515,6 +526,7 @@ fn cmp_38_a_quit_that_is_refused_later_leaves_the_messages_waiting() {
     m.w.disk_full(false);
     assert!(!m.r.cx.update(compose::quit::quit));
     assert_eq!(m.r.eng.borrow().quit, None);
+    m.r.disk();
     assert!(in_file(&m.w) && m.states().len() == 1);
     m.r.eng.borrow_mut().advance(60_000);
     assert_eq!(m.r.eng.borrow_mut().release_due(false).len(), 1, "it goes on");

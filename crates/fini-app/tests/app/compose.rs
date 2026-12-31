@@ -140,7 +140,7 @@ impl Env {
     }
 
     /// Open the window a compose request asked for.
-    fn compose_window(&self, w: &mut WindowModel) -> WindowModel {
+    pub fn compose_window(&self, w: &mut WindowModel) -> WindowModel {
         let d = w.requests.iter().rev().find_map(|r| if let Request::OpenCompose(d) = r { Some(d.clone()) } else { None }).expect("compose window requested");
         w.requests.clear();
         let mut cw = WindowModel::compose_window(self.shared.clone(), *d);
@@ -167,7 +167,7 @@ impl Env {
         self.pump();
     }
 
-    fn drafts(&self, a: &Account) -> Vec<(String, Vec<u8>)> {
+    pub fn drafts(&self, a: &Account) -> Vec<(String, Vec<u8>)> {
         self.rt.block_on(async {
             let mut out = vec![];
             for d in a.provider.list_drafts().await.unwrap() {
@@ -232,7 +232,7 @@ impl Env {
             .expect("composer for host")
     }
 
-    fn type_body(&self, w: &mut WindowModel, s: &str) {
+    pub fn type_body(&self, w: &mut WindowModel, s: &str) {
         if let Some(h) = w.compose.as_mut() {
             h.draft.focus = ComposeFocus::Body;
         }
@@ -240,7 +240,7 @@ impl Env {
         w.run("fini.compose.tick");
     }
 
-    fn type_field(&self, w: &mut WindowModel, s: &str) {
+    pub fn type_field(&self, w: &mut WindowModel, s: &str) {
         if let Some(h) = w.compose.as_mut() {
             h.draft.focus = ComposeFocus::Recipients;
         }
@@ -1580,6 +1580,23 @@ fn cmp_30_send_and_done_then_undo_restores_both() {
     env.pump();
     assert_eq!(env.sent(&env.me).len(), 1);
     assert!(!env.shared.borrow().mailbox.in_inbox(&ThreadId::new("t3")));
+}
+
+/// A reply that isn't sent does not make its conversation Done (D235).
+#[test]
+fn cmp_30_send_and_done_without_a_send_is_not_done() {
+    let env = env();
+    let mut w = env.window();
+    env.select(&mut w, "t3");
+    env.answer(&mut w, "fini.reply");
+    env.type_body(&mut w, "Not yet fini-test-fault:dated;");
+    let toast = w.toast.clone();
+    w.run("fini.send_and_done");
+    assert!(env.shared.borrow().mailbox.in_inbox(&ThreadId::new("t3")), "still in the inbox");
+    assert_eq!(w.hint.as_deref(), Some(fini_app::compose::engine::NOT_PREPARED));
+    assert_eq!(w.toast, toast, "no Done to undo");
+    assert_eq!(w.compose.as_ref().unwrap().draft.body.text, "Not yet fini-test-fault:dated;");
+    assert!(env.store.load_all().is_empty());
 }
 
 #[test]

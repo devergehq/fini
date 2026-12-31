@@ -175,6 +175,20 @@ impl Run {
         let mut c = VisualTestContext::from_window(h, &mut self.cx);
         c.simulate_keystrokes(k);
         c.run_until_parked();
+        self.disk();
+    }
+
+    /// This Mac's disk has answered.
+    fn disk(&mut self) {
+        let t = Instant::now();
+        loop {
+            crate::outbox_beside::disk(&mut self.eng.borrow_mut());
+            self.cx.run_until_parked();
+            if !self.eng.borrow().outbox_waits() || t.elapsed() > Duration::from_secs(5) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn type_text(&mut self, h: AnyWindowHandle, s: &str) {
@@ -187,6 +201,7 @@ impl Run {
         let v = h.downcast::<MainView>().unwrap();
         v.update(&mut self.cx, |v, w, cx| v.run(cmd, arg, w, cx)).unwrap();
         self.cx.run_until_parked();
+        self.disk();
     }
 
     /// What was typed reaches its composer, as at a tick.
@@ -716,7 +731,7 @@ fn cmp_56_after_a_refused_quit_the_keys_work_again() {
             account,
             draft: None,
             thread: None,
-            rfc822: b"Subject: Hi\r\n\r\nHello".to_vec(),
+            rfc822: b"Subject: Hi\r\n\r\nHello".to_vec().into(),
             release_at_ms: at,
             state: SendState::Held,
             done_thread: None,
@@ -1467,10 +1482,12 @@ impl World {
         self.dir.path().join("outbox-2.json")
     }
 
-    /// The disk takes no Outbox: a folder is where its new file is written.
+    /// The disk takes no Outbox: folders are where its new file is written.
     fn disk_full(&self, full: bool) {
-        let tmp = self.outbox().with_extension("tmp");
-        if full { std::fs::create_dir(tmp) } else { std::fs::remove_dir(tmp) }.unwrap();
+        for name in ["tmp", "beside.tmp"] {
+            let tmp = self.outbox().with_extension(name);
+            if full { std::fs::create_dir(tmp) } else { std::fs::remove_dir(tmp) }.unwrap();
+        }
     }
 
     /// The subjects of the messages in the Outbox after the next start.
@@ -1592,6 +1609,27 @@ fn cmp_31_the_outbox_is_saved_again_at_a_log_out() {
     assert_eq!(m.w.next_start(), ["Plans"]);
 }
 
+/// A write that has no answer yet as Fini ends: the message is saved at once.
+#[test]
+fn cmp_38_a_quit_does_not_wait_for_a_write_under_way() {
+    let m = Mail::held(true);
+    {
+        let mut e = m.r.eng.borrow_mut();
+        let account = fini_core::ids::AccountId::new(e.sends[0].account.clone());
+        let id = e.new_message(&account);
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.subject, c.body) = ("kate@example.net".into(), "Other".into(), "Other words".into());
+        e.hold(id, None).unwrap();
+        // The write is started, and never heard of again.
+        assert!(e.outbox_waits());
+        e.jobs.clear();
+    }
+    m.r.quit();
+    let mut next = m.w.next_start();
+    next.sort();
+    assert_eq!(next, ["Other", "Plans"]);
+}
+
 /// ⌘Q saves the Outbox again.
 #[test]
 fn cmp_31_the_outbox_is_saved_again_at_a_quit() {
@@ -1676,6 +1714,7 @@ fn cmp_31_discard_edit_and_undo_hold_at_the_next_start() {
             } else {
                 m.r.eng.borrow_mut().outbox_action(&key, how);
             }
+            m.r.disk();
             assert!(!in_file(&m.w), "{case}: at once");
             assert!(!m.r.eng.borrow().save_failed, "{case}");
             if crash {
@@ -1721,6 +1760,38 @@ enum Left {
     Unanswered,
 }
 
+/// The compose window closes on Send, before the Outbox's file has the
+/// message. Its countdown comes up in the main window, in place of an older
+/// toast, as soon as the file has it and not at the next tick.
+#[test]
+fn cmp_28_the_countdown_comes_up_in_the_main_window_once_it_is_saved() {
+    let w = world();
+    let mut r = w.start(true);
+    compose::use_file_store(&r.shared, w.outbox());
+    r.settle(&w);
+    r.cx.executor().allow_parking();
+    let win = write(&w, &mut r, What::New);
+    let (main, h) = r.windows(WindowKind::Viewer).remove(0);
+    r.cx.update(|cx| main.update(cx, |v, _| v.model.toast = Some("Older".into())));
+    r.eng.borrow_mut().take_jobs();
+    let shared = r.shared.clone();
+    r.cx.update(|cx| compose::drive(cx, &shared, Default::default()));
+    let toast = |r: &Run| main.read_with(&r.cx, |v, _| v.model.toast.as_deref().map(str::to_string));
+    let v = win.downcast::<MainView>().unwrap();
+    v.update(&mut r.cx, |v, w, cx| v.run("fini.send", None, w, cx)).unwrap();
+    assert_eq!(toast(&r).as_deref(), Some("Older"));
+    let t = Instant::now();
+    while toast(&r).as_deref() == Some("Older") && t.elapsed() < Duration::from_secs(5) {
+        r.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(toast(&r).as_deref(), Some("Sending in 10 s · Undo"));
+    assert!(std::fs::read_to_string(w.outbox()).unwrap().contains("Plans"));
+    assert!(r.windows(WindowKind::Compose).is_empty());
+    let _ = h;
+    fini_app::views::compose::set_driver(std::rc::Rc::new(|_| {}));
+}
+
 /// The subjects of what reached the provider.
 fn went(w: &World) -> Vec<String> {
     let mut v: Vec<String> = w.send.sent_raw().iter().map(|m| fini_mime::ParsedMessage::parse(m).subject.unwrap_or_default()).collect();
@@ -1747,6 +1818,7 @@ fn one_of_two_leaves(how: Left, crash: bool, full: bool) {
         let c = e.get_mut(id).unwrap();
         (c.to, c.subject, c.body) = ("kate@example.net".into(), "Other".into(), "Other words".into());
         e.hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut e);
     }
     if queued {
         m.offline();
@@ -1771,6 +1843,7 @@ fn one_of_two_leaves(how: Left, crash: bool, full: bool) {
         Left::Gone | Left::Unanswered => {
             m.r.eng.borrow_mut().set_clock(release);
             compose::tick_engine(&m.r.shared, &m.r.eng);
+            m.r.disk();
             // Its text goes to the provider, whose answer may come too late.
             let jobs = compose::engine::job_futures(&m.r.eng);
             for f in jobs {
@@ -1782,6 +1855,7 @@ fn one_of_two_leaves(how: Left, crash: bool, full: bool) {
             1
         }
     };
+    m.r.disk();
     assert_eq!(went(&m.w).len(), wanted, "{case}: before the end");
     let left: Vec<String> = m.r.eng.borrow().sends.iter().map(|s| s.snapshot.subject.clone()).collect();
     assert_eq!(left.contains(&"Plans".to_string()), how == Left::Unanswered, "{case}");
@@ -1919,3 +1993,6 @@ fn cmp_38_a_quit_from_sync_activity_asks() {
 
 #[path = "draft_reading.rs"]
 mod draft_reading;
+
+#[path = "quit_slow_disk.rs"]
+mod quit_slow_disk;

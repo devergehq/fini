@@ -20,10 +20,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The Outbox's file in the support folder.
 pub const FILE: &str = "outbox-2.json";
@@ -68,6 +69,36 @@ pub struct Snapshot {
     pub calendar_reply: Option<String>,
 }
 
+/// A message's bytes, shared: a snapshot of the Outbox copies none of them.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Raw(Arc<Vec<u8>>);
+
+impl std::fmt::Debug for Raw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Raw({} bytes)", self.0.len())
+    }
+}
+
+impl From<Vec<u8>> for Raw {
+    fn from(b: Vec<u8>) -> Raw {
+        Raw(Arc::new(b))
+    }
+}
+
+impl std::ops::Deref for Raw {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Raw {
+    /// A copy of its own, if another has the same bytes.
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSend {
     pub key: String,
@@ -75,7 +106,7 @@ pub struct StoredSend {
     pub draft: Option<String>,
     pub thread: Option<String>,
     #[serde(with = "message")]
-    pub rfc822: Vec<u8>,
+    pub rfc822: Raw,
     pub release_at_ms: i64,
     pub state: SendState,
     /// Send and mark Done: the thread to restore if the send is undone.
@@ -142,6 +173,7 @@ impl StoredSend {
 
 /// A message's bytes: base64, and in the old file a list of numbers.
 mod message {
+    use super::Raw;
     use crate::compose::kept::b64;
     use serde::de::{Error, SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
@@ -150,7 +182,7 @@ mod message {
         b64::serialize(b, s)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Raw, D::Error> {
         struct Either;
         impl<'de> Visitor<'de> for Either {
             type Value = Vec<u8>;
@@ -168,7 +200,7 @@ mod message {
                 Ok(out)
             }
         }
-        d.deserialize_any(Either)
+        d.deserialize_any(Either).map(Raw::from)
     }
 }
 
@@ -183,6 +215,27 @@ pub struct Loaded {
 pub trait SendStore {
     fn load(&self) -> Loaded;
     fn save(&self, all: &[StoredSend]) -> io::Result<()>;
+    /// The same to be written later, beside the window's thread. `None`: this
+    /// store has nothing to wait for.
+    fn snap(&self, _all: &[StoredSend]) -> Option<Snap> {
+        None
+    }
+    /// After a save that failed: whether the file is known to list no message
+    /// of this run.
+    fn lists_none(&self) -> bool {
+        false
+    }
+    /// After a save that failed: whether a start may send by itself what is not
+    /// in `all` any more. The file lists it, or that is not known, and it could
+    /// not be marked.
+    fn may_send_more(&self, _all: &[StoredSend]) -> bool {
+        false
+    }
+    /// After a save that failed: whether a start may send `s` by itself. The
+    /// files list it as waiting, or that is not known, and they have no mark.
+    fn still_waits(&self, _s: &StoredSend) -> bool {
+        false
+    }
     /// Whether what was saved last is all there is: no older or half-written
     /// copy with other messages is left (REQ-SEC-29).
     fn is_all(&self) -> bool {
@@ -242,22 +295,95 @@ fn may_have_gone(s: &StoredSend) -> bool {
 }
 
 /// The file for this user only, written atomically (temp file then rename).
+#[derive(Clone)]
 pub struct JsonFileStore {
     path: PathBuf,
     old: PathBuf,
+    known: Arc<Mutex<Known>>,
+    turn: Arc<Mutex<Turn>>,
+    /// Marks a file as out of date, for good.
+    pub mark_file: OnPath,
+    /// Makes a folder's renames and deletions last through a power cut.
+    pub sync_folder: OnPath,
+    /// Told of a new file, by its first name, before it takes its place.
+    pub on_ready: OnPath,
+}
+
+pub type OnPath = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+
+/// What is known of the files. Its lock is held for a moment only.
+#[derive(Default)]
+struct Known {
     /// The old file this one took over, until it is gone for good.
-    took: RefCell<Option<String>>,
+    took: Option<String>,
     /// The file could be neither read nor set aside: this run does not touch it.
-    left_alone: Cell<bool>,
+    left_alone: bool,
     /// What the files list, each with whether they say that it may have gone.
     /// `None`: not known, which counts as out of date.
-    lists: RefCell<Option<Vec<(Listed, bool)>>>,
+    lists: Option<Vec<(Listed, bool)>>,
     /// The files are marked as out of date.
-    marked: Cell<bool>,
-    /// Marks a file as out of date, for good.
-    pub mark_file: Rc<dyn Fn(&Path) -> io::Result<()>>,
-    /// Makes a folder's renames and deletions last through a power cut.
-    pub sync_folder: Rc<dyn Fn(&Path) -> io::Result<()>>,
+    marked: bool,
+    /// The number of the snapshot taken last.
+    last: u64,
+}
+
+/// Held while a snapshot takes the file's place, not while it is made ready.
+#[derive(Default)]
+struct Turn {
+    /// The newest snapshot that landed or failed: an older one does not land.
+    newest: u64,
+}
+
+/// The Outbox as it was at one moment, to be written beside the window's
+/// thread (D236).
+#[derive(Clone)]
+pub struct Snap {
+    store: JsonFileStore,
+    no: u64,
+    sends: Vec<StoredSend>,
+    /// It is made ready here first.
+    tmp: PathBuf,
+}
+
+impl std::fmt::Debug for Snap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Snap({})", self.no)
+    }
+}
+
+impl Snap {
+    pub fn no(&self) -> u64 {
+        self.no
+    }
+
+    /// The same for a write that is waited for: one beside the window's thread
+    /// may still be busy with its own copy.
+    pub fn at_once(self) -> Snap {
+        Snap { tmp: self.store.path.with_extension("tmp"), ..self }
+    }
+
+    /// Whether the file has it now; `false`: something newer was there first.
+    /// Only one of each kind lands at a time.
+    pub fn land(self) -> io::Result<bool> {
+        let r = self.store.land(self.no, &self.sends, &self.tmp);
+        if !matches!(r, Ok(true)) {
+            let _ = std::fs::remove_file(self.tmp);
+        }
+        r
+    }
+
+    /// The work on it stopped. That counts as a write that failed: no older
+    /// one lands any more, and a file that is out of date is marked.
+    pub(super) fn stopped(self) {
+        let _ = std::fs::remove_file(&self.tmp);
+        let mut turn = self.store.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.no >= turn.newest {
+            turn.newest = self.no;
+            self.store.mark_files(&self.sends);
+            // It may have stopped on either side of the rename.
+            self.store.known().lists = None;
+        }
+    }
 }
 
 impl JsonFileStore {
@@ -266,13 +392,27 @@ impl JsonFileStore {
         JsonFileStore {
             old: path.with_file_name(OLD_FILE),
             path,
-            took: RefCell::default(),
-            left_alone: Cell::default(),
-            lists: RefCell::default(),
-            marked: Cell::default(),
-            mark_file: Rc::new(mark),
-            sync_folder: Rc::new(|d| std::fs::File::open(d)?.sync_all()),
+            known: Arc::default(),
+            turn: Arc::default(),
+            mark_file: Arc::new(mark),
+            sync_folder: Arc::new(|d| std::fs::File::open(d)?.sync_all()),
+            on_ready: Arc::new(|_| Ok(())),
         }
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn next_no(&self) -> u64 {
+        let mut k = self.known();
+        k.last += 1;
+        k.last
+    }
+
+    /// The name under which a snapshot is made ready beside the window's thread.
+    fn beside(&self) -> PathBuf {
+        self.path.with_extension("beside.tmp")
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -282,7 +422,7 @@ impl JsonFileStore {
     fn leave_alone(&self, e: &io::Error) -> Loaded {
         // The error's kind only: its text may quote the file.
         tracing::warn!(kind = ?e.kind(), "outbox: the file is left alone; nothing of it is sent in this run");
-        self.left_alone.set(true);
+        self.known().left_alone = true;
         Loaded { sends: vec![], say: Some(LEFT_ALONE) }
     }
 
@@ -293,30 +433,67 @@ impl JsonFileStore {
         self.sync()
     }
 
-    fn write(&self, all: &[StoredSend]) -> io::Result<()> {
+    /// The whole file, ready beside it.
+    fn ready(&self, all: &[StoredSend], tmp: &Path) -> io::Result<()> {
         if let Some(d) = self.path.parent() {
             std::fs::create_dir_all(d)?;
         }
         let mut out = vec![];
-        serde_json::to_writer(&mut out, &Header { version: VERSION, messages: all.len(), took: self.took.borrow().clone() })?;
+        serde_json::to_writer(&mut out, &Header { version: VERSION, messages: all.len(), took: self.known().took.clone() })?;
         for s in all {
             out.push(b'\n');
             serde_json::to_writer(&mut out, s)?;
         }
         out.push(b'\n');
-        let tmp = self.path.with_extension("tmp");
-        super::kept::write_private(&tmp, &out)?;
-        std::fs::rename(tmp, &self.path)
+        super::kept::write_private(tmp, &out)?;
+        (self.on_ready)(tmp)
+    }
+
+    /// Snapshot `no` takes the file's place, unless a newer one had its turn.
+    fn land(&self, no: u64, all: &[StoredSend], tmp: &Path) -> io::Result<bool> {
+        if self.known().left_alone {
+            return Err(io::Error::other("the file is left alone"));
+        }
+        let ready = self.ready(all, tmp);
+        let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if no < turn.newest {
+            return Ok(false);
+        }
+        // Also if it fails: an older one would take the mark off the file.
+        turn.newest = no;
+        if let Err(e) = ready.and_then(|()| std::fs::rename(tmp, &self.path)) {
+            // No file says the same as one without a message.
+            let r = if all.is_empty() { self.delete(&e) } else { Err(e) };
+            match &r {
+                Ok(()) => self.up_to_date(all),
+                Err(_) => self.mark_files(all),
+            }
+            return r.map(|()| true);
+        }
+        if self.known().took.is_some() {
+            // The messages are saved. What fails from here on waits for the
+            // next save, and the file goes on naming the old one.
+            let done = self.drop_old().and_then(|()| {
+                self.known().took = None;
+                self.ready(all, tmp)?;
+                std::fs::rename(tmp, &self.path)
+            });
+            if let Err(e) = done {
+                tracing::warn!(kind = ?e.kind(), "outbox: the change from the old file is not finished");
+            }
+        }
+        self.up_to_date(all);
+        Ok(true)
     }
 
     /// No message is left, and the disk takes no new file (`why`): an empty
     /// Outbox has no file then. The old one goes first and for good, since the
     /// new one names it.
     fn delete(&self, why: &io::Error) -> io::Result<()> {
-        if self.took.borrow().is_some() || self.old.symlink_metadata().is_ok() {
+        if self.known().took.is_some() || self.old.symlink_metadata().is_ok() {
             remove(&self.old)?;
             self.sync()?;
-            self.took.take();
+            self.known().took = None;
         }
         remove(&self.path)?;
         self.sync()?;
@@ -326,24 +503,25 @@ impl JsonFileStore {
 
     /// The files now say what the Outbox says.
     fn up_to_date(&self, all: &[StoredSend]) {
-        *self.lists.borrow_mut() = Some(all.iter().map(|s| (listed(s), may_have_gone(s))).collect());
-        self.marked.set(false);
+        let lists = all.iter().map(|s| (listed(s), may_have_gone(s))).collect();
+        self.known().lists = Some(lists);
+        self.known().marked = false;
         self.open_copies();
     }
 
     /// The files list a message that is not in the Outbox any more, or do not
     /// say of one that it may have gone.
     fn out_of_date(&self, all: &[StoredSend]) -> bool {
-        let lists = self.lists.borrow();
-        let Some(lists) = lists.as_ref() else { return true };
         let now: Vec<(Listed, bool)> = all.iter().map(|s| (listed(s), may_have_gone(s))).collect();
+        let known = self.known();
+        let Some(lists) = known.lists.as_ref() else { return true };
         lists.iter().any(|(m, said)| now.iter().find(|(n, _)| n == m).is_none_or(|(_, gone)| *gone && !said))
     }
 
     /// The save failed: mark the files if they are out of date. The old one is
     /// first; with either marked, a start asks about the messages of both.
     fn mark_files(&self, all: &[StoredSend]) {
-        if self.marked.get() || !self.out_of_date(all) {
+        if self.known().marked || !self.out_of_date(all) {
             return;
         }
         for p in [&self.old, &self.path] {
@@ -356,7 +534,7 @@ impl JsonFileStore {
                 return;
             }
         }
-        self.marked.set(true);
+        self.known().marked = true;
         tracing::info!("outbox: the file is out of date, and marked");
     }
 
@@ -388,9 +566,9 @@ impl JsonFileStore {
 
 impl SendStore for JsonFileStore {
     fn load(&self) -> Loaded {
-        self.left_alone.set(false);
-        self.marked.set(false);
-        *self.lists.borrow_mut() = None;
+        self.known().left_alone = false;
+        self.known().marked = false;
+        self.known().lists = None;
         let marked = is_marked(&self.path) || is_marked(&self.old);
         let (new, old) = match (read(&self.path), read(&self.old)) {
             (Ok(new), Ok(old)) => (new, old),
@@ -422,7 +600,7 @@ impl SendStore for JsonFileStore {
             add(&mut sends, s);
         }
         if !marked {
-            *self.lists.borrow_mut() = Some(sends.iter().map(|s| (listed(s), may_have_gone(s))).collect());
+            self.known().lists = Some(sends.iter().map(|s| (listed(s), may_have_gone(s))).collect());
         }
         if ask {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -433,10 +611,10 @@ impl SendStore for JsonFileStore {
         }
 
         // Half-written copies.
-        for p in [&self.path, &self.old] {
-            let _ = std::fs::remove_file(p.with_extension("tmp"));
+        for p in [self.path.with_extension("tmp"), self.beside(), self.old.with_extension("tmp")] {
+            let _ = std::fs::remove_file(p);
         }
-        *self.took.borrow_mut() = old_hash.or(new_took);
+        self.known().took = old_hash.or(new_took);
         if changed {
             tracing::info!(messages = sends.len(), new_damaged, old_damaged, ask, "outbox: written anew");
             // Before any of it can be sent. Every later save tries again.
@@ -450,36 +628,36 @@ impl SendStore for JsonFileStore {
     }
 
     fn save(&self, all: &[StoredSend]) -> io::Result<()> {
-        if self.left_alone.get() {
-            return Err(io::Error::other("the file is left alone"));
-        }
-        if let Err(e) = self.write(all) {
-            // No file says the same as one without a message.
-            let r = if all.is_empty() { self.delete(&e) } else { Err(e) };
-            match &r {
-                Ok(()) => self.up_to_date(all),
-                Err(_) => self.mark_files(all),
-            }
-            return r;
-        }
-        if self.took.borrow().is_some() {
-            // The messages are saved. What fails from here on waits for the
-            // next save, and the file goes on naming the old one.
-            let done = self.drop_old().and_then(|()| {
-                self.took.take();
-                self.write(all)
-            });
-            if let Err(e) = done {
-                tracing::warn!(kind = ?e.kind(), "outbox: the change from the old file is not finished");
-            }
-        }
-        self.up_to_date(all);
-        Ok(())
+        self.land(self.next_no(), all, &self.path.with_extension("tmp")).map(|_| ())
+    }
+
+    fn snap(&self, all: &[StoredSend]) -> Option<Snap> {
+        Some(Snap { store: self.clone(), no: self.next_no(), sends: all.to_vec(), tmp: self.beside() })
+    }
+
+    fn lists_none(&self) -> bool {
+        let known = self.known();
+        // A file that is left alone has none of this run's.
+        known.left_alone || known.lists.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    fn may_send_more(&self, all: &[StoredSend]) -> bool {
+        let safe = {
+            let known = self.known();
+            known.left_alone || known.marked
+        };
+        !safe && self.out_of_date(all)
+    }
+
+    fn still_waits(&self, s: &StoredSend) -> bool {
+        let it = listed(s);
+        let known = self.known();
+        !known.left_alone && !known.marked && known.lists.as_ref().is_none_or(|l| l.iter().any(|(m, said)| *m == it && !said))
     }
 
     fn is_all(&self) -> bool {
-        let tmp = [self.path.with_extension("tmp"), self.old.with_extension("tmp")];
-        !self.left_alone.get() && tmp.iter().all(|p| remove(p).is_ok()) && matches!(self.old.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        let tmp = [self.path.with_extension("tmp"), self.beside(), self.old.with_extension("tmp")];
+        !self.known().left_alone && tmp.iter().all(|p| remove(p).is_ok()) && matches!(self.old.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
     }
 }
 

@@ -236,7 +236,7 @@ fn att_41_add_then_answer_then_email_only_on_a_click_and_undo_takes_it_back(cx: 
         let e = eng.borrow();
         assert_eq!(e.sends.len(), 1);
         assert_eq!(e.sends[0].state, fini_app::compose::store::SendState::Held, "it waits in the undo-send hold");
-        String::from_utf8(e.sends[0].rfc822.clone()).unwrap()
+        String::from_utf8(e.sends[0].rfc822.to_vec()).unwrap()
     };
     let m = fini_mime::ParsedMessage::parse(raw.as_bytes());
     let (parts, _) = fini_mime::message::parts_and_html(&m.raw);
@@ -275,7 +275,7 @@ fn att_41_emailed_answer_has_exact_to_and_from_lines_for_any_name(cx: &mut TestA
             let l = invite::letter(&i, &me, fini_mime::invite::Answer::Yes, 0, &dc::melbourne()).unwrap();
             e.set_from_names(vec![(me.email.clone(), Some(mine.into()))]);
             e.hold_invite_reply(&client, &me.email, l).unwrap();
-            let raw = String::from_utf8(e.sends.last().unwrap().rfc822.clone()).unwrap();
+            let raw = String::from_utf8(e.sends.last().unwrap().rfc822.to_vec()).unwrap();
             let head = format!("\r\n{}\r\n", raw.split("\r\n\r\n").next().unwrap());
             for (line, want) in [("From", from), ("To", "<omar@suppliers.example>")] {
                 assert!(head.contains(&format!("\r\n{line}: {want}\r\n")), "{organiser} / {mine}: {line}\n{head}");

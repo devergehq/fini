@@ -450,19 +450,25 @@ impl ComposeEngine {
 
     /// After each save of the Outbox: this file has what that one has not,
     /// and nothing of it any more once it is saved, sent or discarded.
+    /// A message whose first write has no answer yet is no reason to write.
     pub(super) fn follow_outbox(&mut self) {
         let now = self.sent_here();
-        let done = now.is_empty() && !self.sent_filed.is_empty();
-        if now != self.sent_told || done {
-            self.sent_told = now;
+        let missing = now.iter().any(|s| !self.unheard(&s.was) && !self.sent_filed.contains(s));
+        let done = self.sent_filed.iter().any(|s| !now.contains(s));
+        let unkept = std::mem::take(&mut self.outbox.unkept);
+        if missing || done || unkept {
             self.keep_kept_now();
         }
     }
 
     /// The messages that are in neither file, by key.
+    /// A write under way counts once it has answered.
     pub fn unsaved_sends(&self) -> Vec<String> {
-        let nowhere = |w: &Was| !self.in_outbox.contains(w) && !self.sent_filed.iter().any(|s| s.was == *w);
-        self.sends.iter().filter(|s| s.was.as_ref().is_some_and(nowhere)).map(|s| s.key.clone()).collect()
+        self.sends.iter().filter(|s| s.was.as_ref().is_some_and(|w| self.nowhere(w))).map(|s| s.key.clone()).collect()
+    }
+
+    pub(super) fn nowhere(&self, w: &Was) -> bool {
+        !self.in_outbox.contains(w) && !self.sent_filed.iter().any(|s| s.was == *w)
     }
 
     /// A message that was only here is a draft again, and stays here until

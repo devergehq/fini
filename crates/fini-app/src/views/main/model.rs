@@ -340,6 +340,9 @@ pub struct WindowModel {
     /// The send whose toast this window shows, or will again once a newer
     /// toast ends, by its Outbox key.
     pub following: Option<String>,
+    /// The send whose toast comes up here once the Outbox's file has the
+    /// message, by its Outbox key.
+    pub awaits_toast: Option<String>,
     pub requests: Vec<Request>,
     /// Every command asked for, in order, refused ones too (tests read it).
     pub ran: Vec<String>,
@@ -467,6 +470,7 @@ impl WindowModel {
             ring: Default::default(),
             toast: None,
             following: None,
+            awaits_toast: None,
             requests: vec![],
             ran: vec![],
             highlight: vec![],

@@ -483,6 +483,20 @@ fn hand_over_toast(view: &mut MainView, me: AnyWindowHandle, cx: &mut App) {
     if view.model.kind == WindowKind::Viewer {
         return;
     }
+    if let Some(key) = view.model.awaits_toast.take() {
+        // Its countdown is still to come, and replaces what is shown.
+        view.model.toast = None;
+        cx.defer(move |cx| {
+            for w in cx.windows().into_iter().filter(|w| *w != me).filter_map(|w| w.downcast::<MainView>()) {
+                let _ = w.update(cx, |v, _, _| {
+                    if v.model.kind == WindowKind::Viewer {
+                        v.model.awaits_toast = Some(key.clone());
+                    }
+                });
+            }
+        });
+        return;
+    }
     let Some(toast) = view.model.toast.take() else { return };
     let origin = view.origin;
     cx.defer(move |cx| {

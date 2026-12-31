@@ -68,6 +68,7 @@ fn written(what: What, why: Option<Why>) -> (World, Run, ComposerId, ComposerId)
 fn unsaved(what: What, why: Why) -> (World, Run) {
     let (w, r, id, _) = written(what, Some(why));
     r.eng.borrow_mut().hold(id, None).unwrap();
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     r.eng.borrow_mut().jobs.clear();
     assert!(r.eng.borrow().save_failed);
     assert_eq!(r.eng.borrow().unsaved_sends().len(), 0, "a file has it");
@@ -119,6 +120,7 @@ fn cmp_56_a_message_that_may_have_gone_says_so() {
             let case = format!("{what:?} {name}");
             let (w, r) = unsaved(what, Why::NoRoom);
             release(&mut r.eng.borrow_mut());
+            crate::outbox_beside::disk(&mut r.eng.borrow_mut());
             let asks = r.eng.borrow().jobs.iter().any(|j| matches!(j, Job::Send { .. }));
             assert_eq!((asks, w.send.sent().len()), (name != "offline", 0), "{case}: Gmail is not asked yet");
             assert_eq!(w.release(), Some(0), "{case}: the file has it first");
@@ -148,6 +150,7 @@ fn cmp_56_it_is_sent_though_no_file_can_be_written() {
     let (w, mut r) = unsaved(What::New, Why::NoRoom);
     w.folder(false);
     r.eng.borrow_mut().release_due(true);
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     assert_eq!(r.eng.borrow().unsaved_sends().len(), 0, "the file still has its text");
     r.wait(&w, 4);
     let sent = w.send.sent().len();
@@ -159,8 +162,10 @@ fn cmp_56_it_is_sent_though_no_file_can_be_written() {
     let (w, mut r, id, _) = written(What::New, Some(Why::NoRoom));
     w.folder(false);
     let key = r.eng.borrow_mut().hold(id, None).unwrap().0;
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     let nowhere = r.eng.borrow().unsaved_sends();
     r.eng.borrow_mut().release_due(true);
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     r.wait(&w, 4);
     let sent = w.send.sent().len();
     w.folder(true);
@@ -174,11 +179,13 @@ fn cmp_56_an_accepted_message_leaves_the_file_at_once() {
         for why in [Why::NoRoom, Why::LeftAlone] {
             let (w, mut r) = unsaved(what, why);
             r.eng.borrow_mut().release_due(true);
+            crate::outbox_beside::disk(&mut r.eng.borrow_mut());
             assert!(w.kept_texts().iter().any(|t| t.contains(TEXT)));
             let sends: Vec<_> = job_futures(&r.eng);
             for f in sends {
                 let done = w.rt.block_on(f).expect("an answer");
                 r.eng.borrow_mut().apply(done);
+                crate::outbox_beside::disk(&mut r.eng.borrow_mut());
             }
             assert_eq!(w.send.sent().len(), 1, "{what:?} {why:?}");
             assert_eq!(w.kept_texts(), ["Another text"], "{what:?} {why:?}");
@@ -193,6 +200,7 @@ fn cmp_56_an_accepted_message_leaves_the_file_at_once() {
     // The file can't be written at the answer.
     let (w, mut r) = unsaved(What::New, Why::NoRoom);
     r.eng.borrow_mut().release_due(true);
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     w.folder(false);
     r.answers(&w);
     w.folder(true);
@@ -209,9 +217,11 @@ fn cmp_56_once_the_outbox_is_saved_it_alone_has_the_message() {
     for what in [What::New, What::InGmail, What::Reply] {
         let (w, r, id, other) = written(what, Some(Why::NoRoom));
         r.eng.borrow_mut().hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         let both = std::fs::read(w.file()).unwrap();
         w.outbox_fails(Why::NoRoom, false);
         r.eng.borrow_mut().hold(other, None).unwrap();
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         assert_eq!(w.kept().len(), 0, "{what:?}");
         r.ended();
         // Cut off between the two files.
@@ -222,6 +232,7 @@ fn cmp_56_once_the_outbox_is_saved_it_alone_has_the_message() {
         let id = r.eng.borrow_mut().sends.iter().position(|s| s.snapshot.body.contains(TEXT)).unwrap();
         let key = r.eng.borrow().sends[id].key.clone();
         r.eng.borrow_mut().cancel_hold(&key).unwrap();
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         assert_eq!(r.with(TEXT).attachments, [plan()], "{what:?}");
         r.ended();
     }
@@ -236,16 +247,21 @@ fn cmp_56_a_newer_text_than_the_outbox_has_is_opened() {
             let case = format!("{what:?} {release}");
             let (w, r, id, other) = written(what, None);
             r.eng.borrow_mut().hold(other, None).unwrap();
+            crate::outbox_beside::disk(&mut r.eng.borrow_mut());
             let key = r.eng.borrow_mut().hold(id, None).unwrap().0;
+            crate::outbox_beside::disk(&mut r.eng.borrow_mut());
             w.outbox_fails(Why::NoRoom, true);
             {
                 let mut e = r.eng.borrow_mut();
                 let id = e.cancel_hold(&key).unwrap().0;
+                crate::outbox_beside::disk(&mut e);
                 e.get_mut(id).unwrap().body.push_str(" newest");
                 e.edited(id);
                 e.hold(id, None).unwrap();
+                crate::outbox_beside::disk(&mut e);
                 if release {
                     e.release_due(true);
+                    crate::outbox_beside::disk(&mut e);
                 }
             }
             r.ended();
@@ -294,6 +310,7 @@ fn cmp_56_a_discarded_message_leaves_the_file() {
         let (w, r) = unsaved(What::New, why);
         let key = r.eng.borrow().sends[0].key.clone();
         r.eng.borrow_mut().outbox_action(&key, "discard");
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         assert_eq!(w.kept_texts(), ["Another text"], "{why:?}");
         r.ended();
         w.outbox_fails(why, false);
@@ -312,6 +329,7 @@ fn cmp_56_the_message_of_a_removed_account_leaves_the_file() {
         // Gmail is asked, and has not answered.
         let asked = if on_its_way {
             r.eng.borrow_mut().release_due(true);
+            crate::outbox_beside::disk(&mut r.eng.borrow_mut());
             job_futures(&r.eng)
         } else {
             vec![]
@@ -332,6 +350,7 @@ fn cmp_56_an_answer_to_an_invitation_is_not_in_the_file() {
         c.calendar_reply = Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into());
         c.body = "Accepted".into();
         e.hold(other, None).unwrap();
+        crate::outbox_beside::disk(&mut e);
     }
     assert!(!w.kept_texts().iter().any(|t| t == "Accepted"));
     assert_eq!(r.eng.borrow().unsaved_sends().len(), 1);
@@ -355,12 +374,16 @@ fn cmp_56_with_a_saved_outbox_the_file_is_not_written() {
             assert_eq!(w.inode(), ino, "{what:?} {step}: not written");
         };
         let key = r.eng.borrow_mut().hold(id, None).unwrap().0;
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         same("send");
         assert!(r.eng.borrow().unsaved_sends().is_empty());
         let id = r.eng.borrow_mut().cancel_hold(&key).unwrap().0;
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         same("undo");
         r.eng.borrow_mut().hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         r.eng.borrow_mut().release_due(true);
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
         same("release");
         assert!(!String::from_utf8(was.clone()).unwrap().contains("\"sent\""));
         r.ended();
@@ -372,9 +395,11 @@ fn cmp_56_with_a_saved_outbox_the_file_is_not_written() {
 fn cmp_56_a_message_on_its_way_is_written_once() {
     let (w, r) = unsaved(What::New, Why::NoRoom);
     r.eng.borrow_mut().release_due(true);
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     let ino = w.inode();
     for _ in 0..5 {
         r.eng.borrow_mut().release_due(false);
+        crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     }
     assert_eq!(w.inode(), ino);
     r.ended();

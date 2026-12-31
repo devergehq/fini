@@ -208,6 +208,7 @@ fn sent(dir: &std::path::Path, c: Composer) -> (ComposeEngine, StoredSend) {
     let id = c.id;
     e.composers.insert(id, c);
     e.hold(id, None).unwrap();
+    crate::outbox_beside::disk(&mut e);
     let mut e = ComposeEngine::with_store(Box::new(fini_app::compose::store::MemoryStore::default()));
     e.set_store(store());
     let s = e.sends[0].clone();
@@ -400,6 +401,7 @@ fn waiting(what: What, bytes: usize) -> (World, Run) {
         assert_eq!(w.has("plan.txt"), 1);
     }
     r.eng.borrow_mut().hold(id, None).unwrap();
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     r.ended();
     let r = w.with_outbox();
     assert_eq!(r.places(), (0, 1));
@@ -410,7 +412,9 @@ impl Run {
     pub(super) fn take(&self, edit: bool) -> ComposerId {
         let mut e = self.eng.borrow_mut();
         let key = e.sends[0].key.clone();
-        if edit { e.outbox_action(&key, "edit").unwrap() } else { e.cancel_hold(&key).unwrap().0 }
+        let id = if edit { e.outbox_action(&key, "edit").unwrap() } else { e.cancel_hold(&key).unwrap().0 };
+        crate::outbox_beside::disk(&mut e);
+        id
     }
 }
 
@@ -458,6 +462,7 @@ fn cmp_29_pasted_words_come_back_with_their_files() {
                 c.attachments.push(plan());
                 c.touch(0);
                 e.hold(was.id, None).unwrap();
+                crate::outbox_beside::disk(&mut e);
             }
             r.ended();
             let r = w.with_outbox();
@@ -499,7 +504,7 @@ fn cmp_29_words_that_come_back_alone_are_a_draft_of_their_own() {
     for what in [What::InGmail, What::Reply] {
         for edit in [false, true] {
             let (w, mut r) = waiting(what, SMALL);
-            r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec();
+            r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec().into();
             r.take(edit);
             r.wait(&w, 70);
             assert_eq!((w.drafts().len(), w.has(TEXT), w.has("plan.txt")), (2, 2, 1), "{what:?}, edit {edit}");
@@ -528,7 +533,7 @@ fn cmp_29_a_long_message_is_read_before_it_is_asked_for() {
     let (w, r) = waiting(What::New, LONG);
     assert_eq!(reads(&r), 1);
     read(&w, &r).into_iter().for_each(|d| r.eng.borrow_mut().apply(d));
-    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec();
+    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec().into();
     let id = r.take(false);
     assert_eq!(r.eng.borrow().get(id).unwrap().attachments[0].bytes.len(), LONG);
     r.ended();
@@ -579,7 +584,7 @@ fn cmp_54_a_long_message_has_the_draft_its_entry_has_now() {
         s.seen.tried = vec!["a try".into()];
     }
     done.into_iter().for_each(|d| r.eng.borrow_mut().apply(d));
-    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec();
+    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec().into();
     let id = r.take(false);
     let c = r.eng.borrow().get(id).unwrap().clone();
     assert_eq!(c.attachments[0].bytes.len(), LONG, "it was read before");
@@ -588,7 +593,7 @@ fn cmp_54_a_long_message_has_the_draft_its_entry_has_now() {
 
     // Words that came back alone get no draft from the entry either.
     let (w, r) = waiting(What::InGmail, LONG);
-    r.eng.borrow_mut().sends[0].rfc822 = vec![b'x'; LONG];
+    r.eng.borrow_mut().sends[0].rfc822 = vec![b'x'; LONG].into();
     r.eng.borrow_mut().jobs.clear();
     let s = r.eng.borrow().sends[0].clone();
     r.eng.borrow_mut().jobs.push(Job::ReadBack { entry: Box::new(s), id: ComposerId(900), now: 0 });

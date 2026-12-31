@@ -2827,6 +2827,36 @@ fn src_11_the_list_stays_the_one_on_screen_while_an_area_works() {
     integration::runtime::uninstall();
 }
 
+/// A reply that isn't sent does not make its conversation Done (D235).
+#[test]
+fn cmp_30_send_and_done_without_a_send_is_not_done() {
+    let _shared = timing_shared();
+    fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    put_cursor_on(&mut w, "th-a");
+    assert!(w.run("fini.open"));
+    assert!(w.run("fini.reply"));
+    arrive::arrive(&w.shared);
+    if let Some(h) = w.compose.as_mut() {
+        h.draft.focus = fini_app::state::compose::ComposeFocus::Body;
+    }
+    w.edit(Some("Thanks fini-test-fault:dated;"));
+    w.run("fini.compose.tick");
+    let toast = w.toast.clone();
+    assert!(w.run("fini.send_and_done"));
+    assert!(w.compose.is_some(), "the reply stays open");
+    assert_eq!(w.hint.as_deref(), Some(fini_app::compose::engine::NOT_PREPARED));
+    assert_eq!(w.toast, toast, "no Done to undo");
+    assert!(row_ids(&viewer(&hub)).contains(&"th-a".to_string()), "still in the inbox");
+    world.tick();
+    assert!(world.gmail("dev").label_names("a").contains("INBOX"), "and in Gmail's");
+    integration::runtime::uninstall();
+}
+
 // ───────────────────────── the Screener's quarantine and unblock (D171) ─────────────────────────
 
 /// The five mail lists a first-time sender must stay out of until decided.
@@ -4949,7 +4979,7 @@ fn undo_after_relaunch(cx: &mut TestAppContext, click: bool) {
         account: "dev".into(),
         draft: None,
         thread: None,
-        rfc822: vec![],
+        rfc822: vec![].into(),
         release_at_ms: T0 as i64 + 20_000,
         state: SendState::Held,
         done_thread: None,

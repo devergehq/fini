@@ -443,7 +443,7 @@ fn sec_16_known_means_written_to(cx: &mut TestAppContext) {
         account: "me".into(),
         draft: None,
         thread: None,
-        rfc822: vec![],
+        rfc822: vec![].into(),
         release_at_ms: i64::MAX,
         state: fini_app::compose::store::SendState::Held,
         done_thread: None,

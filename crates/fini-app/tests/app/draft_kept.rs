@@ -396,6 +396,7 @@ fn cmp_56_sent_or_discarded_it_does_not_come_back() {
                             e.restore_discard(&key).unwrap();
                         }
                     }
+                    crate::outbox_beside::disk(&mut e);
                 }
                 if undone {
                     r.tick(&w);
