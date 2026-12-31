@@ -136,7 +136,7 @@ pub fn utc_minute(ms: i64) -> String {
 #[derive(Default)]
 pub struct RemoteThreads {
     pub threads: HashMap<fini_core::ids::ThreadId, Vec<Message>>,
-    pub raw: HashMap<(AccountId, MessageId), Vec<u8>>,
+    pub raw: HashMap<(AccountId, MessageId), std::sync::Arc<Vec<u8>>>,
     /// The search-result threads asked for.
     pub results: super::fetch::Asks<fini_core::ids::ThreadId>,
     /// Synced messages opened without a stored source, for the integration to fetch

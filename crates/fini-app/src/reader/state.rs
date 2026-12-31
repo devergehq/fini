@@ -151,7 +151,7 @@ pub fn shared() -> Rc<RefCell<ReaderShared>> {
 pub fn raw_in_memory(account: &fini_core::ids::AccountId, id: &MessageId) -> Option<Vec<u8>> {
     let sh = shared();
     let s = sh.try_borrow().ok()?;
-    s.source.raw_for(account, id).or_else(|| s.remote.raw.get(&(account.clone(), id.clone())).cloned())
+    s.source.raw_for(account, id).or_else(|| s.remote.raw.get(&(account.clone(), id.clone())).map(|r| r.to_vec()))
 }
 
 /// One card of the open thread.
@@ -615,7 +615,7 @@ impl ReaderState {
                 let raw = s
                     .source
                     .raw_for(&m.account_id, &m.id)
-                    .or_else(|| s.remote.raw.get(&(m.account_id.clone(), m.id.clone())).cloned())
+                    .or_else(|| s.remote.raw.get(&(m.account_id.clone(), m.id.clone())).map(|r| r.to_vec()))
                     .unwrap_or_else(|| {
                         // Not stored yet (backfilled mail keeps metadata only): show the
                         // snippet and ask for the source (REQ-PRV-40).

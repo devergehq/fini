@@ -249,6 +249,7 @@ pub fn fill_arrived(shared: &SharedRef, eng: &EngineRef) {
     loop {
         let Some((id, o, headers)) = eng.borrow_mut().take_arrived() else { return };
         let m = shared.borrow().mailbox.messages.get(&o.message).filter(|m| m.account_id == o.account).cloned();
+        let m = m.or_else(|| crate::reader::fetched_message(&o.account, &o.message));
         let confirmed = m.as_ref().is_some_and(|m| crate::reader::sender::confirmed(shared, m, &headers));
         eng.borrow_mut().fill_original(id, *o, m.as_ref(), confirmed);
     }
@@ -906,7 +907,7 @@ impl ComposeArea {
             return true;
         }
         let msg = w.shared.borrow().mailbox.latest(&t).cloned();
-        let Some(msg) = msg else { return false };
+        let Some(msg) = msg.or_else(|| crate::reader::fetched(&w.shared, &t)) else { return crate::search::reply::ask_first(w, kind, arg) };
         // A sender the provider could not confirm: ask first (REQ-SEC-15).
         let confirmed = w.reply_anyway.take();
         if confirmed.as_ref().is_some_and(|id| *id != msg.id) {

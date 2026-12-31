@@ -339,7 +339,7 @@ pub fn remote_arrived(thread: fini_core::ids::ThreadId, messages: Vec<fini_core:
             s.remote.results.arrived(&(m.account_id.clone(), thread.clone()));
         }
         for (a, id, bytes) in raw {
-            s.remote.raw.insert((a, id), bytes);
+            s.remote.raw.insert((a, id), std::sync::Arc::new(bytes));
         }
         s.remote.threads.insert(thread.clone(), messages);
     }
@@ -349,6 +349,28 @@ pub fn remote_arrived(thread: fini_core::ids::ThreadId, messages: Vec<fini_core:
             st.thread = None;
         }
     }
+}
+
+/// The newest message of `thread` that is not a draft, when it was fetched for
+/// a search result that never synced and its account is still here.
+pub fn fetched(w: &crate::views::main::model::SharedRef, thread: &fini_core::ids::ThreadId) -> Option<fini_core::mail::Message> {
+    let sh = shared();
+    let s = sh.borrow();
+    let m = s.remote.threads.get(thread)?.iter().filter(|m| !m.labels.contains(&fini_core::label::Label::Draft)).max_by_key(|m| m.date_ms)?;
+    w.borrow().mailbox.account(&m.account_id).is_some().then(|| m.clone())
+}
+
+/// The message `id` of `account`, when it was fetched for a search result.
+pub fn fetched_message(account: &fini_core::ids::AccountId, id: &fini_core::ids::MessageId) -> Option<fini_core::mail::Message> {
+    let sh = shared();
+    let s = sh.borrow();
+    s.remote.threads.values().flatten().find(|m| m.id == *id && m.account_id == *account).cloned()
+}
+
+/// The source of message `id` of `account`, when it was fetched for a search
+/// result: it is not asked for again (REQ-PRV-40).
+pub fn fetched_source(account: &fini_core::ids::AccountId, id: &fini_core::ids::MessageId) -> Option<std::sync::Arc<Vec<u8>>> {
+    shared().borrow().remote.raw.get(&(account.clone(), id.clone())).cloned()
 }
 
 /// Sources the reader asked for since the last call (REQ-PRV-40).

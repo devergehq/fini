@@ -203,7 +203,8 @@ This file depends on statements in files being revised elsewhere. They must say 
 - **REQ-SRC-10** Recent searches (last 20) appear when the search box is empty and can be chosen with arrow keys and `Enter`.
   Acceptance: After running three searches, opening the empty box lists them newest first, and `↓ Enter` re-runs the second.
 - **REQ-SRC-11** Search results support every triage and navigation key that the inbox supports.
-  Acceptance: In a result list, `J`, `K`, `E`, `S` and `U` behave as in the inbox, and `E` removes `INBOX` from the selected message on Gmail.
+  Reply, Reply all and Forward also work on a result that is not on this Mac. Until it has come from Gmail, Fini says "Downloading…", then opens one composer under that conversation. If the person goes on first, nothing opens. If it can't be had, Fini says "The original message could not be loaded." and nothing opens (D239).
+  Acceptance: In a result list, `J`, `K`, `E`, `S` and `U` behave as in the inbox, and `E` removes `INBOX` from the selected message on Gmail. On a result that never synced, `R` opens a reply to the people that message names.
 - **REQ-SRC-12** Matched terms are highlighted in result snippets and in the reader when a result is opened.
   Acceptance: Searching `quarterly report` and opening a result highlights both words in the snippet and in the message body.
 - **REQ-SRC-13** `⌘F` in the reader finds text within the open thread, including collapsed messages and quoted text, expanding them to show each match. A bar across the top of the open conversation holds the field, the count ("3 of 12"), previous, next and close. In the field `Enter` goes to the next match, `Shift-Enter` to the previous one and `Esc` closes the bar. The subject above the messages is not searched.

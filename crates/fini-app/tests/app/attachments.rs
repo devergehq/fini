@@ -362,6 +362,37 @@ fn att_03_cap_evicts_least_recently_used_and_keeps_pinned() {
 
 // ---- REQ-ATT-04 (logic half; panel is manual) ---------------------------
 
+/// Quick Look in search results shows the files of the result on screen, also
+/// for one that only the server's look at the text finds.
+#[test]
+fn src_11_quick_look_shows_the_files_of_the_selected_result() {
+    use fini_app::search::{self, merge::Merge, source::{Hit, Page}};
+    let mut r = reader(&[("a.pdf", pdf("one"))]);
+    let acct = AccountId::new("a");
+    let mb = Builder::default()
+        .account("a", "A", "pat@a.example")
+        .thread("a", "t0", "sender", "Ledger one", MailClass::Important, &[])
+        .thread("a", "t1", "billing@vendor.example", "Invoice", MailClass::Important, &[])
+        .attachments("t1", 1)
+        .thread("a", "t2", "sender", "Ledger two", MailClass::Important, &[])
+        .build();
+    r.w.shared.borrow_mut().mailbox = mb;
+    r.w.run("fini.search");
+    r.w.edit(Some("ledger"));
+    r.w.run("fini.search.run");
+    let mut m = Merge::new([acct.clone()]);
+    let hit = |(i, t): (usize, &str)| Hit { account: acct.clone(), thread: ThreadId::new(t), message: MessageId::new(format!("{t}-m1")), date_ms: 10 - i as i64, subject: String::new(), from: String::new(), snippet: String::new() };
+    m.page(&acct, Page { hits: ["t0", "t1", "t2"].into_iter().enumerate().map(hit).collect(), next: None });
+    search::deliver(&mut r.w, "ledger", &m);
+    r.w.put_cursor(1);
+    r.w.focus = Pane::Reader;
+    key(&mut r.w, "tab");
+    assert_eq!(focused(&mut r.w), Some(0), "the chip of t1");
+    key(&mut r.w, "space");
+    let ql = att::area(&mut r.w, |a, _| a.services.as_ref().unwrap().handoff.quick_look.clone()).unwrap().expect("panel open");
+    assert_eq!(std::fs::read(&ql.paths[0]).unwrap(), pdf("one"));
+}
+
 #[test]
 fn att_04_quick_look_steps_and_close_returns_focus_and_deletes_copies() {
     let mut r = reader(&[("a.pdf", pdf("one")), ("b.pdf", pdf("two")), ("c.pdf", pdf("three"))]);

@@ -16,6 +16,7 @@ pub mod merge;
 pub mod operators;
 pub mod plan;
 pub mod query;
+pub mod reply;
 pub mod saved;
 pub mod session;
 pub mod source;
