@@ -7,6 +7,7 @@ use super::markdown;
 use super::original::{field_text, Attachment};
 use super::quote::{cid_refs, Kept, Quote};
 use super::signature::html_to_text;
+use fini_core::guard::caught_now;
 use fini_mime::message::InlinePart;
 use fini_render::form::{quote_start, Form};
 
@@ -30,8 +31,13 @@ pub struct Parts {
     files: Vec<(Option<String>, Attachment)>,
 }
 
-/// Read a draft's raw message.
-pub fn read(raw: &[u8]) -> Parts {
+/// Read a draft's raw message. `None` when that can't be done: never an empty
+/// draft, which a save would write over the real one.
+pub fn read(raw: &[u8]) -> Option<Parts> {
+    caught_now(|| parts(raw)).map_err(|place| tracing::warn!(place, "draft: it could not be read")).ok()
+}
+
+fn parts(raw: &[u8]) -> Parts {
     let p = fini_mime::ParsedMessage::parse(raw);
     let first = |n: &str| p.headers.iter().find(|h| h.name.eq_ignore_ascii_case(n)).map(|h| h.value.trim().to_string());
     let field = |n: &str| first(n).map(|v| field_text(&v)).unwrap_or_default();

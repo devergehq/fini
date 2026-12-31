@@ -83,6 +83,9 @@ pub struct Conflict {
     pub thread: Option<String>,
     /// Its text, for the banner.
     pub other_body: String,
+    /// It can't be read, so nobody has seen it: it is never deleted.
+    #[serde(default)]
+    pub unread: bool,
     #[serde(with = "super::kept::b64")]
     pub raw: Vec<u8>,
 }

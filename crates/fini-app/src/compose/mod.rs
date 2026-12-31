@@ -838,6 +838,7 @@ impl ComposeArea {
                 OpenDraft::Show(id, thread) => self.show(w, eng, id, thread),
                 OpenDraft::AlreadyOpen(id) => self.open_here(w, eng, id),
                 OpenDraft::BeingSent => crate::views::main::model::notice(&w.shared, "This draft is being sent. Its message is in the Outbox.".into()),
+                OpenDraft::Unread => crate::views::main::model::notice(&w.shared, elsewhere::not_shown()),
             }
         }
     }
@@ -1302,6 +1303,7 @@ impl ComposeArea {
                 }
                 let mut e = eng.borrow_mut();
                 e.person_saves(id);
+                e.try_again(id);
                 e.save_now(id);
                 false
             }
@@ -1518,7 +1520,11 @@ impl ComposeArea {
             }
             "fini.compose.keep_this" | "fini.compose.use_other" => {
                 let Some(id) = self.active.get() else { return false };
-                eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this"));
+                let done = eng.borrow_mut().resolve_conflict(id, cmd.ends_with("keep_this"));
+                if !done {
+                    crate::views::main::model::notice(&w.shared, elsewhere::not_shown());
+                    return true;
+                }
                 self.show_version(w, &eng);
                 true
             }
