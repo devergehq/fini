@@ -65,6 +65,7 @@ impl Provider for Through {
         self.gmail.get_messages(ids).await
     }
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
+        self.before("get_raw");
         self.gmail.get_raw(id).await
     }
     async fn current_cursor(&self) -> ProviderResult<SyncCursor> {
@@ -99,6 +100,9 @@ impl Provider for Through {
         self.before("write");
         let r = self.gmail.update_draft(id, content).await;
         self.at("write", true);
+        if self.fails.lock().unwrap().contains(&("later answers", true)) {
+            return Err(ProviderError::Offline("the answer was lost".into()));
+        }
         r
     }
     async fn delete_draft(&self, id: &str) -> ProviderResult<()> {
@@ -108,6 +112,7 @@ impl Provider for Through {
         r
     }
     async fn draft_now(&self, id: &str) -> ProviderResult<Option<Draft>> {
+        self.before("draft_now");
         self.gmail.draft_now(id).await
     }
     async fn get_draft(&self, id: &str) -> ProviderResult<(Draft, Vec<u8>)> {
@@ -877,3 +882,6 @@ fn log_a_draft_that_cannot_be_read_is_told_by_the_place_only() {
     assert!(!lines.iter().any(|l| l.contains("Private") || l.contains("example.")), "{lines:?}");
     r.ended();
 }
+
+#[path = "draft_waits.rs"]
+mod draft_waits;
