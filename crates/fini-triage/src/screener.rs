@@ -132,7 +132,11 @@ impl ScreenerBook {
     }
 
     /// Screened in by decision, or on the screened-in list and not blocked.
+    /// What the user sent, also to themselves, never waits for a decision.
     pub fn is_screened_in(&self, a: &AccountId, it: &MailItem) -> bool {
+        if it.message.is_sent() {
+            return true;
+        }
         let keys = sender_keys(it);
         match self.decide(a, &keys) {
             Some((_, d)) => d != Decision::Out,
@@ -140,9 +144,18 @@ impl ScreenerBook {
         }
     }
 
-    /// [`ScreenerBook::decide`] for a message.
+    /// [`ScreenerBook::decide`] for message `m`. No decision is for mail the
+    /// user sent: a block of their own address is for mail that fakes it (D243).
+    pub fn decide_on(&self, a: &AccountId, m: &Message, keys: &[SenderKey]) -> Option<(SenderKey, Decision)> {
+        if m.is_sent() {
+            return None;
+        }
+        self.decide(a, keys)
+    }
+
+    /// [`ScreenerBook::decide_on`] for a mail item.
     pub fn decision_for(&self, a: &AccountId, it: &MailItem) -> Option<(SenderKey, Decision)> {
-        self.decide(a, &sender_keys(it))
+        self.decide_on(a, &it.message, &sender_keys(it))
     }
 
     /// Not screened in and no prior decision. (The pipeline adds "not

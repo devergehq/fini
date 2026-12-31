@@ -313,3 +313,192 @@ fn cmp_05_a_newer_mail_that_was_sent_is_answered(cx: &mut TestAppContext) {
     assert!(field(&head, "To").contains(ZOE) && field(&head, "In-Reply-To").contains("mine@x.example"), "{head}");
     assert!(all.contains("Text of mine."));
 }
+
+// The sender a command means where the person wrote too (decisions.md D243).
+
+const NONE: (Option<fini_triage::Decision>, Option<fini_core::class::MailClass>) = (None, None);
+const OUT: Option<fini_triage::Decision> = Some(fini_triage::Decision::Out);
+
+impl Rig<'_> {
+    /// A mail in thread `t`, as Gmail has it: one to oneself is one message
+    /// with both `SENT` and `INBOX`; one that fakes the address has no `SENT`.
+    fn arrives(&mut self, id: &str, t: &str, from: &str, to: &str, labels: &[&str]) {
+        let mut m = mail(id, from, to, labels, now() - 30_000);
+        m.thread_id = t.into();
+        self.mock.with(|s| s.insert_message(m));
+        self.sync();
+    }
+
+    /// Whether message `id` has `label` in Gmail, by its name.
+    fn has(&self, id: &str, label: &str) -> bool {
+        self.mock.with(|s| s.messages[id].labels.iter().any(|x| x == label || s.labels.iter().any(|l| &l.id == x && l.name == label)))
+    }
+
+    /// Whether message `id` is in the inbox, and whether it is blocked, in Gmail.
+    fn place(&self, id: &str) -> (bool, bool) {
+        (self.has(id, "INBOX"), self.has(id, "Fini/Screened Out"))
+    }
+
+    fn choose(&mut self, view: View, t: &str) {
+        self.view.update(self.vcx, |v, cx| {
+            v.model.go(view);
+            v.model.place_cursor(0, Some(ThreadId::new(t)));
+            cx.notify();
+        });
+        self.vcx.run_until_parked();
+    }
+
+    fn triage<R>(&mut self, f: impl FnOnce(&mut Triage) -> R) -> R {
+        let r = f(&mut self.integ.hub.triage.lock().unwrap());
+        self.sync();
+        r
+    }
+
+    /// The person's own address is blocked, and the block took conversation `t`.
+    fn own_block_took(&mut self, t: &str) {
+        let k = fini_triage::ThreadKey { account: AccountId::new("a"), thread: ThreadId::new(t) };
+        self.triage(|x| {
+            x.screener.account_mut(&AccountId::new("a")).set_decision(SenderKey::Address(ME.into()), OUT);
+            x.act(fini_core::triage::TriageAction::ScreenOut, &[k], now())
+        });
+    }
+}
+
+const ME_NAMED: &str = "Me <me@a.example>";
+const BOTH: &[&str] = &["SENT", "INBOX"];
+
+#[gpui::test]
+fn tri_15_always_after_an_own_answer_means_the_other_person(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    r.mine(SAM, "SENT");
+    r.open();
+    r.run("fini.classify.sender");
+    assert!(r.known(SAM).1.is_some());
+    assert_eq!(r.known(ME), NONE);
+}
+
+#[gpui::test]
+fn tri_19_block_after_an_own_answer_means_the_other_person(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    r.mine(SAM, "SENT");
+    r.open();
+    r.run("fini.screener.block");
+    r.sync();
+    assert_eq!((r.known(SAM).0, r.known(ME)), (OUT, NONE));
+    assert_eq!(r.place("sams"), (false, true));
+}
+
+#[gpui::test]
+fn tri_19_allow_after_an_own_answer_means_the_other_person(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    r.mine(SAM, "SENT");
+    r.open();
+    r.run("fini.screener.allow");
+    assert!(r.known(SAM).0.is_some_and(|d| Some(d) != OUT));
+    assert_eq!(r.known(ME), NONE);
+}
+
+#[gpui::test]
+fn mnu_copy_sender_after_an_own_answer_is_the_other_person(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    r.mine(SAM, "SENT");
+    r.open();
+    assert_eq!(r.copied("fini.copy_sender"), SAM);
+}
+
+#[gpui::test]
+fn tri_19_with_only_own_mail_no_sender_is_changed(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.arrives("note", "n", ME_NAMED, ME, BOTH);
+    for cmd in ["fini.classify.sender", "fini.screener.block", "fini.screener.allow"] {
+        r.choose(View::AllMail, "n");
+        r.run(cmd);
+        r.sync();
+        assert_eq!((r.known(ME), r.place("note")), (NONE, (true, false)), "{cmd}");
+    }
+    r.choose(View::AllMail, "n");
+    assert_eq!(r.copied("fini.copy_sender"), ME);
+}
+
+/// Anyone can write the person's address in From: that mail can be blocked,
+/// and what the person sends themselves still arrives.
+#[gpui::test]
+fn tri_19_mail_that_fakes_the_own_address_can_be_blocked(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.arrives("note", "n", ME_NAMED, ME, BOTH);
+    r.arrives("fake", "f", ME_NAMED, ME, &["INBOX"]);
+    r.choose(View::AllMail, "f");
+    r.run("fini.screener.block");
+    r.sync();
+    assert_eq!((r.known(ME).0, r.place("fake"), r.place("note")), (OUT, (false, true), (true, false)));
+    r.arrives("fake2", "f2", ME_NAMED, ME, &["INBOX"]);
+    r.arrives("note2", "n2", ME_NAMED, ME, BOTH);
+    assert_eq!((r.place("fake2"), r.place("note2")), ((false, true), (true, false)));
+}
+
+#[gpui::test]
+fn tri_15_a_class_of_the_own_address_is_not_for_sent_mail(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.triage(|t| t.pipeline.memory.remember(&AccountId::new("a"), SenderKey::Address(ME.into()), fini_core::class::MailClass::Marketing));
+    r.arrives("note", "n", ME_NAMED, ME, BOTH);
+    r.arrives("fake", "f", ME_NAMED, ME, &["INBOX"]);
+    assert!(r.has("note", "Fini/Important") && !r.has("note", "Fini/Marketing"));
+    assert!(r.has("fake", "Fini/Marketing"));
+}
+
+/// The block of the own address took Sam's conversation: Unblock in the
+/// Blocked tab ends that block, brings all of it back and decides nothing
+/// about anyone. One undo.
+#[gpui::test]
+fn tri_48_unblock_brings_back_what_a_block_of_the_own_address_took(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    r.arrives("mine", "t", ME_NAMED, "sam@vendor.example, me@a.example", BOTH);
+    r.arrives("note", "n", ME_NAMED, ME, BOTH);
+    r.own_block_took("t");
+    r.own_block_took("n");
+    assert_eq!((r.place("sams"), r.place("mine"), r.place("note")), ((false, true), (false, true), (false, true)));
+    for t in ["t", "n"] {
+        r.choose(View::ScreenedOut, t);
+        r.run("fini.screener.unblock");
+        r.sync();
+        assert_eq!((r.known(ME), r.known(SAM)), (NONE, NONE), "{t}");
+        assert_eq!((r.place("sams"), r.place("mine"), r.place("note")), ((true, false), (true, false), (true, false)), "{t}");
+        r.run("fini.undo");
+        r.sync();
+        assert_eq!((r.known(ME).0, r.place("sams"), r.place("note")), (OUT, (false, true), (false, true)), "{t}, undone");
+    }
+}
+
+/// Sam wrote again since: the conversation is in the inbox and still on Blocked.
+#[gpui::test]
+fn tri_48_unblock_works_on_a_conversation_that_is_in_the_inbox_again(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    r.arrives("mine", "t", ME_NAMED, "sam@vendor.example, me@a.example", BOTH);
+    r.own_block_took("t");
+    r.arrives("sams2", "t", "Sam Vendor <sam@vendor.example>", ME, &["INBOX"]);
+    r.choose(View::ScreenedOut, "t");
+    r.run("fini.screener.unblock");
+    r.sync();
+    assert_eq!((r.known(ME), r.known(SAM)), (NONE, NONE));
+    assert_eq!((r.place("sams"), r.place("mine"), r.place("sams2")), ((true, false), (true, false), (true, false)));
+}
+
+/// What the person sends themselves is not a first-time sender's; one that
+/// waits in the Screener comes in with Allow, and nothing is stored.
+#[gpui::test]
+fn tri_16_a_mail_to_oneself_does_not_wait_in_the_screener(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.triage(|t| t.inbox.accounts.get_mut(&AccountId::new("a")).unwrap().account.screener_on = true);
+    r.arrives("note", "n", ME_NAMED, ME, BOTH);
+    r.arrives("fake", "f", ME_NAMED, ME, &["INBOX"]);
+    assert_eq!((r.has("note", "Fini/Screener"), r.has("fake", "Fini/Screener")), (false, true));
+    let k = fini_triage::ThreadKey { account: AccountId::new("a"), thread: ThreadId::new("n") };
+    r.triage(|t| {
+        t.inbox.apply_delta(&k.account, &fini_core::triage::LabelDelta { message: "note".into(), add: [Label::Screener].into(), remove: [].into() });
+        assert!(t.inbox.in_screener(&k));
+    });
+    r.choose(View::Screener, "n");
+    r.run("fini.screener.allow");
+    assert!(!r.integ.hub.triage.lock().unwrap().inbox.in_screener(&k));
+    assert_eq!(r.known(ME), NONE);
+}

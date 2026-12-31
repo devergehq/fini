@@ -446,10 +446,11 @@ impl Inbox {
         self.thread_messages(k).into_iter().max_by_key(|m| m.date_ms)
     }
 
-    /// The newest message that is not a draft: the one a command about the
-    /// thread's sender means (decisions.md D241).
-    pub fn newest_mail(&self, k: &ThreadKey) -> Option<&Message> {
-        self.thread_messages(k).into_iter().filter(|m| !m.labels.contains(&Label::Draft)).max_by_key(|m| m.date_ms)
+    /// The message whose sender a command about the thread's sender means
+    /// (decisions.md D243).
+    pub fn sender_mail(&self, k: &ThreadKey) -> Option<&Message> {
+        let own = |email: &str| self.accounts.values().any(|a| a.account.email.trim().eq_ignore_ascii_case(email));
+        fini_core::mail::sender_mail(self.thread_messages(k).into_iter().filter(|m| !m.labels.contains(&Label::Draft)), own)
     }
 
     pub fn meta_for_thread(&self, k: &ThreadKey) -> Vec<(&Message, &MessageMeta)> {

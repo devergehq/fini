@@ -60,8 +60,12 @@ pub fn gmail_links(w: &mut WindowModel, threads: &[ThreadId]) -> Vec<String> {
 /// The message a command on `thread` means: the one in focus while the reading
 /// pane has the keys, else the newest that is not a draft.
 fn message_of(w: &WindowModel, thread: &ThreadId) -> Option<MessageId> {
+    in_focus(w, thread).or_else(|| w.shared.borrow().mailbox.newest_mail(thread).map(|m| m.id.clone()))
+}
+
+fn in_focus(w: &WindowModel, thread: &ThreadId) -> Option<MessageId> {
     let reading = w.focus == Pane::Reader || w.kind == WindowKind::Thread;
-    reading.then(|| crate::reader::focused_in(w, thread)).flatten().or_else(|| w.shared.borrow().mailbox.newest_mail(thread).map(|m| m.id.clone()))
+    reading.then(|| crate::reader::focused_in(w, thread)).flatten()
 }
 
 /// The sender's address in each of `threads`, each address once.
@@ -70,7 +74,8 @@ pub fn senders(w: &mut WindowModel, threads: &[ThreadId]) -> Vec<String> {
     let hits = crate::search::view_hits(w);
     let mut out: Vec<String> = vec![];
     for id in in_list_order(&rows, threads) {
-        let known = message_of(w, id).and_then(|m| w.shared.borrow().mailbox.messages.get(&m).map(|m| m.from.email.clone()));
+        let of = in_focus(w, id).or_else(|| w.shared.borrow().mailbox.sender_mail(id).map(|m| m.id.clone()));
+        let known = of.and_then(|m| w.shared.borrow().mailbox.messages.get(&m).map(|m| m.from.email.clone()));
         let email = known.or_else(|| hits.get(id).map(|h| h.from.rsplit_once('<').map_or(h.from.as_str(), |(_, a)| a.trim_end().trim_end_matches('>')).to_string()));
         if let Some(e) = email.map(|e| one_line(&e)).filter(|e| !e.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(e))) {
             out.push(e);

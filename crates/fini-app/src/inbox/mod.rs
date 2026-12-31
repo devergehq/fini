@@ -62,7 +62,7 @@ fn now_ms(w: &WindowModel) -> i64 {
 }
 
 fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
-    let m = t.inbox.newest_mail(k)?;
+    let m = t.inbox.sender_mail(k)?;
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 
@@ -179,10 +179,11 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
             let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
-            if senders.is_empty() {
+            let block = cmd == "fini.screener.block";
+            if keys.is_empty() || block && senders.is_empty() {
                 return Some(true);
             }
-            if cmd != "fini.screener.block" {
+            if !block {
                 // The lane: P and M pick Notifications and Marketing (D138).
                 let lane = match cmd {
                     "fini.screener.allow_notifications" => Some(MailClass::Notification),
@@ -190,7 +191,7 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(t.screen_in_threads(&keys, class, now))
+                Some(if w.view == View::ScreenedOut { t.unblock_threads(&keys, class, now) } else { t.screen_in_threads(&keys, class, now) })
             } else {
                 Some(t.screen_out_all(&senders, now))
             }

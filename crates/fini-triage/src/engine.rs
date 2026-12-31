@@ -107,6 +107,15 @@ fn address_of(m: &Message) -> SenderKey {
     SenderKey::Address(m.from.email.trim().to_ascii_lowercase())
 }
 
+/// What an Allow does about mail the user sent themselves (D243).
+#[derive(Default)]
+struct Own {
+    /// Their own addresses whose block ends.
+    blocked: Vec<(AccountId, SenderKey)>,
+    /// Threads that only they wrote in, to bring back to the inbox.
+    threads: Vec<ThreadKey>,
+}
+
 /// The senders of one decision, for its toast: the one by name, else how many.
 fn describe(senders: &[(AccountId, SenderKey)]) -> String {
     match senders {
@@ -723,7 +732,7 @@ impl Triage {
     }
 
     fn latest_sender_key(&self, k: &ThreadKey) -> Option<SenderKey> {
-        let latest = self.inbox.newest_mail(k)?;
+        let latest = self.inbox.sender_mail(k)?;
         self.inbox.meta(&MessageKey { account: k.account.clone(), message: latest.id.clone() }).map(|m| m.sender_key.clone())
     }
 
@@ -808,19 +817,19 @@ impl Triage {
     /// The mail in thread `k` that carries `Fini/Screened Out` and that no
     /// decision blocks (any more).
     fn freed_in(&self, k: &ThreadKey) -> Vec<(&Message, &MessageMeta)> {
-        let blocked = |m: &Message, meta: &MessageMeta| matches!(self.screener.decide(&k.account, &[address_of(m), meta.sender_key.clone()]), Some((_, Decision::Out)));
+        let blocked = |m: &Message, meta: &MessageMeta| matches!(self.screener.decide_on(&k.account, m, &[address_of(m), meta.sender_key.clone()]), Some((_, Decision::Out)));
         self.inbox.meta_for_thread(k).into_iter().filter(|(m, meta)| m.labels.contains(&Label::ScreenedOut) && !blocked(m, meta)).collect()
     }
 
     /// Threads in the inbox from `sender` on `account`, Critical left out
     /// (it is never moved or blocked by a sender decision): the Screener's
-    /// waiting mail and the mail already let in.
+    /// waiting mail and the mail already let in. Not for what the user sent (D243).
     pub fn inbox_from(&self, account: &AccountId, sender: &SenderKey) -> Vec<ThreadKey> {
         let mut keys: Vec<ThreadKey> = self
             .inbox
             .thread_keys()
             .filter(|k| &k.account == account && self.inbox.thread_class(k).is_some_and(|c| c != MailClass::Critical))
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && !m.is_sent() && &meta.sender_key == sender))
             .cloned()
             .collect();
         keys.sort_by(|a, b| self.inbox.sort_time(b).cmp(&self.inbox.sort_time(a)).then_with(|| a.cmp(b)));
@@ -882,8 +891,50 @@ impl Triage {
     /// Where such a mail came through a mailing list, a block of the address on
     /// it goes too, or that same mail would stay blocked. Only the address on the
     /// chosen mail: others who write to the list stay as the user decided.
+    ///
+    /// A thread that a block took out of the inbox comes back whoever wrote its
+    /// newest mail: the block that did it ends, where its sender has none. For
+    /// the user's own address nothing is stored instead (D243).
     pub fn screen_in_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
-        let of = |k: &ThreadKey| Some((k.account.clone(), self.latest_sender_key(k)?));
+        self.let_in(threads, false, class, now_ms)
+    }
+
+    /// [`Triage::screen_in_threads`] for threads chosen in the Blocked tab: also
+    /// one that is in the inbox again is there for its blocked mail.
+    pub fn unblock_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
+        self.let_in(threads, true, class, now_ms)
+    }
+
+    fn let_in(&mut self, threads: &[ThreadKey], blocked: bool, class: MailClass, now_ms: i64) -> Toast {
+        let mut own: Vec<(AccountId, SenderKey)> = vec![];
+        let mut other: HashMap<&ThreadKey, SenderKey> = HashMap::new();
+        let mut waiting: Vec<ThreadKey> = vec![];
+        for k in threads {
+            let theirs = self.latest_sender_key(k);
+            let is_out = |a: &SenderKey| self.screener.account(&k.account).and_then(|s| s.decision(a)) == Some(Decision::Out);
+            let out = |s: &SenderKey| is_out(s) || self.address_in(k, s).is_some_and(|a| is_out(&a));
+            let taken = blocked || !self.inbox.thread_messages(k).iter().any(|m| m.in_inbox());
+            if theirs.as_ref().is_some_and(|s| !taken || out(s)) {
+                continue;
+            }
+            let mail = self.inbox.meta_for_thread(k);
+            let took = mail.iter().filter(|(m, _)| m.labels.contains(&Label::ScreenedOut));
+            let by = took.filter_map(|(m, meta)| Some((*m, [address_of(m), meta.sender_key.clone()].into_iter().find(|s| is_out(s))?))).max_by_key(|(m, _)| m.date_ms);
+            match by {
+                Some((m, s)) if m.is_sent() => {
+                    own.push((k.account.clone(), s));
+                    waiting.push(k.clone());
+                }
+                Some((_, s)) => _ = other.insert(k, s),
+                None if theirs.is_none() => waiting.push(k.clone()),
+                None => {}
+            }
+        }
+        let of = |k: &ThreadKey| match other.get(k) {
+            Some(s) => Some((k.account.clone(), s.clone())),
+            None if waiting.contains(k) => None,
+            None => Some((k.account.clone(), self.latest_sender_key(k)?)),
+        };
         let senders: Vec<_> = threads.iter().filter_map(of).collect();
         let on_list = |k: &ThreadKey| {
             let (account, sender) = of(k)?;
@@ -891,7 +942,7 @@ impl Triage {
             Some((account, sender, address))
         };
         let addresses: Vec<_> = threads.iter().filter_map(on_list).collect();
-        self.allow(&senders, &addresses, class, now_ms)
+        self.allow(&senders, &addresses, Own { blocked: own, threads: waiting }, class, now_ms)
     }
 
     /// Screen in (REQ-TRI-19): each sender's default class becomes `class`
@@ -902,11 +953,11 @@ impl Triage {
     /// that another decision blocks. One undo step for all; which senders:
     /// [`Triage::to_decide`].
     pub fn screen_in_all(&mut self, senders: &[(AccountId, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
-        self.allow(senders, &[], class, now_ms)
+        self.allow(senders, &[], Own::default(), class, now_ms)
     }
 
     /// `addresses`: per sender, an address whose own block ends with this.
-    fn allow(&mut self, senders: &[(AccountId, SenderKey)], addresses: &[(AccountId, SenderKey, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
+    fn allow(&mut self, senders: &[(AccountId, SenderKey)], addresses: &[(AccountId, SenderKey, SenderKey)], own: Own, class: MailClass, now_ms: i64) -> Toast {
         let senders = self.to_decide(senders);
         let mut x = Extras::default();
         let mut threads: Vec<(ThreadKey, bool)> = vec![];
@@ -948,6 +999,24 @@ impl Triage {
                 }
             }
         }
+        // The user's own address: its block ends, and nothing is stored instead.
+        let mut lifted: Vec<(AccountId, SenderKey)> = vec![];
+        for s in own.blocked {
+            if !lifted.contains(&s) {
+                x.decisions.push((s.0.clone(), s.1.clone(), self.screener.account_mut(&s.0).set_decision(s.1.clone(), None)));
+                lifted.push(s);
+            }
+        }
+        let back = lifted.iter().flat_map(|(account, s)| self.blocked_from(account, s)).chain(own.threads);
+        let back: Vec<(ThreadKey, bool)> = back.map(|k| (!self.freed_in(&k).is_empty(), k)).map(|(unblock, k)| (k, unblock)).collect();
+        for t in back {
+            if (t.1 || self.inbox.in_screener(&t.0)) && !threads.contains(&t) {
+                self.clear_markers(&t.0, &mut x);
+                threads.push(t);
+            }
+        }
+        unblocked += lifted.len();
+        let senders = [senders, lifted].concat();
         // Screen in (or unblock), then set the class, planned on the result
         // of the first.
         let mut deltas = vec![];
