@@ -2,6 +2,7 @@
 
 mod common;
 use common::*;
+use fini_core::triage::TriageAction;
 use fini_core::{Address, Label, MailClass, Message};
 use fini_rules::SenderKey;
 use fini_triage::*;
@@ -891,4 +892,27 @@ fn tri_48_unblock_ends_the_block_that_took_the_conversation() {
     deliver(&mut t, &mut g, next, NOW);
     t.screen_in_threads(&[key(PERSONAL, "th")], MailClass::Important, NOW);
     assert_eq!(decided(&t), (Some(screener::Decision::In { class: MailClass::Important }), Some(screener::Decision::Out)));
+}
+
+/// Unblocking a sender brings back no mail of theirs that is in Trash or Spam (D248).
+#[test]
+fn tri_48_unblock_leaves_deleted_mail_where_it_is() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for (th, d) in [("k1", NOW - 2 * MIN), ("k2", NOW - MIN)] {
+        deliver(&mut t, &mut g, msg(PERSONAL, th, &format!("{th}-m"), "kate@friend.example", "Dinner on Friday?", d), NOW);
+    }
+    let (sender, acct) = (SenderKey::Address("kate@friend.example".into()), PERSONAL.into());
+    t.screen_out(&acct, &sender, NOW);
+    t.act(TriageAction::Trash, &[key(PERSONAL, "k1")], NOW);
+    drain(&mut t, &mut g, NOW);
+    let before = g.get(PERSONAL, "k1-m");
+    t.screen_in(&acct, &sender, MailClass::Important, NOW);
+    drain(&mut t, &mut g, NOW);
+    let now = g.get(PERSONAL, "k1-m");
+    assert!(now.contains(&Label::Trash) && !now.contains(&Label::Inbox) && !now.contains(&Label::ScreenedOut), "{now:?}");
+    assert!(g.has(PERSONAL, "k2-m", &Label::Inbox), "the other comes back");
+    t.undo(NOW);
+    drain(&mut t, &mut g, NOW);
+    assert_eq!(g.get(PERSONAL, "k1-m"), before);
 }

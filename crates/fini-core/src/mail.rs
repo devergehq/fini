@@ -55,6 +55,10 @@ impl Message {
     pub fn is_sent(&self) -> bool {
         self.labels.contains(&Label::Sent)
     }
+    /// It is in Trash or Spam.
+    pub fn is_away(&self) -> bool {
+        self.labels.contains(&Label::Trash) || self.labels.contains(&Label::Spam)
+    }
     pub fn is_starred(&self) -> bool {
         self.labels.contains(&Label::Starred)
     }
@@ -77,6 +81,15 @@ impl Message {
             history_id: None,
         }
     }
+}
+
+/// The messages of a conversation that count: those not in Trash or Spam
+/// (`away`), or all of them if all are there (decisions.md D248).
+pub fn that_count<T>(mut mail: Vec<T>, away: impl Fn(&T) -> bool) -> Vec<T> {
+    if !mail.iter().all(&away) {
+        mail.retain(|m| !away(m));
+    }
+    mail
 }
 
 /// The message of a conversation, its drafts left out, whose sender a command

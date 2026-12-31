@@ -1209,7 +1209,8 @@ impl WindowModel {
             history_forward: !self.forward.is_empty(),
             last_message: true,
             first_message: true,
-            selection_in_inbox: targets.iter().all(|t| mb.in_inbox(t)),
+            // In Trash and Spam it is what is there that moves.
+            selection_in_inbox: crate::inbox::to_inbox(&self.view) == TriageAction::MoveToInbox && targets.iter().all(|t| mb.in_inbox(t)),
             screener_sender: targets.iter().any(|t| mb.belongs(&View::Screener, t)),
             agent_draft_selected: false,
             draft_is_reply: self.compose.as_ref().is_some_and(|c| c.draft.reply_to.is_some()),
@@ -1704,7 +1705,7 @@ impl WindowModel {
                 }
             }
             "fini.done" => self.triage(TriageAction::Done, targets),
-            "fini.undone" => self.triage(TriageAction::MoveToInbox, targets),
+            "fini.undone" => self.triage(crate::inbox::to_inbox(&self.view), targets),
             "fini.star" => self.triage(TriageAction::ToggleStar, targets),
             "fini.toggle_read" => {
                 let unread = targets.iter().any(|t| self.shared.borrow().mailbox.is_unread(t));

@@ -19,8 +19,12 @@ pub enum TriageAction {
     /// `E` under Settings › Done does › "Add the Fini/Done label, keep in
     /// Inbox" (REQ-SET-09): add [`DONE_LABEL`], leave `INBOX` in place.
     DoneLabel,
-    /// Restore `INBOX` (Move to Inbox).
+    /// Add `INBOX`, remove `TRASH` and `SPAM` (Move to Inbox). What is in Trash
+    /// or Spam stays there, unless the whole conversation is (D248).
     MoveToInbox,
+    /// Move to Inbox in the Trash or the Spam view: of the messages with this
+    /// label, those the view is about.
+    MoveToInboxFrom(Label),
     /// Toggle `STARRED` on the latest message.
     ToggleStar,
     /// Remove `UNREAD` from every message.
@@ -29,7 +33,8 @@ pub enum TriageAction {
     MarkUnread,
     /// Add `Fini/Snoozed`, remove `INBOX`.
     Snooze { until_ms: i64 },
-    /// Remove `Fini/Snoozed`, add `INBOX` (due, or user un-snooze).
+    /// Remove `Fini/Snoozed`, add `INBOX` (due, or user un-snooze). What is in
+    /// Trash or Spam stays there (D248).
     Unsnooze,
     /// Add `Fini/Muted`, remove `INBOX`.
     Mute,
@@ -54,7 +59,7 @@ impl TriageAction {
     pub fn toast_name(&self) -> String {
         match self {
             TriageAction::Done | TriageAction::DoneLabel => "Done".into(),
-            TriageAction::MoveToInbox => "Moved to Inbox".into(),
+            TriageAction::MoveToInbox | TriageAction::MoveToInboxFrom(_) => "Moved to Inbox".into(),
             TriageAction::ToggleStar => "Star".into(),
             TriageAction::MarkRead => "Marked read".into(),
             TriageAction::MarkUnread => "Marked unread".into(),
@@ -85,7 +90,13 @@ impl TriageAction {
         match self {
             TriageAction::Done => messages.iter().for_each(|m| each(m, &[], &[Label::Inbox])),
             TriageAction::DoneLabel => messages.iter().for_each(|m| each(m, &[Label::User(DONE_LABEL.into())], &[])),
-            TriageAction::MoveToInbox => messages.iter().for_each(|m| each(m, &[Label::Inbox], &[])),
+            TriageAction::MoveToInbox => {
+                let mail = crate::mail::that_count(messages.iter().collect(), |m| m.is_away());
+                mail.into_iter().for_each(|m| each(m, &[Label::Inbox], &[Label::Trash, Label::Spam]));
+            }
+            TriageAction::MoveToInboxFrom(l) => {
+                messages.iter().filter(|m| m.labels.contains(l)).for_each(|m| each(m, &[Label::Inbox], &[Label::Trash, Label::Spam]));
+            }
             TriageAction::ToggleStar => {
                 let any_starred = messages.iter().any(Message::is_starred);
                 if any_starred {
@@ -101,7 +112,7 @@ impl TriageAction {
                 }
             }
             TriageAction::Snooze { .. } => messages.iter().for_each(|m| each(m, &[Label::Snoozed], &[Label::Inbox])),
-            TriageAction::Unsnooze => messages.iter().for_each(|m| each(m, &[Label::Inbox], &[Label::Snoozed])),
+            TriageAction::Unsnooze => messages.iter().for_each(|m| each(m, if m.is_away() { &[] } else { &[Label::Inbox] }, &[Label::Snoozed])),
             TriageAction::Mute => messages.iter().for_each(|m| each(m, &[Label::Muted], &[Label::Inbox])),
             TriageAction::Reclassify(c) => {
                 let others: Vec<Label> = MailClass::ALL.into_iter().filter(|o| o != c).map(Label::Class).collect();
@@ -258,6 +269,35 @@ mod tests {
         let mut first = mail[0].clone();
         first.labels.insert(Label::Starred);
         assert_eq!(undone(&TriageAction::ToggleStar, &[first, starred]).len(), 2);
+    }
+
+    /// D248: what is in Trash or Spam comes back when all of it is there, or in
+    /// the view of it. Each is undone exactly.
+    #[test]
+    fn what_goes_back_to_the_inbox_from_trash_and_spam() {
+        use Label::{Inbox, Snoozed, Spam, Trash};
+        let run = |act: &TriageAction, was: &[&[Label]]| -> Vec<Vec<Label>> {
+            let before: Vec<Message> = was.iter().enumerate().map(|(i, l)| {
+                let mut m = thread()[0].clone();
+                (m.id, m.labels) = (MessageId::new(i.to_string()), l.iter().cloned().collect());
+                m
+            }).collect();
+            let (mut msgs, plan) = (before.clone(), act.plan(&before));
+            apply_all(&mut msgs, &plan);
+            let now = msgs.iter().map(|m| m.labels.iter().cloned().collect()).collect();
+            apply_all(&mut msgs, &plan.iter().map(LabelDelta::inverse).collect::<Vec<_>>());
+            assert_eq!(msgs, before, "{act:?} on {was:?}: undone");
+            now
+        };
+        let to = TriageAction::MoveToInbox;
+        assert_eq!(run(&to, &[&[], &[Trash], &[Spam]]), [vec![Inbox], vec![Trash], vec![Spam]], "the others stay there");
+        assert_eq!(run(&to, &[&[Trash], &[Spam], &[Trash, Spam]]), [[Inbox], [Inbox], [Inbox]], "all of it is there");
+        let from = TriageAction::MoveToInboxFrom;
+        assert_eq!(run(&from(Trash), &[&[], &[Trash], &[Spam]]), [vec![], vec![Inbox], vec![Spam]], "in the Trash view");
+        assert_eq!(run(&from(Spam), &[&[], &[Trash], &[Spam]]), [vec![], vec![Trash], vec![Inbox]], "in the Spam view");
+        let wake = TriageAction::Unsnooze;
+        assert_eq!(run(&wake, &[&[Snoozed], &[Snoozed, Trash], &[Spam]]), [vec![Inbox], vec![Trash], vec![Spam]]);
+        assert_eq!(run(&wake, &[&[Snoozed, Trash], &[Snoozed, Spam]]), [[Trash], [Spam]], "deleted mail stays deleted");
     }
 
     #[test]

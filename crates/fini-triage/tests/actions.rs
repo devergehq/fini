@@ -509,3 +509,21 @@ fn prv_42_a_late_source_runs_no_rule_action() {
     let labels = g.get(DEVERGE, "alert-m");
     assert!(!labels.contains(&Label::Starred) && labels.contains(&Label::Inbox), "{labels:?}");
 }
+
+/// A snooze that ends brings back nothing that is in Trash or Spam (D248).
+#[test]
+fn tri_21_a_snooze_that_ends_leaves_deleted_mail_where_it_is() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    let old = NOW - 60 * MIN;
+    deliver(&mut t, &mut g, important(DEVERGE, "gone", old), NOW);
+    let k = key(DEVERGE, "gone");
+    t.snooze(&k, SnoozePreset::Custom(NOW + MIN), NOW);
+    t.act(TriageAction::Trash, std::slice::from_ref(&k), NOW);
+    t.wake_snoozed(NOW + 2 * MIN);
+    drain(&mut t, &mut g, NOW + 2 * MIN);
+    let now = g.get(DEVERGE, "gone-m");
+    assert!(now.contains(&Label::Trash) && !now.contains(&Label::Inbox) && !now.contains(&Label::Snoozed), "{now:?}");
+    assert_eq!(t.inbox.sort_time(&k), old, "and does not move up");
+    assert!(!t.display_order().contains(&k));
+}
