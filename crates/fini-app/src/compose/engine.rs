@@ -176,8 +176,9 @@ pub enum Done {
     DraftDropped { account: AccountId, draft: String, result: Result<bool, ProviderError> },
     DraftFetched { token: u64, result: Result<Box<Fetched>, ProviderError> },
     KeptChecked { composer: ComposerId, account: AccountId, result: Result<Option<(ProviderDraft, Vec<u8>)>, ProviderError> },
-    /// `None`: it is read when the person asks for it.
-    BackRead { key: String, composer: Option<Box<Composer>> },
+    /// And whether it is the whole message. `None`: it is read when the
+    /// person asks for it.
+    BackRead { key: String, composer: Option<(Box<Composer>, bool)> },
     OriginalRead { composer: ComposerId, message: MessageId, read: super::whole::Read },
     /// `false`: something newer is in the file.
     KeptWritten { no: u64, result: Result<bool, String> },
@@ -1709,7 +1710,8 @@ impl ComposeEngine {
             Done::KeptChecked { composer, account, result } => self.kept_checked(composer, account, result),
             Done::KeptWritten { no, result } => self.kept_written(no, result),
             Done::BackRead { key, composer } => {
-                if let Some(c) = composer.filter(|_| self.sends.iter().any(|s| s.key == key)) {
+                if let (Some((mut c, whole)), Some(s)) = (composer, self.sends.iter().find(|s| s.key == key)) {
+                    super::back::has_draft(&mut c, s, whole);
                     self.held.entry(key).or_insert(*c);
                 }
             }
@@ -2167,7 +2169,10 @@ async fn work_on(job: Job, backends: &HashMap<AccountId, Backend>) -> Option<Don
             };
             Done::KeptChecked { composer, account, result }
         }
-        Job::ReadBack { entry, id, now } => Done::BackRead { composer: Some(Box::new(super::back::composer(&entry, id, now).0)), key: entry.key },
+        Job::ReadBack { entry, id, now } => {
+            let (c, whole) = super::back::composer(&entry, id, now);
+            Done::BackRead { key: entry.key, composer: Some((Box::new(c), whole)) }
+        }
         Job::ReadOriginal { composer, account, message, store } => {
             let read = super::whole::read_original(store, account, message.clone()).await;
             Done::OriginalRead { composer, message, read }

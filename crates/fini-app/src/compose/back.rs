@@ -36,15 +36,22 @@ pub fn composer(s: &StoredSend, id: ComposerId, now: i64) -> (Composer, bool) {
     let is_whole = whole.is_some();
     if let Some(whole) = whole {
         c = whole;
-        c.draft_id = s.draft.clone();
-        c.base = s.seen.message.clone();
-        c.unanswered = s.seen.tried.clone();
     } else {
         tracing::warn!(account = %s.account, key = %s.key, "send: only the words came back");
     }
-    c.draft_gone = s.draft_gone;
+    has_draft(&mut c, s, is_whole);
     c.touch(now);
     (c, is_whole)
+}
+
+/// The draft in Gmail that the entry has now. Only a whole message has it.
+pub fn has_draft(c: &mut Composer, s: &StoredSend, whole: bool) {
+    c.draft_gone = s.draft_gone;
+    if whole {
+        c.draft_id = s.draft.clone();
+        c.base = s.seen.message.clone();
+        c.unanswered = s.seen.tried.clone();
+    }
 }
 
 fn words(s: &StoredSend, id: ComposerId, now: i64) -> Composer {
@@ -63,15 +70,22 @@ fn words(s: &StoredSend, id: ComposerId, now: i64) -> Composer {
     c
 }
 
+/// What follows `start` in `text`. A line may end in another way in each: the
+/// words are kept as they were typed or pasted, a message has its own ends.
+fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+    let mut rest = text;
+    for c in start.chars().filter(|c| *c != '\r') {
+        rest = rest.trim_start_matches('\r').strip_prefix(c)?;
+    }
+    Some(rest)
+}
+
 /// What the HTML has under the person's words, which can hold HTML too. One
 /// that was drawn by another version of Fini is told by its marks.
 fn under_words<'a>(c: &Composer, html: &'a str) -> Option<&'a str> {
-    let words = markdown::to_html(&c.markdown()).replace("\r\n", "\n");
     let html = html.strip_prefix(BODY)?;
-    for words in [words.replace('\n', "\r\n"), words] {
-        if let Some(rest) = html.strip_prefix(words.as_str()).and_then(|r| r.strip_prefix("</div>")) {
-            return Some(rest);
-        }
+    if let Some(rest) = after(html, &markdown::to_html(&c.markdown())).and_then(|r| r.strip_prefix("</div>")) {
+        return Some(rest);
     }
     let quote = fini_render::form::quote_start(html).map(|q| html[..q].strip_suffix("<br>").map_or(q, str::len)).unwrap_or(html.len());
     let end = html[..quote].rfind(SIGNATURE).unwrap_or(quote);
@@ -91,7 +105,7 @@ fn filled(words: &Composer, raw: &[u8]) -> Option<Composer> {
     c.plain_only = m.html.is_none();
 
     let text = m.text.replace("\r\n", "\n");
-    let under = text.strip_prefix(c.body.trim_end())?.trim_start_matches('\n');
+    let under = after(&text, c.body.trim_end())?.trim_start_matches(['\r', '\n']);
     let under = under.strip_suffix('\n').unwrap_or(under);
     let (signature, quote) = match &m.html {
         Some(html) => {
@@ -143,7 +157,8 @@ fn filled(words: &Composer, raw: &[u8]) -> Option<Composer> {
         }
     }
 
-    // The words, the signature and the quoted mail, each once.
-    let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+    // The words, the signature and the quoted mail, each once. Without white
+    // space: a message does not have every line end as it was pasted.
+    let same = |a: &str, b: &str| a.chars().filter(|c| !c.is_whitespace()).eq(b.chars().filter(|c| !c.is_whitespace()));
     (m.calendar.is_none() && same(&mime::plain_part(&c), &text)).then_some(c)
 }

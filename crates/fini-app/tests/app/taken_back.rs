@@ -72,6 +72,11 @@ fn answers(c: &mut Composer, html: Option<&str>) {
 
 const HTML: &str = "<div>Hi <img src=\"cid:q1\"><img src=\"cid:0123456789abcdef0123.png@sig.fini\"><blockquote class=\"gmail_quote\">On Monday, Sam wrote:<br>x</blockquote></div>";
 
+/// Lines as other apps put them on the clipboard.
+fn pasted(ends: &str) -> String {
+    ["One  ", "", "\ttwo\u{2028}three \t", "- a", "- b", &"long ".repeat(400), "", "> four", "last "].join(ends) + ends
+}
+
 /// Every kind of message, by name.
 fn messages() -> Vec<(&'static str, Composer)> {
     let mut out: Vec<(&'static str, Composer)> = vec![];
@@ -134,6 +139,19 @@ fn messages() -> Vec<(&'static str, Composer)> {
         c.body = format!("{TEXT} ![one](cid:pic1) and ![two](cid:pic2)");
         c.attachments = vec![picture("pic1", &[1, 2, 3]), file("a.txt", "text/plain", b"A"), picture("pic2", &[4]), picture("pic3", &[5])];
     });
+    for (name, plain) in [("pasted lines", false), ("pasted lines as plain text", true)] {
+        for (ends, quoted) in [("\r\n", false), ("\r\n", true), ("\r", false), ("\r", true)] {
+            add(name, &|c| {
+                signed(c);
+                if quoted {
+                    answers(c, Some(HTML));
+                }
+                c.body = pasted(ends);
+                c.plain_only = plain;
+                c.attachments = vec![file("a.txt", "text/plain", b"A")];
+            });
+        }
+    }
     for (name, html) in [("a reply", Some(HTML)), ("a reply to plain text", None)] {
         add(name, &|c| {
             signed(c);
@@ -418,6 +436,38 @@ fn cmp_29_gmail_gets_the_whole_message_that_was_taken_back() {
     }
 }
 
+/// The words are pasted, with the line ends of another app.
+#[test]
+fn cmp_29_pasted_words_come_back_with_their_files() {
+    for (keys, ends) in [("cmd-v", "\r\n"), ("cmd-v", "\r"), ("plain", "\r\n")] {
+        for what in [What::New, What::InGmail, What::Reply] {
+            let case = format!("{what:?} {keys} {ends:?}");
+            let (w, _) = through();
+            let mut r = w.start_with(true, true);
+            r.settle(&w);
+            let win = write(&w, &mut r, what);
+            r.cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted(ends)));
+            if keys == "plain" { r.command(win, "text.paste_plain", None) } else { r.keys(win, keys) }
+            r.reach();
+            let was = r.with(TEXT);
+            assert!(was.body.contains("three"), "{case}: pasted");
+            {
+                let mut e = r.eng.borrow_mut();
+                let c = e.get_mut(was.id).unwrap();
+                c.attachments.push(plan());
+                c.touch(0);
+                e.hold(was.id, None).unwrap();
+            }
+            r.ended();
+            let r = w.with_outbox();
+            let id = r.take(false);
+            let c = r.eng.borrow().get(id).unwrap().clone();
+            assert_eq!((c.body, c.attachments, c.draft_id), (was.body, vec![plan()], was.draft_id), "{case}");
+            r.ended();
+        }
+    }
+}
+
 /// Fini quits at once, with Gmail or without.
 #[test]
 fn cmp_29_a_quit_after_undo_keeps_the_whole_message() {
@@ -509,6 +559,44 @@ fn cmp_54_undo_remembers_that_the_draft_is_gone() {
     r.eng.borrow_mut().sends[0].draft_gone = true;
     let id = r.take(false);
     assert!(r.eng.borrow().get(id).unwrap().draft_gone);
+    r.ended();
+}
+
+/// What Fini learns of the message's draft while a long message is read
+/// counts, not what the entry said at the start.
+#[test]
+fn cmp_54_a_long_message_has_the_draft_its_entry_has_now() {
+    let (w, r) = waiting(What::InGmail, LONG);
+    let calls = job_futures(&r.eng);
+    let done: Vec<_> = calls.into_iter().map(|f| w.rt.block_on(f).expect("an answer")).collect();
+    {
+        let s = &mut r.eng.borrow_mut().sends[0];
+        assert!(s.draft.is_some() && s.seen.message.is_some());
+        s.draft_gone = true;
+        s.draft = None;
+        s.seen.message = Some("newer".into());
+        s.seen.tried = vec!["a try".into()];
+    }
+    done.into_iter().for_each(|d| r.eng.borrow_mut().apply(d));
+    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec();
+    let id = r.take(false);
+    let c = r.eng.borrow().get(id).unwrap().clone();
+    assert_eq!(c.attachments[0].bytes.len(), LONG, "it was read before");
+    assert_eq!((c.draft_gone, c.draft_id, c.base.as_deref(), c.unanswered), (true, None, Some("newer"), vec!["a try".to_string()]));
+    r.ended();
+
+    // Words that came back alone get no draft from the entry either.
+    let (w, r) = waiting(What::InGmail, LONG);
+    r.eng.borrow_mut().sends[0].rfc822 = vec![b'x'; LONG];
+    r.eng.borrow_mut().jobs.clear();
+    let s = r.eng.borrow().sends[0].clone();
+    r.eng.borrow_mut().jobs.push(Job::ReadBack { entry: Box::new(s), id: ComposerId(900), now: 0 });
+    let done: Vec<_> = job_futures(&r.eng).into_iter().map(|f| w.rt.block_on(f).expect("an answer")).collect();
+    done.into_iter().for_each(|d| r.eng.borrow_mut().apply(d));
+    let id = r.take(false);
+    assert_eq!(id, ComposerId(900));
+    let c = r.eng.borrow().get(id).unwrap().clone();
+    assert_eq!((c.draft_id, c.base, c.unanswered, c.attachments.len()), (None, None, vec![], 0));
     r.ended();
 }
 
