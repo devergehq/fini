@@ -310,6 +310,7 @@ impl SearchArea {
             self.forget(&o);
         }
         self.tab = ResultTab::All;
+        self.tell_rows(w);
         w.search_preview = preview;
         w.focus = if preview { Pane::Search } else { Pane::List };
     }
@@ -435,6 +436,7 @@ impl SearchArea {
     /// A tab over the results.
     pub(super) fn set_tab(&mut self, w: &mut WindowModel, arg: &str) {
         self.tab = ResultTab::parse(arg);
+        self.tell_rows(w);
         let v = w.view.clone();
         w.go(v);
     }

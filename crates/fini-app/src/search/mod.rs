@@ -89,6 +89,12 @@ pub struct SearchArea {
 }
 
 impl SearchArea {
+    /// Its results or its tab changed: the window's list follows at once.
+    fn tell_rows(&self, w: &mut WindowModel) {
+        let rows = self.rows(&w.view, w);
+        w.rows_are(rows);
+    }
+
     /// The query behind a search view: a saved search's name maps to its query.
     pub fn query_of(&self, v: &View) -> Option<String> {
         match v {
@@ -164,6 +170,7 @@ pub fn deliver_into(a: &mut SearchArea, w: &mut WindowModel, q: &str, m: &Merge)
     let tab = a.tab.clone();
     let mut view = merge::ResultList { rows: a.under(w, q, &tab), cursor: w.cursor, scroll_top: w.scroll_top, pointer: None };
     a.results.entry(q.to_string()).or_default().replace(m.shown());
+    a.tell_rows(w);
     if showing && w.search_preview {
         // Still typing: nothing is selected to hold in place.
         w.place_cursor(0, None);

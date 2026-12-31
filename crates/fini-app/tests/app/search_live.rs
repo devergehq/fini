@@ -114,7 +114,11 @@ impl SearchSource for Delayed {
 }
 
 fn open(cx: &mut TestAppContext, backend: Rc<dyn Backend>) -> (gpui::Entity<MainView>, &mut VisualTestContext) {
-    let mb = Builder::default().account("a", "A", "pat@a.example").account("b", "B", "pat@b.example").build();
+    open_on(cx, backend, Builder::default().account("a", "A", "pat@a.example").account("b", "B", "pat@b.example"))
+}
+
+fn open_on(cx: &mut TestAppContext, backend: Rc<dyn Backend>, mail: Builder) -> (gpui::Entity<MainView>, &mut VisualTestContext) {
+    let mb = mail.build();
     let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mb, Keymap::defaults(Platform::Mac, Preset::Fini))));
     let s2 = shared.clone();
     cx.update(|cx| {
@@ -492,6 +496,75 @@ fn src_02_src_11_live_provider_only_result_draws_its_row_and_opens_into_the_read
         }
         assert!(Instant::now() < until, "the body text never reached the screen: {tree}");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A command acts on the result that is selected, also where the server found
+/// mail that a look at this Mac's subjects and senders doesn't.
+#[gpui::test]
+fn src_11_a_command_acts_on_the_selected_result_and_no_other(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    let (first, body, last) = ("first", "body", "last");
+    serve(w.mock("a"), &[vec![(first.into(), 5_000, "Ledger one".into()), (body.into(), 3_000, "Hello".into()), (last.into(), 1_000, "Ledger two".into())]]);
+    // All three are synced; only the server knows that "Hello" has the word in its text.
+    let class = fini_core::class::MailClass::Important;
+    let mut mail = Builder::default().account("a", "A", "pat@a.example");
+    for (id, subject, at) in [(first, "Ledger one", 5_000), (body, "Hello", 3_000), (last, "Ledger two", 1_000)] {
+        mail = mail.thread("a", id, "sender", subject, class, &[]).at(id, at);
+    }
+    let (view, vcx) = open_on(cx, Rc::new(w.backend()), mail);
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the three rows", |v| v.model.rows().len() == 3);
+    assert_eq!(shown(&view, vcx), [first, body, last]);
+    let mut wrong = vec![];
+    for (i, id) in [first, body, last].into_iter().enumerate() {
+        view.update(vcx, |v, _| {
+            v.model.put_cursor(i);
+            assert_eq!(v.model.targets(), [ThreadId::new(id)], "on screen");
+            // What Done, Trash and every other command of an area is given.
+            let given = search::area(&mut v.model, |_, w| w.targets()).unwrap();
+            if given != [ThreadId::new(id)] {
+                wrong.push(format!("{id} is selected, a command gets {given:?}"));
+            }
+        });
+        vcx.simulate_keystrokes("r");
+        vcx.run_until_parked();
+        view.update(vcx, |v, _| {
+            let to = v.model.compose.as_ref().and_then(|c| c.draft.reply_to.clone());
+            if to != Some(ThreadId::new(id)) {
+                wrong.push(format!("{id} is selected, R answers {to:?}"));
+            }
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// On every tab over the results, also when one of them never synced.
+#[gpui::test]
+fn src_11_a_command_acts_on_the_selected_result_on_every_tab(cx: &mut TestAppContext) {
+    let w = World::new(&["a", "b"]);
+    serve(w.mock("a"), &[vec![t("a1", 4_000), t("a2", 2_000)]]);
+    serve(w.mock("b"), &[vec![t("b1", 3_000), t("b2", 1_000)]]);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "x");
+    wait(&view, vcx, "all rows", |v| v.model.rows().len() == 4);
+    for (tab, rows) in [("all", vec!["a1", "b1", "a2", "b2"]), ("account:a", vec!["a1", "a2"]), ("account:b", vec!["b1", "b2"])] {
+        view.update(vcx, |v, _| {
+            v.model.run_arg("fini.search.tab", Some(tab));
+            assert_eq!(v.model.rows().iter().map(|r| r.thread.to_string()).collect::<Vec<_>>(), rows, "{tab}");
+            for (i, id) in rows.iter().enumerate() {
+                v.model.put_cursor(i);
+                assert_eq!(search::area(&mut v.model, |_, w| w.targets()).unwrap(), [ThreadId::new(*id)], "{tab}: a command");
+                v.model.run("fini.open_in_window");
+                let opened = v.model.requests.iter().rev().find_map(|r| match r {
+                    fini_app::views::main::model::Request::OpenThread(t) => Some(t.clone()),
+                    _ => None,
+                });
+                assert_eq!(opened, Some(ThreadId::new(*id)), "{tab}: Open in window");
+            }
+        });
     }
 }
 
