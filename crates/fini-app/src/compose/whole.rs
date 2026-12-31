@@ -351,8 +351,13 @@ impl ComposeEngine {
 /// The question's key among those Send asks.
 pub(super) const CONFIRM: &str = "original";
 
-/// The sealed sources, for a job to read; none before the store is open.
-pub struct Sources(Option<std::sync::Arc<fini_render::rawcache::RawSourceCache>>);
+/// Where a job reads a source: the sealed ones, none before the store is open.
+pub struct Sources {
+    store: Option<std::sync::Arc<fini_render::rawcache::RawSourceCache>>,
+    /// The source as the reader fetched it, for a search result that never
+    /// synced. Held from here on, whatever the reader lets go of.
+    fetched: Option<std::sync::Arc<Vec<u8>>>,
+}
 
 impl std::fmt::Debug for Sources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -361,7 +366,7 @@ impl std::fmt::Debug for Sources {
 }
 
 fn read(composer: ComposerId, a: &Awaited) -> Job {
-    let store = Sources(crate::storage::installed().map(|s| s.raw));
+    let store = Sources { store: crate::storage::installed().map(|s| s.raw), fetched: crate::reader::fetched_source(&a.account, &a.message) };
     Job::ReadOriginal { composer, account: a.account.clone(), message: a.message.clone(), store }
 }
 
@@ -371,7 +376,8 @@ pub(super) async fn read_original(store: Sources, account: AccountId, message: M
     let name = account.as_str().to_string();
     let work = move || {
         // A file that cannot be decrypted is downloaded again, as for the reader.
-        let raw = store.0?.get(message.as_str()).ok().flatten()?;
+        let stored = store.store.and_then(|s| s.get(message.as_str()).ok().flatten());
+        let raw = stored.map(std::sync::Arc::new).or(store.fetched)?;
         let headers = fini_mime::ParsedMessage::parse(&raw).headers;
         let mut o = Original::parse(account, message, fini_core::ids::ThreadId::new(""), &raw);
         // Worked out here, where a message that cannot be read is caught.

@@ -138,7 +138,13 @@ fn type_query(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext, q: &st
         v.model.search.clear();
         v.model.search.insert(q);
     });
+    press_enter(vcx);
+}
+
+/// Return, pressed and let go: Fini ignores a second one while it is held.
+fn press_enter(vcx: &mut VisualTestContext) {
     vcx.simulate_keystrokes("enter");
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
 }
 
 /// Let the runtime answer: drive the UI executor until `f` holds.
@@ -497,6 +503,388 @@ fn src_02_src_11_live_provider_only_result_draws_its_row_and_opens_into_the_read
         assert!(Instant::now() < until, "the body text never reached the screen: {tree}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// One old message on the server that never synced, as the only result.
+fn one_old_result(w: &World) {
+    an_old_result(w, "");
+}
+
+/// Two old results, however often the search runs.
+fn two_old_results(w: &World) {
+    let list = serde_json::json!({"threads": [{"id": "one", "snippet": "ledger", "historyId": "1"}, {"id": "two", "snippet": "ledger", "historyId": "1"}], "resultSizeEstimate": 2});
+    for (id, date) in [("one", 3_000), ("two", 2_000)] {
+        w.mock("a").script(Some("GET"), &format!("/threads/{id}"), 200, &thread_body(&(id.into(), date, format!("ledger {id}"))), None, 1000);
+    }
+    // Last: its path is part of theirs.
+    w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1000);
+}
+
+/// The same with more headers on top, as Gmail adds its results.
+fn an_old_result(w: &World, above: &str) {
+    let raw = "From: Olive Archive <olive@archive.example>\r\nTo: pat@a.example, Kim <kim@archive.example>\r\nReply-To: Desk <desk@archive.example>\r\nSubject: Quarterly figures 2019\r\nMessage-ID: <old-m@archive.example>\r\nDate: Mon, 4 Mar 2019 09:00:00 +0000\r\nMIME-Version: 1.0\r\nReferences: <older@archive.example>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe 2019 ledger closes at 41,200.\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=ledger.pdf\r\n\r\n%PDF-1.4\r\n--b--\r\n";
+    w.mock("a").with(|s| {
+        s.insert_message(fini_sync::test_support::MockMessage {
+            id: "old-m".into(),
+            thread_id: "old".into(),
+            labels: BTreeSet::new(),
+            raw: format!("{above}{raw}").into_bytes(),
+            internal_date: 1_551_690_000_000,
+            snippet: "The 2019 ledger closes".into(),
+        })
+    });
+    let list = serde_json::json!({"threads": [{"id": "old", "snippet": "The 2019 ledger closes", "historyId": "1"}], "resultSizeEstimate": 1});
+    w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1);
+    let headers = serde_json::json!([
+        {"name": "Subject", "value": "Quarterly figures 2019"},
+        {"name": "From", "value": "Olive Archive <olive@archive.example>"},
+        {"name": "To", "value": "pat@a.example, Kim <kim@archive.example>"},
+        {"name": "Message-ID", "value": "<old-m@archive.example>"}
+    ]);
+    let thread = serde_json::json!({"id": "old", "messages": [{"id": "old-m", "threadId": "old", "snippet": "The 2019 ledger closes", "internalDate": "1551690000000", "payload": {"headers": headers}}]});
+    w.mock("a").script(Some("GET"), "/threads/old", 200, &thread.to_string(), None, 5);
+}
+
+/// Reply, Reply all and Forward work on a result that never synced, as on any
+/// other mail: under its own conversation, to the people it names.
+#[gpui::test]
+fn src_11_reply_reply_all_and_forward_work_on_a_result_that_never_synced(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the provider's row", |v| v.model.rows().len() == 1);
+    vcx.simulate_keystrokes("enter");
+    wait(&view, vcx, "the reader's card", |_| fini_app::reader::states().iter().any(|s| s.borrow().cards.len() == 1));
+    view.read_with(vcx, |v, _| assert!(v.model.shared.borrow().mailbox.thread(&ThreadId::new("old")).is_none(), "not synced"));
+    for (key, subject) in [("r", "Re: Quarterly figures 2019"), ("a", "Re: Quarterly figures 2019"), ("f", "Fwd: Quarterly figures 2019")] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            let m = &v.model;
+            let host = m.compose.as_ref().unwrap_or_else(|| panic!("{key} opens a composer"));
+            assert_eq!(host.draft.reply_to, Some(ThreadId::new("old")), "{key}: its own conversation");
+            assert_eq!(fini_app::compose::subject(m).as_deref(), Some(subject), "{key}");
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| assert!(v.model.compose.is_none(), "{key}: closed again"));
+    }
+}
+
+/// The hub's backend whose result comes when the test says so, or fails.
+struct Held {
+    inner: HubBackend,
+    /// 0: on its way. 1: it comes. 2: it fails.
+    gate: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Backend for Held {
+    fn accounts(&self) -> Vec<(SearchAccount, Arc<dyn SearchSource>)> {
+        self.inner.accounts()
+    }
+    fn local(&self) -> Arc<dyn LocalData> {
+        self.inner.local()
+    }
+    fn fetch_thread(&self, a: &AccountId, t: &ThreadId) -> Option<futures::future::BoxFuture<'static, Result<live::Fetched, fini_provider::ProviderError>>> {
+        let (fut, gate) = (self.inner.fetch_thread(a, t)?, self.gate.clone());
+        Some(Box::pin(async move {
+            loop {
+                match gate.load(Ordering::SeqCst) {
+                    0 => tokio::time::sleep(Duration::from_millis(5)).await,
+                    1 => return fut.await,
+                    _ => return Err(fini_provider::ProviderError::Offline("no network".into())),
+                }
+            }
+        }))
+    }
+}
+
+/// The old result selected in a search, still on its way.
+fn held<'a>(cx: &'a mut TestAppContext, w: &World) -> (gpui::Entity<MainView>, &'a mut VisualTestContext, Arc<std::sync::atomic::AtomicUsize>) {
+    let gate = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (view, vcx) = open(cx, Rc::new(Held { inner: w.backend(), gate: gate.clone() }));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the rows", |v| !v.model.rows().is_empty());
+    (view, vcx, gate)
+}
+
+fn toast(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(vcx, |v, _| v.model.toast.as_ref().map(|t| t.parts().0.to_string()))
+}
+
+fn replying(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> bool {
+    view.read_with(vcx, |v, _| v.model.compose.is_some())
+}
+
+fn composers(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> usize {
+    view.read_with(vcx, |v, _| fini_app::compose::engine(&v.model.shared).borrow().composers.len())
+}
+
+/// The message given to Gmail names the people, the mail and the account of
+/// the result, and none of the person's own addresses; a forward has its file.
+#[gpui::test]
+fn src_11_an_answer_to_a_result_that_never_synced_is_built_from_its_source(cx: &mut TestAppContext) {
+    answers_are_built(cx, false);
+}
+
+/// The same when the store can keep and give no source.
+#[gpui::test]
+fn src_11_an_answer_to_a_result_needs_no_stored_source(cx: &mut TestAppContext) {
+    answers_are_built(cx, true);
+}
+
+fn answers_are_built(cx: &mut TestAppContext, blocked: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = fini_app::storage::Storage::new(store(dir.path()), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), dir.path().join("dl"));
+    storage.install(None);
+    if blocked {
+        std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+        std::fs::write(dir.path().join("cache/raw"), b"").unwrap();
+        assert!(storage.raw.put("old-m", b"x").is_err() && storage.raw.get("old-m").is_err());
+    }
+    let w = World::new(&["a", "b"]);
+    one_old_result(&w);
+    serve(w.mock("b"), &[vec![]]);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the provider's row", |v| v.model.rows().len() == 1);
+    wait(&view, vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&ThreadId::new("old")));
+    let source = |a: &str| fini_app::reader::fetched_source(&AccountId::new(a), &MessageId::new("old-m"));
+    assert!(source("a").is_some() && source("b").is_none(), "only for the account it came from");
+    let _ = fini_app::reader::take_wanted_bodies();
+    let asked = |w: &World| w.mock("a").requests().iter().filter(|r| r.path.ends_with("/messages/old-m") && r.query.contains("format=raw")).count();
+    assert_eq!(asked(&w), 1);
+    let mut wrong = vec![];
+    for (key, to, cc) in [("r", vec!["desk@archive.example"], false), ("a", vec!["desk@archive.example"], true), ("f", vec![], false)] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        let shared = view.read_with(vcx, |v, _| v.model.shared.clone());
+        let eng = fini_app::compose::engine(&shared);
+        // The reader lets go of it before compose has read it.
+        let kept = std::mem::take(&mut fini_app::reader::shared().borrow_mut().remote.raw);
+        assert!(!kept.is_empty());
+        for _ in 0..3 {
+            view.update(vcx, |v, _| v.model.run("fini.compose.tick"));
+            integration::runtime::runtime().block_on(fini_app::compose::pump(&eng));
+            fini_app::compose::fill_arrived(&shared, &eng);
+        }
+        fini_app::reader::shared().borrow_mut().remote.raw = kept;
+        let c = eng.borrow().composers.values().last().cloned().unwrap_or_else(|| panic!("{key} opens a composer"));
+        if c.awaits.is_some() {
+            wrong.push(format!("{key}: still waits for its source"));
+        }
+        let built = String::from_utf8(fini_app::compose::mime::build(&c, 0).unwrap()).unwrap();
+        let head = built.split("\r\n\r\n").next().unwrap().replace("\r\n ", " ").replace("\r\n\t", " ");
+        let field = |n: &str| head.lines().find_map(|l| l.strip_prefix(&format!("{n}: "))).unwrap_or_default().to_string();
+        let mut check = |what: &str, ok: bool| {
+            if !ok {
+                wrong.push(format!("{key}: {what} in\n{head}"));
+            }
+        };
+        check("From", field("From").contains("pat@a.example"));
+        check("To", to.iter().all(|t| field("To").contains(t)) && !field("To").contains("olive@"));
+        check("Kim", (field("To") + &field("Cc")).contains("kim@archive.example") == cc);
+        check("not to the person", !(field("To") + &field("Cc")).contains("pat@"));
+        check("the text", built.contains("The 2019 ledger closes at 41,200."));
+        if key == "f" {
+            check("the file", built.contains("ledger.pdf"));
+        } else {
+            check("In-Reply-To", field("In-Reply-To").contains("old-m@archive.example"));
+            check("References", field("References").contains("older@archive.example") && field("References").contains("old-m@archive.example"));
+            check("the conversation", c.thread == Some(ThreadId::new("old")));
+        }
+        check("the account", c.account == AccountId::new("a"));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+    }
+    assert_eq!((fini_app::reader::take_wanted_bodies(), asked(&w)), (vec![], 1), "its source is not asked for again");
+    assert!(blocked || storage.raw.get("old-m").unwrap().is_none(), "nothing is left on this Mac by it");
+    fini_app::storage::uninstall();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The old result's conversation also has a draft of the person's, newer than
+/// the mail; or it has only that.
+fn with_a_draft(w: &World, only: bool) {
+    let headers = |from: &str, id: &str| serde_json::json!([
+        {"name": "Subject", "value": "Quarterly figures 2019"}, {"name": "From", "value": from}, {"name": "To", "value": "pat@a.example"}, {"name": "Message-ID", "value": id}
+    ]);
+    let mail = serde_json::json!({"id": "old-m", "threadId": "old", "snippet": "The 2019 ledger closes", "internalDate": "1551690000000", "payload": {"headers": headers("Olive Archive <olive@archive.example>", "<old-m@archive.example>")}});
+    let draft = serde_json::json!({"id": "old-d", "threadId": "old", "labelIds": ["DRAFT"], "snippet": "ledger, half written", "internalDate": "1551790000000", "payload": {"headers": headers("pat@a.example", "<old-d@a.example>")}});
+    let messages = if only { vec![draft] } else { vec![mail, draft] };
+    w.mock("a").script(Some("GET"), "/threads/old", 200, &serde_json::json!({"id": "old", "messages": messages}).to_string(), None, 20);
+    one_old_result(w);
+}
+
+/// A draft in the conversation is not what is answered, however new it is.
+#[gpui::test]
+fn src_11_the_mail_of_a_result_is_answered_and_not_a_draft(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    with_a_draft(&w, false);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.get(&ThreadId::new("old")).is_some_and(|m| m.len() == 2));
+    for (key, to) in [("r", "olive@archive.example"), ("a", "olive@archive.example"), ("f", "")] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        let shared = view.read_with(vcx, |v, _| v.model.shared.clone());
+        let eng = fini_app::compose::engine(&shared);
+        let c = eng.borrow().composers.values().last().cloned().unwrap_or_else(|| panic!("{key} opens a composer"));
+        assert_eq!(c.awaits.as_ref().map(|a| a.message.clone()), Some(MessageId::new("old-m")), "{key}");
+        assert!(c.to.contains(to) && !c.to.contains("pat@") && !c.cc.contains("pat@"), "{key}: to {:?}, cc {:?}", c.to, c.cc);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+    }
+}
+
+/// Nothing but a draft: there is no mail to answer, and Fini says so.
+#[gpui::test]
+fn src_11_a_result_with_only_a_draft_opens_no_reply(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    with_a_draft(&w, true);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&ThreadId::new("old")));
+    let asks = asks_for(&w, "old");
+    for key in ["r", "a", "f"] {
+        view.update(vcx, |v, _| {
+            v.model.toast = None;
+            v.model.shared.borrow_mut().mailbox.notices.clear();
+        });
+        vcx.simulate_keystrokes(key);
+        ticks(vcx, 3);
+        view.read_with(vcx, |v, _| {
+            let said = v.model.toast.iter().map(|t| t.parts().0.to_string()).chain(v.model.shared.borrow().mailbox.notices.iter().cloned()).collect::<Vec<_>>();
+            assert_eq!(said, ["The original message could not be loaded."], "{key}");
+            assert!(v.model.reply_when_here.is_none(), "{key}: it is over");
+        });
+        assert_eq!((composers(&view, vcx), asks_for(&w, "old")), (0, asks), "{key}");
+    }
+}
+
+/// Of a conversation that never synced, the newest message is answered.
+#[test]
+fn src_11_the_newest_message_of_a_result_is_answered() {
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(Builder::default().account("a", "A", "pat@a.example").build(), Keymap::defaults(Platform::Mac, Preset::Fini))));
+    let t = ThreadId::new("newest");
+    let list = [("n1", 1_000), ("n3", 3_000), ("n2", 2_000)].map(|(id, date)| stored("a", id, "newest", "s", date, &[]));
+    fini_app::reader::remote_arrived(t.clone(), list.to_vec(), vec![]);
+    assert_eq!(fini_app::reader::fetched(&shared, &t).map(|m| m.id), Some(MessageId::new("n3")));
+    shared.borrow_mut().mailbox.accounts.clear();
+    assert_eq!(fini_app::reader::fetched(&shared, &t), None, "its account is gone");
+}
+
+/// Pressed before the result is here: Fini says that it is downloading, and
+/// opens one reply when it has come, however often the key was pressed.
+#[gpui::test]
+fn src_11_a_reply_pressed_early_opens_once_the_result_is_here(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert_eq!((toast(&view, vcx).as_deref(), replying(&view, vcx)), (Some("Downloading…"), false));
+    vcx.simulate_keystrokes("r");
+    ticks(vcx, 3);
+    assert_eq!((toast(&view, vcx).as_deref(), composers(&view, vcx)), (Some("Downloading…"), 0), "nothing opens empty");
+    gate.store(1, Ordering::SeqCst);
+    wait(&view, vcx, "the reply", |v| v.model.compose.is_some());
+    ticks(vcx, 5);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.model.compose.as_ref().unwrap().draft.reply_to, Some(ThreadId::new("old")));
+        assert_eq!(fini_app::compose::subject(&v.model).as_deref(), Some("Re: Quarterly figures 2019"));
+    });
+    assert_eq!((composers(&view, vcx), toast(&view, vcx)), (1, None));
+}
+
+/// The person went on, or the account is gone: no reply opens, and the line goes.
+#[gpui::test]
+fn src_11_a_reply_pressed_early_is_dropped_when_the_person_goes_on(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    two_old_results(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    let ways: [(&str, fn(&gpui::Entity<MainView>, &mut VisualTestContext)); 3] = [
+        ("another result", |_, vcx| vcx.simulate_keystrokes("j")),
+        ("the search closed", |_, vcx| vcx.simulate_keystrokes("escape")),
+        ("the account removed", |view, vcx| view.update(vcx, |v, _| {
+            let mut s = v.model.shared.borrow_mut();
+            s.mailbox.accounts.retain(|a| a.id().as_str() != "a");
+            s.mailbox.touch();
+        })),
+    ];
+    for (how, go) in ways {
+        if !view.read_with(vcx, |v, _| matches!(v.model.view, View::Search(_))) {
+            type_query(&view, vcx, "ledger");
+            wait(&view, vcx, "the rows again", |v| v.model.rows().len() == 2);
+        }
+        view.update(vcx, |v, _| v.model.put_cursor(0));
+        vcx.simulate_keystrokes("r");
+        ticks(vcx, 2);
+        assert_eq!(toast(&view, vcx).as_deref(), Some("Downloading…"), "{how}: asked");
+        go(&view, vcx);
+        ticks(vcx, 2);
+        assert_eq!((toast(&view, vcx), replying(&view, vcx)), (None, false), "{how}");
+    }
+    gate.store(1, Ordering::SeqCst);
+    ticks(vcx, 10);
+    assert_eq!((composers(&view, vcx), toast(&view, vcx)), (0, None), "nothing opens later");
+}
+
+/// Offline: the line says so and nothing hangs; pressing again asks again.
+#[gpui::test]
+fn src_11_a_result_that_can_not_be_had_opens_no_reply(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    let said = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| {
+            let shown = v.model.toast.iter().map(|t| t.parts().0.to_string()).chain(v.model.shared.borrow().mailbox.notices.iter().cloned()).collect::<Vec<_>>();
+            shown.iter().any(|t| t == "The original message could not be loaded.")
+        })
+    };
+    vcx.simulate_keystrokes("r");
+    gate.store(2, Ordering::SeqCst);
+    ticks(vcx, 5);
+    assert!(said(vcx) && !replying(&view, vcx));
+    assert_ne!(toast(&view, vcx).as_deref(), Some("Downloading…"));
+    gate.store(1, Ordering::SeqCst);
+    vcx.simulate_keystrokes("r");
+    wait(&view, vcx, "the reply", |v| v.model.compose.is_some());
+    assert_eq!(composers(&view, vcx), 1);
+}
+
+/// A sender that could not be confirmed is asked about, as for other mail,
+/// also when the result came after the key; Forward never asks.
+#[gpui::test]
+fn src_11_sec_15_an_unconfirmed_sender_of_a_result_is_asked_about(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    an_old_result(&w, "Received: from mx.archive.example (mx.archive.example [203.0.113.9]) by mx.google.com with ESMTPS id a1; Mon, 4 Mar 2019 09:00:02 +0000\r\nAuthentication-Results: mx.google.com; spf=fail smtp.mailfrom=x; dkim=none; dmarc=fail (p=NONE) header.from=archive.example\r\n");
+    let (view, vcx, gate) = held(cx, &w);
+    vcx.simulate_keystrokes("r");
+    ticks(vcx, 1);
+    gate.store(1, Ordering::SeqCst);
+    let asks = |v: &MainView| matches!(v.model.dialog, Some(fini_app::views::main::model::Dialog::ReplyAnyway { .. }));
+    wait(&view, vcx, "the question", |v| asks(v));
+    assert!(!replying(&view, vcx), "it asks first");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!replying(&view, vcx) && !view.read_with(vcx, |v, _| asks(v)));
+    for key in ["r", "a"] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        assert!(view.read_with(vcx, |v, _| asks(v)) && !replying(&view, vcx), "{key} asks, now that it is here");
+        vcx.simulate_keystrokes("escape");
+    }
+    vcx.simulate_keystrokes("f");
+    vcx.run_until_parked();
+    assert!(replying(&view, vcx), "Forward opens");
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    press_enter(vcx);
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| assert_eq!(v.model.compose.as_ref().and_then(|c| c.draft.reply_to.clone()), Some(ThreadId::new("old"))));
 }
 
 /// A command acts on the result that is selected, also where the server found

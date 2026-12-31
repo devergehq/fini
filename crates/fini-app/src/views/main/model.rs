@@ -334,6 +334,8 @@ pub struct WindowModel {
     pub dialog: Option<Dialog>,
     /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
     pub reply_anyway: Option<MessageId>,
+    /// A reply that opens once its search result is fetched.
+    pub reply_when_here: Option<ReplyWhenHere>,
     /// The focus ring of the question on screen ([`crate::views::question`]).
     pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
@@ -409,6 +411,18 @@ struct HeldRows {
     rows: Option<Rc<Vec<Row>>>,
 }
 
+/// Reply, Reply all or Forward on a search result that is not on this Mac yet
+/// ([`crate::search::reply::reply_when_here`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyWhenHere {
+    pub account: AccountId,
+    pub thread: ThreadId,
+    pub cmd: &'static str,
+    pub arg: Option<String>,
+    /// It was asked for since the key was pressed, also after a failure.
+    pub asked: bool,
+}
+
 /// One account of the filter, as the tag beside the view title shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterToken {
@@ -464,6 +478,7 @@ impl WindowModel {
             full_screen: false,
             dialog: None,
             reply_anyway: None,
+            reply_when_here: None,
             ring: Default::default(),
             toast: None,
             following: None,
@@ -651,7 +666,7 @@ impl WindowModel {
         if self.areas.is_empty() {
             return; // inside an area's command: after it
         }
-        if self.shared.borrow().mailbox.thread(&t).is_none() {
+        if self.shared.borrow().mailbox.thread(&t).is_none() && crate::reader::fetched(&self.shared, &t).is_none() {
             return crate::compose::reply_alone(self);
         }
         if self.focused_thread().as_ref() == Some(&t) {

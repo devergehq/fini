@@ -144,7 +144,10 @@ pub const ENSURE_TICK: Duration = Duration::from_millis(200);
 pub fn ensure_all(cx: &mut gpui::App) {
     for win in cx.windows() {
         let Some(h) = win.downcast::<crate::views::main::MainView>() else { continue };
-        let _ = h.update(cx, |v, _, cx| {
+        let _ = h.update(cx, |v, window, cx| {
+            if super::reply::reply_when_here(&mut v.model) {
+                v.after_change(window, cx);
+            }
             if !matches!(v.model.view, crate::state::mailbox::View::Search(_)) {
                 // Coming back to the results selects the row again.
                 super::area(&mut v.model, |s, _| s.looked = None);
