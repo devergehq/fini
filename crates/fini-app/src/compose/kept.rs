@@ -359,8 +359,8 @@ impl ComposeEngine {
 
     /// At the start: a kept draft that is a message in the Outbox leaves the
     /// file (D227). One that was edited after that Send stays, and so does one
-    /// with parts that the Outbox does not give back. Undo and Edit give back
-    /// what was sent, as a text that Gmail does not have.
+    /// with parts besides its words. Undo and Edit give back what was sent,
+    /// as a text that Gmail does not have.
     pub(super) fn kept_or_sent(&mut self) {
         let mut any = false;
         for s in self.sends.clone() {
@@ -378,7 +378,7 @@ impl ComposeEngine {
             let now = self.now();
             let mut c = self.from_snapshot(&s);
             if rev == was.rev {
-                // The very text: with its signature as it was.
+                // The very text that was sent.
                 c = Composer { id: c.id, message_id: c.message_id, draft_id: c.draft_id, base: c.base, unanswered: c.unanswered, ..filed };
             }
             c.draft_gone = s.draft_gone;
@@ -702,7 +702,7 @@ impl ComposeEngine {
     }
 }
 
-/// The Outbox's snapshot has all that the person put in it.
+/// Nothing but words: no attachment, quote, reply or original.
 fn only_words(c: &Composer) -> bool {
     c.attachments.is_empty() && c.quote.is_none() && c.awaits.is_none() && c.forward_headers.is_empty() && c.in_reply_to.is_none() && c.formatted.is_none()
 }
