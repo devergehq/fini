@@ -116,6 +116,10 @@ pub struct Composer {
     /// The stored images (`fini-sig:`) that signature shows, sent as
     /// inline `cid:` parts.
     pub signature_parts: Vec<super::sig_images::SigPart>,
+    /// The block is that of a message taken back after a start (D228): it
+    /// stays until another From is chosen.
+    #[serde(default)]
+    pub signature_as_sent: bool,
     pub sig: SigState,
     /// A signature removed with × that `Cmd-Z` can restore.
     pub sig_undo: bool,
@@ -216,6 +220,7 @@ impl Composer {
             cursor: 0,
             selection: None,
             signature_html: None,
+            signature_as_sent: false,
             signature_parts: vec![],
             sig: SigState::Block,
             sig_undo: false,

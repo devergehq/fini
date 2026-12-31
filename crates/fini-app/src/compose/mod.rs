@@ -11,6 +11,7 @@
 //! before the shell does.
 
 pub mod addr;
+mod back;
 pub mod composer;
 pub mod contacts;
 pub mod elsewhere;

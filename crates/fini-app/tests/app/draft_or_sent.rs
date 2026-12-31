@@ -18,6 +18,8 @@ enum Has {
     /// The same two, with an attachment.
     SameWithFile,
     OlderWithFile,
+    /// Its words before the last edit, which added an attachment.
+    BeforeFile,
 }
 
 impl Has {
@@ -26,16 +28,15 @@ impl Has {
     }
 
     fn older(self) -> bool {
-        matches!(self, Has::Older | Has::OlderWithFile)
+        matches!(self, Has::Older | Has::OlderWithFile | Has::BeforeFile)
     }
 }
 
-/// The file has more than its words: it is opened.
-fn stays(what: What, has: Has) -> bool {
-    has.file() || what == What::Reply
+fn plan() -> Attachment {
+    Attachment { name: "plan.txt".into(), mime: "text/plain".into(), bytes: b"The plan".to_vec(), inline_cid: None }
 }
 
-const HAS: [Has; 4] = [Has::Same, Has::Older, Has::SameWithFile, Has::OlderWithFile];
+const HAS: [Has; 5] = [Has::Same, Has::Older, Has::SameWithFile, Has::OlderWithFile, Has::BeforeFile];
 
 impl World {
     /// The Outbox's messages, changed in its file.
@@ -91,7 +92,7 @@ fn cut_off(what: What, has: Has) -> World {
     r.never_saved();
     let c = r.with(TEXT);
     if has.file() {
-        r.eng.borrow_mut().get_mut(c.id).unwrap().attachments.push(Attachment { name: "plan.txt".into(), mime: "text/plain".into(), bytes: b"The plan".to_vec(), inline_cid: None });
+        r.eng.borrow_mut().get_mut(c.id).unwrap().attachments.push(plan());
     }
     r.another(&c.account);
     w.gmail.go_offline();
@@ -99,7 +100,11 @@ fn cut_off(what: What, has: Has) -> World {
     assert_eq!(w.kept().len(), 2);
     if has.older() {
         let mut e = r.eng.borrow_mut();
-        e.get_mut(c.id).unwrap().body.push_str(" newest");
+        let sent = e.get_mut(c.id).unwrap();
+        sent.body.push_str(" newest");
+        if has == Has::BeforeFile {
+            sent.attachments.push(plan());
+        }
         e.edited(c.id);
     }
     let hold = catch_unwind(AssertUnwindSafe(|| r.eng.borrow_mut().hold(c.id, None).is_some()));
@@ -118,13 +123,6 @@ fn cmp_56_a_message_in_the_outbox_is_not_opened_as_a_draft() {
             let case = format!("{what:?} {has:?}");
             let w = cut_off(what, has);
             let mut r = w.with_outbox();
-            if stays(what, has) {
-                assert_eq!((r.places(), w.kept().len()), ((1, 1), 2), "{case}");
-                let c = r.with(TEXT);
-                assert!(!c.attachments.is_empty() || c.quote.is_some(), "{case}: whole");
-                r.ended();
-                continue;
-            }
             assert_eq!(r.places(), (0, 1), "{case}");
             assert_eq!(w.kept_texts(), ["Another text"], "{case}: the other one stays");
             assert_eq!(r.windows(WindowKind::Compose).len(), 1, "{case}");
@@ -145,25 +143,46 @@ fn cmp_56_undo_after_that_start_gives_the_text_back_once() {
     for what in [What::New, What::InGmail, What::Reply] {
         for has in HAS {
             let case = format!("{what:?} {has:?}");
-            if stays(what, has) {
-                continue;
-            }
             let w = cut_off(what, has);
             let mut r = w.with_outbox();
             r.undo();
             assert_eq!(r.places(), (1, 0), "{case}");
             let c = r.with(TEXT);
-            assert_eq!(c.body.contains("newest"), has == Has::Older, "{case}: the text that was sent");
-            if has == Has::Same {
+            assert_eq!(c.body.contains("newest"), has.older(), "{case}: the text that was sent");
+            if !has.older() {
                 assert_eq!(c.sig, SigState::Block, "{case}: its signature is as it was");
             }
+            let file = has.file() || has == Has::BeforeFile;
+            assert_eq!(c.attachments, if file { vec![plan()] } else { vec![] }, "{case}");
+            assert_eq!((c.quote.is_some(), c.in_reply_to.is_some()), (what == What::Reply, what == What::Reply), "{case}");
             r.eng.borrow_mut().save_now(c.id);
             r.wait(&w, 70);
             assert_eq!((w.has(TEXT), w.drafts().len()), (1, 2), "{case}: one draft, and the other one");
+            assert_eq!(w.has("plan.txt"), usize::from(file), "{case}");
             r.ended();
             let mut r = w.with_outbox();
             r.wait(&w, 70);
             assert_eq!((w.has(TEXT), w.drafts().len(), w.send.sent().len()), (1, 2, 0), "{case}");
+            r.ended();
+        }
+    }
+}
+
+/// Its message can't be read back: a draft that has more than words is opened,
+/// and one that has only words is not.
+#[test]
+fn cmp_56_a_draft_with_more_than_words_is_opened_if_the_message_cant_be_read_back() {
+    for what in [What::New, What::InGmail, What::Reply] {
+        for has in HAS {
+            let w = cut_off(what, has);
+            w.in_outbox(|v| {
+                if v["snapshot"]["body"].as_str().unwrap().contains(TEXT) {
+                    v["rfc822"] = json!("eA==");
+                }
+            });
+            let r = w.with_outbox();
+            let opens = has.file() || what == What::Reply;
+            assert_eq!((r.places(), w.kept().len()), ((usize::from(opens), 1), 1 + usize::from(opens)), "{what:?} {has:?}");
             r.ended();
         }
     }
@@ -201,10 +220,11 @@ fn cmp_56_wherever_it_is_in_the_outbox_it_is_not_opened() {
 
 #[test]
 fn cmp_56_a_draft_that_is_not_surely_that_message_is_opened() {
-    let cases: [(&str, fn(&World)); 6] = [
+    let cases: [(&str, fn(&World)); 7] = [
         ("edited since", |w| w.in_drafts(|c| c["rev"] = json!(c["rev"].as_u64().unwrap() + 1))),
         ("edited later", |w| w.in_drafts(|c| c["edited_at_ms"] = json!(c["edited_at_ms"].as_i64().unwrap() + 600_000))),
         ("the same words in another message", |w| w.in_drafts(|c| c["message_id"] = json!("<another@example.com>"))),
+        ("it waits for its original", |w| w.in_drafts(|c| c["awaits"] = json!({"account": c["account"], "message": "m", "forward": true, "selection": null, "from_chosen": true, "without": true, "noted": false}))),
         ("a message of an earlier Fini", |w| w.in_outbox(|v| assert!(v.as_object_mut().unwrap().remove("was").is_some()))),
         ("a message that can't be read", |w| w.in_outbox(|v| v["rfc822"] = json!(7))),
         ("an Outbox that can't be read", |w| std::fs::write(w.outbox(), "{").unwrap()),
@@ -276,3 +296,6 @@ fn cmp_56_a_draft_of_the_last_quit_that_was_sent_is_not_opened() {
         r.ended();
     }
 }
+
+#[path = "taken_back.rs"]
+mod taken_back;

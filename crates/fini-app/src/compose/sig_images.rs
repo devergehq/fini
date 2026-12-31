@@ -164,6 +164,17 @@ pub fn to_cid(html: &str) -> String {
     out
 }
 
+/// A sent signature as Fini keeps it: the reverse of [`to_cid`].
+pub fn from_cid(html: &str) -> String {
+    let mut out = html.to_string();
+    for id in super::quote::cid_refs(html) {
+        if let Some(n) = id.strip_suffix("@sig.fini").filter(|n| is_name(n)) {
+            out = out.replace(&format!("cid:{id}"), &format!("{SIGNATURE_IMAGE_SCHEME}:{n}"));
+        }
+    }
+    out
+}
+
 /// Bytes of a base64 or percent-encoded raster `data:` URL.
 pub fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     let body = url.strip_prefix("data:")?;
