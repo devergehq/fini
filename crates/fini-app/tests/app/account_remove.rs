@@ -1760,3 +1760,41 @@ fn cmp_05_that_window_leaves_the_keyboard_to_who_was_not_typing(cx: &mut TestApp
     assert_eq!(r.compose_windows().len(), 1);
     assert_eq!(TestAppContext::update(r.vcx, |cx| cx.active_window()), Some(main));
 }
+
+/// settings.json can't be opened at a start, and later it can (D257, D260): the next look
+/// at the file connects its accounts. So does the settings' own start, if it opens between
+/// the launch's read and that.
+#[gpui::test]
+fn set_04_accounts_connect_as_soon_as_the_settings_open(cx: &mut TestAppContext) {
+    use fini_app::settings::Settings;
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig(cx);
+    let dir = r.dir.path().join("settings");
+    r.shared.borrow().settings.save(&dir).unwrap();
+    let mode = |m| std::fs::set_permissions(Settings::path_in(&dir), std::fs::Permissions::from_mode(m)).unwrap();
+    let compose = fini_app::compose::engine(&r.shared);
+    let connected = || r.shared.borrow().settings.account(r.account.as_str()).is_some() && compose.borrow().backends.contains_key(&r.account);
+    for opens_before_init in [false, true] {
+        mode(0o000);
+        compose.borrow_mut().unregister(&r.account);
+        r.shared.borrow_mut().settings = Settings::load(&dir);
+        if opens_before_init {
+            mode(0o600);
+        }
+        r.vcx.update(|_, cx| sv::init_in(cx, dir.clone(), dir.join("keymap.json")));
+        if !opens_before_init {
+            r.vcx.update(|_, cx| sv::poll(cx));
+            assert!(!connected() && r.shared.borrow().settings.unopened);
+            let shared = r.shared.clone();
+            r.vcx.update(|_, cx| sv::change(cx, &shared, |s| {
+                s.footer = false;
+                Ok(())
+            }).unwrap_err());
+            assert!(r.shared.borrow().settings.unopened, "a change can't be saved, and the file is still not known");
+            mode(0o600);
+            r.vcx.update(|_, cx| sv::poll(cx));
+        }
+        assert!(r.shared.borrow().settings.footer, "what the file says");
+        assert!(connected(), "opens before the settings' start: {opens_before_init}");
+    }
+}

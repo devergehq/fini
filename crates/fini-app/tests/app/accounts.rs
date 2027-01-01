@@ -919,3 +919,164 @@ async fn set_07_names_and_the_old_label_are_there_after_a_launch() {
     let a = t.inbox.account(&id).unwrap();
     assert_eq!((a.name.as_str(), a.search_word.as_str()), ("pat@example.com", "OLD"));
 }
+
+/// One address added through the sheet, in a Fini that has just started with `settings`.
+async fn add(e: &Env, settings: &mut Settings) -> (fini_core::AccountId, fini_core::AccountId, Integration, SharedRef) {
+    let (shared, _w) = window();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    let compose = fini_app::compose::engine(&shared);
+    fini_app::storage::Storage::new(e.store.clone(), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), e._dir.path().join("Downloads")).install(Some(&integ.hub));
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), settings).unwrap();
+    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, settings);
+    let form = flow.form_mut().unwrap().clone();
+    let got = accounts::commit(&form, &e.connector, settings, &integ.hub, &compose).unwrap();
+    (asked, got, integ, shared)
+}
+
+/// Settings lost an account (D257). Added again, it has its old id, and with it its
+/// mail, the decisions about senders and one sign-in; nothing is fetched twice.
+#[tokio::test]
+async fn prv_29_an_account_that_settings_lost_comes_back_as_it_was() {
+    let e = env().await;
+    let token = |id: &fini_core::AccountId| e.secrets.get(&fini_sync::google_refresh_token_key(id)).unwrap().is_some();
+    let sender = fini_rules::SenderKey::Address("x@y.example".into());
+    let (asked, old, mut integ, shared) = add(&e, &mut Settings::default()).await;
+    assert_eq!(asked, old, "the first time it is new");
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &old)).await;
+    integ.hub.triage.lock().unwrap().screen_out(&old, &sender, 0);
+    integ.hub.save_triage();
+    let kept = e.store.saved_state(&old, fini_app::integration::saved::STATE_KEY).unwrap();
+    let mail = e.store.messages(&old).unwrap().messages.len();
+    drop(integ);
+
+    let asked_before = e.mock.requests().len();
+    let mut settings = Settings::default();
+    let (asked, got, mut integ, shared) = add(&e, &mut settings).await;
+    assert_ne!(asked, old);
+    assert_eq!(got, old);
+    assert_eq!(settings.accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [old.as_str()]);
+    assert!(token(&old) && !token(&asked), "one sign-in, where the account is");
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &old)).await;
+    assert_eq!(e.store.messages(&old).unwrap().messages.len(), mail);
+    assert_eq!(e.store.saved_state(&old, fini_app::integration::saved::STATE_KEY).unwrap(), kept, "its decisions");
+    assert!(e.store.messages(&asked).unwrap().messages.is_empty());
+    let again: Vec<String> = e.mock.requests()[asked_before..].iter().filter(|r| r.query.contains("format=raw")).map(|r| r.path.clone()).collect();
+    assert!(again.is_empty(), "fetched again: {again:?}");
+}
+
+/// An account that was removed never comes back: not while the removal is under way,
+/// not when Settings lost its mark, and not when it is done.
+#[tokio::test]
+async fn prv_29_a_removed_account_does_not_come_back() {
+    let e = env().await;
+    let mut settings = Settings::default();
+    let (_, old, mut integ, shared) = add(&e, &mut settings).await;
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &old)).await;
+    let address = settings.remove_account(old.as_str()).unwrap().address;
+    assert!(settings.removing.iter().any(|r| r.id == old.as_str()));
+    let (asked, got, ..) = add(&e, &mut settings.clone()).await;
+    assert_eq!(got, asked, "it is marked");
+    e.store.forget_address(&got).unwrap();
+
+    // The removal has begun and is cut off while it waits for sync; then the mark is lost.
+    let compose = fini_app::compose::engine(&shared);
+    let wipe = accounts::remove(&old, &address, &e.connector, &integ.hub, &compose);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), wipe).await.is_err(), "sync has not let go yet");
+    assert!(!e.store.messages(&old).unwrap().messages.is_empty(), "its mail is still here");
+    let (asked, got, ..) = add(&e, &mut Settings::default()).await;
+    assert_eq!(got, asked, "it was on its way out");
+}
+
+/// The Keychain refuses the new sign-in under the old id, and then Fini quits after it
+/// was put there and before the rest: the sign-in is there, and there is one account.
+#[tokio::test]
+async fn prv_29_a_sign_in_that_is_cut_off_is_not_lost() {
+    use fini_core::secret::{SecretKey, SecretStoreError, SecretValue};
+    /// `put` refuses, or `delete` does, as if Fini had ended before it.
+    struct Fails(Arc<dyn SecretStore>, &'static str);
+    impl SecretStore for Fails {
+        fn get(&self, k: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError> {
+            self.0.get(k)
+        }
+        fn put(&self, k: &SecretKey, v: &SecretValue) -> Result<(), SecretStoreError> {
+            if self.1 == "put" { Err(SecretStoreError::Platform("locked".into())) } else { self.0.put(k, v) }
+        }
+        fn delete(&self, k: &SecretKey) -> Result<bool, SecretStoreError> {
+            if self.1 == "delete" { Err(SecretStoreError::Platform("locked".into())) } else { self.0.delete(k) }
+        }
+        fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
+            self.0.keys()
+        }
+    }
+    let e = env().await;
+    let token = |id: &fini_core::AccountId| e.secrets.get(&fini_sync::google_refresh_token_key(id)).unwrap().map(|t| t.expose().to_vec());
+    let (_, old, ..) = add(&e, &mut Settings::default()).await;
+    let before = token(&old);
+    let (shared, _w) = window();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    let compose = fini_app::compose::engine(&shared);
+    let mut settings = Settings::default();
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, &settings);
+    let form = flow.form_mut().unwrap().clone();
+    let new = token(&asked);
+    assert!(new.is_some() && new != before);
+    let with = |what| Connector { secrets: Arc::new(Fails(e.secrets.clone(), what)), ..e.connector.clone() };
+    for _ in 0..2 {
+        accounts::commit(&form, &with("put"), &mut settings, &integ.hub, &compose).unwrap_err();
+        assert!(settings.accounts.is_empty(), "nothing is added");
+        assert!(token(&asked) == new && token(&old) == before, "both sign-ins are where they were");
+    }
+    // Confirm again; Fini ends before Settings is saved.
+    assert_eq!(accounts::commit(&form, &with("delete"), &mut settings.clone(), &integ.hub, &compose).unwrap(), old);
+    assert_eq!(token(&old), new, "the new sign-in");
+    assert!(token(&asked).is_some());
+    let (_, got, ..) = add(&e, &mut settings).await;
+    assert!(token(&asked).is_none(), "the next start, or try, deletes the copy");
+    assert_eq!((got, settings.accounts.len()), (old.clone(), 1));
+    assert!(token(&old).is_some());
+}
+
+/// Mine or client starts as it was for an account that comes back, and the person's
+/// answer counts.
+#[tokio::test]
+async fn prv_29_the_form_starts_with_the_earlier_choice() {
+    let e = env().await;
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let (shared, _w) = window();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    let compose = fini_app::compose::engine(&shared);
+    for (starts, answer) in [(Ownership::Mine, Ownership::Client), (Ownership::Client, Ownership::Mine), (Ownership::Mine, Ownership::Mine)] {
+        let mut settings = Settings::default();
+        let mut flow = AddAccount::new();
+        let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+        flow.signed_in(accounts::sign_in(&e.connector, asked).await, &settings);
+        let form = flow.form_mut().unwrap();
+        assert_eq!(form.ownership, starts);
+        form.ownership = answer;
+        let id = accounts::commit(&form.clone(), &e.connector, &mut settings, &integ.hub, &compose).unwrap();
+        assert_eq!(settings.account(id.as_str()).unwrap().ownership(), answer);
+    }
+}
+
+/// The address and the provider have to be the same, and no account gets another's id.
+#[tokio::test]
+async fn prv_29_only_the_same_account_comes_back() {
+    let e = env().await;
+    let put = |id: &str, at: &str, kind| e.store.upsert_account(&fini_core::Account::new(fini_core::AccountId::new(id), at, kind, Ownership::Mine)).unwrap();
+    put("other-kind", "pat@example.com", ProviderKind::Microsoft);
+    put("other-address", "pat@example.org", ProviderKind::Gmail);
+    put("no-address", "", ProviderKind::Gmail);
+    let (asked, first, mut integ, shared) = add(&e, &mut Settings::default()).await;
+    assert_eq!(first, asked);
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &first)).await;
+    // Two of the same address: the one with the mail, also if it was written otherwise.
+    put("a-empty", "Pat@Example.com", ProviderKind::Gmail);
+    put("z-empty", "PAT@example.com", ProviderKind::Gmail);
+    let mut settings = Settings::default();
+    assert_eq!(add(&e, &mut settings).await.1, first);
+    assert_eq!(add(&e, &mut settings).await.1.as_str(), "a-empty", "the first is in Settings now");
+}

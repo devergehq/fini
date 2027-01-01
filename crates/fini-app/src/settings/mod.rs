@@ -75,6 +75,9 @@ pub struct Settings {
     pub removing: Vec<Leaving>,
     /// Top-level keys this version does not know; preserved, ignored.
     pub extra: Extra,
+    /// Not in the file: there is one, and it can't be opened (D257). Until it can, an
+    /// account that is not here is not gone: nothing of it is sent, changed or cleaned up.
+    pub unopened: bool,
 }
 
 impl Default for Settings {
@@ -101,6 +104,7 @@ impl Default for Settings {
             advanced: Advanced::default(),
             removing: vec![],
             extra: Extra::new(),
+            unopened: false,
         }
     }
 }
@@ -117,7 +121,10 @@ impl Settings {
     /// Settings from `dir`: of a damaged file what can be read (D257), and the defaults
     /// for the rest, or for all of it when the file is missing or can't be opened.
     pub fn load(dir: &Path) -> Settings {
-        let Ok(bytes) = std::fs::read(Self::path_in(dir)) else { return Settings::default() };
+        let bytes = match std::fs::read(Self::path_in(dir)) {
+            Ok(b) => b,
+            Err(e) => return Settings { unopened: e.kind() != std::io::ErrorKind::NotFound, ..Settings::default() },
+        };
         Self::parse_bytes(&bytes).unwrap_or_else(|| rescue::settings(&bytes))
     }
 
@@ -230,7 +237,7 @@ impl Settings {
             cur = obj.entry(part.to_string()).or_insert_with(|| Value::Object(Default::default()));
         }
         let next: Settings = serde_json::from_value(tree).map_err(|e| format!("{key}: {e}"))?;
-        *self = next.normalised();
+        *self = Settings { unopened: self.unopened, ..next.normalised() };
         Ok(())
     }
 
@@ -489,6 +496,7 @@ impl<'de> Deserialize<'de> for Settings {
             advanced: f.advanced,
             removing: f.removing,
             extra: f.extra,
+            unopened: false,
         };
         Ok(s)
     }

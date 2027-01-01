@@ -296,6 +296,28 @@ impl Store {
         })
     }
 
+    /// The accounts that are or were at this address, the one with the most mail first.
+    pub fn accounts_at(&self, address: &str, provider: ProviderKind) -> Result<Vec<Account>, StoreError> {
+        let mut at: Vec<Account> = self.accounts()?;
+        at.retain(|a| a.provider == provider && !a.email.is_empty() && a.email.eq_ignore_ascii_case(address));
+        if at.len() > 1 {
+            let count = |a: &Account| self.read(|c| Ok(c.query_row("SELECT count(*) FROM messages WHERE account_id=?1", params![a.id.as_str()], |r| r.get::<_, i64>(0))?));
+            let mut counted = at.into_iter().map(|a| Ok((count(&a)?, a))).collect::<Result<Vec<_>, StoreError>>()?;
+            counted.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            at = counted.into_iter().map(|(_, a)| a).collect();
+        }
+        Ok(at)
+    }
+
+    /// The account is on its way out: nobody gets it back by its address.
+    pub fn forget_address(&self, account: &AccountId) -> Result<(), StoreError> {
+        let a = account.clone();
+        self.writer.call(move |c| {
+            c.execute("UPDATE accounts SET email='' WHERE id=?1", params![a.as_str()])?;
+            Ok(())
+        })
+    }
+
     // ---- messages ----
 
     /// Insert or replace a message, its labels and its search entry in one

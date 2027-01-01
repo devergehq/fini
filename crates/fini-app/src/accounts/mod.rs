@@ -110,6 +110,8 @@ pub struct SignedIn {
     pub account: AccountId,
     pub address: String,
     pub display_name: String,
+    /// What the store has at this address.
+    pub stored: Vec<fini_core::Account>,
 }
 
 /// The add-account sheet's state.
@@ -208,9 +210,11 @@ impl AddAccount {
                 // The account's name is its label ("Deverge"), not the sender's
                 // name: the sidebar and the reader's chip show it (D158).
                 let name = crate::settings::accounts::default_name(&s.address);
+                // As it was, for an account that comes back. The person confirms it.
+                let ownership = lost(&s.stored, settings).map_or(Ownership::Mine, |a| a.ownership);
                 let used: Vec<u8> = settings.accounts.iter().map(|a| a.color).collect();
                 let colour = (1..=8).find(|c| !used.contains(c)).unwrap_or(1);
-                self.go(Step::Confirm(ConfirmForm { account: s.account, address: s.address, name, colour, ownership: Ownership::Mine }));
+                self.go(Step::Confirm(ConfirmForm { account: s.account, address: s.address, name, colour, ownership }));
             }
             Err(e) => self.go(Step::Failed(e)),
         }
@@ -276,12 +280,14 @@ fn spec(c: &Connector, account: &AccountId, address: &str, calendar_granted: boo
 /// runtime; hand the result to [`AddAccount::signed_in`].
 pub fn sign_in(c: &Connector, account: AccountId) -> impl std::future::Future<Output = Result<SignedIn, String>> + Send + 'static {
     let parts = spec(c, &account, "", false).and_then(|s| google_account_parts(s).map_err(|e| e.to_string()));
+    let store = c.wipe.clone();
     async move {
         let parts = parts?;
         parts.auth.reauthenticate().await.map_err(|e| format!("Sign-in did not finish: {e:?}"))?;
         let aliases = parts.provider.list_send_as().await.map_err(|e| format!("Could not read the account's address: {e:?}"))?;
         let primary = aliases.iter().find(|a| a.is_primary).or(aliases.first()).ok_or("The account has no address")?;
-        Ok(SignedIn { account, address: primary.email.clone(), display_name: primary.display_name.clone().unwrap_or_default() })
+        let stored = store.and_then(|s| s.accounts_at(&primary.email, ProviderKind::Gmail).ok()).unwrap_or_default();
+        Ok(SignedIn { account, address: primary.email.clone(), display_name: primary.display_name.clone().unwrap_or_default(), stored })
     }
 }
 
@@ -307,7 +313,13 @@ fn now_ms() -> i64 {
 
 /// Confirm: write the account into Settings, hand it to the integration
 /// (which starts syncing it) and register it with compose. The sheet closes.
-pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &Hub, compose: &EngineRef) -> Result<(), String> {
+/// Returns the id it has: its old one, if the address was here before (D260).
+pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &Hub, compose: &EngineRef) -> Result<AccountId, String> {
+    if settings.unopened {
+        // It may be there already, or on its way out.
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
+    }
+    let form = &ConfirmForm { account: as_before(form, c, settings)?, ..form.clone() };
     let id = form.account.as_str().to_string();
     if settings.account(&id).is_none() {
         settings.add_account(&id, ProviderKind::Gmail, &form.address, &form.name, form.ownership);
@@ -316,7 +328,59 @@ pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &
     let calendar = settings.account(&id).is_some_and(|a| a.calendar_access);
     let parts = google_account_parts(spec(c, &form.account, &form.address, calendar)?).map_err(|e| e.to_string())?;
     let send = Arc::new(fini_send::GmailSendProvider::with_base_url(parts.tokens.api_base(), Arc::new(SendTokens(parts.tokens.clone()))));
-    connect(&form.account, settings, hub, compose, Linked { provider: parts.provider, auth: parts.auth, store: c.store.clone(), clock: c.clock.clone(), send, calendar: Some(parts.calendar) })
+    connect(&form.account, settings, hub, compose, Linked { provider: parts.provider, auth: parts.auth, store: c.store.clone(), clock: c.clock.clone(), send, calendar: Some(parts.calendar) })?;
+    remember_address(c, settings, &form.account);
+    if let Err(e) = delete_copy(c, settings, &form.account, &form.account) {
+        tracing::warn!(account = %form.account.as_str(), error = %e, "accounts: a second copy of its sign-in is still in the Keychain");
+    }
+    Ok(form.account.clone())
+}
+
+/// Of the accounts that the store has at an address, the one Settings lost
+/// (D257). Never one that is being removed.
+fn lost<'a>(at: &'a [fini_core::Account], settings: &Settings) -> Option<&'a fini_core::Account> {
+    at.iter().find(|a| settings.account(a.id.as_str()).is_none() && !settings.removing.iter().any(|r| r.id == a.id.as_str()))
+}
+
+/// The id for an account that is being added. One that Settings lost gets its
+/// old id back, and the new sign-in goes there. If that can't be saved nothing
+/// is added, and the sign-in stays where it is for the next try.
+fn as_before(form: &ConfirmForm, c: &Connector, settings: &Settings) -> Result<AccountId, String> {
+    let new = &form.account;
+    let Some(store) = c.wipe.as_ref().filter(|_| settings.account(new.as_str()).is_none()) else { return Ok(new.clone()) };
+    let at = store.accounts_at(&form.address, ProviderKind::Gmail).map_err(|e| e.to_string())?;
+    let Some(old) = lost(&at, settings).map(|a| &a.id).filter(|old| *old != new) else { return Ok(new.clone()) };
+    let (from, to) = (fini_sync::google_refresh_token_key(new), fini_sync::google_refresh_token_key(old));
+    if let Some(token) = c.secrets.get(&from).map_err(|e| e.to_string())? {
+        // Noted first, so that the copy goes at the next start if it can't now.
+        delete_copy(c, settings, old, new)?;
+        store.put_states(old, vec![(SIGN_IN_COPY.into(), Some(new.as_str().into()))]).map_err(|e| e.to_string())?;
+        c.secrets.put(&to, &token).map_err(|e| e.to_string())?;
+    }
+    tracing::info!(account = %old.as_str(), "accounts: added again, it has its mail back");
+    Ok(old.clone())
+}
+
+/// The id under which a second copy of an account's sign-in may still be.
+const SIGN_IN_COPY: &str = "sign_in.copy";
+
+/// Delete that copy, if there is one. Not the one at `new`, which is the
+/// sign-in itself until it is moved.
+fn delete_copy(c: &Connector, settings: &Settings, account: &AccountId, new: &AccountId) -> Result<(), String> {
+    let Some(id) = c.store.saved_state(account, SIGN_IN_COPY)?.and_then(|b| String::from_utf8(b).ok()).filter(|id| id != new.as_str()) else { return Ok(()) };
+    if settings.account(&id).is_none() {
+        c.secrets.delete(&fini_sync::google_refresh_token_key(&AccountId::new(id))).map_err(|e| e.to_string())?;
+    }
+    c.store.save_state(account, SIGN_IN_COPY, None)
+}
+
+/// The store has each account's address beside its id.
+fn remember_address(c: &Connector, settings: &Settings, account: &AccountId) {
+    let (Some(store), Some(a)) = (&c.wipe, settings.core_account(account.as_str())) else { return };
+    let kept = store.accounts().and_then(|all| if all.contains(&a) { Ok(()) } else { store.upsert_account(&a) });
+    if let Err(e) = kept {
+        tracing::warn!(account = %account.as_str(), error = %e, "accounts: its address is not in the store");
+    }
 }
 
 /// What an account syncs and sends through: Google's (`commit`) or the
@@ -403,6 +467,9 @@ pub fn remove_within(
             let _ = c.secrets.delete_account(&account);
             return Ok(None);
         };
+        if let Err(e) = store.forget_address(&account) {
+            tracing::warn!(account = %account.as_str(), error = %e, "account removal: its address is still in the store");
+        }
         if !hub.let_go(&account, wait).await {
             // Sync is held up, on the network perhaps. The removal goes on,
             // and what that pass still writes goes when it ends.

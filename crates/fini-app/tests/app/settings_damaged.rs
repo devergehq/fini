@@ -174,3 +174,18 @@ fn set_04_an_invalid_hand_edit_is_set_aside_before_the_next_change() {
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(Settings::load(dir.path()).accounts, full().accounts);
 }
+
+/// A change that can't be written stays, and is written as soon as it can be.
+#[test]
+fn set_04_a_change_that_could_not_be_saved_is_saved_later() {
+    let dir = tempfile::tempdir().unwrap();
+    full().save(dir.path()).unwrap();
+    let (mut st, mut s) = SettingsStore::open(dir.path());
+    let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    assert!(st.set(&mut s, "view.footer", json!(false), NOW).is_err());
+    assert!(!st.sync(&mut s, NOW).wrote);
+    mode(0o700);
+    assert!(!s.footer && st.sync(&mut s, NOW).wrote);
+    assert!(!Settings::load(dir.path()).footer);
+}

@@ -256,14 +256,19 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
     let shared = app::shared(cx);
     // Signature images live beside settings.json (D175).
     crate::compose::engine(&shared).borrow_mut().set_signature_images(crate::compose::sig_images::SigImages::new(crate::compose::sig_images::dir_for(&dir)));
-    let store = {
+    let (store, opened) = {
         let mut s = shared.borrow_mut();
         let (st, loaded) = SettingsStore::open(&dir);
-        if Settings::path_in(&dir).exists() {
+        let opened = s.settings.unopened && !loaded.unopened;
+        // The launch may have read it, and now it can't be opened: what was read counts.
+        if Settings::path_in(&dir).exists() && !loaded.unopened {
             s.settings = loaded;
         }
-        st
+        (st, opened)
     };
+    if opened {
+        connect_accounts(&shared);
+    }
     let preview: PreviewSource = Rc::new(|_| (Pipeline::shipped(), vec![], now_ms()));
     cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview, unsaved: vec![] });
     cx.spawn(async move |cx| loop {
@@ -271,6 +276,14 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
         let _ = cx.update(poll);
     })
     .detach();
+}
+
+/// settings.json could not be opened at the launch, so it connected no account.
+fn connect_accounts(shared: &SharedRef) {
+    if let (Some(c), Some(hub)) = (crate::accounts::connector(), crate::integration::runtime::hub()) {
+        let settings = shared.borrow().settings.clone();
+        crate::accounts::reconnect_all(&c, &settings, &hub, &crate::compose::engine(shared));
+    }
 }
 
 /// One poll: sync the model and the file, then redraw every window if anything changed.
@@ -284,6 +297,9 @@ pub fn poll(cx: &mut App) {
     app::menus_follow(cx);
     let banner_before = store.borrow().banner.clone();
     let out = store.borrow_mut().sync(&mut shared.borrow_mut().settings, now_ms());
+    if out.opened {
+        connect_accounts(&shared);
+    }
     if out.reloaded || out.wrote || store.borrow().banner != banner_before {
         cx.refresh_windows();
     }
@@ -2423,15 +2439,14 @@ impl SettingsView {
             return cx.notify();
         };
         let compose = crate::compose::engine(&self.shared);
-        let mut ok = false;
+        let mut added = None;
         self.edit(cx, |s| {
-            crate::accounts::commit(&form, &c, s, &hub, &compose)?;
-            ok = true;
+            added = Some(crate::accounts::commit(&form, &c, s, &hub, &compose)?);
             Ok(())
         });
-        if ok {
+        if let Some(id) = added {
             self.adding = None;
-            self.selected_account = Some(form.account.as_str().to_string());
+            self.selected_account = Some(id.to_string());
         }
         cx.notify();
     }
