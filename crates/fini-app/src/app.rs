@@ -18,7 +18,7 @@ use crate::views::main::model::{Request, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use fini_platform::appevents::{AppEvent, NativeWindow};
 use gpui::{
-    point, px, size, Action, AnyWindowHandle, App, AppContext, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TaskExt, TitlebarOptions, Window,
+    point, px, size, Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TaskExt, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
 use std::time::Instant;
@@ -57,6 +57,13 @@ fn hide_action(id: &str) -> Option<HideApp> {
     }
 }
 
+/// Fini › Quit Fini (`app.quit`). An action of its own, as [`HideApp`] is:
+/// one listener for every [`RunCommand`] would offer the other items too in
+/// windows that do nothing with them (D251).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fini, no_json)]
+pub struct QuitApp;
+
 /// A context no element ever declares: bindings in it only label menus.
 pub const MENU_ONLY_CONTEXT: &str = "FiniMenuOnly";
 
@@ -68,6 +75,8 @@ pub const TRAFFIC_LIGHT_SIZE: f32 = 14.0;
 pub struct FiniGlobal {
     pub shared: SharedRef,
     pub last_menus: Option<Vec<menus::BuiltMenu>>,
+    /// What `last_menus` was built from, but for the keys.
+    pub menus_of: Option<(menus::model::MenuState, menus::Dynamic)>,
     pub menu_keys: Vec<(String, String)>,
     /// The last viewer window closed, as relaunch would save it: a Dock
     /// click reopens it as it was (D173).
@@ -91,8 +100,14 @@ pub fn init(cx: &mut App, shared: SharedRef) {
     crate::icons::register_fonts(cx);
     // Held, queued and overdue sends are ticked by the app, not by drawing (D168).
     crate::views::compose::start_ticker(cx, &shared);
-    cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
+    cx.set_global(FiniGlobal { shared, last_menus: None, menus_of: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
     cx.on_action(|a: &HideApp, cx| if a.others { cx.hide_other_apps() } else { cx.hide() });
+    // Not from inside the window that had the key.
+    cx.on_action(|_: &QuitApp, cx| {
+        cx.defer(|cx| {
+            crate::compose::quit::ask(cx);
+        });
+    });
     cx.intercept_keystrokes(|ev, window, cx| {
         let Some(Some(view)) = window.root::<MainView>() else { return };
         if keys_go_on(&view, &ev.keystroke, cx) || view.update(cx, |v, cx| press(v, &ev.keystroke, window, cx)) {
@@ -531,6 +546,8 @@ fn gpui_item(i: &BuiltItem) -> MenuItem {
     let title = i.display_title();
     let item = if let Some(hide) = hide_action(&id).filter(|_| i.enabled) {
         MenuItem::action(title, hide)
+    } else if id == "app.quit" && i.enabled {
+        MenuItem::action(title, QuitApp)
     } else if i.enabled {
         MenuItem::action(title, RunCommand { id, arg })
     } else {
@@ -574,6 +591,9 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
         if let Some(hide) = hide_action(&id) {
             return KeyBinding::new(k, hide, Some(MENU_ONLY_CONTEXT));
         }
+        if id == "app.quit" {
+            return KeyBinding::new(k, QuitApp, Some(MENU_ONLY_CONTEXT));
+        }
         KeyBinding::new(k, RunCommand { id, arg }, Some(MENU_ONLY_CONTEXT))
     }));
     cx.global_mut::<FiniGlobal>().menu_keys = sig;
@@ -582,8 +602,10 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
 /// Rebuild the menu bar and Dock menu from a window's state, if changed.
 pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     model.shared.borrow_mut().windows_open = cx.windows().len();
-    let state = model.menu_state();
-    let dynamic = model.dynamic();
+    put_menus(cx, model.menu_state(), model.dynamic());
+}
+
+fn put_menus(cx: &mut App, state: menus::model::MenuState, dynamic: menus::Dynamic) {
     let shared = shared(cx);
     let built = {
         let s = shared.borrow();
@@ -600,7 +622,26 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     cx.set_menus(gm);
     let dock: Vec<MenuItem> = menus::dock(&state, &dynamic).iter().map(gpui_item).collect();
     cx.set_dock_menu(dock);
-    cx.global_mut::<FiniGlobal>().last_menus = Some(built);
+    let g = cx.global_mut::<FiniGlobal>();
+    g.last_menus = Some(built);
+    g.menus_of = Some((state, dynamic));
+}
+
+/// The shortcuts changed: the menu bar has the new ones at once, whichever
+/// window is in front, and with none open (REQ-MNU-05).
+pub fn use_keymap(cx: &mut App, keymap: Keymap, issues: Vec<crate::keymap::user::KeymapIssue>) {
+    let shared = shared(cx);
+    {
+        let mut s = shared.borrow_mut();
+        s.keymap = keymap;
+        s.keymap_issues = issues;
+    }
+    let g = cx.global_mut::<FiniGlobal>();
+    g.last_menus = None;
+    if let Some((state, dynamic)) = g.menus_of.take() {
+        put_menus(cx, state, dynamic);
+    }
+    cx.refresh_windows();
 }
 
 /// Fini came to the front: the default mail app may have changed meanwhile.
@@ -812,6 +853,44 @@ pub fn bring_forward(cx: &mut App, h: WindowHandle<MainView>, why: &'static str)
     cx.activate(true);
 }
 
+/// Whether a main window is on its way ([`show_main`]).
+pub fn main_is_opening(cx: &App) -> bool {
+    cx.try_global::<FiniGlobal>().is_some_and(|g| g.reopening)
+}
+
+/// The Dock's Quit, and a quit that another app asks for, ask what ⌘Q asks
+/// (D251). A log out, a restart and a shutdown are not asked about.
+pub fn answer_quits(cx: &mut App) {
+    let cx = cx.to_async();
+    fini_platform::appevents::answer_quits(move || macos_asks(&cx));
+}
+
+/// macOS asks whether Fini may end. Should it do so while GPUI is in the middle
+/// of an update, the answer is no, and Fini quits by itself once that is over.
+pub fn macos_asks(cx: &AsyncApp) -> bool {
+    if is_free(cx) {
+        return cx.update(crate::compose::quit::may_end);
+    }
+    tracing::info!("quit: macOS asks during an update; Fini quits after it");
+    cx.spawn(async move |cx| {
+        while !is_free(cx) {
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+        }
+        cx.update(|cx| {
+            crate::compose::quit::ask(cx);
+        });
+    })
+    .detach();
+    false
+}
+
+/// Whether [`AsyncApp::update`] would work now: inside another update it
+/// panics. An update of a window that does not exist only says what is wrong.
+fn is_free(cx: &AsyncApp) -> bool {
+    let nowhere = WindowHandle::<MainView>::new(gpui::WindowId::from(u64::MAX));
+    cx.clone().update_window(nowhere.into(), |_, _, _| ()).is_err_and(|e| e.to_string() == "window not found")
+}
+
 /// Hear what macOS says about the app's windows and GPUI does not pass on.
 pub fn watch_app_events(cx: &mut App) {
     use futures::StreamExt;
@@ -893,16 +972,7 @@ pub fn watch_keymap(cx: &mut App, mut file: KeymapFile) {
         };
         if file.poll() || preset_changed {
             let (keymap, issues) = (file.keymap.clone(), file.issues.clone());
-            let _ = cx.update(|cx| {
-                let shared = shared(cx);
-                {
-                    let mut s = shared.borrow_mut();
-                    s.keymap = keymap;
-                    s.keymap_issues = issues;
-                }
-                cx.global_mut::<FiniGlobal>().last_menus = None;
-                cx.refresh_windows();
-            });
+            let _ = cx.update(|cx| use_keymap(cx, keymap, issues));
         }
     })
     .detach();

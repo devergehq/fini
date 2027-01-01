@@ -1912,10 +1912,13 @@ fn cmp_38_a_quit_from_sync_activity_asks() {
     m.r.cx.run_until_parked();
     let win = m.r.cx.windows().into_iter().find(|w| w.downcast::<fini_app::views::activity::SyncActivityView>().is_some()).unwrap();
     let mut c = VisualTestContext::from_window(win, &mut m.r.cx);
-    c.dispatch_action(fini_app::app::RunCommand { id: "app.quit".into(), arg: None });
+    c.dispatch_action(fini_app::app::QuitApp);
     c.run_until_parked();
     m.stays();
 }
 
 #[path = "draft_reading.rs"]
 mod draft_reading;
+
+#[path = "quit_anywhere.rs"]
+mod quit_anywhere;

@@ -125,7 +125,7 @@ pub fn before_quit(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wa
 fn keep_and_save(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wait: Duration) -> std::io::Result<()> {
     let eng = super::engine(shared);
     // Before the drafts, which may have to wait for Gmail.
-    eng.borrow_mut().save_again();
+    save_outbox(&eng);
     gather(cx, shared, &eng);
     let first = eng.borrow_mut().keep_unsaved();
     if eng.borrow().unsaved().is_empty() {
@@ -147,26 +147,109 @@ fn keep_and_save(cx: &mut gpui::App, shared: &SharedRef, results: &Results, wait
     first.or(last)
 }
 
-/// Quit, unless a message waits that the Outbox's file does not have: then
-/// Fini asks first (REQ-CMP-38). Or unless an unsaved draft can be kept
-/// nowhere: then it says so. Returns whether it quits. Not from inside a
-/// window's update.
+/// An Outbox whose last save failed is saved again: the first step of
+/// whatever comes before the end of Fini.
+fn save_outbox(eng: &EngineRef) {
+    eng.borrow_mut().save_again();
+}
+
+/// Say `line` in the main windows' banner, once.
+fn say(shared: &SharedRef, line: String) {
+    if !shared.borrow().mailbox.notices.contains(&line) {
+        crate::views::main::model::notice(shared, line);
+    }
+}
+
+/// What a quit asks before anything else: about a draft whose own question is
+/// open (REQ-CMP-55), else about a message that waits (REQ-CMP-38). Returns
+/// whether it asks. Asked again, it is the same question.
+pub(super) fn asks(shared: &SharedRef, eng: &EngineRef) -> bool {
+    let drafts = eng.borrow().asking();
+    if !drafts.is_empty() {
+        eng.borrow_mut().focus_requests.extend(drafts);
+        say(shared, DRAFT_ASKS.into());
+        return true;
+    }
+    save_outbox(eng);
+    let asks = eng.borrow_mut().ask_to_quit();
+    asks
+}
+
+/// Every quit begins here, whichever window is in front, and with none open
+/// (D251). In a mail window [`asks`] and [`quit`] are its two halves. Returns
+/// whether Fini quits. Not from inside a window's update.
+pub fn ask(cx: &mut gpui::App) -> bool {
+    let ends = may_end(cx);
+    if ends {
+        end(cx);
+    }
+    ends
+}
+
+/// Whether Fini may end now: nothing is left to ask, and every draft is kept.
+/// If not, what is asked is in front.
+pub fn may_end(cx: &mut gpui::App) -> bool {
+    let shared = crate::app::shared(cx);
+    let eng = super::engine(&shared);
+    let draft = !eng.borrow().asking().is_empty();
+    if asks(&shared, &eng) {
+        show(cx, &eng, draft);
+        return false;
+    }
+    ready(cx)
+}
+
+/// Go on with a quit whose question is answered, or that had none. It still
+/// asks if a message waits that the Outbox's file does not have, and says so
+/// if an unsaved draft can be kept nowhere. Returns whether it quits. Not from
+/// inside a window's update.
 pub fn quit(cx: &mut gpui::App) -> bool {
+    let ends = ready(cx);
+    if ends {
+        end(cx);
+    }
+    ends
+}
+
+/// End Fini. macOS asks once more whether it may, and is not kept waiting.
+pub fn end(cx: &mut gpui::App) {
+    fini_platform::appevents::ending();
+    cx.quit();
+}
+
+/// Bring what the quit asks to the front: the `draft`'s own window, or a mail
+/// window, as each of them shows the question about a message.
+fn show(cx: &mut gpui::App, eng: &EngineRef, draft: bool) {
+    let mail: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<MainView>()).collect();
+    let front = cx.active_window();
+    let mail_in_front = front.and_then(|w| w.downcast::<MainView>()).is_some();
+    tracing::info!(draft, window_in_front = front.is_some(), mail_in_front, "quit: asking");
+    // Another app may be in front, as when the Dock asks.
+    cx.activate(true);
+    if !(mail_in_front || draft && !mail.is_empty()) {
+        let why = "a quit asks about a message";
+        match mail.first() {
+            Some(h) if crate::app::viewer_windows(cx).is_empty() => crate::app::bring_forward(cx, *h, why),
+            _ => crate::app::show_main(cx, why),
+        }
+    }
+    cx.refresh_windows();
+    // The ticker brings the draft's window.
+    eng.borrow().wake();
+}
+
+fn ready(cx: &mut gpui::App) -> bool {
     let shared = crate::app::shared(cx);
     let eng = super::engine(&shared);
     let as_drafts = eng.borrow().quit == Some(QuitState::AsDrafts);
+    save_outbox(&eng);
     let asks = {
         let mut e = eng.borrow_mut();
-        e.save_again();
         !as_drafts && e.save_failed && e.ask_to_quit()
     };
     if asks {
         tracing::info!("quit: a message waits and the Outbox is not saved; asking");
-        // Every mail window shows the question.
-        if cx.active_window().and_then(|w| w.downcast::<MainView>()).is_none() {
-            crate::app::show_main(cx, "a quit asks about a message");
-        }
-        cx.refresh_windows();
+        show(cx, &eng, false);
         return false;
     }
     gather(cx, &shared, &eng);
@@ -187,21 +270,43 @@ pub fn quit(cx: &mut gpui::App) -> bool {
     }
     // macOS ends Fini a moment later: a mail link may still come.
     crate::launch::links::ending(cx);
-    cx.quit();
     true
 }
 
+pub const DRAFT_ASKS: &str = "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.";
 pub const REFUSED: &str = "Fini did not quit";
 pub const REFUSED_WHY: &str = "A draft is not saved: Fini could not reach Gmail, and could not write to this Mac's disk. Free some space or go online, then quit again.";
 
+/// The window with the alert that Fini did not quit, while it is open.
+struct Refused(gpui::AnyWindowHandle);
+impl gpui::Global for Refused {}
+
 fn refuse(cx: &mut gpui::App) {
+    let open = cx.try_global::<Refused>().map(|r| r.0);
+    if open.is_some_and(|h| h.update(cx, |_, window, _| window.activate_window()).is_ok()) {
+        cx.activate(true);
+        return;
+    }
     let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<MainView>()) else {
-        crate::views::main::model::notice(&crate::app::shared(cx), format!("{REFUSED}. {REFUSED_WHY}"));
+        say(&crate::app::shared(cx), format!("{REFUSED}. {REFUSED_WHY}"));
         crate::app::show_main(cx, "a quit was refused");
         return;
     };
-    let _ = h.update(cx, |_, window, cx| {
+    cx.activate(true);
+    let answer = h.update(cx, |_, window, cx| {
         window.activate_window();
-        let _ = window.prompt(gpui::PromptLevel::Warning, REFUSED, Some(REFUSED_WHY), &["OK"], cx);
+        window.prompt(gpui::PromptLevel::Warning, REFUSED, Some(REFUSED_WHY), &["OK"], cx)
     });
+    let Ok(answer) = answer else { return };
+    cx.set_global(Refused(h.into()));
+    cx.spawn(async move |cx| {
+        // Also over when its window closes, and another may have one by then.
+        let _ = answer.await;
+        cx.update(|cx| {
+            if cx.try_global::<Refused>().is_some_and(|r| r.0 == h.into()) {
+                cx.remove_global::<Refused>();
+            }
+        });
+    })
+    .detach();
 }

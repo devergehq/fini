@@ -992,6 +992,8 @@ impl SettingsView {
             }
         }
         if self.recording.is_some() {
+            // The menu bar does not get the key too (D251).
+            cx.stop_propagation();
             if k.key == "escape" {
                 self.recording = None;
                 cx.notify();

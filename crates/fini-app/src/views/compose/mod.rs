@@ -368,6 +368,8 @@ fn bring_forward(cx: &mut gpui::App, shared: &crate::views::main::model::SharedR
                 v.model.requests.push(crate::views::main::model::Request::OpenCompose(Box::new(d)));
                 v.after_change(window, cx);
             });
+        } else if crate::app::main_is_opening(cx) {
+            eng.borrow_mut().focus_requests.push(id);
         }
     }
 }

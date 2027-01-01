@@ -28,6 +28,23 @@ pub fn watch(handler: impl Fn(AppEvent) + 'static) {
     let _ = handler;
 }
 
+/// Fini ends itself now: macOS is told yes without asking `may_end`.
+pub fn ending() {
+    #[cfg(target_os = "macos")]
+    mac::ENDING.set(true);
+}
+
+/// From now on `may_end` answers macOS when it wants to end Fini: the Dock's
+/// Quit, or another app that asks for it. Not at a log out, a restart or a
+/// shutdown, where a "no" would stop the Mac, and not after [`ending`]. It is
+/// called on the main thread, outside of GPUI, and answers at once.
+pub fn answer_quits(may_end: impl Fn() -> bool + 'static) {
+    #[cfg(target_os = "macos")]
+    mac::answer_quits(std::rc::Rc::new(may_end));
+    #[cfg(not(target_os = "macos"))]
+    let _ = may_end;
+}
+
 /// Whether the class `name` is one [`watch`] can hear Dock clicks through.
 #[cfg(target_os = "macos")]
 pub fn answers_dock_clicks(name: &std::ffi::CStr) -> bool {
@@ -82,19 +99,23 @@ mod mac {
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
     use objc2::{sel, MainThreadMarker};
     use objc2_app_kit::{
-        NSApplication, NSApplicationDidHideNotification, NSApplicationDidUnhideNotification, NSWindowDidDeminiaturizeNotification,
+        NSApplication, NSApplicationTerminateReply, NSApplicationDidHideNotification, NSApplicationDidUnhideNotification, NSWindowDidDeminiaturizeNotification,
         NSWindowDidMiniaturizeNotification,
     };
-    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter};
     use std::cell::{Cell, RefCell};
     use std::ptr::NonNull;
     use std::rc::Rc;
 
     type Handler = Rc<dyn Fn(AppEvent)>;
+    type MayEnd = Rc<dyn Fn() -> bool>;
+    type Terminate = unsafe extern "C-unwind" fn(NonNull<AnyObject>, Sel, *mut AnyObject) -> NSApplicationTerminateReply;
     type Reopen = unsafe extern "C-unwind" fn(NonNull<AnyObject>, Sel, *mut AnyObject, Bool) -> Bool;
 
     thread_local! {
         static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+        static MAY_END: RefCell<Option<MayEnd>> = const { RefCell::new(None) };
+        pub(super) static ENDING: Cell<bool> = const { Cell::new(false) };
         static ORIGINAL: Cell<Option<Reopen>> = const { Cell::new(None) };
     }
 
@@ -160,6 +181,63 @@ mod mac {
         }
     }
 
+    pub fn answer_quits(may_end: MayEnd) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let class = NSApplication::sharedApplication(mtm).delegate().map(|d| {
+            let d: &AnyObject = (*d).as_ref();
+            d.class()
+        });
+        if !class.is_some_and(|c| hear_quits(c, may_end)) {
+            tracing::warn!("quit: the Dock's Quit cannot be answered");
+        }
+    }
+
+    /// Give `class` an answer to "may the app end?". GPUI's has none, which
+    /// macOS takes for a yes. Whether `class` has it now.
+    pub(super) fn hear_quits(class: &AnyClass, may_end: MayEnd) -> bool {
+        MAY_END.with(|m| *m.borrow_mut() = Some(may_end));
+        // SAFETY: the selector's implementation, whose signature AppKit fixes:
+        // (id, SEL, NSApplication *) -> NSUInteger. A class that has a method
+        // of its own keeps it.
+        unsafe {
+            let ours: Imp = std::mem::transmute::<Terminate, Imp>(should_terminate);
+            objc2::ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), sel!(applicationShouldTerminate:), ours, c"Q@:@".as_ptr()).as_bool()
+        }
+    }
+
+    unsafe extern "C-unwind" fn should_terminate(_this: NonNull<AnyObject>, _: Sel, _app: *mut AnyObject) -> NSApplicationTerminateReply {
+        let event = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent();
+        if ENDING.get() || event.is_some_and(|e| the_mac_ends(&e)) {
+            return NSApplicationTerminateReply::TerminateNow;
+        }
+        let may_end = MAY_END.with(|m| m.borrow().clone());
+        // A panic must not reach AppKit, which called this.
+        let may = may_end.is_none_or(|f| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).unwrap_or_else(|_| {
+                tracing::error!("quit: could not find out whether Fini may end");
+                false
+            })
+        });
+        if may {
+            NSApplicationTerminateReply::TerminateNow
+        } else {
+            NSApplicationTerminateReply::TerminateCancel
+        }
+    }
+
+    /// `kAEQuitReason` (AERegistry.h): a log out, a restart and a shutdown
+    /// give a reason with the quit; the Dock gives none.
+    pub(super) const QUIT_REASON: u32 = u32::from_be_bytes(*b"why?");
+
+    pub(super) fn the_mac_ends(event: &NSAppleEventDescriptor) -> bool {
+        event.paramDescriptorForKeyword(QUIT_REASON).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_may_end(m: MayEnd) {
+        MAY_END.with(|c| *c.borrow_mut() = Some(m));
+    }
+
     #[cfg(test)]
     pub(super) fn set_handler(h: Handler) {
         HANDLER.with(|c| *c.borrow_mut() = Some(h));
@@ -213,5 +291,56 @@ mod tests {
         assert!(click(false));
         assert_eq!(heard.borrow().len(), 1, "with none showing GPUI calls on_reopen; it is not told twice");
         assert_eq!(GPUI.with(|g| g.borrow().clone()), [true, false], "GPUI's own answer always runs");
+    }
+
+    define_class!(
+        /// Has no say in a quit, as GPUI's delegate.
+        #[unsafe(super(NSObject))]
+        #[name = "FiniTestQuitDelegate"]
+        struct QuitDelegate;
+    );
+
+    #[test]
+    fn plt_12_macos_asks_before_it_ends_fini() {
+        use objc2_app_kit::NSApplicationTerminateReply as Reply;
+        let may = Rc::new(std::cell::Cell::new(false));
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let (m, a) = (may.clone(), asked.clone());
+        assert!(mac::hear_quits(QuitDelegate::class(), Rc::new(move || {
+            a.set(a.get() + 1);
+            m.get()
+        })));
+        // SAFETY: a plain NSObject subclass with no ivars, and the method's own types.
+        let end = || -> Reply {
+            unsafe {
+                let d: Retained<QuitDelegate> = msg_send![QuitDelegate::alloc(), init];
+                msg_send![&*d, applicationShouldTerminate: std::ptr::null_mut::<AnyObject>()]
+            }
+        };
+        assert_eq!(end(), Reply::TerminateCancel, "something is asked: Fini stays");
+        may.set(true);
+        assert_eq!(end(), Reply::TerminateNow);
+        assert_eq!(asked.get(), 2);
+        may.set(false);
+        ending();
+        assert_eq!(end(), Reply::TerminateNow, "Fini ends itself");
+        assert_eq!(asked.get(), 2, "and is not asked again");
+        mac::ENDING.set(false);
+
+        mac::set_may_end(Rc::new(|| panic!("already borrowed")));
+        assert_eq!(end(), Reply::TerminateCancel, "a panic stays out of AppKit");
+    }
+
+    #[test]
+    fn plt_12_a_log_out_is_told_from_the_docks_quit() {
+        use objc2_foundation::NSAppleEventDescriptor as Event;
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let quit = || Event::appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID(code(b"aevt"), code(b"quit"), None, -1, 0);
+        assert!(!mac::the_mac_ends(&quit()), "the Dock gives no reason");
+        for why in [b"logo", b"rlgo", b"rrst", b"rsdn", b"rest", b"shut"] {
+            let e = quit();
+            e.setParamDescriptor_forKeyword(&Event::descriptorWithEnumCode(code(why)), mac::QUIT_REASON);
+            assert!(mac::the_mac_ends(&e), "{}", String::from_utf8_lossy(why));
+        }
     }
 }

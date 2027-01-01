@@ -160,7 +160,8 @@ impl Run {
     }
 
     fn quit(self, how: Quit) {
-        let Run { mut cx, hanging, .. } = self;
+        let Run { mut cx, shared, integ, hub, hanging, store, .. } = self;
+        let data = store.paths().data_dir.clone();
         if how == Quit::Command {
             assert!(cx.update(fini_app::compose::quit::quit), "it quits");
             cx.run_until_parked();
@@ -175,6 +176,12 @@ impl Run {
             let _ = runtime::runtime().block_on(h);
         }
         runtime::uninstall();
+        drop((cx, shared, integ, hub, store));
+        // An account's turn stops at its next await, and the thread that writes the
+        // list of waiting changes at its end: they have the store until then. With a
+        // real quit they end with the process.
+        let free = fini_platform::lock::WriterLock::acquire_within(&data, Duration::from_secs(10), || {}).unwrap();
+        assert!(free.is_some(), "10 s after the quit something still holds the store");
     }
 }
 

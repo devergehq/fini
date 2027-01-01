@@ -43,6 +43,7 @@ fn start(cx: &mut App, lock: fini_platform::lock::WriterLock) {
         // An interactive copy (FINI_STAY=1) spells as the app does;
         // a capture keeps the fixed word list, so frames are stable.
         if req.stay {
+            app::answer_quits(cx);
             fini_app::platform::spelling::install(std::sync::Arc::new(fini_platform::spelling::PlatformSpellCheck(fini_platform::host())));
         }
         fini_app::design_capture::run(cx, started.shared, req, letters);
@@ -52,6 +53,7 @@ fn start(cx: &mut App, lock: fini_platform::lock::WriterLock) {
     // Dock clicks with only Settings or a compose window showing, and the
     // log lines for hidden and minimised windows (REQ-WIN-26).
     app::watch_app_events(cx);
+    app::answer_quits(cx);
     // Signatures: the editor is a WKWebView (D175), and a signature's own
     // remote logo is downloaded once, cookie-less, and kept (D183).
     fini_app::views::settings::sig_editor::use_webkit();
