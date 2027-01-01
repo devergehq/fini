@@ -173,11 +173,16 @@ pub async fn check(api: &dyn CalendarApi, a: &Ask) -> Result<bool, Kept> {
     }
 }
 
+const AGAIN_MS: i64 = 30_000;
+
 #[derive(Default)]
 struct Waiting {
     asks: BTreeMap<AccountId, Vec<Ask>>,
     /// Accounts not read since an answer had to wait.
     away: BTreeSet<AccountId>,
+    /// What waited at the last quit can't be read: it is not written over, and tried again
+    /// at this time.
+    unread: BTreeMap<AccountId, i64>,
     changes: u64,
 }
 
@@ -202,22 +207,43 @@ fn change<R>(a: &AccountId, f: impl FnOnce(&mut Vec<Ask>) -> R) -> R {
         let before = asks.clone();
         let out = f(asks);
         if *asks != before {
-            store(a, asks);
+            if !w.unread.contains_key(a) {
+                store(a, asks);
+            }
             w.changes += 1;
         }
         out
     })
 }
 
-/// Read what waited when Fini quit, once for each account.
-pub fn load(accounts: impl IntoIterator<Item = AccountId>) {
+/// Read what waited when Fini quit, once for each account. What can't be read is tried
+/// again every 30 s.
+pub fn load(accounts: impl IntoIterator<Item = AccountId>, now: i64) {
     let Some(s) = crate::storage::installed() else { return };
     for a in accounts {
         STATE.with_borrow_mut(|w| {
-            if w.asks.contains_key(&a) {
+            if w.unread.get(&a).map_or(w.asks.contains_key(&a), |at| (at - AGAIN_MS..*at).contains(&now)) {
                 return;
             }
-            let asks: Vec<Ask> = s.store.get_state(&a, WAITING).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let stored = match s.store.get_state(&a, WAITING) {
+                Ok(b) => b,
+                Err(e) => {
+                    if w.unread.insert(a, now + AGAIN_MS).is_none() {
+                        tracing::warn!(error = %e, "calendar: waiting answers not read; tried again");
+                    }
+                    return;
+                }
+            };
+            let mut asks: Vec<Ask> = stored.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            // What was answered meanwhile is newer.
+            if w.unread.remove(&a).is_some() {
+                let new = w.asks.remove(&a).unwrap_or_default();
+                asks.retain(|x| !new.iter().any(|n| (&n.calendar, &n.event) == (&x.calendar, &x.event)));
+                if !new.is_empty() {
+                    asks.extend(new);
+                    store(&a, &asks);
+                }
+            }
             if !asks.is_empty() {
                 w.away.insert(a.clone());
                 w.changes += 1;
@@ -232,6 +258,7 @@ pub fn forget(a: &AccountId) {
     STATE.with_borrow_mut(|w| {
         w.changes += u64::from(w.asks.remove(a).is_some_and(|x| !x.is_empty()));
         w.away.remove(a);
+        w.unread.remove(a);
     });
 }
 

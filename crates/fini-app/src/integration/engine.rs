@@ -545,14 +545,15 @@ pub struct Linked {
 type SharedNotifier = Arc<Mutex<Box<dyn Notifier>>>;
 
 impl Linked {
-    fn names(&self) -> HashMap<String, String> {
+    fn names(&self) -> fini_sync::store::Read<HashMap<String, String>> {
         self.store.label_names(&self.sync.account)
     }
 
     fn refresh_seen(&mut self, ids: &[String]) {
-        let names = self.names();
+        // What can't be read now is compared at the next load.
+        let Ok(names) = self.names() else { return };
         for id in ids {
-            if let Some(m) = self.store.message(&self.sync.account, id) {
+            if let Ok(Some(m)) = self.store.message(&self.sync.account, id) {
                 let labels = self.overlaid(id, labels_of(&m, &names));
                 self.seen.insert(id.clone(), labels);
             }
@@ -876,7 +877,8 @@ impl Integration {
         let own = vec![info.account.email.clone()];
         let mut sync = AccountSync::new(id.clone(), info.account.display_name.clone(), provider.clone(), store.clone(), auth, clock)
             .with_local_auth(self.dns.clone())
-            .with_raw_cache(self.hub.raw.clone());
+            .with_raw_cache(self.hub.raw.clone())
+            .with_address(info.account.email.clone());
         sync.set_poll_interval_ms(self.poll_ms.unwrap_or(fini_sync::NEVER_MS));
         self.hub.status.lock().unwrap().insert(id.clone(), sync.status().clone());
         self.hub.removed.lock().unwrap().remove(&id);
@@ -888,9 +890,13 @@ impl Integration {
         self.hub.aliases.lock().unwrap().remove(&id);
         self.stopped.remove(&id);
         // What still waits from before the last quit.
-        let names = store.label_names(&id);
         let mut pending = vec![];
-        for e in sync.waiting() {
+        let (names, waiting) = match (store.label_names(&id), sync.waiting()) {
+            (Ok(n), Ok(w)) => (n, w),
+            // It still waits in the outbox, and the rows have its labels.
+            _ => Default::default(),
+        };
+        for e in waiting {
             let (add, remove) = labels_in(&e.queued.op, &names);
             pending.extend(e.queued.op.message_ids.into_iter().map(|m| Pending { seq: e.seq, message: MessageId::new(m), add: add.clone(), remove: remove.clone(), since_accepted: 0 }));
         }
@@ -1151,16 +1157,27 @@ impl Integration {
             Ok(rows) => rows.into_iter().map(|(k, _)| k[super::saved::LABELS_PREFIX.len()..].to_string()).collect(),
             Err(why) => return tracing::warn!(account = %id.as_str(), %why, "triage state: saved labels not handed over yet"),
         };
-        let names = l.names();
+        let (names, listed) = match (l.names(), l.store.messages(id)) {
+            (Ok(n), Ok(m)) => (n, m),
+            (Err(why), _) | (_, Err(why)) => return tracing::debug!(account = %id.as_str(), %why, "triage state: saved labels not handed over yet"),
+        };
         let decisions = |m: &MessageMeta| labels_of(m, &names).into_iter().filter(is_decision).collect::<BTreeSet<_>>();
-        let there: HashMap<String, BTreeSet<Label>> = l.store.messages(id).iter().map(|m| (m.provider_message_id.clone(), decisions(m))).collect();
+        let there: HashMap<String, BTreeSet<Label>> = listed.messages.iter().map(|m| (m.provider_message_id.clone(), decisions(m))).collect();
+        // Of a message that can't be read the labels go without a look at what is there:
+        // all it has here, and none of the others.
+        let every: BTreeSet<Label> = names.values().map(|n| Label::parse(n)).filter(is_decision).collect();
+        let unread = |m: &MessageId| listed.incomplete && !there.contains_key(m.as_str()) && l.store.held(id, m.as_str()) != Ok(false);
         // By change, so that messages with the same one follow each other: the
         // provider takes up to 1,000 of them in one request.
         let (mut todo, mut same) = (BTreeMap::<_, Vec<MessageId>>::new(), vec![]);
         for part in owed.chunks(HAND_OVER_CHUNK) {
             let here = self.hub.triage.lock().unwrap().fini_labels_now(id, part);
             for (m, here) in part.iter().zip(here) {
-                let there = there.get(m.as_str()).cloned().unwrap_or_default();
+                let there = match unread(m) {
+                    true if here.is_empty() => continue,
+                    true => every.clone(),
+                    false => there.get(m.as_str()).cloned().unwrap_or_default(),
+                };
                 if saved.contains(m.as_str()) || !there.iter().eq(here.iter().filter(|l| is_decision(l))) {
                     todo.entry((here, there)).or_default().push(m.clone());
                 } else {
@@ -1174,11 +1191,21 @@ impl Integration {
             self.flush(now_ms);
             let here = self.hub.triage.lock().unwrap().fini_labels_now(id, part);
             let l = self.accounts.get_mut(id).unwrap();
+            let mut unread = BTreeSet::new();
             let mut groups: BTreeMap<(BTreeSet<Label>, BTreeSet<Label>), Vec<MessageId>> = BTreeMap::new();
             for (m, here) in part.iter().zip(here) {
                 // Mail that is gone has nothing to hand over.
-                let Some(there) = l.store.message(id, m.as_str()).map(|m| decisions(&m)) else { continue };
-                let add: BTreeSet<Label> = here.iter().filter(|l| is_decision(l) && !there.contains(l)).cloned().collect();
+                let (there, known) = match l.store.message(id, m.as_str()) {
+                    Ok(Some(m)) => (decisions(&m), true),
+                    Ok(None) if l.store.held(id, m.as_str()) == Ok(false) => continue,
+                    // It does not say what it has here: it still owes its labels.
+                    _ if here.is_empty() => {
+                        unread.insert(m.clone());
+                        continue;
+                    }
+                    _ => (every.clone(), false),
+                };
+                let add: BTreeSet<Label> = here.iter().filter(|l| is_decision(l) && !(known && there.contains(l))).cloned().collect();
                 let remove: BTreeSet<Label> = there.difference(&here).cloned().collect();
                 if !add.is_empty() || !remove.is_empty() {
                     groups.entry((add, remove)).or_default().push(m.clone());
@@ -1188,7 +1215,8 @@ impl Integration {
                 l.queue_change(&ids, &add, &remove);
                 l.refresh_seen(&ids.into_iter().map(|m| m.0).collect::<Vec<_>>());
             }
-            self.hub.triage.lock().unwrap().handed_over(id, part, true);
+            let done: Vec<MessageId> = part.iter().filter(|m| !unread.contains(*m)).cloned().collect();
+            self.hub.triage.lock().unwrap().handed_over(id, &done, true);
             self.hub.save_triage();
         }
         if !todo.is_empty() {
@@ -1203,16 +1231,28 @@ impl Integration {
     fn keep_local(&mut self, id: &AccountId) -> bool {
         let local = self.hub.triage.lock().unwrap().local_only(id);
         let Some(l) = self.accounts.get_mut(id).filter(|_| local) else { return true };
-        let waiting = l.sync.waiting_with(fini_core::label::is_fini_name);
+        let (waiting, names) = match (l.sync.waiting_with(fini_core::label::is_fini_name), l.names()) {
+            (Ok(w), Ok(n)) => (w, n),
+            _ => return false,
+        };
         if waiting.is_empty() {
             return true;
         }
-        let names = l.names();
         let ids: BTreeSet<&String> = waiting.iter().flat_map(|op| &op.message_ids).collect();
         let ids: Vec<String> = ids.into_iter().cloned().collect();
-        let kept = ids.iter().filter_map(|m| l.store.message(id, m)).map(|m| {
-            let labels = labels_of(&m, &names).iter().filter(|l| is_decision(l)).map(Label::name).collect();
-            (MessageId::new(m.provider_message_id), labels)
+        let kept = ids.iter().filter_map(|m| {
+            let labels = match l.store.message(id, m) {
+                Ok(Some(row)) => labels_of(&row, &names),
+                Ok(None) if l.store.held(id, m) == Ok(false) => return None,
+                // What the changes make of it.
+                _ => waiting.iter().filter(|op| op.message_ids.contains(m)).fold(BTreeSet::new(), |mut all, op| {
+                    let (add, remove) = labels_in(op, &names);
+                    all.retain(|l| !remove.contains(l));
+                    all.extend(add);
+                    all
+                }),
+            };
+            Some((MessageId::new(m.as_str()), labels.iter().filter(|l| is_decision(l)).map(Label::name).collect()))
         });
         let kept = kept.collect();
         self.hub.triage.lock().unwrap().keep_labels(id, kept);
@@ -1369,6 +1409,13 @@ impl Linked {
         if l.sync.status().pending == 0 && !l.sync.unread_since_send() {
             l.age_pending();
         }
+        // Without the names mail would lose its class, its snooze and its place in the
+        // Screener: nothing is loaded before they can be read.
+        let loads = match (l.names(), l.store.messages(id)) {
+            (Ok(n), Ok(m)) => Ok((n, m)),
+            (Err(why), _) | (_, Err(why)) => Err(why),
+        };
+        l.sync.mail_loads(loads.is_ok());
         // 2. Status for the sidebar and the inbox-zero state.
         let status = l.sync.status().clone();
         {
@@ -1385,7 +1432,7 @@ impl Linked {
         let taken: Vec<_> = hub.taking.lock().unwrap().extract_if(.., |(a, _), in_triage| a == id && in_triage.is_some()).collect();
         for ((_, m), labels) in taken {
             let labels = l.overlaid(&m, labels.unwrap_or_default());
-            let in_inbox = labels.contains(&Label::Inbox) || l.store.message(id, &m).is_some_and(|m| m.mailboxes.contains("INBOX"));
+            let in_inbox = labels.contains(&Label::Inbox) || matches!(l.store.message(id, &m), Ok(Some(m)) if m.mailboxes.contains("INBOX"));
             if in_inbox && hub.sync_hook.lock().unwrap().is_some() {
                 let message = SyncedMessage { account: id.clone(), provider: l.provider.clone(), message: m.clone(), raw: None, now_ms };
                 l.owed_records.push(OwedRecords { message, due_ms: 0, tries: 0 });
@@ -1395,8 +1442,12 @@ impl Linked {
             l.taken_in.insert(m);
         }
         // 4. New mail and remote label changes.
-        let names = l.names();
-        let cached = l.store.messages(id);
+        let (names, mut cached, incomplete) = match loads {
+            Ok((n, m)) => (n, m.messages, m.incomplete),
+            Err(why) => return tracing::debug!(account = %id.as_str(), %why, "inbox: not loaded now"),
+        };
+        // Deleted for good, and only not taken out of the store yet.
+        cached.retain(|m| !l.sync.is_gone(&m.provider_message_id));
         let mut fresh = vec![];
         let mut changed: Vec<(MessageId, BTreeSet<Label>, BTreeSet<Label>)> = vec![];
         let mut pending: HashMap<&str, Vec<&Pending>> = HashMap::new();
@@ -1455,8 +1506,11 @@ impl Linked {
             for (message, mut add, mut remove) in changed {
                 // What the user changed since the pass began shows, and is sent next.
                 let newer = t.queue.waiting_labels(id, &message);
-                add.retain(|l: &Label| !newer.contains(l));
-                remove.retain(|l: &Label| !newer.contains(l));
+                // A Local-only account's own `Fini/*` labels are the record, as at a load.
+                let ours = t.local_only(id);
+                let theirs = |l: &Label| !newer.contains(l) && !(ours && is_decision(l));
+                add.retain(theirs);
+                remove.retain(theirs);
                 t.inbox.apply_delta(id, &LabelDelta { message, add, remove });
             }
         }
@@ -1524,7 +1578,7 @@ impl Linked {
                 }
                 // Sync verified DKIM/DMARC when it fetched the message and
                 // stored the verdict; ingest reads it rather than looking up again.
-                let local = l.store.local_auth(id, &m.provider_message_id);
+                let local = l.store.local_auth(id, &m.provider_message_id).ok().flatten();
                 // One that stops Fini's code goes on as its row, and is tried again at the
                 // next load (D220).
                 let read = read_mail(id, m, &names, raw.as_deref(), local);
@@ -1618,11 +1672,13 @@ impl Linked {
             }
         }
         // Sources that came after their messages: what depends on them is worked out now.
-        let late = l.sync.take_late();
+        let mut late = l.sync.take_late();
+        // One whose row can't be read keeps its mark for the next launch.
+        late.retain(|(mid, _)| l.store.message(id, mid).is_ok());
         let mut reclassified = 0usize;
         for (mid, class) in &late {
-            let (Some(raw), Some(m)) = (raw_cache.get(&pid, mid), l.store.message(id, mid)) else { continue };
-            let read = read_mail(id, &m, &names, Some(&raw), l.store.local_auth(id, mid));
+            let (Some(raw), Ok(Some(m))) = (raw_cache.get(&pid, mid), l.store.message(id, mid)) else { continue };
+            let read = read_mail(id, &m, &names, Some(&raw), l.store.local_auth(id, mid).ok().flatten());
             log_stopped(id, read.stopped);
             let (it, message) = (read.mail, MessageId::new(mid.as_str()));
             if let Some(parts) = read.parts {
@@ -1669,7 +1725,10 @@ impl Linked {
             notifier.post(n);
             shown.insert(n.thread.clone(), n.message.clone());
         }
-        l.held_new = held.iter().filter(|id| new_mail.contains(*id)).cloned().collect();
+        // New mail the list could not give stays new until it does.
+        let listed: HashSet<&String> = if incomplete { cached.iter().map(|m| &m.provider_message_id).collect() } else { HashSet::new() };
+        let missing = new_mail.iter().filter(|id| incomplete && !listed.contains(id) && !l.sync.is_gone(id));
+        l.held_new = held.iter().filter(|id| new_mail.contains(*id)).chain(missing).cloned().collect();
         l.held_arrived = held.into_iter().filter(|id| arrived.contains(id)).collect();
         if let Some(h) = hook {
             let (due, later) = std::mem::take(&mut l.owed_records).into_iter().partition(|o: &OwedRecords| o.due_ms <= now_ms);
@@ -1696,7 +1755,7 @@ impl Linked {
             return;
         }
         let account = l.sync.account.clone();
-        let names = l.names();
+        let Ok(names) = l.names() else { return };
         let mut banners = vec![];
         let new: Vec<_> = refused.into_iter().filter(|r| !l.told.contains(&r.seq)).collect();
         let seqs: Vec<u64> = new.iter().map(|r| r.seq).collect();
@@ -1704,8 +1763,9 @@ impl Linked {
             l.pending.retain(|p| p.seq != r.seq);
             // Mail deleted meanwhile is not said to be refused.
             let threads: BTreeSet<ThreadKey> = r.op.message_ids.iter()
-                .filter_map(|id| l.store.message(&account, id))
-                .map(|m| ThreadKey { account: account.clone(), thread: ThreadId::new(m.provider_thread_id) })
+                // The banner only counts them: one that can't be read counts for itself.
+                .filter_map(|id| l.store.message(&account, id).map_or_else(|_| Some(id.clone()), |m| Some(m?.provider_thread_id)))
+                .map(|thread| ThreadKey { account: account.clone(), thread: ThreadId::new(thread) })
                 .collect();
             if !threads.is_empty() {
                 let (add, remove) = labels_in(&r.op, &names);
@@ -1726,12 +1786,12 @@ impl Integration {
     /// Cached provider labels of one message (tests).
     pub fn cached_labels(&self, account: &AccountId, id: &str) -> BTreeSet<Label> {
         let Some(l) = self.accounts.get(account) else { return BTreeSet::new() };
-        l.store.message(account, id).map(|m| labels_of(&m, &l.names())).unwrap_or_default()
+        l.store.message(account, id).unwrap().map(|m| labels_of(&m, &l.names().unwrap())).unwrap_or_default()
     }
 
     /// Outbox entries still waiting for the provider.
     pub fn outbox_len(&self, account: &AccountId) -> usize {
-        self.accounts.get(account).map(|l| l.sync.waiting().len()).unwrap_or(0)
+        self.accounts.get(account).map(|l| l.sync.waiting().unwrap().len()).unwrap_or(0)
     }
 }
 

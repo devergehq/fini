@@ -1489,7 +1489,7 @@ fn src_11_a_result_that_is_taken_in_shows_nowhere_before_its_command(cx: &mut Te
     c.keys("e");
     let count = |c: &Commands| format!("{:?}", integration::engine::badge_inputs(&c.w.integ.hub.triage.lock().unwrap()).1);
     let unread = count(&c);
-    let stored = |c: &Commands| fini_sync::SyncStore::message(&*c.w.stores["a"], &AccountId::new("a"), "one-m").is_some();
+    let stored = |c: &Commands| fini_sync::SyncStore::message(&*c.w.stores["a"], &AccountId::new("a"), "one-m").unwrap().is_some();
     let until = Instant::now() + Duration::from_secs(15);
     // The window stands still: sync alone.
     while !stored(&c) {
@@ -1658,7 +1658,7 @@ fn src_11_a_change_to_a_result_is_kept_by_a_quit(cx: &mut TestAppContext) {
     }
     assert!(c.w.integ.hub.finish_waiting(Instant::now() + Duration::from_secs(5)));
     let (store, a) = (c.w.stores["a"].clone(), AccountId::new("a"));
-    assert!(fini_sync::SyncStore::message(&*store, &a, "one-m").is_some());
+    assert!(fini_sync::SyncStore::message(&*store, &a, "one-m").unwrap().is_some());
     let list = fini_sync::SyncStore::saved_state(&*store, &a, "triage.waiting").unwrap().expect("a list");
     assert!(String::from_utf8(list).unwrap().contains("one-m"));
 }

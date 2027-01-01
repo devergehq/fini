@@ -24,6 +24,9 @@ pub enum ProviderError {
     Http { status: u16, message: String },
     #[error("protocol: {0}")]
     Protocol(String),
+    /// No answer of the provider: this Mac could not read what it has saved (D254).
+    #[error("this Mac: {0}")]
+    Unreadable(String),
 }
 
 pub type ProviderResult<T> = Result<T, ProviderError>;

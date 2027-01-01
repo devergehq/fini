@@ -86,7 +86,7 @@ impl H {
         self.mock.requests().iter().filter(|r| r.method == "GET" && r.path.contains("/messages/") && r.query.contains("format=metadata")).count()
     }
     fn cached_inbox(&self) -> usize {
-        self.store.messages(&self.account()).iter().filter(|m| m.mailboxes.contains("INBOX")).count()
+        self.store.messages(&self.account()).unwrap().messages.iter().filter(|m| m.mailboxes.contains("INBOX")).count()
     }
     async fn tick(&mut self) {
         self.clock.advance(1000);
@@ -118,7 +118,7 @@ async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_56_calls() {
     let calls = h.api_calls();
     assert!(calls <= 56, "{calls} Gmail calls before the first inbox rows");
     // Newest first: the newest message is among the first loaded.
-    assert!(h.store.message(&h.account(), &ids[0]).is_some());
+    assert!(h.store.message(&h.account(), &ids[0]).unwrap().is_some());
     // Progress is visible: 50 of 5,000.
     assert_eq!(h.sync.status().first_sync, Some((50, 5000)));
 }
@@ -133,13 +133,13 @@ async fn prv_42_backfill_is_metadata_only_and_each_source_is_fetched_once() {
     h.mock.clear_requests();
     let mut ticks = 0;
     let mut progress = vec![];
-    while h.store.full_sync(&h.account()).is_some() || ticks == 0 {
+    while h.store.full_sync(&h.account()).unwrap().is_some() || ticks == 0 {
         h.tick().await;
         progress.push(h.sync.status().first_sync);
         ticks += 1;
         assert!(ticks < 500, "first sync never finished");
     }
-    assert_eq!(h.store.messages(&h.account()).len(), 5000);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 5000);
     assert_eq!(h.metadata_gets(), 4800, "a row of its own only for mail outside the inbox");
     let raws = h.raw_gets();
     let unique: std::collections::BTreeSet<_> = raws.iter().collect();
@@ -154,7 +154,7 @@ async fn prv_42_backfill_is_metadata_only_and_each_source_is_fetched_once() {
     }));
     assert_eq!(progress.last().copied(), Some(None));
     assert_eq!(h.sync.status().state, SyncState::Ok);
-    assert!(h.store.cursor(&h.account()).is_some());
+    assert!(h.store.cursor(&h.account()).unwrap().is_some());
 }
 
 /// New mail during a long backfill arrives within a poll interval, as new mail, with its
@@ -167,11 +167,11 @@ async fn prv_42_new_mail_arrives_during_backfill() {
     // Through the inbox and recent mail, into the backfill.
     for _ in 0..100 {
         h.tick().await;
-        if h.store.full_sync(&h.account()).is_some_and(|p| p.phase == FullSyncPhase::Backfill) {
+        if h.store.full_sync(&h.account()).unwrap().is_some_and(|p| p.phase == FullSyncPhase::Backfill) {
             break;
         }
     }
-    assert!(h.store.full_sync(&h.account()).is_some_and(|p| p.phase == FullSyncPhase::Backfill));
+    assert!(h.store.full_sync(&h.account()).unwrap().is_some_and(|p| p.phase == FullSyncPhase::Backfill));
     assert_eq!(h.sync.status().state, SyncState::Ok, "usable while it backfills");
     let loaded: Vec<String> = h.sync.take_new_mail();
     assert!(loaded.is_empty(), "first-sync mail is not new mail: {}", loaded.len());
@@ -179,13 +179,13 @@ async fn prv_42_new_mail_arrives_during_backfill() {
     let mut seen = None;
     for s in 1..=DEFAULT_POLL_MS / 1000 + 1 {
         h.tick().await;
-        if h.store.message(&h.account(), &new).is_some() {
+        if h.store.message(&h.account(), &new).unwrap().is_some() {
             seen = Some(s);
             break;
         }
     }
     assert!(seen.is_some(), "new mail did not arrive within a poll interval");
-    assert!(h.store.full_sync(&h.account()).is_some(), "the backfill was still running");
+    assert!(h.store.full_sync(&h.account()).unwrap().is_some(), "the backfill was still running");
     assert_eq!(h.sync.take_new_mail(), vec![new.clone()]);
     assert!(h.raw.contains(&h.account(), &new), "new inbox mail's source kept for the DKIM check");
     assert_eq!(h.raw_gets().iter().filter(|id| **id == new).count(), 1);
@@ -199,7 +199,7 @@ async fn prv_42_mail_arriving_during_the_first_sync_is_new_mail() {
     mock.add_mailbox(400, 300, now_ms() - 3_600_000);
     let mut h = harness(mock).await;
     h.tick().await;
-    assert!(h.store.full_sync(&h.account()).is_some_and(|p| p.phase == FullSyncPhase::RecentInbox), "still loading the inbox");
+    assert!(h.store.full_sync(&h.account()).unwrap().is_some_and(|p| p.phase == FullSyncPhase::RecentInbox), "still loading the inbox");
     assert!(h.sync.take_new_mail().is_empty());
     // Delivered now, after the sync began: the inbox listing (newest first) meets it.
     let late = h.mock.add_mailbox(1, 1, now_ms() + 120_000).remove(0);
@@ -207,7 +207,7 @@ async fn prv_42_mail_arriving_during_the_first_sync_is_new_mail() {
     for _ in 0..40 {
         h.tick().await;
         new.extend(h.sync.take_new_mail());
-        if h.store.message(&h.account(), &late).is_some() && new.contains(&late) {
+        if h.store.message(&h.account(), &late).unwrap().is_some() && new.contains(&late) {
             break;
         }
     }
@@ -232,15 +232,15 @@ async fn prv_42_first_sync_saved_before_phases_resumes_and_keeps_a_cursor() {
     let p: fini_sync::store::FullSyncProgress = serde_json::from_value(old).unwrap();
     assert_eq!(p.phase, FullSyncPhase::Backfill);
     h.store.set_full_sync(&h.account(), Some(p));
-    assert!(h.store.cursor(&h.account()).is_none());
+    assert!(h.store.cursor(&h.account()).unwrap().is_none());
     for _ in 0..20 {
         h.tick().await;
-        if h.store.full_sync(&h.account()).is_none() {
+        if h.store.full_sync(&h.account()).unwrap().is_none() {
             break;
         }
     }
-    assert!(h.store.full_sync(&h.account()).is_none(), "never finished");
-    assert!(h.store.cursor(&h.account()).is_some(), "finished without a cursor");
+    assert!(h.store.full_sync(&h.account()).unwrap().is_none(), "never finished");
+    assert!(h.store.cursor(&h.account()).unwrap().is_some(), "finished without a cursor");
     h.mock.clear_requests();
     h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
@@ -259,8 +259,8 @@ async fn prv_12_a_deleted_message_takes_its_source() {
             h.tick().await;
         }
         let a = h.account();
-        assert!(h.store.full_sync(&a).is_none(), "the first sync is done");
-        let inbox: Vec<String> = h.store.messages(&a).iter().filter(|m| m.mailboxes.contains("INBOX")).map(|m| m.provider_message_id.clone()).collect();
+        assert!(h.store.full_sync(&a).unwrap().is_none(), "the first sync is done");
+        let inbox: Vec<String> = h.store.messages(&a).unwrap().messages.iter().filter(|m| m.mailboxes.contains("INBOX")).map(|m| m.provider_message_id.clone()).collect();
         assert!(inbox.iter().all(|id| h.raw.contains(&a, id)));
         h.mock.external_delete(&inbox[0]);
         if expired {
@@ -270,7 +270,7 @@ async fn prv_12_a_deleted_message_takes_its_source() {
         for _ in 0..20 {
             h.tick().await;
         }
-        assert!(h.store.message(&a, &inbox[0]).is_none(), "gone (expired: {expired})");
+        assert!(h.store.message(&a, &inbox[0]).unwrap().is_none(), "gone (expired: {expired})");
         assert!(!h.raw.contains(&a, &inbox[0]), "its source is still here (expired: {expired})");
         assert!(inbox[1..].iter().all(|id| h.raw.contains(&a, id)), "the others stay");
     }
@@ -312,7 +312,7 @@ impl H {
     async fn rows(&mut self) {
         for _ in 0..200 {
             self.tick().await;
-            if self.store.full_sync(&self.account()).is_none() && self.store.cursor(&self.account()).is_some() {
+            if self.store.full_sync(&self.account()).unwrap().is_none() && self.store.cursor(&self.account()).unwrap().is_some() {
                 return;
             }
         }
@@ -448,7 +448,7 @@ async fn prv_42_a_source_that_never_comes_is_given_up() {
     let asked = |id: &String| h.raw_gets().iter().filter(|i| *i == id).count();
     assert_eq!((asked(missing), asked(broken)), (1, 5));
     assert_eq!(late.len(), 23);
-    assert!(h.store.message(&h.account(), missing).is_some(), "its row stays");
+    assert!(h.store.message(&h.account(), missing).unwrap().is_some(), "its row stays");
     assert_eq!(h.sync.status().state, SyncState::Ok);
 }
 
@@ -467,7 +467,7 @@ async fn prv_42_new_mail_is_polled_as_ever_while_sources_come() {
     for s in 1..=25 {
         h.tick().await;
         h.work_in();
-        if h.store.message(&h.account(), &new).is_some() {
+        if h.store.message(&h.account(), &new).unwrap().is_some() {
             came.get_or_insert(s);
         }
     }
@@ -477,7 +477,7 @@ async fn prv_42_new_mail_is_polled_as_ever_while_sources_come() {
     for _ in 0..10 {
         h.tick().await;
     }
-    assert!(h.store.message(&h.account(), &new).is_some(), "new mail did not come within a poll interval");
+    assert!(h.store.message(&h.account(), &new).unwrap().is_some(), "new mail did not come within a poll interval");
     assert_eq!(h.formats_of(&new), ["raw"], "new mail in one call");
     assert!(h.sync.take_new_mail().contains(&new));
 }
@@ -506,7 +506,7 @@ async fn prv_42_a_first_sync_left_by_0_1_30_goes_on() {
         h.tick().await;
         h.work_in();
     }
-    assert_eq!(h.store.messages(&h.account()).len(), 130);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 130);
     assert!(ids[..120].iter().all(|id| h.raw.contains(&h.account(), id)));
     let raws = h.raw_gets();
     assert_eq!(raws.len(), 120);
@@ -534,9 +534,9 @@ async fn prv_20_a_label_taken_off_leaves_no_name_behind() {
         };
         poll(&mut h).await;
         poll(&mut h).await;
-        let names = h.store.label_names(&h.account());
+        let names = h.store.label_names(&h.account()).unwrap();
         let lid = names.iter().find(|(_, n)| *n == "Fini/Important").unwrap().0.clone();
-        let row = |h: &H| h.store.message(&h.account(), &id).unwrap().mailboxes;
+        let row = |h: &H| h.store.message(&h.account(), &id).unwrap().unwrap().mailboxes;
         assert!(row(&h).contains(&lid));
         match in_gmail {
             true => h.mock.external_modify(&id, &[], &[&lid]),
@@ -559,7 +559,7 @@ impl RawCache for RowFirst {
         self.raw.get(account, id)
     }
     fn put(&self, account: &AccountId, id: &str, raw: &[u8]) {
-        if self.store.message(account, id).is_none() {
+        if self.store.message(account, id).unwrap().is_none() {
             self.early.lock().unwrap().push(id.into());
         }
         self.raw.put(account, id, raw)
@@ -607,7 +607,7 @@ async fn set_21_a_first_sync_is_finished_manually_too() {
         h.tick().await;
         late.extend(h.work_in());
     }
-    assert!(h.store.full_sync(&h.account()).is_none(), "every row is in");
+    assert!(h.store.full_sync(&h.account()).unwrap().is_none(), "every row is in");
     assert!(h.marks().is_empty(), "{:?}", h.marks());
     assert!(late.iter().any(|id| id == broken), "the source that failed twice came");
     // It has nothing left to do: quiet.

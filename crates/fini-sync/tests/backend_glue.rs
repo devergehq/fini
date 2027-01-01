@@ -107,11 +107,11 @@ async fn plt_16_label_outbox_survives_relaunch_through_sync_over_store() {
         assert_eq!(sync.status().status_line(), "Offline · 5 pending");
     } // quit: engine and store dropped, writer.lock released
     let (store, mut sync) = launch(&e, &mock, &clock, None);
-    assert_eq!(SyncStore::outbox(&*store, &a).len(), 5, "outbox survived relaunch");
+    assert_eq!(SyncStore::outbox(&*store, &a).unwrap().len(), 5, "outbox survived relaunch");
     assert_eq!(sync.status().pending, 5);
     assert!(five.iter().all(|i| !sync.inbox().iter().any(|m| &m.provider_message_id == i)), "local Done survived relaunch");
-    assert!(store.cursor(&a).is_some(), "cursor survived relaunch");
-    assert!(!store.label_names(&a).is_empty(), "label names survived relaunch");
+    assert!(store.cursor(&a).unwrap().is_some(), "cursor survived relaunch");
+    assert!(!store.label_names(&a).unwrap().is_empty(), "label names survived relaunch");
     mock.go_online().await;
     let mut took = 0;
     while !five.iter().all(|i| !mock.labels_of(i).contains("INBOX")) {
@@ -121,7 +121,7 @@ async fn plt_16_label_outbox_survives_relaunch_through_sync_over_store() {
         took += 1;
     }
     assert_eq!(sync.status().pending, 0);
-    assert!(SyncStore::outbox(&*store, &a).is_empty());
+    assert!(SyncStore::outbox(&*store, &a).unwrap().is_empty());
     // An incremental sync over the durable store converges with Gmail.
     run(&mut sync, &clock, 61).await;
     assert!(five.iter().all(|i| !store.message(&a, &i.as_str().into()).unwrap().unwrap().labels.iter().any(|l| l.name() == "INBOX")));
@@ -147,7 +147,7 @@ async fn plt_16_refused_operation_is_reported_and_the_rest_replay() {
     assert_eq!(r[0].op, done(&ids[0]));
     assert_eq!(r[0].status, 400);
     assert!(sync.take_rejections().is_empty(), "reported once");
-    assert!(SyncStore::outbox(&*store, &AccountId::new("pat")).is_empty());
+    assert!(SyncStore::outbox(&*store, &AccountId::new("pat")).unwrap().is_empty());
     assert!(mock.labels_of(&ids[1]).contains("STARRED"), "the rest replayed");
     assert_eq!(sync.status().pending, 0);
 }
@@ -257,7 +257,7 @@ async fn sec_14_local_dkim_dmarc_verified_at_sync_stored_and_no_lookup_on_open_a
     // Relaunch, then open the message: build the metadata panel from what is stored.
     let queries_before_open = d.count.load(Ordering::SeqCst);
     let (store, _sync) = launch(&e, &mock, &clock, Some(d.clone()));
-    let local = SyncStore::local_auth(&*store, &a, id).expect("verdict survived relaunch");
+    let local = SyncStore::local_auth(&*store, &a, id).unwrap().expect("verdict survived relaunch");
     let headers = parse_header_section(raw.as_bytes());
     let panel = MetadataPanel::build(&headers, &fini_mime::trust::ProviderBoundary::for_kind(ProviderKind::Gmail), &local, &ProviderFacts::default());
     assert_eq!(d.count.load(Ordering::SeqCst), queries_before_open, "opening made a DNS query");
@@ -323,7 +323,7 @@ async fn sec_14_a_slow_sender_domain_does_not_hold_up_other_messages() {
     run(&mut sync, &clock, 31).await;
     assert_eq!(d.gave_up.load(Ordering::SeqCst), 0, "checked one after another");
     let a = AccountId::new("pat");
-    let result = |id: &str| SyncStore::local_auth(&*store, &a, id).unwrap_or_else(|| panic!("{id} has a result"));
+    let result = |id: &str| SyncStore::local_auth(&*store, &a, id).unwrap().unwrap_or_else(|| panic!("{id} has a result"));
     assert_eq!(result("18c1aSLOW0000003").dmarc, Some(AuthStatus::Pass));
     for id in ["18c1aSLOW0000001", "18c1aSLOW0000002", "18c1aSLOW0000004", "18c1aSLOW0000005"] {
         assert_ne!(result(id).dmarc, Some(AuthStatus::Pass), "{id}");
@@ -368,7 +368,7 @@ async fn sec_14_a_check_that_stops_confirms_nobody() {
         });
         run(&mut sync, &clock, 31).await;
         assert!(sync.inbox().iter().any(|m| m.provider_message_id == id), "{id} is listed");
-        let result = SyncStore::local_auth(&*store, &a, id);
+        let result = SyncStore::local_auth(&*store, &a, id).unwrap();
         assert_eq!(result.is_none(), stops, "{id}: {result:?}");
         assert_eq!(result.and_then(|r| r.dmarc), (!stops).then_some(AuthStatus::Pass), "{id}");
     }
@@ -408,8 +408,8 @@ async fn sec_28_remove_google_account_revokes_grant_then_wipes() {
     assert!(resp.text().await.unwrap().contains("invalid_grant"));
     // The wipe ran with it: the Keychain item and the account's rows are gone.
     assert!(e.secrets.get(&google_refresh_token_key(&a)).unwrap().is_none());
-    assert!(SyncStore::messages(&*store, &a).is_empty());
-    assert!(store.cursor(&a).is_none());
+    assert!(SyncStore::messages(&*store, &a).unwrap().messages.is_empty());
+    assert!(store.cursor(&a).unwrap().is_none());
 }
 
 /// Offline at removal: the revoke fails, the wipe still deletes everything, and the report
@@ -512,12 +512,12 @@ async fn tri_47_labels_taken_out_of_the_outbox_are_never_sent() {
         id = sync.inbox()[0].provider_message_id.clone();
         mock.go_offline();
         sync.apply_local(vec![op(&id, &["Fini/Muted"], &["INBOX"]), op(&id, &["Fini/Important"], &[]), op(&id, &["INBOX"], &["Fini/Muted"]), op(&id, &["STARRED"], &[])]);
-        assert_eq!(sync.waiting_with(fini_core::label::is_fini_name).len(), 3);
+        assert_eq!(sync.waiting_with(fini_core::label::is_fini_name).unwrap().len(), 3);
         sync.drop_waiting(fini_core::label::is_fini_name).unwrap();
-        let left: Vec<LabelOp> = SyncStore::outbox(&*store, &a).into_iter().map(|e| e.queued.op).collect();
+        let left: Vec<LabelOp> = SyncStore::outbox(&*store, &a).unwrap().into_iter().map(|e| e.queued.op).collect();
         assert_eq!(left, [op(&id, &[], &["INBOX"]), op(&id, &["INBOX"], &[]), op(&id, &["STARRED"], &[])]);
         assert_eq!(sync.status().pending, 3);
-        let cached = SyncStore::message(&*store, &a, &id).unwrap().mailboxes;
+        let cached = SyncStore::message(&*store, &a, &id).unwrap().unwrap().mailboxes;
         assert!(cached.contains("INBOX") && cached.contains("STARRED") && !cached.contains("Fini/Important") && !cached.contains("Fini/Muted"), "{cached:?}");
     }
     let (_store, mut sync) = launch(&e, &mock, &clock, None);
@@ -539,7 +539,7 @@ async fn tri_24_an_outbox_of_an_older_fini_is_sent_and_a_refusal_survives_a_rela
     let clock = ManualClock::new(T0);
     let a = AccountId::new("pat");
     let row = |store: &Store, id: &str, change: &dyn Fn(&mut fini_provider::model::Memberships)| {
-        let mut m = SyncStore::message(store, &a, id).unwrap();
+        let mut m = SyncStore::message(store, &a, id).unwrap().unwrap();
         change(&mut m.mailboxes);
         SyncStore::put_message(store, &a, m);
     };
@@ -558,7 +558,7 @@ async fn tri_24_an_outbox_of_an_older_fini_is_sent_and_a_refusal_survives_a_rela
         store.outbox_push(&a, format!(r#"{{"message_ids":["{}"],"add":[],"remove":["INBOX"]}}"#, ids[1]).as_bytes(), 0).unwrap();
         row(&store, &ids[1], &|m| drop(m.remove("INBOX")));
     }
-    let has = |store: &Store, id: &str, l: &str| (SyncStore::message(store, &a, id).unwrap().mailboxes.contains(l), mock.labels_of(id).contains(l));
+    let has = |store: &Store, id: &str, l: &str| (SyncStore::message(store, &a, id).unwrap().unwrap().mailboxes.contains(l), mock.labels_of(id).contains(l));
     {
         let (store, mut sync) = launch(&e, &mock, &clock, None);
         assert_eq!(sync.status().pending, 3, "none lost");
@@ -591,17 +591,17 @@ async fn src_11_messages_are_added_only_where_there_is_none() {
     let (store, mut sync) = launch(&e, &mock, &ManualClock::new(T0), None);
     sync.tick().await;
     let (a, on) = (AccountId::new("pat"), Arc::new(AtomicBool::new(true)));
-    let held = SyncStore::messages(&*store, &a)[0].clone();
+    let held = SyncStore::messages(&*store, &a).unwrap().messages[0].clone();
     let mut other = held.clone();
     other.snippet = "another".into();
     let mut new = other.clone();
     new.provider_message_id = "new-1".into();
     store.add_messages(&a, vec![other, new.clone()], &on).unwrap();
-    assert_eq!(SyncStore::message(&*store, &a, &held.provider_message_id), Some(held));
-    assert_eq!(SyncStore::message(&*store, &a, "new-1"), Some(new.clone()));
+    assert_eq!(SyncStore::message(&*store, &a, &held.provider_message_id).unwrap(), Some(held));
+    assert_eq!(SyncStore::message(&*store, &a, "new-1").unwrap(), Some(new.clone()));
     assert!(store.message(&a, &"new-1".into()).unwrap().is_some());
     on.store(false, Ordering::SeqCst);
     new.provider_message_id = "new-2".into();
     store.add_messages(&a, vec![new], &on).unwrap();
-    assert_eq!(SyncStore::message(&*store, &a, "new-2"), None);
+    assert_eq!(SyncStore::message(&*store, &a, "new-2").unwrap(), None);
 }

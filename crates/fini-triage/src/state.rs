@@ -196,6 +196,20 @@ impl Triage {
         self.pending_overrides.extend(s.overrides);
     }
 
+    /// Changes from before the last quit that were read after their mail had loaded: the
+    /// mail shows them too.
+    pub fn show_kept<'a>(&mut self, account: &AccountId, kept: impl IntoIterator<Item = &'a crate::queue::Kept>) {
+        for k in kept {
+            for message in &k.ids {
+                let Some(labels) = self.inbox.labels_mut(&MessageKey { account: account.clone(), message: message.clone() }) else { continue };
+                k.remove.iter().for_each(|n| {
+                    labels.remove(&Label::parse(n));
+                });
+                labels.extend(k.add.iter().map(|n| Label::parse(n)));
+            }
+        }
+    }
+
     /// Whether a saved class waits for this message to load (Local-only accounts).
     pub fn has_saved_class(&self, account: &AccountId, message: &MessageId) -> bool {
         if self.pending_local.is_empty() {

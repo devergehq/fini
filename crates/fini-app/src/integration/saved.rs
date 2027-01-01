@@ -78,9 +78,10 @@ impl SavedState {
             unreadable.extend(stored.take().map(|b| (WAITING_KEY.to_string(), b, why.clone())));
             unreadable.extend(taken.filter(|_| number.is_err()).map(|b| (TAKEN_KEY.to_string(), b, why)));
         }
-        // Mail that is gone has nothing to change.
+        // Mail that is gone has nothing to change. What can't be read has: the provider
+        // needs the ids and the labels only.
         for k in &mut waiting_now {
-            k.ids.retain(|m| self.store.message(account, m.as_str()).is_some());
+            k.ids.retain(|m| self.store.held(account, m.as_str()) != Ok(false));
         }
         if !unreadable.is_empty() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -106,6 +107,7 @@ impl SavedState {
             if to_bytes(&waiting_now).is_some() {
                 tracing::info!(account = %account.as_str(), changes = waiting_now.iter().filter(|k| k.number > taken_now).count(), "triage: changes from before the last quit put back");
             }
+            t.show_kept(account, waiting_now.iter().filter(|k| k.number > taken_now));
             t.queue.put_back(account, waiting_now, taken_now);
         }
         hub.waiting.open(account, self.store.clone(), stored);

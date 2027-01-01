@@ -95,6 +95,21 @@ impl Store {
         self.read(move |c| Ok(c.query_row("SELECT value FROM account_state WHERE account_id=?1 AND key=?2", params![a.as_str(), k], |r| r.get(0)).optional()?))
     }
 
+    /// Keeps a value in memory, until Fini quits, that can't be saved; `None` ends it.
+    pub fn keep_for_run(&self, account: &AccountId, key: &str, value: Option<Vec<u8>>) {
+        let (mut kept, k) = (self.kept.lock().unwrap(), (account.clone(), key.to_owned()));
+        match value {
+            Some(v) => kept.insert(k, v),
+            None => kept.remove(&k),
+        };
+    }
+
+    /// What [`Store::keep_for_run`] keeps.
+    pub fn kept_for_run(&self, account: &AccountId, key: &str) -> Option<Vec<u8>> {
+        let kept = self.kept.lock().unwrap();
+        (!kept.is_empty()).then(|| kept.get(&(account.clone(), key.to_owned())).cloned()).flatten()
+    }
+
     pub fn delete_state(&self, account: &AccountId, key: &str) -> Result<(), StoreError> {
         let (a, k) = (account.clone(), key.to_owned());
         self.writer().call(move |c| {

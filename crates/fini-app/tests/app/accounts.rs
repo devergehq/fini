@@ -193,7 +193,7 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
     // The grant is revoked at Google first, then the Keychain item and store rows go.
     assert!(!e.mock.has_grant(MOCK_CLIENT_ID), "revoked at Google: {report:?}");
     assert!(e.secrets.get(&fini_sync::google_refresh_token_key(&account)).unwrap().is_none());
-    assert!(e.store.messages(&AccountId::new(account.as_str())).is_empty(), "store rows wiped");
+    assert!(e.store.messages(&AccountId::new(account.as_str())).unwrap().messages.is_empty(), "store rows wiped");
     assert!(state(fini_app::integration::saved::STATE_KEY).is_none(), "triage state wiped, and not written back");
 }
 
@@ -323,7 +323,7 @@ impl Synced {
         v
     }
     fn metas(&self) -> Vec<fini_provider::model::MessageMeta> {
-        self.e.store.messages(&self.account)
+        self.e.store.messages(&self.account).unwrap().messages
     }
     /// Messages, and everything sync saved for the account: a message's row, a mark that
     /// its source is still to come (REQ-PRV-42), the cursor.
@@ -435,7 +435,7 @@ async fn prv_29_an_account_id_is_never_used_twice() {
     for _ in 0..1_000 {
         let id = accounts::new_account_id(&s.settings);
         assert!(id.as_str().strip_prefix("google-").is_some_and(|x| x.len() == 16 && x.bytes().all(|b| b.is_ascii_hexdigit())), "{id:?}");
-        assert!(s.e.store.messages(&id).is_empty());
+        assert!(s.e.store.messages(&id).unwrap().messages.is_empty());
         assert!(seen.insert(id), "given out twice");
     }
 }
@@ -557,7 +557,7 @@ impl Synced {
     }
     fn other_is_untouched(&self, when: &str) {
         let other = AccountId::new(OTHER);
-        assert!(self.token(&other) && self.e.store.messages(&other).len() == 1, "{when}: the other account");
+        assert!(self.token(&other) && self.e.store.messages(&other).unwrap().messages.len() == 1, "{when}: the other account");
         assert!(self.has("draft-sam") && self.has("send-sam"), "{when}: its texts");
         assert!(self.file().account(OTHER).is_some(), "{when}: in Settings");
     }
@@ -760,7 +760,7 @@ async fn sec_28_the_same_address_again_keeps_its_access() {
         }
         assert!(s.e.mock.has_grant(MOCK_CLIENT_ID), "the access is still there");
         assert!(!s.token(&s.account) && s.token(&again));
-        assert_eq!((s.rows(), s.e.store.messages(&again).len()), (0, 1));
+        assert_eq!((s.rows(), s.e.store.messages(&again).unwrap().messages.len()), (0, 1));
     }
 }
 
@@ -780,7 +780,7 @@ async fn sec_29_two_cut_off_removals_are_both_finished() {
     assert_eq!(said, ["Fini could not confirm that a message from lee@example.com and one from pat@example.com was sent. Check Sent in Gmail."]);
     start.shared.borrow_mut().settings.removing.iter_mut().for_each(|r| r.unconfirmed = false);
     s.finish(&start, &s.e.connector).await;
-    assert!(!s.token(&second) && s.e.store.messages(&second).is_empty() && !s.has("send-lee"));
+    assert!(!s.token(&second) && s.e.store.messages(&second).unwrap().messages.is_empty() && !s.has("send-lee"));
     s.all_gone("both");
 }
 

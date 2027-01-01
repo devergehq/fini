@@ -65,6 +65,16 @@ impl Store {
         })
     }
 
+    /// Whether the account has the message, by the indexes: also one that can't be read.
+    pub fn has_message(&self, account: &AccountId, id: &str, prefix: &str) -> Result<bool, StoreError> {
+        let has = |sql: &'static str, id: String| self.read(|c| Ok(c.query_row(sql, params![account.as_str(), id], |_| Ok(())).optional()?.is_some()));
+        let state = has("SELECT 1 FROM account_state WHERE account_id=?1 AND key=?2", format!("{prefix}{id}"));
+        match state {
+            Ok(false) | Err(_) if has("SELECT 1 FROM messages WHERE account_id=?1 AND id=?2", id.into()).unwrap_or(false) => Ok(true),
+            state => state,
+        }
+    }
+
     /// Those of `ids` that some account has.
     pub fn held_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>, prefix: &str) -> Result<HashSet<String>, StoreError> {
         let ids: Vec<&str> = ids.into_iter().collect();
