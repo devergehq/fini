@@ -60,7 +60,7 @@ impl Rig {
     }
     fn settle(&mut self) {
         for _ in 0..12 {
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
         }
@@ -262,7 +262,7 @@ fn set_27_an_idle_pane_follows_the_permission_and_the_time_zone(cx: &mut TestApp
     let mut idle = |r: &mut Rig| {
         for _ in 0..12 {
             TestAppContext::update(&mut r.vcx, |cx| ui.pass(cx, 0));
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             r.vcx.executor().advance_clock(Duration::from_millis(60));
             r.vcx.run_until_parked();
         }

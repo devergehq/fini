@@ -994,12 +994,12 @@ pub fn show_main(cx: &mut App, why: &'static str) {
 /// Bring an open window to the front, out of the Dock if it is minimised.
 pub fn bring_forward(cx: &mut App, h: impl Into<AnyWindowHandle>, why: &'static str) {
     let h = h.into();
-    let mail = h.downcast::<MainView>().is_some();
+    let viewer = h.downcast::<MainView>().is_some_and(|m| m.read(cx).is_ok_and(|v| v.model.kind == WindowKind::Viewer));
     let minimised = h.update(cx, |_, window, _| {
         window.activate_window();
         let native = NativeWindow::of(window).filter(|n| n.is_minimised());
         let (window, minimised) = (log_id(window), native.is_some());
-        if mail {
+        if viewer {
             tracing::info!(window, reason = why, minimised, "main window: brought forward");
         } else {
             tracing::info!(window, reason = why, minimised, "window: brought forward");

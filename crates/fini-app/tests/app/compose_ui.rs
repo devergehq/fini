@@ -1208,6 +1208,8 @@ fn cmp_47_an_open_draft_comes_to_the_front() {
         vcx(cx, main).update(|w, _| w.activate_window());
         cx.run_until_parked();
         assert_ne!(cx.update(|cx| cx.active_window()), Some(h));
+        let dir = tempfile::tempdir().unwrap();
+        let (ring, _on) = crate::reopen::log_ring(dir.path());
         eng.borrow_mut().focus_requests.push(id);
         cx.update(|cx| {
             let shared = fini_app::app::shared(cx);
@@ -1215,6 +1217,9 @@ fn cmp_47_an_open_draft_comes_to_the_front() {
         });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.active_window()), Some(h));
+        // The way that fetches a window from the Dock too, and not as a main window.
+        let lines = crate::reopen::window_lines(&ring);
+        assert!(matches!(&lines[..], [l] if l.contains("brought forward") && !l.contains("main window") && l.contains("its draft was asked for")), "{lines:#?}");
     });
 }
 

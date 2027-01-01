@@ -350,11 +350,11 @@ fn bring_forward(cx: &mut gpui::App, shared: &crate::views::main::model::SharedR
         let ours: Vec<_> = windows.into_iter().filter(|h| h.read(cx).is_ok_and(|v| Rc::ptr_eq(&v.model.shared, shared))).collect();
         let shows = |v: &MainView| v.model.compose.as_ref().is_some_and(|c| eng.borrow().hosts.get(&c.draft.id) == Some(&id));
         if let Some(h) = ours.iter().find(|h| h.read(cx).is_ok_and(shows)) {
-            let _ = h.update(cx, |v, window, cx| {
+            let _ = h.update(cx, |v, _, cx| {
                 v.model.focus = crate::views::main::model::Pane::Compose;
-                window.activate_window();
                 cx.notify();
             });
+            crate::app::bring_forward(cx, *h, "its draft was asked for");
             continue;
         }
         let Some(d) = eng.borrow().get(id).map(crate::compose::host_draft) else { continue };

@@ -282,21 +282,19 @@ struct Refused(gpui::AnyWindowHandle);
 impl gpui::Global for Refused {}
 
 fn refuse(cx: &mut gpui::App) {
+    const WHY: &str = "a quit was refused";
     let open = cx.try_global::<Refused>().map(|r| r.0);
-    if open.is_some_and(|h| h.update(cx, |_, window, _| window.activate_window()).is_ok()) {
-        cx.activate(true);
-        return;
+    if let Some(h) = open.filter(|h| cx.windows().contains(h)) {
+        return crate::app::bring_forward(cx, h, WHY);
     }
     let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<MainView>()) else {
         say(&crate::app::shared(cx), format!("{REFUSED}. {REFUSED_WHY}"));
-        crate::app::show_main(cx, "a quit was refused");
+        crate::app::show_main(cx, WHY);
         return;
     };
-    cx.activate(true);
-    let answer = h.update(cx, |_, window, cx| {
-        window.activate_window();
-        window.prompt(gpui::PromptLevel::Warning, REFUSED, Some(REFUSED_WHY), &["OK"], cx)
-    });
+    // First, so that the alert comes once the window is back from the Dock.
+    crate::app::bring_forward(cx, h, WHY);
+    let answer = h.update(cx, |_, window, cx| window.prompt(gpui::PromptLevel::Warning, REFUSED, Some(REFUSED_WHY), &["OK"], cx));
     let Ok(answer) = answer else { return };
     cx.set_global(Refused(h.into()));
     cx.spawn(async move |cx| {

@@ -364,7 +364,7 @@ impl Rig {
         let hub = fini_app::integration::hub().unwrap();
         for _ in 0..8 {
             cx.update(|cx| self.calendar.tick(&hub, &self.shared, now, cx));
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             cx.executor().advance_clock(Duration::from_millis(60));
             cx.run_until_parked();
         }
@@ -515,6 +515,23 @@ fn set_28_with_no_window_the_permission_is_asked_in_a_new_one(cx: &mut TestAppCo
     r.tick(cx, clock("09:00"));
     assert_eq!(r.failures(), ["Fini needs your permission to use this calendar, so your Yes wasn't sent. Answer in the message to give it."]);
     assert!(!sheet_open());
+}
+
+/// A main window is open, maybe in the Dock: it comes with the question.
+#[gpui::test]
+fn set_28_an_open_window_is_fetched_for_the_permission(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    let w = r.window(cx);
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let (ring, _on) = crate::reopen::log_ring(dir.path());
+    r.answer(cx, "yes");
+    r.tick(cx, clock("09:00"));
+    assert_eq!(cx.update(fini_app::app::viewer_windows).len(), 1);
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(w.into()));
+    assert!(sheet_open());
+    let lines = crate::reopen::window_lines(&ring);
+    assert!(lines.iter().any(|l| l.contains("brought forward") && l.contains("calendar permission to ask for")), "{lines:#?}");
 }
 
 /// The invite's mail banner or message was clicked too, with no window open.
@@ -693,7 +710,7 @@ impl Idle<'_> {
         let mut drew = false;
         for _ in 0..8 {
             drew = TestAppContext::update(self.vcx, |cx| self.ui.pass(cx, 660));
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
         }
@@ -980,7 +997,7 @@ fn set_28_a_read_that_ends_after_the_calendar_went_off_is_not_stored(cx: &mut Te
     let hub = fini_app::integration::hub().unwrap();
     // One pass sends the read; its result waits for the next pass.
     cx.update(|cx| r.calendar.tick(&hub, &r.shared, clock("10:10"), cx));
-    std::thread::sleep(Duration::from_millis(100));
+    crate::calendar_view::work_done();
     assert_eq!(reads(&r), 1);
     r.shared.borrow_mut().settings.calendar.accounts.insert("client".into(), false);
     r.tick(cx, clock("10:15"));
@@ -1357,11 +1374,14 @@ fn set_21_an_offline_calendar_is_read_once_at_a_time(cx: &mut TestAppContext) {
     let cal = r.cal.clone();
     // The fake looks here before it answers, so it gives no answer now.
     let hangs = cal.failing.lock().unwrap();
+    let hub = fini_app::integration::hub().unwrap();
     for s in [30, 60, 90, 120] {
-        r.tick(cx, off + s * 1000);
+        cx.update(|cx| r.calendar.tick(&hub, &r.shared, off + s * 1000, cx));
     }
-    assert_eq!(tries(&cal).0, 1);
     drop(hangs);
+    // Every read that was begun has asked by now.
+    crate::calendar_view::work_done();
+    assert_eq!(tries(&cal).0, 1);
     r.tick(cx, off + 121_000);
 }
 
