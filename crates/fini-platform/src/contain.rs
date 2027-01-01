@@ -1,4 +1,5 @@
-//! A process that does one risky thing for the app and may end at any moment.
+//! How a process of Fini's ends: one that does one risky thing for the app and
+//! may end at any moment, and the app itself.
 
 /// Leave without running anything more.
 pub fn leave(code: i32) -> ! {
@@ -9,6 +10,21 @@ pub fn leave(code: i32) -> ! {
     }
     #[cfg(not(unix))]
     std::process::exit(code)
+}
+
+/// From now on a normal exit is [`leave`]: no exit step registered before this
+/// runs.
+pub fn leave_at_exit() {
+    #[cfg(unix)]
+    {
+        extern "C" fn end() {
+            leave(0)
+        }
+        // SAFETY: `end` only calls `_exit`. The step registered last runs first.
+        if unsafe { libc::atexit(end) } != 0 {
+            tracing::warn!("the last exit step could not be registered");
+        }
+    }
 }
 
 /// A fault ends this process quietly: the system writes no crash report, and
