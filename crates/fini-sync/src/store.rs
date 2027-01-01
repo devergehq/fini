@@ -139,7 +139,8 @@ pub trait SyncStore: Send + Sync {
     fn held(&self, account: &AccountId, id: &str) -> Read<bool>;
     /// The ids of all messages, also of those that can't be read.
     fn ids(&self, account: &AccountId) -> Read<HashSet<String>>;
-    fn put_message(&self, account: &AccountId, meta: MessageMeta);
+    /// `false`: it could not be saved, or not whole. It is to be saved again.
+    fn put_message(&self, account: &AccountId, meta: MessageMeta) -> bool;
     /// Adds the messages the account does not have; one that is here stays as it
     /// is. All of them or none, and on disk when this returns. Nothing once `on`
     /// is off, as for [`SyncStore::save_state_while`].
@@ -153,8 +154,9 @@ pub trait SyncStore: Send + Sync {
     fn full_sync(&self, account: &AccountId) -> Read<Option<FullSyncProgress>>;
     fn set_full_sync(&self, account: &AccountId, p: Option<FullSyncProgress>);
 
-    /// Appends to the outbox and returns the entry's sequence number.
-    fn enqueue(&self, account: &AccountId, op: QueuedOp) -> u64;
+    /// Appends to the outbox and returns the entry's sequence number. An error: the
+    /// outbox does not have it.
+    fn enqueue(&self, account: &AccountId, op: QueuedOp) -> Result<u64, String>;
     /// [`SyncStore::enqueue`] that also keeps `value` under `key`: both are on
     /// disk when this returns, or neither.
     fn enqueue_with(&self, account: &AccountId, op: QueuedOp, key: &str, value: &[u8]) -> Result<u64, String>;
@@ -222,6 +224,7 @@ pub type ReadFails = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct MemorySyncStore {
     data: Mutex<HashMap<AccountId, AccountData>>,
     state_reads_fail: AtomicBool,
+    state_writes_fail: Mutex<Option<&'static str>>,
     panics: Mutex<Option<&'static str>>,
     /// How many more times the outbox can be saved, and whether it panics after that.
     outbox_saves: Mutex<Option<(usize, bool)>>,
@@ -248,11 +251,16 @@ impl MemorySyncStore {
         self.state_reads_fail.store(fails, Ordering::SeqCst);
     }
 
+    /// Makes [`SyncStore::save_states`] fail for this key; `None` ends it.
+    pub fn fail_state_writes(&self, key: Option<&'static str>) {
+        *self.state_writes_fail.lock().unwrap() = key;
+    }
+
     /// Asks `fails` at every read whether it fails. It gets the key: `cursor`, `full_sync`,
     /// `outbox`, `send_as`, `labels`, `messages`, `ids`, `saved/<key>`, or for one message
     /// `msg/<id>`, `held/<id>`, `auth/<id>`. In a list, the messages that fail by `msg/<id>`
     /// are left out. A damaged page can't be written to either: `write/<id>`, for a message
-    /// saved or deleted. `old/<id>`: its row is read and not understood. `None` ends it.
+    /// saved or deleted. `half/<id>`: a message is saved, but not whole. `old/<id>`: its row is read and not understood. `None` ends it.
     pub fn fail_reads(&self, fails: Option<ReadFails>) {
         *self.read_fails.lock().unwrap() = fails;
     }
@@ -282,7 +290,7 @@ impl MemorySyncStore {
         assert!(!hit, "the store stopped in {method}");
     }
 
-    /// Every [`SyncStore::enqueue_with`] fails, until this is turned off.
+    /// Nothing can be put into the outbox, until this is turned off.
     pub fn fail_pushes(&self, on: bool) {
         self.pushes_fail.store(on, Ordering::SeqCst);
     }
@@ -319,14 +327,14 @@ impl SyncStore for MemorySyncStore {
         self.can_read("ids")?;
         Ok(self.with(a, |d| d.messages.keys().cloned().collect()))
     }
-    fn put_message(&self, a: &AccountId, meta: MessageMeta) {
+    fn put_message(&self, a: &AccountId, meta: MessageMeta) -> bool {
         // A damaged page can't be written to either.
         if self.can_read(&format!("write/{}", meta.provider_message_id)).is_err() {
-            return;
+            return false;
         }
-        self.with(a, |d| {
-            d.messages.insert(meta.provider_message_id.clone(), meta);
-        })
+        let whole = self.can_read(&format!("half/{}", meta.provider_message_id)).is_ok();
+        self.with(a, |d| d.messages.insert(meta.provider_message_id.clone(), meta));
+        whole
     }
     fn remove_message(&self, a: &AccountId, id: &str) {
         if self.can_read(&format!("write/{id}")).is_err() {
@@ -368,20 +376,20 @@ impl SyncStore for MemorySyncStore {
     fn set_full_sync(&self, a: &AccountId, p: Option<FullSyncProgress>) {
         self.with(a, |d| d.full_sync = p)
     }
-    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> u64 {
+    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> Result<u64, String> {
         self.trip("enqueue");
-        self.with(a, |d| {
+        if self.pushes_fail.load(Ordering::SeqCst) {
+            return Err("database or disk is full".into());
+        }
+        Ok(self.with(a, |d| {
             d.next_seq += 1;
             let seq = d.next_seq;
             d.outbox.push_back(OutboxEntry { seq, queued: op });
             seq
-        })
+        }))
     }
     fn enqueue_with(&self, a: &AccountId, op: QueuedOp, key: &str, value: &[u8]) -> Result<u64, String> {
-        if self.pushes_fail.load(Ordering::SeqCst) {
-            return Err("database or disk is full".into());
-        }
-        let seq = self.enqueue(a, op);
+        let seq = self.enqueue(a, op)?;
         self.with(a, |d| d.saved.insert(key.into(), value.to_vec()));
         Ok(seq)
     }
@@ -447,6 +455,9 @@ impl SyncStore for MemorySyncStore {
         Ok(self.with(a, |d| d.local_auth.get(id).cloned()))
     }
     fn set_local_auth(&self, a: &AccountId, id: &str, r: &LocalAuthResult) {
+        if ["write", "half"].iter().any(|k| self.can_read(&format!("{k}/{id}")).is_err()) {
+            return;
+        }
         self.with(a, |d| {
             d.local_auth.insert(id.to_string(), r.clone());
         })
@@ -481,6 +492,10 @@ impl SyncStore for MemorySyncStore {
     }
     fn save_states(&self, a: &AccountId, changes: Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
         self.trip("save_states");
+        let fails = *self.state_writes_fail.lock().unwrap();
+        if changes.iter().any(|(k, _)| Some(k.as_str()) == fails) {
+            return Err("database or disk is full".into());
+        }
         self.with(a, |d| {
             for (k, v) in changes {
                 match v {

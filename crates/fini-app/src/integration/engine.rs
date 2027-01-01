@@ -566,10 +566,10 @@ impl Linked {
         overlay(labels, self.pending.iter().filter(|p| p.message.as_str() == id))
     }
 
-    /// Hand one change of many messages to the outbox.
-    fn queue_change(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) {
-        let queued = self.queue_with(ids, add, remove, |sync, op| Ok(sync.apply_local(vec![op])[0]));
-        debug_assert!(queued.is_ok());
+    /// Hand one change of many messages to the outbox. An error: the outbox does not
+    /// have it.
+    fn queue_change(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> Result<(), String> {
+        self.queue_with(ids, add, remove, |sync, op| sync.apply_local(vec![op]).remove(0))
     }
 
     /// [`Linked::queue_change`] for a batch of triage's queue: the store has its
@@ -650,10 +650,7 @@ pub struct OutboxSink<'a> {
 
 impl LabelSink for OutboxSink<'_> {
     fn batch_modify(&mut self, account: &AccountId, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> Result<(), QueueError> {
-        self.hand(account, ids, |l| {
-            l.queue_change(ids, add, remove);
-            Ok(())
-        })
+        self.hand(account, ids, |l| l.queue_change(ids, add, remove))
     }
 
     fn take(&mut self, b: &Batch) -> Result<(), QueueError> {
@@ -1212,7 +1209,12 @@ impl Integration {
                 }
             }
             for ((add, remove), ids) in groups {
-                l.queue_change(&ids, &add, &remove);
+                // They stay here until the outbox has them.
+                if let Err(why) = l.queue_change(&ids, &add, &remove) {
+                    tracing::warn!(account = %id.as_str(), %why, "triage state: saved labels not handed over yet");
+                    unread.extend(ids);
+                    continue;
+                }
                 l.refresh_seen(&ids.into_iter().map(|m| m.0).collect::<Vec<_>>());
             }
             let done: Vec<MessageId> = part.iter().filter(|m| !unread.contains(*m)).cloned().collect();

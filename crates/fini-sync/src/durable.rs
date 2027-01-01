@@ -49,14 +49,13 @@ fn get<T: DeserializeOwned>(s: &Store, a: &AccountId, key: &str) -> Read<Option<
     Ok(bytes.and_then(|b| serde_json::from_slice(&b).map_err(|_| tracing::debug!("sync store: a value not understood")).ok()))
 }
 
-fn put<T: Serialize>(s: &Store, a: &AccountId, key: &str, v: Option<&T>) {
+/// Whether it is saved.
+fn put<T: Serialize>(s: &Store, a: &AccountId, key: &str, v: Option<&T>) -> bool {
     let r = match v {
         Some(v) => s.put_state(a, key, &serde_json::to_vec(v).expect("serialisable")),
         None => s.delete_state(a, key),
     };
-    if let Err(e) = r {
-        log("write", e);
-    }
+    r.map_err(|e| log("write", e)).is_ok()
 }
 
 /// The ids of an account's messages, to delete what is kept for them elsewhere.
@@ -93,13 +92,13 @@ impl SyncStore for Store {
         self.message_ids(a, MSG).map_err(|e| unreadable("the ids", e))
     }
 
-    fn put_message(&self, a: &AccountId, meta: MessageMeta) {
-        put(self, a, &format!("{MSG}{}", meta.provider_message_id), Some(&meta));
-        // Without the names, labels would be saved by their ids.
-        let Ok(names) = self.label_names(a) else { return };
-        if let Err(e) = self.upsert_synced_message(&to_core_message(&meta, a, |id| names.get(id).cloned())) {
-            log("message write", e);
+    fn put_message(&self, a: &AccountId, meta: MessageMeta) -> bool {
+        if !put(self, a, &format!("{MSG}{}", meta.provider_message_id), Some(&meta)) {
+            return false;
         }
+        // Without the names, labels would be saved by their ids.
+        let Ok(names) = self.label_names(a) else { return false };
+        self.upsert_synced_message(&to_core_message(&meta, a, |id| names.get(id).cloned())).map_err(|e| log("message write", e)).is_ok()
     }
 
     fn add_messages(&self, a: &AccountId, metas: Vec<MessageMeta>, on: &Arc<AtomicBool>) -> Result<(), String> {
@@ -129,26 +128,19 @@ impl SyncStore for Store {
         get(self, a, CURSOR)
     }
     fn set_cursor(&self, a: &AccountId, c: Option<SyncCursor>) {
-        put(self, a, CURSOR, c.as_ref())
+        put(self, a, CURSOR, c.as_ref());
     }
 
     fn full_sync(&self, a: &AccountId) -> Read<Option<FullSyncProgress>> {
         get(self, a, FULL_SYNC)
     }
     fn set_full_sync(&self, a: &AccountId, p: Option<FullSyncProgress>) {
-        put(self, a, FULL_SYNC, p.as_ref())
+        put(self, a, FULL_SYNC, p.as_ref());
     }
 
-    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> u64 {
+    fn enqueue(&self, a: &AccountId, op: QueuedOp) -> Result<u64, String> {
         let payload = serde_json::to_vec(&op).expect("serialisable");
-        // A failed write must not be mistaken for a queued one: retry once, then report it.
-        match self.outbox_push(a, &payload, now_ms()).or_else(|_| self.outbox_push(a, &payload, now_ms())) {
-            Ok(seq) => seq,
-            Err(e) => {
-                log("outbox write", e);
-                0
-            }
-        }
+        self.outbox_push(a, &payload, now_ms()).or_else(|_| self.outbox_push(a, &payload, now_ms())).map_err(|e| e.to_string())
     }
 
     fn enqueue_with(&self, a: &AccountId, op: QueuedOp, key: &str, value: &[u8]) -> Result<u64, String> {
@@ -177,7 +169,7 @@ impl SyncStore for Store {
         get(self, a, SEND_AS).map(Option::unwrap_or_default)
     }
     fn set_send_as(&self, a: &AccountId, aliases: Vec<SendAsAlias>, at: u64) {
-        put(self, a, SEND_AS, Some(&(aliases, Some(at))))
+        put(self, a, SEND_AS, Some(&(aliases, Some(at))));
     }
 
     fn label_names(&self, a: &AccountId) -> Read<HashMap<String, String>> {

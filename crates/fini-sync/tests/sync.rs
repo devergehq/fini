@@ -1618,9 +1618,9 @@ fn prv_12_the_store_tells_not_understood_from_not_read() {
     assert_eq!(s.label_names(&a), Ok(Default::default()), "asked for");
     assert!(s.messages(&a).unwrap().incomplete);
     let op = |id: &str| fini_sync::store::QueuedOp { op: LabelOp { message_ids: vec![id.into()], add: vec!["STARRED".into()], remove: vec![] }, unchanged: vec![], refused: None };
-    s.enqueue(&a, op("m1"));
+    s.enqueue(&a, op("m1")).unwrap();
     s.outbox_push(&a, b"[from another version", 0).unwrap();
-    s.enqueue(&a, op("m2"));
+    s.enqueue(&a, op("m2")).unwrap();
     let known: Vec<String> = SyncStore::outbox(&s, &a).unwrap().into_iter().flat_map(|e| e.queued.op.message_ids).collect();
     assert_eq!((known, fini_store::Store::outbox(&s, &a).unwrap().len()), (vec!["m1".to_string(), "m2".into()], 3));
 
@@ -1656,8 +1656,10 @@ fn prv_12_the_store_tells_not_understood_from_not_read() {
 
 /// Label names that can't be saved are kept until Fini quits, also where the store can
 /// still be read: with what is there not understood, or older.
-#[test]
-fn prv_12_label_names_that_cannot_be_saved_are_kept() {
+#[tokio::test]
+async fn prv_12_label_names_that_cannot_be_saved_are_kept() {
+    let (h, ids) = away(1).await;
+    let long = MessageMeta { delivered_to: vec!["x".repeat(50_000)], ..h.store.message(&h.account(), &ids[0]).unwrap().unwrap() };
     let tmp = tempfile::tempdir().unwrap();
     let secrets = fini_core::secret::MemorySecretStore::new();
     let paths = || fini_store::StorePaths { data_dir: tmp.path().join("d"), cache_dir: tmp.path().join("c") };
@@ -1688,6 +1690,10 @@ fn prv_12_label_names_that_cannot_be_saved_are_kept() {
         assert_eq!(s.label_names(&a).ok(), understood.then(|| older.clone()));
         s.set_label_names(&a, newer.clone());
         assert_eq!(s.get_state(&a, "sync.labels").unwrap(), Some(stored), "not saved");
+        // The store says so of a message and of a change.
+        let big = fini_sync::store::QueuedOp { op: LabelOp { message_ids: vec!["m".repeat(50_000)], add: vec![], remove: vec![] }, unchanged: vec![], refused: None };
+        assert!(s.enqueue(&a, big).is_err());
+        assert!(!SyncStore::put_message(&s, &a, long.clone()));
         assert_eq!(s.label_names(&a), Ok(newer.clone()), "kept, understood {understood}");
         drop(s);
         std::fs::write(paths().db(), &whole).unwrap();
@@ -1721,6 +1727,162 @@ async fn prv_12_a_change_to_unreadable_mail_is_saved_before_the_cursor() {
     h.store.fail_reads(None);
     h.run(130).await;
     h.same_as_gmail(&ids[..1], "after a stop");
+}
+
+/// What Gmail said of a message and could not be saved is asked for again, also after a
+/// relaunch: a change, new mail, and mail a first sync or a resync lists.
+#[tokio::test]
+async fn prv_12_a_row_that_cannot_be_saved_is_asked_for_again() {
+    for by in ["the history", "a first sync", "a resync"] {
+        for relaunch in [false, true] {
+            let at = format!("{by}, relaunch {relaunch}");
+            let (mut h, ids) = away(4).await;
+            h.run(40).await;
+            h.sync.take_new_mail();
+            let new = h.mock.add_synthetic(5, "example.net").into_iter().find(|id| !ids.contains(id)).unwrap();
+            let keys = [format!("write/{}", ids[0]), format!("write/{new}")];
+            h.store.fail_reads(Some(Arc::new(move |k| keys.iter().any(|x| x == k))));
+            h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+            match by {
+                "a first sync" => h.store.set_cursor(&h.account(), None),
+                "a resync" => h.back().await,
+                _ => {}
+            }
+            h.run(40).await;
+            assert_eq!(h.sync.status().state, SyncState::Ok, "{at}: the others go on");
+            assert!(!h.held(&new), "{at}");
+            h.mock.clear_requests();
+            h.run(300).await;
+            assert!((1..=6).contains(&h.asked(&new)), "{at}: once a minute, not {} times", h.asked(&new));
+            if relaunch {
+                h.relaunched();
+                h.run(1).await;
+            }
+            h.store.fail_reads(None);
+            h.run(130).await;
+            assert!(h.held(&new), "{at}: new mail is here");
+            if by != "a first sync" {
+                h.same_as_gmail(&ids[..1], &at);
+            }
+            h.mock.clear_requests();
+            h.run(200).await;
+            assert_eq!(h.asked(&new), 0, "{at}: done");
+        }
+    }
+}
+
+/// A resync finds two new messages, one of which can't be saved, and the list of such mail
+/// can't be saved in that round: both are new mail afterwards.
+#[tokio::test]
+async fn prv_13_new_mail_of_a_resync_stays_new_when_nothing_can_be_noted() {
+    let (mut h, _) = away(3).await;
+    h.run(40).await;
+    h.sync.take_new_mail();
+    let new = h.mock.add_synthetic(2, "new.example");
+    let key = format!("write/{}", new[1]);
+    h.store.fail_reads(Some(Arc::new(move |k| k == key)));
+    h.mock.expire_history();
+    h.clock.advance(DEFAULT_POLL_MS);
+    h.store.fail_state_writes(Some("resync/unlisted"));
+    h.sync.tick().await;
+    assert!(h.held(&new[0]) && !h.held(&new[1]));
+    h.store.fail_state_writes(None);
+    h.store.fail_reads(None);
+    h.run(130).await;
+    assert!(h.held(&new[1]));
+    let told: std::collections::BTreeSet<String> = h.sync.take_new_mail().into_iter().collect();
+    assert_eq!(told, new.into_iter().collect());
+}
+
+/// A message that could not be saved and is deleted at Gmail is not asked for any more.
+#[tokio::test]
+async fn prv_12_deleted_mail_that_was_never_saved_is_not_asked_for() {
+    let (mut h, _) = away(2).await;
+    h.run(40).await;
+    let new = h.mock.add_synthetic(1, "new.example").remove(0);
+    let key = format!("write/{new}");
+    h.store.fail_reads(Some(Arc::new(move |k| k == key)));
+    h.run(32).await;
+    h.mock.external_delete(&new);
+    h.run(31).await;
+    h.mock.clear_requests();
+    h.run(200).await;
+    assert_eq!(h.asked(&new), 0);
+}
+
+/// A change that is undone, taken back or given its label's id, and whose row can't be
+/// saved then: the row is brought up to date later.
+#[tokio::test]
+async fn plt_16_a_row_that_cannot_be_saved_is_put_right_later() {
+    for case in ["refused", "taken back", "the label's id"] {
+        let (mut h, ids) = away(2).await;
+        h.run(40).await;
+        h.mock.go_offline();
+        h.sync.apply_local(vec![mute(&ids[0])]);
+        assert_eq!(h.muted(&ids[0]), (false, true), "{case}");
+        let key = format!("write/{}", ids[0]);
+        h.store.fail_reads(Some(Arc::new(move |k| k == key)));
+        match case {
+            "refused" => h.mock.script(Some("POST"), "/labels", 400, r#"{"error":{"code":400,"message":"Invalid label name"}}"#, None, 1000),
+            "taken back" => h.sync.drop_waiting(fini_core::label::is_fini_name).unwrap(),
+            _ => {}
+        }
+        h.mock.go_online().await;
+        h.run(121).await;
+        assert_eq!(h.sync.status().pending, 0, "{case}");
+        assert_eq!(h.muted(&ids[0]), (false, true), "{case}: it could not be saved");
+        h.store.fail_reads(None);
+        h.run(130).await;
+        h.same_as_gmail(&ids[..1], case);
+    }
+}
+
+/// The label's id could not be saved in the row just when the label was made: it is asked
+/// for again, and no name is left.
+#[tokio::test]
+async fn tri_48_a_name_in_a_row_that_cannot_be_saved_once_becomes_the_id() {
+    let (mut h, ids) = away(2).await;
+    h.run(40).await;
+    h.mock.go_offline();
+    h.sync.apply_local(vec![mute(&ids[0])]);
+    let (key, once) = (format!("write/{}", ids[0]), AtomicUsize::new(0));
+    h.store.fail_reads(Some(Arc::new(move |k| k == key && once.fetch_add(1, Ordering::SeqCst) == 0)));
+    h.mock.go_online().await;
+    h.run(200).await;
+    assert_eq!(h.muted(&ids[0]), (true, false));
+}
+
+/// If not even the list of them can be saved, the history is asked for the same again.
+#[tokio::test]
+async fn prv_12_the_cursor_waits_while_nothing_can_be_saved() {
+    use futures::FutureExt as _;
+    let (mut h, ids) = away(4).await;
+    h.run(40).await;
+    let cursor = h.store.cursor(&h.account()).unwrap();
+    let key = format!("write/{}", ids[0]);
+    h.store.fail_reads(Some(Arc::new(move |k| k == key)));
+    h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+    h.store.panic_in(Some("save_states"));
+    h.clock.advance(DEFAULT_POLL_MS);
+    assert!(std::panic::AssertUnwindSafe(h.sync.tick()).catch_unwind().await.is_err());
+    h.store.panic_in(None);
+    assert_eq!(h.store.cursor(&h.account()).unwrap(), cursor);
+    h.store.fail_reads(None);
+    h.relaunched();
+    h.run(40).await;
+    h.same_as_gmail(&ids[..1], "asked again");
+}
+
+/// A change the outbox does not take changes nothing here, and its caller is told.
+#[tokio::test]
+async fn plt_16_a_change_the_outbox_does_not_take_is_not_made() {
+    let (mut h, ids) = away(2).await;
+    h.store.fail_pushes(true);
+    let before = h.cached_labels(&ids[0]);
+    assert!(h.sync.apply_local(vec![h.done(&ids[0])])[0].is_err());
+    assert_eq!((h.cached_labels(&ids[0]), h.sync.status().pending), (before, 0));
+    h.store.fail_pushes(false);
+    assert!(h.sync.apply_local(vec![h.done(&ids[0])])[0].is_ok());
 }
 
 /// A resync does not take a message that can't be read for new, and asks for it later.
