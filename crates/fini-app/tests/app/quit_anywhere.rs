@@ -383,14 +383,23 @@ fn cmp_56_a_quit_from_settings_saves_what_is_being_written() {
     }
 }
 
-/// Only what the app itself does can be chosen where no mail window is.
+/// Only what the app and the window do themselves can be chosen where no mail
+/// window is (D252); what each does there is in app_items.rs.
 #[test]
 fn mnu_03_other_items_are_not_offered_without_a_mail_window() {
     for front in [Front::Settings, Front::SettingsOverMail, Front::Nothing] {
         let mut m = Mail::idle();
         m.put(front);
-        let on: Vec<_> = m.menu().into_iter().map(|(t, a, _)| (t, a.as_any().is::<HideApp>() || a.as_any().is::<QuitApp>())).collect();
-        assert_eq!(on.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Hide Fini", "Hide Others", "Quit Fini"], "{front:?}");
+        let on: Vec<_> = m.menu().into_iter().map(|(t, a, _)| {
+            let a = a.as_any();
+            (t, a.is::<HideApp>() || a.is::<QuitApp>() || a.is::<app::AppItem>() || a.is::<app::WindowItem>())
+        }).collect();
+        for t in ["Hide Fini", "Hide Others", "Quit Fini"] {
+            assert!(on.iter().any(|(o, _)| o == t), "{front:?}: {t}");
+        }
+        for t in ["Reply", "Command Palette…", "Keyboard Shortcuts", "Inbox"] {
+            assert!(!on.iter().any(|(o, _)| o == t), "{front:?}: {t}");
+        }
         assert!(on.iter().all(|(_, own)| *own));
         m.r.quit();
     }
@@ -543,3 +552,6 @@ fn cmp_56_a_refused_quit_says_so_again_when_its_window_is_gone() {
     m.w.online();
     m.r.quit();
 }
+
+#[path = "app_items.rs"]
+mod app_items;

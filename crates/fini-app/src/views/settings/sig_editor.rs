@@ -169,11 +169,40 @@ fn rand_seed() -> u64 {
     h.finish()
 }
 
+/// What an editor leaves when Settings closes, until it opens again.
+pub struct Unsaved {
+    pub account: String,
+    pub address: String,
+    /// The stored signature the editing began with.
+    pub was: String,
+    html: String,
+    stored: Vec<String>,
+}
+
+impl Unsaved {
+    /// Whether `html` is the signature the editing began with. Fini may have
+    /// put its own copy of a web image in meanwhile (D183).
+    pub fn began_as(&self, html: &str) -> bool {
+        let own = |h: &str| crate::compose::sig_fetch::localise(h).unwrap_or_else(|| h.to_string());
+        own(&self.was) == own(html)
+    }
+
+    pub fn pictures(&self) -> Vec<String> {
+        pictures(&self.html, &self.stored)
+    }
+}
+
+fn pictures(html: &str, stored: &[String]) -> Vec<String> {
+    sig_images::refs(html).into_iter().chain(stored.iter().cloned()).collect()
+}
+
 /// One open editor: which From address, the page's latest HTML, the host.
 pub struct SigEditor {
     pub account: String,
     pub address: String,
     pub html: String,
+    /// The stored signature it began with.
+    was: String,
     pub ready: bool,
     pub images: SigImages,
     pub host: Option<Rc<dyn EditorHost>>,
@@ -199,7 +228,7 @@ impl SigEditor {
                 w();
             }))
         });
-        SigEditor { account: account.into(), address: address.into(), html: html.into(), ready: false, images, host, native: None, inbox, error: None, stored: vec![] }
+        SigEditor { account: account.into(), address: address.into(), html: html.into(), was: html.into(), ready: false, images, host, native: None, inbox, error: None, stored: vec![] }
     }
 
     fn eval(&self, js: &str) {
@@ -258,7 +287,19 @@ impl SigEditor {
 
     /// The stored images this editor may still save.
     pub fn pictures(&self) -> Vec<String> {
-        sig_images::refs(&self.html).into_iter().chain(self.stored.iter().cloned()).collect()
+        pictures(&self.html, &self.stored)
+    }
+
+    /// Settings closes: what was typed and not saved. The page sends its HTML
+    /// with every change, so there is nothing to ask it for.
+    pub fn unsaved(mut self) -> Option<Unsaved> {
+        self.drain();
+        (self.html != self.was).then(|| Unsaved { account: self.account, address: self.address, was: self.was, html: self.html, stored: self.stored })
+    }
+
+    /// Go on with `u`. Before the page is ready: it loads this text.
+    pub fn again(&mut self, u: Unsaved) {
+        (self.html, self.was, self.stored) = (u.html, u.was, u.stored);
     }
 
     fn fill(&mut self, id: &str, html: &str) {
