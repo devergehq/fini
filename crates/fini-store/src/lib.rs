@@ -17,6 +17,7 @@
 pub mod attachments;
 pub mod blob;
 pub mod decrypt;
+mod damage;
 mod ids;
 pub mod keys;
 pub mod queue;
@@ -38,6 +39,7 @@ use std::time::Duration;
 pub use fini_platform::lock::WriterLock;
 
 pub use blob::{BlobCache, BlobKind};
+pub use damage::Rows;
 pub use decrypt::{DecryptDir, HandOff};
 pub use keys::StoreKeys;
 pub use writer::Writer;
@@ -82,6 +84,17 @@ impl std::fmt::Display for StoreError {
     }
 }
 impl std::error::Error for StoreError {}
+
+impl StoreError {
+    /// What SQLCipher says of a page it can't read, and what it goes on saying on that
+    /// connection. Another connection may well read it, or at least all the others. Not a
+    /// wrong key, a full disk or a file that can't be opened.
+    pub(crate) fn is_bad_read(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, SystemIoFailure};
+        matches!(self, StoreError::Sql(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase | SystemIoFailure)))
+    }
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
         StoreError::Sql(e)
@@ -125,6 +138,10 @@ pub struct Store {
     keys: StoreKeys,
     writer: Writer,
     readers: Mutex<Vec<Connection>>,
+    /// The accounts whose list has rows that can't be read.
+    damaged: Mutex<std::collections::HashMap<AccountId, damage::Damage>>,
+    /// The log has a failed read.
+    told: AtomicBool,
     blobs: BlobCache,
     /// `None` when the caller holds the lock and lends it ([`Store::open_under_lock`]).
     _lock: Option<WriterLock>,
@@ -168,7 +185,7 @@ impl Store {
         schema::migrate(&mut conn)?;
         blob::set_mode(&paths.db(), 0o600)?;
         let blobs = BlobCache::new(paths.blobs(), keys.clone())?;
-        Ok(Store { writer: Writer::spawn(conn), readers: Mutex::new(vec![]), blobs, keys, paths, _lock: lock })
+        Ok(Store { writer: Writer::spawn(conn), readers: Mutex::new(vec![]), damaged: Mutex::default(), told: AtomicBool::new(false), blobs, keys, paths, _lock: lock })
     }
 
     /// For fini-sendd: `Ok(None)` when the app holds the lock, so the
@@ -195,9 +212,26 @@ impl Store {
         self.keys.raw_source_key()
     }
 
-    /// Run a read on a pooled read connection.
-    pub fn read<R>(&self, f: impl FnOnce(&Connection) -> Result<R, StoreError>) -> Result<R, StoreError> {
-        let conn = match self.readers.lock().unwrap().pop() {
+    /// Run a read on a pooled read connection. One that failed for want of a page is run
+    /// once more, on a new connection.
+    pub fn read<R>(&self, f: impl Fn(&Connection) -> Result<R, StoreError>) -> Result<R, StoreError> {
+        match self.read_once(&f) {
+            Err(e) if e.is_bad_read() && self.paths.db().exists() => {
+                if !self.told.swap(true, Ordering::SeqCst) {
+                    tracing::error!(error = %e, "store: a read failed and is tried once more; said once per launch");
+                }
+                // The others opened the same file: they may have met the same page.
+                self.readers.lock().unwrap().clear();
+                self.read_once(&f)
+            }
+            r => r,
+        }
+    }
+
+    /// A connection that failed goes on failing, also for what is whole: it is not used again.
+    fn read_once<R>(&self, f: impl FnOnce(&Connection) -> Result<R, StoreError>) -> Result<R, StoreError> {
+        let had = self.readers.lock().unwrap().pop();
+        let conn = match had {
             Some(c) => c,
             None => {
                 let c = schema::open_keyed(&self.paths.db(), &self.keys)?;
@@ -206,7 +240,9 @@ impl Store {
             }
         };
         let r = f(&conn);
-        self.readers.lock().unwrap().push(conn);
+        if !r.as_ref().is_err_and(StoreError::is_bad_read) {
+            self.readers.lock().unwrap().push(conn);
+        }
         r
     }
 

@@ -239,3 +239,11 @@ fn tri_24_waiting_changes_come_back_in_order_and_only_once() {
     later.queue.drop_account(&DEVERGE.into());
     assert!(later.queue.is_idle() && later.queue.waiting_changes() == 0);
 }
+
+/// Waiting changes as the first version that kept them wrote them (D242, D250).
+#[test]
+fn plt_15_waiting_changes_of_earlier_versions_are_read() {
+    let text = r#"[{"number":7,"ids":["18c1","18c2"],"add":["Fini/Important"],"remove":["INBOX"]}]"#;
+    let kept: Vec<fini_triage::queue::Kept> = serde_json::from_str(text).expect("the changes");
+    assert_eq!((kept[0].number, kept[0].ids.len(), kept[0].add[0].as_str(), kept[0].remove[0].as_str()), (7, 2, "Fini/Important", "INBOX"));
+}

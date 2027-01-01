@@ -7714,3 +7714,131 @@ fn prv_12_an_opened_message_without_an_answer_holds_up_no_account() {
     w.meanwhile();
     assert_eq!(w.hub().bodies_arrived.lock().unwrap().len(), 1);
 }
+
+// ---- A store with a damaged page (D250) -----------------------------------
+
+/// One account over a real store, on a disk of its own.
+struct OnDisk {
+    w: World,
+    paths: fini_store::StorePaths,
+    secrets: fini_core::secret::MemorySecretStore,
+    store: Option<Arc<fini_store::Store>>,
+    _dir: tempfile::TempDir,
+}
+
+impl OnDisk {
+    fn new(tweak: impl Fn(&mut AccountInfo)) -> OnDisk {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+        let mut d = OnDisk { w: World::with(&[("dev", "DEV")], tweak), paths, secrets: Default::default(), store: None, _dir: dir };
+        d.launch();
+        d
+    }
+
+    fn launch(&mut self) {
+        self.quit();
+        let store = Arc::new(fini_store::Store::open(self.paths.clone(), &self.secrets).unwrap());
+        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(self.w.notes.clone())).with_patience(WHOLE);
+        integ.hub.raw.install(self.w.raw.clone());
+        let a = &self.w.accts[0];
+        integ.add_account(a.info.clone(), a.gmail.clone(), store.clone(), a.auth.clone(), self.w.clock.clone());
+        self.w.integ = integ;
+        self.store = Some(store);
+    }
+
+    fn quit(&mut self) {
+        self.w.integ = Integration::new(Triage::with_defaults());
+        self.store = None;
+    }
+
+    fn store(&self) -> &fini_store::Store {
+        self.store.as_ref().unwrap()
+    }
+
+    /// A page in the middle of the rows of the mail.
+    fn page(&self) -> u64 {
+        let leaves: Vec<i64> = self.store().read(|c| {
+            let last: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            Ok((1..=last).filter(|p| c.query_row("SELECT 1 FROM dbstat WHERE pageno=?1 AND name='account_state' AND pagetype='leaf'", [p], |r| r.get::<_, i64>(0)).is_ok()).collect())
+        }).unwrap();
+        leaves[leaves.len() / 2] as u64
+    }
+
+    /// Damage the page, or put it right again.
+    fn flip(&self, page: u64) {
+        let mut b = std::fs::read(self.paths.db()).unwrap();
+        b[(page as usize - 1) * 4096 + 2000] ^= 0xff;
+        std::fs::write(self.paths.db(), b).unwrap();
+    }
+
+    /// Every message Fini has, with its labels.
+    fn mail(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let hub = self.w.hub();
+        let t = hub.triage.lock().unwrap();
+        t.inbox.messages().map(|(k, m)| (k.message.to_string(), m.labels.iter().map(Label::name).collect())).collect()
+    }
+
+    fn saved(&self) -> Vec<(String, Vec<u8>)> {
+        self.store().state_with_prefix(&AccountId::new("dev"), "triage.").unwrap()
+    }
+}
+
+/// Mail on a damaged page is missing, and no more than that: nothing takes it for deleted.
+/// When it can be read again it comes as the known mail it is, in the same run and after a
+/// relaunch, for an account whose classes are at Gmail and for one whose are on this Mac.
+#[test]
+fn plt_15_mail_on_a_damaged_page_comes_back_as_known_mail() {
+    let _shared = timing_shared();
+    for local in [false, true] {
+        let mut d = OnDisk::new(|a| if local { a.account.state_storage = fini_core::account::StateStorage::LocalOnly });
+        for i in 0..60 {
+            let class = [MailClass::Important, MailClass::Notification, MailClass::Marketing][i % 3];
+            d.w.deliver("dev", &format!("m{i:02}"), class);
+        }
+        for _ in 0..12 {
+            d.w.tick();
+        }
+        for i in (0..60).step_by(2) {
+            let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new(format!("th-m{i:02}")) };
+            d.w.hub().triage.lock().unwrap().act(TriageAction::MarkRead, &[k], 0);
+        }
+        d.w.tick();
+        d.w.tick();
+        let (all, saved, told) = (d.mail(), d.saved(), d.w.notes.0.lock().unwrap().len());
+        assert_eq!(all.len(), 60);
+        assert_eq!(all.values().filter(|l| l.contains("UNREAD")).count(), 30);
+        let page = d.page();
+        for relaunch in [false, true] {
+            d.quit();
+            d.flip(page);
+            d.launch();
+            for _ in 0..3 {
+                d.w.tick();
+            }
+            let some = d.mail();
+            let old = some.keys().filter(|id| all.contains_key(*id)).count();
+            assert!((45..60).contains(&old), "{old} of 60");
+            assert!(some.iter().filter(|(id, _)| *id != "new1").all(|(id, labels)| all[id] == *labels), "the others are as they were");
+            d.w.deliver("dev", if relaunch { "new2" } else { "new1" }, MailClass::Important);
+            d.w.tick();
+            assert_eq!(d.mail().len(), some.len() + 1, "new mail is listed");
+            assert!(d.w.gmail("dev").s.lock().unwrap().messages.len() >= 61);
+            if relaunch {
+                d.quit();
+                d.flip(page);
+                d.launch();
+            } else {
+                d.flip(page);
+                d.store().look_again();
+            }
+            d.w.tick();
+            d.w.tick();
+            let back = d.mail();
+            assert!(all.iter().all(|(id, labels)| back.get(id) == Some(labels)), "local {local}, relaunch {relaunch}");
+        }
+        let news: Vec<String> = d.w.notes.0.lock().unwrap().iter().skip(told).map(|n| n.message.to_string()).collect();
+        assert_eq!(news, ["new1", "new2"], "nothing known is announced");
+        let now = d.saved();
+        assert!(saved.iter().filter(|(k, _)| k.starts_with("triage.labels:")).all(|old| now.contains(old)), "what is saved of it stays");
+    }
+}

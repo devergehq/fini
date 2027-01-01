@@ -6,6 +6,7 @@ license.workspace = true
 description = "Fini's local store: SQLCipher (rusqlite bundled-sqlcipher), migrations, single-writer actor, encrypted blob cache, FTS5 search tables, decrypt directory."
 
 [dependencies]
+tracing = "0.1"
 fini-core = { path = "../fini-core" }
 fini-platform = { path = "../fini-platform" }
 aes-gcm = "0.10"
