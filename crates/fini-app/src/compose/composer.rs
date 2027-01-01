@@ -174,6 +174,10 @@ pub struct Composer {
     /// The message it answers or forwards, while its source is not here.
     #[serde(default)]
     pub awaits: Option<super::whole::Awaited>,
+    /// The mail it answers failed the sender check, as its source said once
+    /// it was here: the domain it claims to be from. Send asks (D265).
+    #[serde(default)]
+    pub unconfirmed: Option<String>,
 }
 
 /// A draft as it was opened, for Cancel and for undoing a discard.
@@ -252,6 +256,7 @@ impl Composer {
             calendar_reply: None,
             formatted: None,
             awaits: None,
+            unconfirmed: None,
         }
     }
 

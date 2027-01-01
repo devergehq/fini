@@ -13,8 +13,10 @@ use super::engine::{ComposeEngine, Job};
 use super::original::Original;
 use super::quote;
 use crate::integration::guard::caught_now;
+use crate::reader::sender::Late;
 use fini_core::ids::{AccountId, MessageId};
 use fini_core::mail::Message;
+use fini_core::security::phishing::{ascii_domain, reply_question, SenderNotice};
 use fini_mime::headers::RawHeader;
 use std::cell::Cell;
 
@@ -27,6 +29,11 @@ pub const REPLY_WITHOUT: &str = "The original message could not be loaded. Press
 /// What a draft in Gmail says of the original it lacks: `reply` or `forward`,
 /// then the original's message id in that account. Fini never sends it.
 pub const HEADER: &str = "X-Fini-Original";
+
+/// What a reply in Drafts says while Send has still to ask about the sender of
+/// the mail it answers (D265): the domain that mail claims to be from. Read
+/// only from a draft, like [`HEADER`], and never sent.
+pub const SENDER: &str = "X-Fini-Sender";
 
 /// An answer that never comes (the sync side stopped) is a failure after this.
 const PATIENCE_MS: i64 = 90_000;
@@ -155,12 +162,18 @@ impl Composer {
         }
     }
 
-    /// The draft as Gmail gets it: `raw`, with a note of the original it lacks.
+    /// The draft as Gmail gets it: `raw`, with a note of the original it lacks
+    /// and of the question Send has still to ask.
     pub(super) fn noted(&self, raw: Vec<u8>) -> Vec<u8> {
-        match &self.awaits {
-            Some(a) => [a.header().into_bytes(), raw].concat(),
-            None => raw,
-        }
+        let original = self.awaits.as_ref().map(|a| a.header()).unwrap_or_default();
+        let sender = self.unconfirmed.as_ref().map(|d| format!("{SENDER}: {}\r\n", ascii_domain(d))).unwrap_or_default();
+        [original.into_bytes(), sender.into_bytes(), raw].concat()
+    }
+
+    /// What Send asks before anything else: the question Reply would have
+    /// asked, had the source been here (REQ-SEC-15).
+    pub fn sender_question(&self) -> Option<String> {
+        reply_question(Some(&SenderNotice::Unconfirmed { domain: self.unconfirmed.clone()? }))
     }
 }
 
@@ -253,8 +266,8 @@ impl ComposeEngine {
 
     /// Put the original in its composer. What the person did stays: text,
     /// cursor, recipients, subject, files, and a From they chose. `m`: its row
-    /// in the list. `confirmed`: Reply asks nothing about its sender.
-    pub(super) fn fill_original(&mut self, id: ComposerId, mut o: Original, m: Option<&Message>, confirmed: bool) {
+    /// in the list. `sender`: what the source says of who sent it.
+    pub(super) fn fill_original(&mut self, id: ComposerId, mut o: Original, m: Option<&Message>, sender: Late) {
         if let Some(m) = m.filter(|_| o.from.email.is_empty()) {
             o.from = m.from.clone();
         }
@@ -264,7 +277,7 @@ impl ComposeEngine {
         let mut filled = Filled::default();
         if let Some(a) = c.awaits.take() {
             let untouched = a.opened.as_ref().is_some_and(|[to, cc, bcc]| (to, cc, bcc) == (&c.to, &c.cc, &c.bcc));
-            if untouched && !a.forward && (confirmed || a.anyway) {
+            if untouched && !a.forward && (sender == Late::Fine || a.anyway) {
                 if let Some((to, cc, names)) = self.identities.reply_to_recipients(&o, a.all) {
                     let to = std::mem::replace(&mut c.to, super::addr::join(&to));
                     let cc = std::mem::replace(&mut c.cc, super::addr::join(&cc));
@@ -273,6 +286,9 @@ impl ComposeEngine {
                     // Said when they may have read another address.
                     filled.line = a.drawn.get().then(|| format!("Replies go to {names}."));
                 }
+            }
+            if let Late::Unconfirmed(domain) = sender {
+                c.unconfirmed = (!a.forward && !a.anyway).then_some(domain);
             }
             if !a.from_chosen && c.account == account && !alias.email.is_empty() && !super::addr::same(&alias.email, &c.from) {
                 self.apply_alias(&mut c, &alias);

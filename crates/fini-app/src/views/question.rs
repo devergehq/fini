@@ -122,7 +122,7 @@ pub fn over(w: &WindowModel) -> Option<Question> {
             Dialog::EmptyTrash { .. } => ("empty-trash", Some("dialog-cancel")),
             Dialog::EmptySpam { .. } => ("empty-spam", Some("dialog-cancel")),
             Dialog::Revoke { .. } => ("revoke", None),
-            Dialog::ReplyAnyway { .. } => ("reply-anyway", Some("dialog-confirm")),
+            Dialog::ReplyAnyway { .. } | Dialog::SendAnyway { .. } => ("reply-anyway", Some("dialog-confirm")),
         };
         let mut q = Question::new(name, &["dialog-cancel", "dialog-confirm"], default, "dialog-cancel");
         q.typing = matches!(d, Dialog::Revoke { .. });

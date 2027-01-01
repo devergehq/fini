@@ -39,6 +39,7 @@ pub mod whole;
 pub use engine::{install_human, job_futures, pump, Backend, ComposeEngine, EngineRef, JobFuture};
 
 use crate::areas::{Area, Slot};
+use crate::reader::sender::Late;
 use crate::state::compose::{ComposeFocus, Draft as HostDraft, Quote as HostQuote};
 use crate::state::layout::WindowKind;
 use crate::state::mailbox::View;
@@ -264,8 +265,8 @@ pub fn fill_arrived(shared: &SharedRef, eng: &EngineRef) {
         let Some((id, o, headers)) = eng.borrow_mut().take_arrived() else { return };
         let m = shared.borrow().mailbox.messages.get(&o.message).filter(|m| m.account_id == o.account).cloned();
         let m = m.or_else(|| crate::reader::fetched_message(&o.account, &o.message));
-        let confirmed = m.as_ref().is_some_and(|m| crate::reader::sender::confirmed(shared, m, &headers));
-        eng.borrow_mut().fill_original(id, *o, m.as_ref(), confirmed);
+        let sender = m.as_ref().map_or(Late::Unknown, |m| crate::reader::sender::late(shared, m, &headers));
+        eng.borrow_mut().fill_original(id, *o, m.as_ref(), sender);
     }
 }
 
@@ -1065,6 +1066,22 @@ impl ComposeArea {
         let Some(id) = self.active.get() else { return false };
         if w.focus != Pane::Compose {
             return false;
+        }
+        // The mail it answers failed the sender check after Reply: ask first,
+        // once for this reply (REQ-SEC-15, D265).
+        let confirmed = w.send_anyway.take();
+        if confirmed.is_some_and(|c| c != id) {
+            return true; // another message is in focus by now: nothing was asked about it
+        }
+        if confirmed.is_some() {
+            if let Some(c) = eng.borrow_mut().get_mut(id) {
+                c.unconfirmed = None;
+            }
+        }
+        let question = eng.borrow().get(id).and_then(|c| c.sender_question());
+        if let Some(question) = question {
+            w.dialog = Some(Dialog::SendAnyway { question, composer: id, done: and_done });
+            return true;
         }
         let pre = eng.borrow_mut().preflight(id);
         match pre {
