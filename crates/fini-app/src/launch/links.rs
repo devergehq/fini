@@ -219,15 +219,7 @@ fn step(cx: &mut App) -> Next {
     }
     let url = cx.global_mut::<Links>().waiting.remove(0);
     if let Some(d) = compose::from_link(&shared, &url, &account) {
-        let opening = app::opening(cx, move |s| crate::views::main::model::WindowModel::compose_window(s, d), Some(main.into()));
-        cx.spawn(async move |cx| match opening.await {
-            Ok(w) => cx.update(|cx| {
-                let _ = w.update(cx, |_, window, _| window.activate_window());
-                cx.activate(true);
-            }),
-            Err(e) => tracing::warn!(error = %e, "mailto: no window"),
-        })
-        .detach();
+        app::open_compose(cx, d, Some(main.into()));
     }
     Next::Soon
 }

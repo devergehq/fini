@@ -174,8 +174,8 @@ fn win_24_cmd_alt_y_opens_one_window_beside_its_origin(cx: &mut TestAppContext) 
     o.vcx.run_until_parked();
     assert_eq!(o.vcx.update(|_, cx| av::window(cx)), Some(h));
     assert_eq!(o.vcx.update(|_, cx| cx.windows().len()), 2);
-    // ⌘W closes it.
-    avcx.simulate_keystrokes("cmd-w");
+    // Close Window closes it; its key is the menu bar's (D252).
+    avcx.dispatch_action(fini_app::app::WindowItem { id: "window.close".into() });
     avcx.run_until_parked();
     assert_eq!(o.vcx.update(|_, cx| cx.windows().len()), 1);
 }

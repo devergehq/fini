@@ -447,6 +447,25 @@ pub fn account_and_address(name: &str, email: &str) -> String {
 /// Ends the sidebar label of an account that must sign in again (10 "States").
 pub const AUTH_MARK: &str = " ⚠ auth";
 
+/// Mailbox › Sync All Accounts.
+pub fn sync_now() {
+    if let Some(h) = crate::integration::runtime::hub() {
+        h.request(crate::integration::engine::Cmd::PollNow);
+    }
+}
+
+/// The mailbox's half of Go Offline and Go Online.
+pub fn flip_online(shared: &SharedRef) {
+    let mut s = shared.borrow_mut();
+    let online = s.mailbox.offline_by_choice;
+    s.mailbox.set_online(online);
+}
+
+pub fn toggle_agents(shared: &SharedRef) {
+    let mut s = shared.borrow_mut();
+    s.mailbox.agents_paused = !s.mailbox.agents_paused;
+}
+
 impl WindowModel {
     pub fn new(shared: SharedRef, kind: WindowKind) -> WindowModel {
         let (w, h) = kind.default_size();
@@ -1939,10 +1958,7 @@ impl WindowModel {
                     None => self.requests.push(Request::Accounts),
                 }
             }
-            "agents.toggle_pause" => {
-                let mut s = self.shared.borrow_mut();
-                s.mailbox.agents_paused = !s.mailbox.agents_paused;
-            }
+            "agents.toggle_pause" => toggle_agents(&self.shared),
             "fini.settings.accounts" => self.requests.push(Request::Accounts),
             "fini.account.add" => self.requests.push(Request::AddAccount),
             "fini.sync_status" => self.requests.push(Request::SyncActivity),
@@ -1989,16 +2005,8 @@ impl WindowModel {
                 }
             }
             // Sync all accounts now (Retry on the offline card, D149).
-            "fini.sync_now" => {
-                if let Some(h) = crate::integration::runtime::hub() {
-                    h.request(crate::integration::engine::Cmd::PollNow);
-                }
-            }
-            "fini.toggle_offline" => {
-                let mut s = self.shared.borrow_mut();
-                let online = s.mailbox.offline_by_choice;
-                s.mailbox.set_online(online);
-            }
+            "fini.sync_now" => sync_now(),
+            "fini.toggle_offline" => flip_online(&self.shared),
             "fini.done_all_in_view" => {
                 let rows = self.rows();
                 let (critical, others): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|r| r.critical_band);

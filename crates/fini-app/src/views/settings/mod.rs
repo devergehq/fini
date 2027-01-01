@@ -223,6 +223,8 @@ pub struct SettingsGlobal {
     pub opening: bool,
     pub keymap_path: PathBuf,
     pub preview: PreviewSource,
+    /// The signature that was being edited when Settings closed, in memory only.
+    unsaved: Option<sig_editor::Unsaved>,
 }
 
 impl Global for SettingsGlobal {}
@@ -262,7 +264,7 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
         st
     };
     let preview: PreviewSource = Rc::new(|_| (Pipeline::shipped(), vec![], now_ms()));
-    cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview });
+    cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview, unsaved: None });
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(Duration::from_millis(POLL_MS)).await;
         let _ = cx.update(poll);
@@ -278,6 +280,7 @@ pub fn poll(cx: &mut App) {
     let shared = app::shared(cx);
     let store = cx.global::<SettingsGlobal>().store.clone();
     keep_signature_images(cx, &shared, &store);
+    app::menus_follow(cx);
     let banner_before = store.borrow().banner.clone();
     let out = store.borrow_mut().sync(&mut shared.borrow_mut().settings, now_ms());
     if out.reloaded || out.wrote || store.borrow().banner != banner_before {
@@ -315,17 +318,24 @@ fn keep_signature_images(cx: &mut App, shared: &SharedRef, store: &Rc<RefCell<Se
     }
 }
 
-/// The stored pictures of an open signature editor. The editor of `removed`,
-/// an account that is no longer here, closes instead.
+/// The stored pictures of an open signature editor, and of one that closed with
+/// Settings. The editor of `removed`, an account that is no longer here, closes
+/// instead.
 pub fn editor_pictures(cx: &mut App, removed: Option<&str>) -> Vec<String> {
-    let Some(h) = cx.try_global::<SettingsGlobal>().and_then(|g| g.window) else { return vec![] };
-    h.update(cx, |v, window, cx| {
+    if !cx.has_global::<SettingsGlobal>() {
+        return vec![];
+    }
+    let g = cx.global_mut::<SettingsGlobal>();
+    g.unsaved.take_if(|u| Some(u.account.as_str()) == removed);
+    let closed = g.unsaved.as_ref().map(|u| u.pictures()).unwrap_or_default();
+    let Some(h) = g.window else { return closed };
+    let open = h.update(cx, |v, window, cx| {
         if v.sig_editor.as_ref().is_some_and(|e| Some(e.account.as_str()) == removed) {
             v.cancel_signature(window, cx);
         }
         v.sig_editor.as_ref().map(|e| e.pictures()).unwrap_or_default()
-    })
-    .unwrap_or_default()
+    });
+    closed.into_iter().chain(open.unwrap_or_default()).collect()
 }
 
 /// Use a different preview source (the app's store and pipeline; tests' fixtures).
@@ -343,12 +353,12 @@ pub fn open(cx: &mut App) {
     }
     if let Some(h) = cx.global::<SettingsGlobal>().window {
         if h.update(cx, |v, window, cx| {
-            window.activate_window();
             window.focus(&v.focus, cx);
             cx.notify();
         })
         .is_ok()
         {
+            app::bring_forward(cx, h, "Settings");
             return;
         }
     }
@@ -362,7 +372,13 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     cx.global_mut::<SettingsGlobal>().opening = true;
-    let task = cx.open_window(opts, |window, cx| cx.new(|cx| SettingsView::new(window, cx)));
+    let task = cx.open_window(opts, |window, cx| {
+        cx.new(|cx| {
+            let mut v = SettingsView::new(window, cx);
+            v.edit_signature_again(window, cx);
+            v
+        })
+    });
     cx.spawn(async move |cx| {
         let h = task.await.ok();
         cx.update(|cx| {
@@ -388,11 +404,11 @@ pub fn open_accounts(cx: &mut App) {
     if let Some(h) = window(cx) {
         let shown = h.update(cx, |v, window, cx| {
             v.select_pane(Pane::Accounts, window, cx);
-            window.activate_window();
             window.focus(&v.focus, cx);
             cx.notify();
         });
         if shown.is_ok() {
+            app::bring_forward(cx, h, "Settings");
             return;
         }
     }
@@ -767,6 +783,13 @@ impl SettingsView {
     /// Open the signature editor on one From address (D175). Its page
     /// posts to an inbox; each post wakes this view to handle it.
     pub fn open_signature_editor(&mut self, account: &str, address: &str, html: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_signature_editor(account, address, html, window, cx);
+        if let Some(nv) = self.sig_editor.as_ref().and_then(|e| e.native.as_ref()) {
+            window.focus(&nv.focus_handle(cx), cx);
+        }
+    }
+
+    fn show_signature_editor(&mut self, account: &str, address: &str, html: &str, window: &mut Window, cx: &mut Context<Self>) {
         use futures::StreamExt;
         let t = self.shared.borrow().theme();
         let dir = crate::compose::sig_images::dir_for(Self::store(cx).borrow().dir());
@@ -780,7 +803,6 @@ impl SettingsView {
             match unsafe { gpui::NativeView::new(ptr, window, cx) } {
                 Ok(nv) => {
                     nv.set_background(t.hsla("bg.raised"), cx);
-                    window.focus(&nv.focus_handle(cx), cx);
                     ed.native = Some(nv);
                 }
                 Err(e) => tracing::warn!(error = %e, "signature editor: no native view"),
@@ -797,6 +819,28 @@ impl SettingsView {
         self.editing = None;
         self.sig_editor = Some(ed);
         cx.notify();
+    }
+
+    /// The signature that was being edited when Settings closed, in the editor
+    /// again. Not when the stored one is another by now, or its address gone.
+    fn edit_signature_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_release(|v, cx| {
+            let Some(ed) = v.sig_editor.take() else { return };
+            if cx.has_global::<SettingsGlobal>() {
+                cx.global_mut::<SettingsGlobal>().unsaved = ed.unsaved();
+            }
+        })
+        .detach();
+        let Some(u) = cx.global_mut::<SettingsGlobal>().unsaved.take() else { return };
+        let same = self.settings().signature_table().iter().any(|(a, _, address, html)| *a == u.account && address.eq_ignore_ascii_case(&u.address) && u.began_as(html));
+        if !same {
+            tracing::info!("settings: the signature being edited is another by now; its editor stays closed");
+            return;
+        }
+        self.show_signature_editor(&u.account, &u.address, &u.was, window, cx);
+        if let Some(ed) = self.sig_editor.as_mut() {
+            ed.again(u);
+        }
     }
 
     /// Handle what the editor's page posted (tests call this after
@@ -2627,6 +2671,7 @@ impl Render for SettingsView {
             .aria_label("Settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
+            .on_action(|a: &app::WindowItem, window, cx| app::window_item(&a.id, window, cx))
             .size_full()
             .flex()
             .flex_col()

@@ -708,6 +708,132 @@ fn cmp_16_set_13_signature_editor_keeps_html_images_and_pastes(cx: &mut TestAppC
     sv::sig_editor::set_image_picker(None);
 }
 
+/// A signature that is being edited is there again when Settings opens again,
+/// until it is saved or cancelled, and never in a file (D252).
+#[gpui::test]
+fn set_13_an_unsaved_signature_is_there_when_settings_opens_again(cx: &mut TestAppContext) {
+    const TYPED: &str = "<b>Typed, not saved</b>";
+    let h = setup(cx, "sig-again", accounts);
+    let page = fake_page();
+    let stored = |h: &Harness| h.shared.borrow().settings.signature_for("pat@example.com");
+    // Closed as ⌘W does, and as the red button does.
+    let close = |w: WindowHandle<SettingsView>, vcx: &mut VisualTestContext, menu: bool| {
+        w.update(vcx, |_, window, cx| if menu { app::window_item("window.close", window, cx) } else { window.remove_window() }).unwrap();
+        vcx.run_until_parked();
+    };
+    let edited = |w: WindowHandle<SettingsView>, vcx: &mut VisualTestContext| w.read_with(vcx, |v, _| v.sig_editor.as_ref().map(|e| (e.address.clone(), e.html.clone()))).unwrap();
+    for menu in [true, false] {
+        let (w, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::SignaturesCompose);
+        click(&mut vcx, "sig-edit-0");
+        post(&page, &mut vcx, json!({"t": "ready"}));
+        // The last change is still in the queue when the window goes.
+        (page.post.borrow().as_ref().unwrap())(json!({"t": "change", "html": TYPED}).to_string());
+        close(w, &mut vcx, menu);
+        assert_eq!(stored(&h), None);
+        for f in std::fs::read_dir(&h.dir).unwrap().filter_map(|f| std::fs::read_to_string(f.unwrap().path()).ok()) {
+            assert!(!f.contains("Typed, not saved"), "in no file");
+        }
+        // Opened on another tab it stays there, with the keys.
+        // `open` would give the open window the keys back, so it is not used here.
+        cx.update(|cx| sv::open_accounts(cx));
+        cx.run_until_parked();
+        let w = cx.update(|cx| sv::window(cx)).expect("settings window");
+        let mut vcx = VisualTestContext::from_window(w.into(), cx);
+        assert_eq!(w.read_with(&vcx, |v, _| v.pane).unwrap(), Pane::Accounts);
+        assert!(!has(&mut vcx, "signature-editor"));
+        let keys = w.update(&mut vcx, |v, window, cx| v.sig_editor.as_ref().and_then(|e| e.native.as_ref()).map(|n| gpui::Focusable::focus_handle(n, cx)).unwrap().is_focused(window)).unwrap();
+        assert!(!keys, "the editor that is not shown has no keys");
+        // Closed once more without a look at it: still there.
+        close(w, &mut vcx, menu);
+        let (w, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::SignaturesCompose);
+        assert!(has(&mut vcx, "signature-editor"));
+        assert_eq!(edited(w, &mut vcx), Some(("pat@example.com".into(), TYPED.into())));
+        post(&page, &mut vcx, json!({"t": "ready"}));
+        assert_eq!(last_eval(&page), "fini.load(\"\\u003cb>Typed, not saved\\u003c/b>\")", "the page shows it");
+        // Cancelled or saved: gone.
+        click(&mut vcx, if menu { "sig-cancel" } else { "sig-save" });
+        close(w, &mut vcx, menu);
+        let (w, mut vcx) = open(cx);
+        assert_eq!(edited(w, &mut vcx), None, "nothing old comes back");
+        close(w, &mut vcx, menu);
+        assert_eq!(stored(&h).as_deref(), (!menu).then_some(TYPED));
+    }
+    sv::sig_editor::set_host_factory(None);
+}
+
+/// Fini's own copy of a web image in the stored signature (D183) is no newer
+/// signature.
+#[gpui::test]
+fn set_13_an_unsaved_signature_outlives_finis_copy_of_its_logo(cx: &mut TestAppContext) {
+    use fini_app::compose::{sig_fetch, sig_images};
+    const LINK: &str = "<img src=\"https://img.example/logo.png\">";
+    let h = setup(cx, "sig-logo", |s| {
+        accounts(s);
+        s.set_signature("a", "pat@example.com", LINK).unwrap();
+    });
+    let page = fake_page();
+    sig_fetch::set_fetcher(Some(std::sync::Arc::new(LogoHost(Default::default()))));
+    let before = h.shared.borrow().settings.signature_for("pat@example.com").unwrap();
+    let (w, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::SignaturesCompose);
+    click(&mut vcx, "sig-edit-0");
+    post(&page, &mut vcx, json!({"t": "change", "html": "<b>Mine</b>"}));
+    w.update(&mut vcx, |_, window, _| window.remove_window()).unwrap();
+    vcx.run_until_parked();
+    for (url, f) in sig_fetch::begin(&before) {
+        sig_fetch::finish(&url, f.get(&url), &sig_images::SigImages::new(sig_images::dir_for(&h.dir)));
+    }
+    cx.update(sv::poll);
+    let now = h.shared.borrow().settings.signature_for("pat@example.com").unwrap();
+    assert!(now != before && now.contains("fini-sig:"), "{now}");
+    let (w, vcx) = open(cx);
+    assert_eq!(w.read_with(&vcx, |v, _| v.sig_editor.as_ref().map(|e| e.html.clone())).unwrap().as_deref(), Some("<b>Mine</b>"));
+    sig_fetch::set_fetcher(None);
+    sv::sig_editor::set_host_factory(None);
+}
+
+/// It does not come back over a signature that is another by now, and an editor
+/// in which nothing was typed leaves nothing.
+#[gpui::test]
+fn set_13_an_unsaved_signature_gives_way_to_a_newer_one(cx: &mut TestAppContext) {
+    type Change = fn(&mut fini_app::settings::Settings);
+    let cases: [(&str, bool, Change, bool); 4] = [
+        ("nothing changed", true, |_| {}, true),
+        ("nothing typed", false, |_| {}, false),
+        ("changed meanwhile", true, |s| s.set_signature("a", "pat@example.com", "<i>Newer</i>").unwrap(), false),
+        ("its account is gone", true, |s| s.accounts.retain(|a| a.id != "a"), false),
+    ];
+    let h = setup(cx, "sig-newer", accounts);
+    let page = fake_page();
+    for (case, typed, change, back) in cases {
+        // Cases one and two leave the settings alone; the third gives it a text.
+        let (w, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::SignaturesCompose);
+        if has(&mut vcx, "sig-cancel") {
+            click(&mut vcx, "sig-cancel");
+        }
+        click(&mut vcx, "sig-edit-0");
+        let id = w.read_with(&vcx, |v, _| v.sig_editor.as_ref().unwrap().account.clone()).unwrap();
+        assert_eq!(id, "a", "{case}");
+        post(&page, &mut vcx, json!({"t": "ready"}));
+        if typed {
+            post(&page, &mut vcx, json!({"t": "change", "html": "<b>Mine</b>"}));
+        }
+        w.update(&mut vcx, |_, window, _| window.remove_window()).unwrap();
+        vcx.run_until_parked();
+        change(&mut h.shared.borrow_mut().settings);
+        let now = h.shared.borrow().settings.signature_for("pat@example.com");
+        let (w, mut vcx) = open(cx);
+        assert_eq!(w.read_with(&vcx, |v, _| v.sig_editor.is_some()).unwrap(), back, "{case}");
+        assert_eq!(h.shared.borrow().settings.signature_for("pat@example.com"), now, "{case}: the stored one is left alone");
+        w.update(&mut vcx, |_, window, _| window.remove_window()).unwrap();
+        vcx.run_until_parked();
+    }
+    sv::sig_editor::set_host_factory(None);
+}
+
 // ---- Every pane renders from the capture scene's settings (D147) -------------
 
 #[gpui::test]

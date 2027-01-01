@@ -471,6 +471,27 @@ pub fn from_link(shared: &SharedRef, url: &str, account: &AccountId) -> Option<H
     Some(d)
 }
 
+/// A new message with no mail window to show it in: from the default account,
+/// or else from the first. None without an account.
+pub fn new_message(shared: &SharedRef) -> Option<HostDraft> {
+    let account = link_account(shared, true)?;
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let id = e.new_message(&account);
+    let d = host_draft(e.get(id)?);
+    e.hosts.insert(d.id, id);
+    Some(d)
+}
+
+/// Mailbox › Go Offline and Go Online.
+pub fn toggle_offline(shared: &SharedRef) {
+    crate::views::main::model::flip_online(shared);
+    let online = !shared.borrow().mailbox.offline_by_choice;
+    let eng = engine(shared);
+    eng.borrow_mut().set_online(online);
+    tick_engine(shared, &eng);
+}
+
 /// The account a link from macOS is written from: the default for new mail
 /// once it is there, or, when that takes too `long`, another one.
 pub fn link_account(shared: &SharedRef, long: bool) -> Option<AccountId> {
@@ -1643,10 +1664,7 @@ impl ComposeArea {
                 true
             }
             "fini.toggle_offline" => {
-                Self::shell(w, cmd, arg);
-                let online = !w.shared.borrow().mailbox.offline_by_choice;
-                eng.borrow_mut().set_online(online);
-                tick_engine(&w.shared, &eng);
+                toggle_offline(&w.shared);
                 true
             }
             "app.quit" => quit::asks(&w.shared, &eng),

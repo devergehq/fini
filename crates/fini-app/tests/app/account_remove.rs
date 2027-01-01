@@ -1285,6 +1285,30 @@ fn sec_29_open_signature_editors_and_a_removal(cx: &mut TestAppContext) {
     assert_eq!(editor(&mut r), None, "nothing is left to save it to");
 }
 
+/// So does a signature that Settings closed with (D252): its picture is kept
+/// while another account goes, and it goes with its own.
+#[gpui::test]
+fn sec_29_a_signature_settings_closed_with_and_a_removal(cx: &mut TestAppContext) {
+    let (mut r, own, _) = signed(cx);
+    r.vcx.update(|_, cx| sv::open(cx));
+    r.vcx.run_until_parked();
+    let h = r.vcx.update(|_, cx| sv::window(cx)).unwrap();
+    let html = format!("<img src=\"fini-sig:{own}\">");
+    let post = serde_json::json!({"t": "change", "html": html}).to_string();
+    r.vcx.update(|_, cx| h.update(cx, |v, w, cx| {
+        v.open_signature_editor("google-9", SAM, "", w, cx);
+        v.sig_editor.as_ref().unwrap().inbox.borrow_mut().push_back(post);
+        w.remove_window();
+    })).unwrap();
+    r.vcx.run_until_parked();
+    let kept = |r: &mut Rig, removed: Option<&str>| r.vcx.update(|_, cx| sv::editor_pictures(cx, removed));
+    assert_eq!(kept(&mut r, None), [own.clone()]);
+    r.remove(ADDRESS);
+    assert!(r.has_picture(&own), "another account's picture stays");
+    assert_eq!(kept(&mut r, Some("google-9")), [] as [String; 0]);
+    assert_eq!(kept(&mut r, None), [] as [String; 0], "gone with its account");
+}
+
 /// The menu's question names the signature, only when one goes. Enter deletes
 /// nothing.
 #[gpui::test]

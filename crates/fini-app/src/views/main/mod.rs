@@ -6,7 +6,7 @@ pub mod copy;
 pub mod model;
 mod toast;
 
-use crate::app::{self, RunCommand};
+use crate::app::{self, AppItem, RunCommand, WindowItem};
 use crate::views::probe::Probe;
 use crate::state::mailbox::View;
 use crate::state::layout::{Column, Mode, ReaderPosition, WindowKind, DIVIDER_HIT, READER_BODY_MAX};
@@ -446,6 +446,8 @@ impl Render for MainView {
             .font_family(t.font("font.ui").family)
             .text_color(h(&t, "text.primary"))
             .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, a.arg.as_deref(), window, cx)))
+            .on_action(cx.listener(|this, a: &AppItem, window, cx| this.run(&a.id, None, window, cx)))
+            .on_action(cx.listener(|this, a: &WindowItem, window, cx| this.run(&a.id, None, window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| this.modifiers_changed(e.modifiers, window, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.reply_keys = None))
             .capture_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, _| {
