@@ -218,6 +218,11 @@ impl OpQueue {
         of.flat_map(|b| b.add.iter().chain(&b.remove)).cloned().collect()
     }
 
+    /// Whether a change waits for `account`.
+    pub fn waits_for(&self, account: &AccountId) -> bool {
+        self.batches.iter().any(|b| b.account == *account)
+    }
+
     /// Thread changes not yet confirmed by the provider ("5 changes
     /// waiting").
     pub fn waiting_changes(&self) -> usize {

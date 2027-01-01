@@ -1407,6 +1407,9 @@ impl Linked {
         }
         // 1. Refused changes: raise a banner.
         l.tell_refused(hub);
+        if hub.triage.lock().unwrap().keeps_earlier(id) && l.sync.rejections().is_empty() && l.sync.waiting().is_ok_and(|w| w.is_empty()) {
+            hub.triage.lock().unwrap().all_answered(id);
+        }
         // What was sent in a round that asked for no mail is still to be read once.
         if l.sync.status().pending == 0 && !l.sync.unread_since_send() {
             l.age_pending();
@@ -1760,6 +1763,14 @@ impl Linked {
         let Ok(names) = l.names() else { return };
         let mut banners = vec![];
         let new: Vec<_> = refused.into_iter().filter(|r| !l.told.contains(&r.seq)).collect();
+        // The mail whose class was refused. If its conversations can't be read now, all
+        // of this is for the next time.
+        let of_class = |op: &LabelOp| {
+            let (add, remove) = labels_in(op, &names);
+            fini_triage::engine::touches_class(&add, &remove)
+        };
+        let classes: HashSet<String> = new.iter().filter(|r| of_class(&r.op)).flat_map(|r| r.op.message_ids.clone()).collect();
+        let Ok(held) = (if classes.is_empty() { Ok(vec![]) } else { l.store.messages(&account).map(|m| m.messages) }) else { return };
         let seqs: Vec<u64> = new.iter().map(|r| r.seq).collect();
         for r in new {
             l.pending.retain(|p| p.seq != r.seq);
@@ -1776,9 +1787,31 @@ impl Linked {
             }
         }
         if !seqs.is_empty() {
-            hub.triage.lock().unwrap().banners.extend(banners);
+            let threads: HashSet<&String> = held.iter().filter(|m| classes.contains(&m.provider_message_id)).map(|m| &m.provider_thread_id).collect();
+            let mut now: BTreeMap<ThreadKey, Vec<(MessageId, BTreeSet<Label>, bool)>> = BTreeMap::new();
+            for m in held.iter().filter(|m| threads.contains(&m.provider_thread_id)) {
+                let id = &m.provider_message_id;
+                let key = ThreadKey { account: account.clone(), thread: ThreadId::new(m.provider_thread_id.clone()) };
+                now.entry(key).or_default().push((MessageId::new(id.clone()), l.overlaid(id, labels_of(m, &names)), classes.contains(id)));
+            }
+            {
+                let mut t = hub.triage.lock().unwrap();
+                t.banners.extend(banners);
+                for (k, messages) in &now {
+                    t.class_refused(k, messages);
+                }
+            }
             l.told.extend(seqs);
             hub.bump();
+        }
+        // Saved before the refusals leave the outbox: after a quit in between, or while
+        // it can't be saved, the next start undoes the class again.
+        let unsaved = || hub.triage.lock().unwrap().decisions_unsaved(&account);
+        if unsaved() {
+            hub.save_triage();
+            if unsaved() {
+                return;
+            }
         }
         l.sync.take_rejections();
     }

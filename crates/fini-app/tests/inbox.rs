@@ -7027,6 +7027,196 @@ fn tri_24_the_notice_of_a_refused_class_says_what_is_true() {
     integration::runtime::uninstall();
 }
 
+impl World {
+    /// The class the user gave the thread of `id`, and the one it shows in.
+    fn class(&self, id: &str) -> (Option<MailClass>, Option<MailClass>) {
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+        (t.inbox.thread(&k).and_then(|t| t.class_override), t.inbox.thread_class(&k))
+    }
+    /// What Gmail says to the changes that wait, oldest first. A refused one is asked for
+    /// again by itself, also when it was the only one.
+    fn answers(&self, a: &[Answer]) {
+        let asked = if a == [Answer::No] { 2 } else { 1 };
+        *self.gmail("me").answers.lock().unwrap() = a.repeat(asked).into();
+    }
+}
+
+const fn given(c: MailClass) -> (Option<MailClass>, Option<MailClass>) {
+    (Some(c), Some(c))
+}
+const SORTED: (Option<MailClass>, Option<MailClass>) = (None, Some(MailClass::Important));
+
+/// A class Gmail refuses is the thread's no longer: it shows where its labels say, also when
+/// Fini was closed before the answer, and after the next launch.
+#[test]
+fn tri_24_a_refused_class_is_undone_in_the_window() {
+    let _shared = timing_shared();
+    for closed in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        assert_eq!(world.class("a"), given(MailClass::Marketing), "set-up: shown at once");
+        world.answers(&[Answer::No]);
+        if closed {
+            world.hub().save_triage();
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!(world.said().len(), 1, "set-up: refused, closed {closed}");
+        assert_eq!(world.class("a"), SORTED, "closed {closed}");
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.class("a"), SORTED, "closed {closed}, after the next launch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// The disk is full when the undone class is to be saved. Fini closes then, or goes on: the
+/// class is undone all the same, and the refusal is said once in each run.
+#[test]
+fn tri_24_a_refused_class_is_undone_though_it_could_not_be_saved() {
+    let _shared = timing_shared();
+    for closed in [true, false] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        world.hub().save_triage();
+        world.answers(&[Answer::No]);
+        world.accts[0].store.fail_state_writes(Some("triage.state"));
+        world.tick();
+        assert_eq!((world.said().len(), world.class("a")), (1, SORTED), "set-up: refused, closed {closed}");
+        world.accts[0].store.fail_state_writes(None);
+        if closed {
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!((world.said().len(), world.class("a")), (1, SORTED), "closed {closed}");
+        world.relaunch();
+        world.tick();
+        assert_eq!((world.said().len(), world.class("a")), (0, SORTED), "closed {closed}, after the next launch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Of several classes the user gave a thread, the newest that Gmail did not refuse counts,
+/// whatever it says to the others, and with a relaunch in between.
+#[test]
+fn tri_24_the_newest_class_gmail_did_not_refuse_counts() {
+    use Answer::{No, Yes};
+    let _shared = timing_shared();
+    let classes = [MailClass::Marketing, MailClass::Critical, MailClass::Notification];
+    for closed in [false, true] {
+        for n in 0..8u8 {
+            let got: Vec<Answer> = (0..3).map(|i| if n & (1 << i) == 0 { No } else { Yes }).collect();
+            let mut world = World::quiet(&["a"]);
+            for c in classes {
+                world.act("a", TriageAction::Reclassify(c));
+            }
+            world.answers(&got);
+            if closed {
+                world.hub().save_triage();
+                world.relaunch();
+            }
+            world.tick();
+            let newest = (0..3).rev().find(|i| n & (1 << i) != 0);
+            let want = newest.map_or(SORTED, |i| given(classes[i]));
+            assert_eq!(world.class("a"), want, "{n:03b}, closed {closed}");
+            world.relaunch();
+            world.tick();
+            assert_eq!(world.class("a"), want, "{n:03b}, closed {closed}, after the next launch");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// A class chosen while Gmail refuses an older one stays; refused as well, it goes too.
+#[test]
+fn tri_24_a_class_chosen_after_the_refused_one_was_sent_stays() {
+    let _shared = timing_shared();
+    for last in [Answer::Yes, Answer::No] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        world.answers(&[Answer::No]);
+        // Chosen while Gmail answers, and not in the outbox yet.
+        let hub = world.hub();
+        *world.gmail("me").meanwhile.lock().unwrap() = Some(Box::new(move || act(&hub, "a", TriageAction::Reclassify(MailClass::Critical))));
+        world.tick();
+        assert_eq!(world.class("a"), given(MailClass::Critical));
+        world.answers(&[last]);
+        world.tick();
+        world.tick();
+        let want = if last == Answer::Yes { given(MailClass::Critical) } else { SORTED };
+        assert_eq!(world.class("a"), want);
+    }
+    integration::runtime::uninstall();
+}
+
+/// A class the user gave before, and Gmail took, comes back as the user's.
+#[test]
+fn tri_24_a_refused_class_gives_way_to_the_users_earlier_one() {
+    let _shared = timing_shared();
+    for closed in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        world.tick();
+        world.tick();
+        assert_eq!((world.waits(), world.class("a")), (0, given(MailClass::Marketing)), "set-up: taken");
+        world.act("a", TriageAction::Reclassify(MailClass::Critical));
+        world.answers(&[Answer::No]);
+        if closed {
+            world.hub().save_triage();
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!(world.class("a"), given(MailClass::Marketing), "closed {closed}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// An undo Gmail refuses leaves the class that was to be undone.
+#[test]
+fn tri_24_a_refused_undo_leaves_the_users_class() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+    world.tick();
+    world.hub().triage.lock().unwrap().undo(0);
+    world.integ.flush(world.clock_ms());
+    assert_eq!(world.class("a"), SORTED, "set-up: undone at once");
+    world.answers(&[Answer::No]);
+    world.tick();
+    assert_eq!(world.class("a"), given(MailClass::Marketing));
+    integration::runtime::uninstall();
+}
+
+/// The class of a new message in the thread is Fini's own change: refused, it leaves the
+/// user's class for the thread alone. So does any other change.
+#[test]
+fn tri_24_another_refused_change_leaves_the_users_class() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+    world.tick();
+    world.tick();
+    world.act("a", TriageAction::ToggleStar);
+    world.answers(&[Answer::No]);
+    world.tick();
+    assert_eq!((world.said().len(), world.class("a")), (1, given(MailClass::Marketing)), "a star");
+    {
+        let hub = world.hub();
+        let mut t = hub.triage.lock().unwrap();
+        let d = LabelDelta { message: fini_core::ids::MessageId::new("a"), add: BTreeSet::from([Label::Class(MailClass::Marketing)]), remove: BTreeSet::new() };
+        let thread = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new("th-a") };
+        let of = [(d.message.clone(), thread)].into_iter().collect();
+        t.queue.enqueue(fini_triage::queue::CLASSIFY, vec![(AccountId::new("me"), d.clone())], vec![(AccountId::new("me"), d)], of);
+    }
+    world.integ.flush(world.clock_ms());
+    world.answers(&[Answer::No]);
+    world.tick();
+    assert_eq!((world.said().len(), world.class("a")), (2, given(MailClass::Marketing)), "Fini's own sorting");
+    integration::runtime::uninstall();
+}
+
 // ───────────────────────── a message Fini cannot read ─────────────────────────
 
 const STRANGER: (&str, &str) = ("Stranger", "who@strangers.example");

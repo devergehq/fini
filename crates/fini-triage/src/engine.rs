@@ -267,6 +267,9 @@ pub struct Triage {
     /// action clears it.
     redo: Vec<UndoEntry>,
     pub(crate) pending_overrides: Vec<crate::state::ThreadOverride>,
+    /// The classes the user's were given in place of, while the provider may still
+    /// refuse the change (D256).
+    pub(crate) earlier: Vec<crate::state::ThreadOverride>,
     /// Restored Local-only labels by (account, message), until the message loads.
     pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
     /// What is out of date in each account's saved state (D187).
@@ -292,6 +295,11 @@ pub fn provider_delta(d: &LabelDelta, local_only: bool) -> LabelDelta {
     p
 }
 
+/// Whether a change is one of a class.
+pub fn touches_class(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> bool {
+    add.iter().chain(remove).any(|l| matches!(l, Label::Class(_)))
+}
+
 impl Triage {
     pub fn new(pipeline: Pipeline, keywords: KeywordList, settings: TriageSettings) -> Self {
         let undo = UndoLedger::new(settings.undo_depth);
@@ -309,6 +317,7 @@ impl Triage {
             undo,
             redo: vec![],
             pending_overrides: vec![],
+            earlier: vec![],
             pending_local: HashMap::new(),
             unsaved: BTreeMap::new(),
             owed: BTreeMap::new(),
@@ -701,9 +710,7 @@ impl Triage {
         match &action {
             TriageAction::Reclassify(c) => {
                 for k in keys {
-                    if let Some(t) = self.inbox.thread_mut(k) {
-                        x.overrides.push((k.clone(), t.class_override.replace(*c)));
-                    }
+                    self.give_class(k, Some(*c), &mut x);
                 }
             }
             TriageAction::Snooze { until_ms } => {
@@ -729,6 +736,14 @@ impl Triage {
         let n = keys.len();
         let what = if n > 1 { format!("{name} · {n} threads") } else { name };
         self.toast_for(format!("{what} · {} to undo", self.settings.undo_key), now_ms)
+    }
+
+    /// The thread's class is the user's from now on, or Fini's again.
+    fn give_class(&mut self, k: &ThreadKey, class: Option<MailClass>, x: &mut Extras) {
+        let Some(t) = self.inbox.thread_mut(k) else { return };
+        let was = std::mem::replace(&mut t.class_override, class);
+        x.overrides.push((k.clone(), was));
+        self.earlier.extend(was.filter(|w| class != Some(*w)).map(|class| crate::state::ThreadOverride { thread: k.clone(), class }));
     }
 
     /// Reclassify… → class, optionally "Always for this sender"
@@ -1101,10 +1116,8 @@ impl Triage {
             x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
         }
         for k in &keys {
-            if let Some(t) = self.inbox.thread_mut(k) {
-                // A thread override would outrank the sender's new lane.
-                x.overrides.push((k.clone(), t.class_override.take()));
-            }
+            // A thread override would outrank the sender's new lane.
+            self.give_class(k, None, &mut x);
         }
         let (deltas, thread_of) = self.plan_threads(&TriageAction::Reclassify(class), &keys);
         self.commit(TriageAction::Reclassify(class), deltas, thread_of, x, "Move sender");
@@ -1168,9 +1181,7 @@ impl Triage {
             let provider = inverse.iter().map(|(a, d)| (a.clone(), provider_delta(d, self.local_only(a)))).collect();
             self.queue.enqueue("Undo", inverse, provider, thread_of);
             for (k, prev) in x.overrides.into_iter().rev() {
-                if let Some(t) = self.inbox.thread_mut(&k) {
-                    t.class_override = prev;
-                }
+                self.give_class(&k, prev, &mut Extras::default());
             }
             for (a, key, prev) in x.memory.into_iter().rev() {
                 match prev {
@@ -1269,6 +1280,11 @@ impl Triage {
                 self.inbox.apply_delta(a, d);
             }
             self.note_state(&Extras::default(), &rej.revert);
+            let ids: BTreeSet<&MessageId> = rej.revert.iter().filter(|(_, d)| touches_class(&d.add, &d.remove)).map(|(_, d)| &d.message).collect();
+            for k in &rej.threads {
+                let now: Vec<_> = self.inbox.thread_messages(k).into_iter().map(|m| (m.id.clone(), m.labels.clone(), ids.contains(&m.id))).collect();
+                self.class_refused(k, &now);
+            }
             self.banners.push(rej.banner());
         }
         r

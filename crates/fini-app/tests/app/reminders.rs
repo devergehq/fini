@@ -791,9 +791,9 @@ fn set_28_a_permission_google_dropped_shows_and_kept_reminders_still_come(cx: &m
     assert_eq!(notices(&r).len(), 1, "said once");
     // Given again, then removed by the user: that stops them at once.
     let access = |on: bool| r.shared.borrow_mut().settings.account_mut("client").unwrap().calendar_access = on;
-    fini_app::integration::runtime::spawn({
+    fini_app::integration::runtime::spawn_calendar({
         let cal = r.cal.clone();
-        async move { cal.request_access().await }
+        async move { let _ = cal.request_access().await; }
     });
     access(true);
     i.pass();
