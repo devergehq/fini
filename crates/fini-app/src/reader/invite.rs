@@ -329,14 +329,16 @@ pub async fn run(job: Job, calendars: Calendars, human: Option<&HumanCaller>) ->
             Done::Added { key, calendar, result }
         }
         Job::Waited { ask, left_ms } => {
-            let began = std::time::Instant::now();
+            // The first clock stands still while the Mac sleeps, and the second can be set back.
+            let (began, at) = (std::time::Instant::now(), std::time::SystemTime::now());
+            let late = || began.elapsed().max(at.elapsed().unwrap_or_default()).as_millis() as u64 >= left_ms;
             let result = match (calendars.get(&ask.account), human) {
                 (Some(api), Some(h)) => match answers::check(api.as_ref(), &ask).await {
                     Ok(true) => Ok(CalendarEvent { me: ask.event().me.map(|(me, _)| (me, ask.answer)), ..ask.event() }),
-                    Ok(false) if began.elapsed().as_millis() as u64 >= left_ms => Err(Kept::Started),
                     Ok(false) => {
                         let (id, me) = (&ask.target, ask.event().me.map(|x| x.0).unwrap_or_default());
                         match guest(api.as_ref(), id, me).await {
+                            Ok(_) if late() => Err(Kept::Started),
                             Ok(me) => api.answer(h, id, &me, ask.answer).await.map_err(Kept::Failed),
                             Err(e) => Err(Kept::Failed(e)),
                         }

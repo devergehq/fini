@@ -256,6 +256,35 @@ fn win_30_an_answer_that_waited_too_long_is_not_sent(cx: &mut TestAppContext) {
     }
 }
 
+/// An event of Week or Month has no address to answer with, so Google is asked
+/// for it. If the event begins meanwhile, the answer is not sent.
+#[gpui::test]
+fn win_30_an_answer_is_not_sent_when_the_event_begins_during_the_last_look(cx: &mut TestAppContext) {
+    for (left, takes, goes) in [(300, 400, false), (HOUR, 50, true)] {
+        let mut a = invite("A", LATER);
+        a.guests[1].person.address.clear();
+        let (mut w, cal) = started(cx, vec![a]);
+        cut(&mut w, &cal);
+        w.click("cal-ask-0-yes");
+        assert_eq!(waiting(&w), 1, "{left}");
+        cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap()[0].guests[1].person.address = ME.into();
+        *cal.event_takes.lock().unwrap() = std::time::Duration::from_millis(takes);
+        w.clock(LATER - left);
+        restore(&mut w, &cal);
+        assert!(cal.background.lock().unwrap().iter().any(|c| c == "event primary A"), "{left}: Google was asked");
+        assert_eq!(answers::count(|_| true), 0, "{left}");
+        if goes {
+            assert_eq!((sent(&cal), notices(&w)), (vec![format!("answer A {ME} accepted")], vec![]));
+        } else {
+            assert_eq!((sent(&cal), notices(&w)), (vec![], vec!["“A” started before Fini could send your Yes, so it wasn't sent.".to_string()]));
+        }
+        answers::forget(&client());
+        *fini_app::reader::invite::desk().borrow_mut() = Default::default();
+        fini_app::reader::invite::desk().borrow_mut().set_zone(dc::melbourne());
+        fini_app::integration::hub().unwrap().status.lock().unwrap().clear();
+    }
+}
+
 /// What waits is in the account's store: it goes after a relaunch, and it goes
 /// with the calendar when that is turned off.
 #[gpui::test]
