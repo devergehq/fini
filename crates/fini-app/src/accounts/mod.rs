@@ -536,7 +536,21 @@ pub fn remove_within(
     compose: &EngineRef,
     wait: std::time::Duration,
 ) -> impl std::future::Future<Output = Removal> + Send + 'static {
-    let texts = compose.borrow_mut().remove_account(account);
+    remove_rest(account, address, c, hub, compose, wait, true)
+}
+
+/// `windows`: the file of windows has nothing of the account any more.
+fn remove_rest(
+    account: &AccountId,
+    address: &str,
+    c: &Connector,
+    hub: &Arc<Hub>,
+    compose: &EngineRef,
+    wait: std::time::Duration,
+    windows: bool,
+) -> impl std::future::Future<Output = Removal> + Send + 'static {
+    let mut texts = compose.borrow_mut().remove_account(account);
+    texts.written &= windows;
     hub.disconnect(account.clone());
     hub.calendars.lock().unwrap().remove(account);
     crate::reader::invite::forget(account, &hub.others(account));
@@ -636,7 +650,8 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
         shared.borrow_mut().settings = before;
         return Err(format!("The account was not removed: {e}"));
     }
-    let wipe = remove(account, &address, &c, &hub, &compose);
+    let windows = crate::views::settings::dir(cx).is_none_or(|d| leaving::forget_windows(&d, account));
+    let wipe = remove_rest(account, &address, &c, &hub, &compose, LET_GO, windows);
     shared.borrow_mut().mailbox.undo.remove_texts_of(account);
     // The windows of its drafts close now, not when something next waits, and
     // so does the editor of its signature. After that its pictures can go.

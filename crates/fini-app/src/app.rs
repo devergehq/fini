@@ -836,7 +836,8 @@ fn to_frame(b: Bounds<gpui::Pixels>) -> Frame {
 /// The windows of the last quit, or one viewer (REQ-WIN-20). If the last
 /// start ended before its first conversation was drawn, with nothing selected.
 pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
-    let (saved, nothing_open) = crate::state::session::at_launch(dir);
+    let (mut saved, nothing_open) = crate::state::session::at_launch(dir);
+    let on_disk = saved.clone();
     if nothing_open {
         tracing::warn!("the last start ended while opening a conversation: starting with none open");
     } else {
@@ -847,21 +848,34 @@ pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
     // has no more went on in Gmail: its window would start a second draft.
     let mut kept = crate::compose::kept_hosts(shared);
     let read = crate::compose::engine(shared).borrow().kept_read;
+    let set_aside = crate::compose::keeps_drafts(shared);
     let mut models: Vec<_> = saved
         .windows
-        .iter()
+        .iter_mut()
         .filter_map(|w| {
             let mut m = WindowModel::restore(shared.clone(), w);
             if let Some(key) = w.kept.as_ref().filter(|_| w.kind == WindowKind::Compose) {
+                let words = w.draft_body.take();
                 match kept.iter().position(|(k, _)| k == key) {
                     Some(i) => m.compose.as_mut()?.draft = kept.remove(i).1,
-                    None if read => return None,
-                    None => {}
+                    None if read || words.is_none() => return None,
+                    // Nowhere else: the next start has them from here too. The
+                    // name goes if no kept draft will have it again.
+                    None => (w.draft_body, w.kept) = (words, w.kept.take().filter(|_| !set_aside)),
                 }
+            } else if w.kind != WindowKind::Compose {
+                w.draft_body = None;
             }
             Some((m, "launch, as at the last quit"))
         })
         .collect();
+    // The kept drafts have the words of the others: they go from this file now,
+    // not at the next quit (D264).
+    if saved != on_disk {
+        if let Err(e) = saved.save(dir) {
+            tracing::warn!(kind = ?e.kind(), "windows: drafts' words stay in the file until the next quit");
+        }
+    }
     if models.is_empty() {
         models.push((WindowModel::new(shared.clone(), WindowKind::Viewer), "launch"));
     }
@@ -895,7 +909,9 @@ pub fn save_session(cx: &mut App) {
         }
     }
     let dir = crate::settings::support_dir();
-    let _ = session.save(&dir);
+    if let Err(e) = session.save(&dir) {
+        tracing::warn!(kind = ?e.kind(), "windows: the file could not be written");
+    }
     crate::state::session::opened(&dir);
 }
 

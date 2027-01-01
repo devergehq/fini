@@ -548,7 +548,8 @@ impl WindowModel {
             view: self.thread.as_ref().map(|t| format!("thread:{t}")).unwrap_or_else(|| view_key(&self.view)),
             selection: self.focused_thread().map(|t| t.to_string()),
             layout: self.layout.clone(),
-            draft_body: draft.map(|d| d.body.text.clone()),
+            // A reply in a mail window comes back from the kept drafts.
+            draft_body: draft.filter(|_| self.kind == WindowKind::Compose).map(|d| d.body.text.clone()),
             draft_cursor: draft.map(|d| d.body.cursor).unwrap_or(0),
             draft_account: draft.map(|d| d.account.to_string()),
             kept: draft.and_then(|d| crate::compose::kept_key(&self.shared, d)),

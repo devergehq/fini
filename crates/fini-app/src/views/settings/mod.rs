@@ -234,6 +234,11 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// The folder of `settings.json`, and of the other files of this Fini.
+pub fn dir(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<SettingsGlobal>().map(|g| g.store.borrow().dir().to_path_buf())
+}
+
 /// Change the settings model with a function, then save it.
 pub fn change(cx: &App, shared: &SharedRef, f: impl FnOnce(&mut Settings) -> Result<(), String>) -> Result<(), String> {
     let store = cx.try_global::<SettingsGlobal>().map(|g| g.store.clone()).ok_or("Settings are not loaded")?;
