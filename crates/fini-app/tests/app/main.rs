@@ -22,6 +22,7 @@ mod drawing;
 mod failed_downloads;
 mod invites;
 mod reminders;
+mod settings_damaged;
 mod keymap;
 mod launch;
 mod links;
