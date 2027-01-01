@@ -256,17 +256,17 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
     let shared = app::shared(cx);
     // Signature images live beside settings.json (D175).
     crate::compose::engine(&shared).borrow_mut().set_signature_images(crate::compose::sig_images::SigImages::new(crate::compose::sig_images::dir_for(&dir)));
-    let (store, opened) = {
+    let (store, changed) = {
         let mut s = shared.borrow_mut();
         let (st, loaded) = SettingsStore::open(&dir);
-        let opened = s.settings.unopened && !loaded.unopened;
         // The launch may have read it, and now it can't be opened: what was read counts.
-        if Settings::path_in(&dir).exists() && !loaded.unopened {
+        let changed = Settings::path_in(&dir).exists() && !loaded.unopened && s.settings != loaded;
+        if changed {
             s.settings = loaded;
         }
-        (st, opened)
+        (st, changed)
     };
-    if opened {
+    if changed {
         connect_accounts(&shared);
     }
     let preview: PreviewSource = Rc::new(|_| (Pipeline::shipped(), vec![], now_ms()));
@@ -278,7 +278,9 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
     .detach();
 }
 
-/// settings.json could not be opened at the launch, so it connected no account.
+/// settings.json says something else than before: connect the accounts that the launch
+/// did not find in it. Once for each change, so one without a sign-in is not tried again
+/// and again.
 fn connect_accounts(shared: &SharedRef) {
     if let (Some(c), Some(hub)) = (crate::accounts::connector(), crate::integration::runtime::hub()) {
         let settings = shared.borrow().settings.clone();
@@ -297,7 +299,7 @@ pub fn poll(cx: &mut App) {
     app::menus_follow(cx);
     let banner_before = store.borrow().banner.clone();
     let out = store.borrow_mut().sync(&mut shared.borrow_mut().settings, now_ms());
-    if out.opened {
+    if out.reloaded {
         connect_accounts(&shared);
     }
     if out.reloaded || out.wrote || store.borrow().banner != banner_before {

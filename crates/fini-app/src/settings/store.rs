@@ -30,8 +30,6 @@ pub struct SyncOutcome {
     pub wrote: bool,
     /// An outside edit was applied to the model.
     pub reloaded: bool,
-    /// The file could not be opened since the start, and now it could.
-    pub opened: bool,
 }
 
 impl SettingsStore {
@@ -129,7 +127,7 @@ impl SettingsStore {
             let now = self.first_read();
             if !self.unopened {
                 *s = now;
-                (out.reloaded, out.opened) = (true, true);
+                out.reloaded = true;
             }
             return out;
         }

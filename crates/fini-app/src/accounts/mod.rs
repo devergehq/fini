@@ -613,13 +613,15 @@ pub fn production(lock: &fini_platform::lock::WriterLock) -> Option<Connector> {
     })
 }
 
-/// At launch: every Google account in Settings whose refresh token is in the
-/// Keychain goes back to sync and compose, as if just confirmed.
+/// At launch, and when settings.json has changed: every Google account in
+/// Settings whose refresh token is in the Keychain goes back to sync and
+/// compose, as if just confirmed. Not one that is connected already, or that
+/// was removed in this run.
 pub fn reconnect_all(c: &Connector, settings: &Settings, hub: &Hub, compose: &EngineRef) -> usize {
     let mut n = 0;
     for a in settings.accounts.iter().filter(|a| a.kind() == ProviderKind::Gmail) {
         let account = AccountId::new(a.id.as_str());
-        if !matches!(c.secrets.get(&fini_sync::google_refresh_token_key(&account)), Ok(Some(_))) {
+        if !compose.borrow().may_connect(&account) || !matches!(c.secrets.get(&fini_sync::google_refresh_token_key(&account)), Ok(Some(_))) {
             continue;
         }
         let form = ConfirmForm { account, address: a.address.clone(), name: a.name.clone(), colour: a.color, ownership: a.ownership() };

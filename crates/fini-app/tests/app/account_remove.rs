@@ -1798,3 +1798,165 @@ fn set_04_accounts_connect_as_soon_as_the_settings_open(cx: &mut TestAppContext)
         assert!(connected(), "opens before the settings' start: {opens_before_init}");
     }
 }
+
+/// Counts how often a sign-in is asked for.
+struct Counting(Arc<dyn SecretStore>, std::sync::atomic::AtomicUsize);
+
+impl SecretStore for Counting {
+    fn get(&self, k: &fini_core::SecretKey) -> Result<Option<fini_core::secret::SecretValue>, fini_core::secret::SecretStoreError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.get(k)
+    }
+    fn put(&self, k: &fini_core::SecretKey, v: &fini_core::secret::SecretValue) -> Result<(), fini_core::secret::SecretStoreError> {
+        self.0.put(k, v)
+    }
+    fn delete(&self, k: &fini_core::SecretKey) -> Result<bool, fini_core::secret::SecretStoreError> {
+        self.0.delete(k)
+    }
+    fn keys(&self) -> Result<Vec<fini_core::SecretKey>, fini_core::secret::SecretStoreError> {
+        self.0.keys()
+    }
+}
+
+/// The settings file as it is saved, and the same with the account's entry damaged.
+fn whole_and_damaged(r: &Rig) -> (std::path::PathBuf, String, String) {
+    let path = fini_app::settings::Settings::path_in(&r.dir.path().join("settings"));
+    r.shared.borrow().settings.save(path.parent().unwrap()).unwrap();
+    let whole = std::fs::read_to_string(&path).unwrap();
+    let id = format!("\"id\": \"{}\"", r.account);
+    assert_eq!(whole.matches(&id).count(), 1);
+    (path, whole.clone(), whole.replace(&id, &id[..id.len() - 1]))
+}
+
+/// A start with a damaged file that lost the account, and one while another program was
+/// still writing the file (D257, D261): the account is there as soon as the file is whole,
+/// without a relaunch.
+#[gpui::test]
+fn set_04_an_account_connects_when_the_settings_are_repaired(cx: &mut TestAppContext) {
+    use fini_app::settings::Settings;
+    let mut r = rig(cx);
+    let (path, whole, damaged) = whole_and_damaged(&r);
+    let dir = path.parent().unwrap().to_path_buf();
+    let compose = fini_app::compose::engine(&r.shared);
+    for (at_launch, whole_before_init) in [(damaged.as_str(), false), ("", false), ("", true)] {
+        compose.borrow_mut().unregister(&r.account);
+        r.integ.remove_account(&r.account);
+        std::fs::write(&path, at_launch).unwrap();
+        r.shared.borrow_mut().settings = Settings::load(&dir);
+        assert!(!r.in_settings());
+        if whole_before_init {
+            std::fs::write(&path, &whole).unwrap();
+        }
+        r.vcx.update(|_, cx| sv::init_in(cx, dir.clone(), dir.join("keymap.json")));
+        if !whole_before_init {
+            r.vcx.update(|_, cx| sv::poll(cx));
+            assert!(!r.in_settings() && !compose.borrow().backends.contains_key(&r.account));
+            std::fs::write(&path, &whole).unwrap();
+            r.vcx.update(|_, cx| sv::poll(cx));
+        }
+        assert!(r.in_settings() && compose.borrow().backends.contains_key(&r.account), "{at_launch:.20?}, {whole_before_init}");
+        r.tick();
+        assert!(r.listed() && r.integ.accounts.contains_key(&r.account), "and it syncs");
+    }
+}
+
+/// Without a sign-in an account is tried when the file changes, and not at each look at it.
+#[gpui::test]
+fn set_04_an_account_without_a_sign_in_is_not_tried_at_every_poll(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    let asked = Arc::new(Counting(r.secrets.clone(), Default::default()));
+    accounts::install(Connector { secrets: asked.clone(), ..(*accounts::connector().unwrap()).clone() });
+    r.secrets.delete(&fini_sync::google_refresh_token_key(&r.account)).unwrap();
+    compose.borrow_mut().unregister(&r.account);
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let count = || asked.1.swap(0, std::sync::atomic::Ordering::SeqCst);
+    count();
+    (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
+    assert_eq!(count(), 0);
+    std::fs::write(&path, whole.replace("\"footer\": true", "\"footer\": false")).unwrap();
+    (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
+    assert!(!r.shared.borrow().settings.footer, "the edit counts");
+    assert_eq!(count(), 1, "once for the change");
+    assert!(!compose.borrow().backends.contains_key(&r.account));
+}
+
+/// An old copy of the file, saved while an account is being removed or after it, does not
+/// connect it again.
+#[gpui::test]
+fn sec_29_an_outside_edit_does_not_connect_an_account_that_is_being_removed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    // What the rig added is saved first, and not over the edits below.
+    r.vcx.update(|_, cx| sv::poll(cx));
+    // Removed in this run.
+    r.remove(ADDRESS);
+    assert!(!r.in_settings() && !compose.borrow().backends.contains_key(&r.account));
+    std::fs::write(&path, &whole).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(r.in_settings() && !compose.borrow().backends.contains_key(&r.account), "under way");
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    std::fs::write(&path, whole.replace("\"footer\": true", "\"footer\": false")).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(!compose.borrow().backends.contains_key(&r.account) && !r.token(), "done");
+    assert!(r.store.messages(&r.account).unwrap().messages.is_empty());
+}
+
+/// The same for a removal that an earlier run began and this one finishes.
+#[gpui::test]
+fn sec_29_an_outside_edit_does_not_connect_an_account_whose_removal_is_being_finished(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    compose.borrow_mut().unregister(&r.account);
+    r.shared.borrow_mut().settings.remove_account(r.account.as_str()).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert_eq!(r.shared.borrow().settings.removing.len(), 1);
+    // What the launch does first with a mark.
+    accounts::leaving::texts(&r.shared, path.parent().unwrap());
+    std::fs::write(&path, &whole).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(r.in_settings() && r.token() && !compose.borrow().backends.contains_key(&r.account));
+}
+
+/// Beside the connected account another one with the same name, which the file had lost and
+/// has again. Returns what the second is called on its way to the sync side.
+fn second_is_repaired(r: &mut Rig) -> (AccountId, Vec<String>) {
+    let second = AccountId::new("google-second");
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let (path, _, _) = whole_and_damaged(r);
+    let mut both = r.shared.borrow().settings.clone();
+    let name = both.account(r.account.as_str()).unwrap().name.clone();
+    both.add_account(second.as_str(), ProviderKind::Gmail, "sam@example.com", &name, fini_core::Ownership::Mine);
+    r.secrets.put(&fini_sync::google_refresh_token_key(&second), &fini_core::secret::SecretValue::from("1//second")).unwrap();
+    std::fs::write(&path, both.to_json()).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let called = r.integ.hub.adds.lock().unwrap().iter().map(|a| a.info.name.clone()).collect();
+    (second, called)
+}
+
+/// Two accounts of one name show their addresses (D215), also the one that connects while
+/// the other has been connected all along.
+#[gpui::test]
+fn set_07_a_repaired_account_of_the_same_name_shows_its_address(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (_, called) = second_is_repaired(&mut r);
+    assert_eq!(called, ["sam@example.com"], "the second alone, and by its address");
+}
+
+/// A note about a second copy of a sign-in (D260) that names an account in Settings: that
+/// account's sign-in stays.
+#[gpui::test]
+fn prv_29_connecting_one_account_keeps_the_sign_in_of_another(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let second = AccountId::new("google-second");
+    r.store.upsert_account(&fini_core::Account::new(second.clone(), "sam@example.com", ProviderKind::Gmail, fini_core::Ownership::Mine)).unwrap();
+    SyncStore::save_state(&*r.store, &second, "sign_in.copy", Some(r.account.as_str().as_bytes())).unwrap();
+    assert!(r.token());
+    let (again, called) = second_is_repaired(&mut r);
+    assert_eq!((again, called.len()), (second.clone(), 1), "the second connects");
+    assert!(r.token(), "the sign-in of the account that is connected");
+    assert_eq!(SyncStore::saved_state(&*r.store, &second, "sign_in.copy").unwrap(), None, "the note is done with");
+}
