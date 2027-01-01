@@ -417,6 +417,11 @@ pub fn display_domain(domain: &str) -> String {
     }
 }
 
+/// A domain in the letters a mail header may have.
+pub fn ascii_domain(domain: &str) -> String {
+    idna::domain_to_ascii(domain).unwrap_or_else(|_| domain.to_owned()).chars().filter(|c| c.is_ascii_alphanumeric() || "-._".contains(*c)).take(253).collect()
+}
+
 /// An address for display, with its domain made safe.
 pub fn display_address(email: &str) -> String {
     match email.rsplit_once('@') {

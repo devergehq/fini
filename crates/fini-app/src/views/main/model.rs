@@ -10,6 +10,7 @@ use crate::menus::model::MenuState;
 use crate::menus::{AccountMenuInfo, Dynamic};
 use crate::palette::{self, Entry, EntryKind, Ranked, Usage};
 use crate::settings::Settings;
+use crate::compose::composer::ComposerId;
 use crate::state::compose::{ComposeFocus, Draft};
 use crate::state::layout::{Frame, Layout, Mode, ReaderPosition, WindowKind};
 use crate::state::session::{view_from_key, view_key, SavedWindow};
@@ -193,6 +194,8 @@ pub enum Dialog {
     Revoke { account: AccountId, address: String, typed: String },
     /// Reply to a sender the provider could not confirm (REQ-SEC-15).
     ReplyAnyway { question: String, message: MessageId, all: bool, arg: Option<String> },
+    /// The same at Send, when the sender was checked only after Reply (D265).
+    SendAnyway { question: String, composer: ComposerId, done: bool },
 }
 
 impl Dialog {
@@ -204,7 +207,7 @@ impl Dialog {
                 let n = others.len() + if *include_critical { critical.len() } else { 0 };
                 format!("Mark {n} threads done?")
             }
-            Dialog::ReplyAnyway { question, .. } => question.clone(),
+            Dialog::ReplyAnyway { question, .. } | Dialog::SendAnyway { question, .. } => question.clone(),
             Dialog::Revoke { address, .. } => format!("Revoke access and remove {address}? Type the address to confirm."),
         }
     }
@@ -336,6 +339,8 @@ pub struct WindowModel {
     pub dialog: Option<Dialog>,
     /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
     pub reply_anyway: Option<MessageId>,
+    /// The message whose Send was just confirmed (`Dialog::SendAnyway`).
+    pub send_anyway: Option<ComposerId>,
     /// A reply that opens once its search result is fetched.
     pub reply_when_here: Option<ReplyWhenHere>,
     /// This window, for a command that runs later: gone when it closes.
@@ -501,6 +506,7 @@ impl WindowModel {
             full_screen: false,
             dialog: None,
             reply_anyway: None,
+            send_anyway: None,
             reply_when_here: None,
             me: Rc::default(),
             ring: Default::default(),
@@ -2675,6 +2681,11 @@ impl WindowModel {
                 self.reply_anyway = Some(message);
                 self.run_arg(if all { "fini.reply_all" } else { "fini.reply" }, arg.as_deref());
                 self.reply_anyway = None;
+            }
+            Dialog::SendAnyway { composer, done, .. } => {
+                self.send_anyway = Some(composer);
+                self.run_arg(if done { "fini.send_and_done" } else { "fini.send" }, None);
+                self.send_anyway = None;
             }
         }
         true

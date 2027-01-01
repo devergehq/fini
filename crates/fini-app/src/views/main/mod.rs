@@ -531,19 +531,7 @@ impl Render for MainView {
         if self.model.layout.footer_visible && kind != WindowKind::Compose {
             root = root.child(self.footer(&t));
         }
-        if let Some(o) = self.overlay(&t, cx) {
-            root = root.child(o);
-        }
-        if let Some(o) = self.area_slot(crate::areas::Slot::Overlay, cx) {
-            root = root.child(o);
-        }
-        if let Some(d) = self.dialog(&t, cx) {
-            root = root.child(d);
-        }
-        self.note_question(cx);
-        if let Some(menu) = self.row_menu(&t, window, cx) {
-            root = root.child(menu);
-        }
+        // Under every question, menu and palette: they are asked about it, or over it.
         if let Some(c) = &self.model.compose {
             if c.placement == Placement::Card {
                 root = root.child(
@@ -557,6 +545,19 @@ impl Render for MainView {
                         .child(div().id("compose-card").debug_selector(|| "compose-card".into()).w(px(720.)).h(px(560.)).rounded(px(RADIUS_CARD)).bg(h(&t, "bg.raised")).child(self.compose_area(&t, cx))),
                 );
             }
+        }
+        if let Some(o) = self.overlay(&t, cx) {
+            root = root.child(o);
+        }
+        if let Some(o) = self.area_slot(crate::areas::Slot::Overlay, cx) {
+            root = root.child(o);
+        }
+        if let Some(d) = self.dialog(&t, cx) {
+            root = root.child(d);
+        }
+        self.note_question(cx);
+        if let Some(menu) = self.row_menu(&t, window, cx) {
+            root = root.child(menu);
         }
         // Drawing opens a conversation in the reader, and a click there changes
         // it without a command: the menus follow once it has. So does the
@@ -2527,7 +2528,7 @@ impl MainView {
         }
         let confirm = match d {
             Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. } => "Remove",
-            Dialog::ReplyAnyway { .. } => "Reply Anyway",
+            Dialog::ReplyAnyway { .. } | Dialog::SendAnyway { .. } => "Reply Anyway",
             Dialog::MarkAllDone { .. } => "OK",
         };
         let destructive = matches!(d, Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. });

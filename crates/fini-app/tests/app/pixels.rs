@@ -1504,3 +1504,47 @@ fn pixels_all_accounts_and_the_only_account_draw_the_same_number() {
     assert_eq!(numbers.len(), 4, "numbers drawn in the sidebar");
     assert!(numbers[2] == numbers[3], "All accounts draws another number than the only account");
 }
+
+/// The main window in full screen with a new message as a card, after `then`.
+fn card(then: impl FnOnce(&mut fini_app::views::main::model::WindowModel) + 'static) -> RgbaImage {
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(fini_app::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    });
+    let shared = fini_app::design_capture::shared("reading", false);
+    let s2 = shared.clone();
+    cx.update(|cx| fini_app::app::init(cx, s2));
+    fini_app::design_capture::prepare_reader("reading");
+    let w = cx.open_window(size(px(1440.), px(944.)), move |window, cx| {
+        let mut m = fini_app::design_capture::scene_model(shared, "reading");
+        m.full_screen = true;
+        m.run("fini.compose");
+        assert_eq!(m.compose.as_ref().unwrap().placement, fini_app::views::main::model::Placement::Card);
+        then(&mut m);
+        cx.new(|cx| MainView::new(m, None, window, cx))
+    });
+    let handle: gpui::AnyWindowHandle = w.unwrap().into();
+    cx.run_until_parked();
+    let img = cx.capture_screenshot(handle).expect("headless render");
+    cx.update_window(handle, |_, window, _| window.remove_window()).ok();
+    cx.run_until_parked();
+    fini_app::integration::runtime::uninstall();
+    img
+}
+
+/// Each question, and the palette, is drawn over a message shown as a card (D265): the
+/// card does not look as it does alone.
+#[test]
+fn pixels_a_question_is_drawn_over_the_card() {
+    use fini_app::views::main::model::Dialog;
+    let _one = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let plain = card(|_| {});
+    let send = Dialog::SendAnyway { question: "Reply anyway?".into(), composer: fini_app::compose::composer::ComposerId(1), done: false };
+    let all = Dialog::MarkAllDone { critical: vec![], others: vec![], include_critical: false };
+    let over = [card(move |m| m.dialog = Some(send)), card(move |m| m.dialog = Some(all)), card(|m| drop(m.run("fini.palette")))];
+    for (i, img) in over.iter().enumerate() {
+        // Points inside the card, which is 720 by 560 pt in the middle of the window.
+        let points = (370..1070).step_by(10).flat_map(|x| (200..740).step_by(10).map(move |y| (x * 2, y * 2)));
+        let differs = points.filter(|(x, y)| img.get_pixel(*x, *y) != plain.get_pixel(*x, *y)).count();
+        assert!(differs > 1000, "question {i}: {differs} of 3780 points of the card differ");
+    }
+}
