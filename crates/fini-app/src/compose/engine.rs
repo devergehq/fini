@@ -576,6 +576,12 @@ impl ComposeEngine {
         self.identities.account(account).map(|a| fini_core::account::brief_name(&a.name)).filter(|l| !l.is_empty()).unwrap_or_else(|| "an account".into())
     }
 
+    /// Neither connected nor removed in this run. A removal that an earlier run began
+    /// and this one finishes counts too.
+    pub fn may_connect(&self, account: &AccountId) -> bool {
+        !self.backends.contains_key(account) && !self.left.contains(account)
+    }
+
     /// Compose stops reaching the account's provider.
     pub fn unregister(&mut self, account: &AccountId) {
         self.backends.remove(account);

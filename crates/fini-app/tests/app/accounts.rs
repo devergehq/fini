@@ -906,7 +906,9 @@ async fn set_07_names_and_the_old_label_are_there_after_a_launch() {
     s.settings.account_mut(id.as_str()).unwrap().name = "Work".into();
     s.settings.account_mut(id.as_str()).unwrap().label = "OLD".into();
     let mut integ = Integration::new(fini_triage::Triage::with_defaults());
-    let compose = fini_app::compose::engine(&s.shared);
+    // A launch has a compose engine of its own, with no account connected yet.
+    let (shared, _w) = window();
+    let compose = fini_app::compose::engine(&shared);
     runtime::apply_settings(&integ.hub, &s.settings);
     assert_eq!(accounts::reconnect_all(&s.e.connector, &s.settings, &integ.hub, &compose), 1);
     let called = |hub: &Hub| hub.adds.lock().unwrap().iter().map(|a| a.info.name.clone()).collect::<Vec<_>>();

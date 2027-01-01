@@ -2260,7 +2260,7 @@ fn cmp_40_settings_that_open_late_make_nothing_overdue() {
     assert_eq!(now["drafts"][0]["composer"]["account"], was["drafts"][0]["composer"]["account"], "the draft keeps its account");
 
     mode(0o600);
-    assert!(file.sync(&mut shared.borrow_mut().settings, 0).opened);
+    assert!(file.sync(&mut shared.borrow_mut().settings, 0).reloaded);
     assert!(!shared.borrow().settings.unopened && shared.borrow().settings.footer, "what the file says");
     connect(&env, &eng);
     eng.borrow_mut().set_clock(env.eng.borrow().now() + 120_000);
