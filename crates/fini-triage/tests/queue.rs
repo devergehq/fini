@@ -247,3 +247,93 @@ fn plt_15_waiting_changes_of_earlier_versions_are_read() {
     let kept: Vec<fini_triage::queue::Kept> = serde_json::from_str(text).expect("the changes");
     assert_eq!((kept[0].number, kept[0].ids.len(), kept[0].add[0].as_str(), kept[0].remove[0].as_str()), (7, 2, "Fini/Important", "INBOX"));
 }
+
+/// Which class a thread has after a refusal, by what its messages have without the change.
+#[test]
+fn tri_24_a_refused_class_goes_only_if_it_is_the_one_refused() {
+    use fini_core::MailClass::{self, *};
+    let of = |t: &Triage| t.inbox.thread(&key(DEVERGE, "t")).unwrap().class_override;
+    // Before the change; then for each message its class, and whether it was refused.
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a [MailClass], bool)], Option<MailClass>);
+    let cases: [Case; 6] = [
+        ("all of it", &[("t-m", &[Important], true), ("t-2", &[Critical], true)], None),
+        ("one of two", &[("t-m", &[Important], true), ("t-2", &[Marketing], false)], None),
+        ("a new message", &[("t-m", &[Marketing], false), ("t-2", &[], true)], Some(Marketing)),
+        ("mail that never had one", &[("t-m", &[], true), ("t-2", &[], true)], None),
+        ("an older change", &[("t-m", &[Important, Marketing], true)], Some(Marketing)),
+        ("nothing", &[("t-m", &[Important], false)], Some(Marketing)),
+    ];
+    for (what, messages, want) in cases {
+        let mut t = triage();
+        let mut g = Gmail::default();
+        deliver(&mut t, &mut g, important(DEVERGE, "t", NOW), NOW);
+        t.reclassify(&key(DEVERGE, "t"), Marketing, false, NOW);
+        drain(&mut t, &mut g, NOW);
+        let now: Vec<_> = messages.iter().map(|(id, c, refused)| (fini_core::MessageId::new(*id), c.iter().map(|c| Label::Class(*c)).collect(), *refused)).collect();
+        assert_eq!(t.class_refused(&key(DEVERGE, "t"), &now), want.is_none(), "{what}");
+        assert_eq!(of(&t), want, "{what}");
+    }
+}
+
+/// The user's earlier class is kept for a refusal only while a change may still be refused.
+#[test]
+fn tri_24_an_earlier_class_is_kept_while_changes_wait() {
+    use fini_core::MailClass::*;
+    let (me, k) = (DEVERGE.into(), key(DEVERGE, "t"));
+    let mut t = triage();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, important(DEVERGE, "t", NOW), NOW);
+    t.reclassify(&k, Marketing, false, NOW);
+    t.reclassify(&k, Critical, false, NOW);
+    assert_eq!(t.snapshot_account(&me).earlier.len(), 1);
+    t.all_answered(&me);
+    assert!(t.keeps_earlier(&me), "both changes wait");
+    drain(&mut t, &mut g, NOW);
+    t.take_unsaved();
+    t.all_answered(&me);
+    assert!(!t.keeps_earlier(&me) && t.take_unsaved()[&me].decisions, "gone, and saved so");
+    t.all_answered(&me);
+    assert!(t.take_unsaved().is_empty());
+}
+
+/// A refusal is about the mail. The thread's own class is back; what the user decided about
+/// the sender stays and holds for their later mail (D256).
+#[test]
+fn tri_24_a_refusal_leaves_what_the_user_decided_about_a_sender() {
+    use fini_core::MailClass::*;
+    use fini_triage::screener::Decision;
+    let sender = fini_rules::SenderKey::Address("never.seen@new.example".into());
+    let me: fini_core::AccountId = PERSONAL.into();
+    let plain = |th: &str| msg(PERSONAL, th, &format!("{th}-m"), "never.seen@new.example", "Hello there", NOW);
+    let mut t = triage();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, plain("a"), NOW);
+    drain(&mut t, &mut g, NOW);
+    let in_screener = |t: &Triage, th: &str| t.inbox.view_threads(&View::Screener, &AccountFilter::All).contains(&key(PERSONAL, th));
+    g.forbidden.insert("a-m".into());
+
+    t.screen_out(&me, &sender, NOW);
+    assert!(!in_screener(&t, "a"));
+    drain(&mut t, &mut g, NOW);
+    assert!(in_screener(&t, "a"), "the mail is back");
+    assert_eq!(t.screener.account(&me).unwrap().decision(&sender), Some(Decision::Out));
+    deliver(&mut t, &mut g, plain("b"), NOW);
+    assert!(t.inbox.any_label(&key(PERSONAL, "b"), &Label::ScreenedOut), "later mail stays out");
+
+    t.screen_in(&me, &sender, Important, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert!(in_screener(&t, "a"));
+    g.forbidden.clear();
+    t.screen_in(&me, &sender, Important, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert!(!in_screener(&t, "a") && !g.has(PERSONAL, "a-m", &Label::Screener), "pressed again, it goes");
+
+    // A class the user gave the thread, then another lane for the sender, refused.
+    t.reclassify(&key(PERSONAL, "a"), Notification, false, NOW);
+    drain(&mut t, &mut g, NOW);
+    g.forbidden.insert("a-m".into());
+    t.move_sender(&me, &sender, Marketing, NOW);
+    drain(&mut t, &mut g, NOW);
+    assert_eq!(t.inbox.thread(&key(PERSONAL, "a")).unwrap().class_override, Some(Notification), "the thread's own class");
+    assert_eq!(t.pipeline.memory.get(&me, &sender), Some(Marketing));
+}
