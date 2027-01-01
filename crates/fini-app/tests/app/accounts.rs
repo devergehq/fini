@@ -119,7 +119,7 @@ async fn prv_29_usr_25_google_tile_to_first_synced_row_shows_one_fini_screen_aft
     let signed = accounts::sign_in(&e.connector, account.clone()).await;
     assert_eq!(e.browser.opens.load(Ordering::SeqCst), 1, "one trip to the browser");
     assert!(e.mock.has_grant(MOCK_CLIENT_ID), "consent granted");
-    flow.signed_in(signed, &settings);
+    flow.signed_in(signed, &settings, &compose);
 
     // Exactly one Fini screen after the consent callback: Confirm, with the
     // account's name, colour and the Mine / client choice.
@@ -167,7 +167,7 @@ async fn prv_29_settings_minus_removes_the_account_revokes_and_wipes() {
     fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
     let mut flow = AddAccount::new();
     let account = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
-    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings);
+    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings, &compose);
     let form = flow.form_mut().unwrap().clone();
     accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &compose).unwrap();
     tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &account)).await;
@@ -216,7 +216,7 @@ async fn usr_25_synced_messages_reach_raw_cache_reader_and_attachment_services()
     fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
     let mut flow = AddAccount::new();
     let account = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
-    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings);
+    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings, &compose);
     let form = flow.form_mut().unwrap().clone();
     accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &compose).unwrap();
     tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &account)).await;
@@ -303,7 +303,7 @@ async fn synced() -> Synced {
     fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
     let mut flow = AddAccount::new();
     let account = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
-    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings);
+    flow.signed_in(accounts::sign_in(&e.connector, account.clone()).await, &settings, &fini_app::compose::engine(&shared));
     let form = flow.form_mut().unwrap().clone();
     accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &fini_app::compose::engine(&shared)).unwrap();
     tick_until(&mut integ, &shared, |_| fini_sync::durable::fully_synced(&e.store, &account).unwrap()).await;
@@ -934,7 +934,7 @@ async fn add(e: &Env, settings: &mut Settings) -> (fini_core::AccountId, fini_co
     fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
     let mut flow = AddAccount::new();
     let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), settings).unwrap();
-    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, settings);
+    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, settings, &compose);
     let form = flow.form_mut().unwrap().clone();
     let got = accounts::commit(&form, &e.connector, settings, &integ.hub, &compose).unwrap();
     (asked, got, integ, shared)
@@ -1028,7 +1028,7 @@ async fn prv_29_a_sign_in_that_is_cut_off_is_not_lost() {
     let mut settings = Settings::default();
     let mut flow = AddAccount::new();
     let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
-    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, &settings);
+    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, &settings, &compose);
     let form = flow.form_mut().unwrap().clone();
     let new = token(&asked);
     assert!(new.is_some() && new != before);
@@ -1061,7 +1061,7 @@ async fn prv_29_the_form_starts_with_the_earlier_choice() {
         let mut settings = Settings::default();
         let mut flow = AddAccount::new();
         let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
-        flow.signed_in(accounts::sign_in(&e.connector, asked).await, &settings);
+        flow.signed_in(accounts::sign_in(&e.connector, asked).await, &settings, &compose);
         let form = flow.form_mut().unwrap();
         assert_eq!(form.ownership, starts);
         form.ownership = answer;
@@ -1086,7 +1086,267 @@ async fn prv_29_only_the_same_account_comes_back() {
     put("z-empty", "PAT@example.com", ProviderKind::Gmail);
     let mut settings = Settings::default();
     assert_eq!(add(&e, &mut settings).await.1, first);
-    assert_eq!(add(&e, &mut settings).await.1.as_str(), "a-empty", "the first is in Settings now");
+    assert_eq!(add(&e, &mut settings).await.1, first, "it is in Settings now (D263)");
+    settings.accounts.clear();
+    settings.add_account(first.as_str(), ProviderKind::Gmail, "moved@example.com", "Moved", Ownership::Mine);
+    assert_eq!(add(&e, &mut settings).await.1.as_str(), "a-empty", "the first has another address");
+}
+
+/// A Fini that has just started with `settings`, and its accounts connected.
+fn start(e: &Env, settings: &Settings) -> (Integration, SharedRef, usize) {
+    let (shared, _w) = window();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    let n = accounts::reconnect_all(&e.connector, settings, &integ.hub, &fini_app::compose::engine(&shared));
+    (integ, shared, n)
+}
+
+fn asks(shared: &SharedRef, id: &fini_core::AccountId) -> bool {
+    shared.borrow().mailbox.account(id).is_some_and(|a| a.needs_reauth())
+}
+
+/// The Keychain has no sign-in for an account in Settings: it asks for one, and is the
+/// same account after it, with its mail. Another address changes nothing (D263).
+#[tokio::test]
+async fn prv_10_an_account_without_a_sign_in_asks_for_it_and_stays_itself() {
+    use fini_app::integration::engine::Cmd;
+    let e = env().await;
+    let mut settings = Settings::default();
+    let (_, id, mut integ, shared) = add(&e, &mut settings).await;
+    let key = fini_sync::google_refresh_token_key(&id);
+    let token = || e.secrets.get(&key).unwrap().is_some();
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &id)).await;
+    let mail = e.store.messages(&id).unwrap().messages.len();
+    drop(integ);
+    e.secrets.delete(&key).unwrap();
+
+    let (mut integ, shared, n) = start(&e, &settings);
+    assert_eq!(n, 1);
+    tick_until(&mut integ, &shared, |s| asks(s, &id)).await;
+    assert_eq!(e.store.messages(&id).unwrap().messages.len(), mail);
+
+    for (who, signs_in) in [("someone@else.example", false), ("pat@example.com", true)] {
+        e.mock.with(|s| s.consent_email = Some(who.into()));
+        let hub = integ.hub.clone();
+        let tried = hub.reauth_log.lock().unwrap().len();
+        hub.request(Cmd::Reauth(id.clone()));
+        tick_until(&mut integ, &shared, |s| hub.reauth_log.lock().unwrap().len() > tried && asks(s, &id) != signs_in).await;
+        assert_eq!(token(), signs_in, "{who}");
+        assert_eq!(asks(&shared, &id), !signs_in, "{who}");
+    }
+    assert_eq!(settings.accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    assert_eq!(e.store.messages(&id).unwrap().messages.len(), mail);
+}
+
+/// Add Account with an address that is in Settings is a sign-in to that account, whether
+/// it is connected or not. Name, colour and ownership start as they are there. Another
+/// address is another account.
+#[tokio::test]
+async fn prv_29_an_address_that_is_in_settings_is_that_account() {
+    let e = env().await;
+    let token = |id: &str| e.secrets.get(&fini_sync::google_refresh_token_key(&fini_core::AccountId::new(id))).unwrap().is_some();
+    let mut settings = Settings::default();
+    settings.add_account("google-other", ProviderKind::Gmail, "sam@example.com", "Sam", Ownership::Mine);
+    settings.add_account("google-here", ProviderKind::Gmail, "Pat@Example.com", "Pat at work", Ownership::Client);
+    settings.set_account_colour("google-here", 6).unwrap();
+    let before = settings.accounts.clone();
+    let (asked, got, mut integ, shared) = add(&e, &mut settings).await;
+    assert_eq!(got.as_str(), "google-here");
+    assert_eq!(settings.accounts, before);
+    assert!(token("google-here") && !token(asked.as_str()) && !token("google-other"));
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &got)).await;
+
+    // Connected, and added once more, with another name and the other ownership.
+    let compose = fini_app::compose::engine(&shared);
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, &settings, &compose);
+    let form = flow.form_mut().unwrap();
+    assert_eq!((form.name.as_str(), form.colour, form.ownership), ("Pat at work", 6, Ownership::Client));
+    (form.name, form.ownership) = ("Pat".into(), Ownership::Mine);
+    assert_eq!(accounts::commit(&form.clone(), &e.connector, &mut settings, &integ.hub, &compose).unwrap(), got);
+    let a = settings.account("google-here").unwrap();
+    assert_eq!((settings.accounts.len(), a.name.as_str(), a.ownership()), (2, "Pat", Ownership::Mine));
+    assert!(token("google-here") && !token(asked.as_str()));
+}
+
+/// Two entries with one address: the sign-in is for the one that has none, and each keeps
+/// its name, colour and ownership. Also when the other one is connected by the time of
+/// Confirm.
+#[tokio::test]
+async fn prv_29_of_two_accounts_with_one_address_the_unconnected_one_is_signed_in() {
+    for connects_meanwhile in [false, true] {
+        let e = env().await;
+        let mut settings = Settings::default();
+        let (_, first, integ, shared) = add(&e, &mut settings).await;
+        settings.add_account("google-second", ProviderKind::Gmail, "pat@example.com", "Second", Ownership::Client);
+        settings.add_account("google-third", ProviderKind::Gmail, "pat@example.com", "Third", Ownership::Mine);
+        let before = settings.accounts.clone();
+        let compose = fini_app::compose::engine(&shared);
+        let mut flow = AddAccount::new();
+        let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+        flow.signed_in(accounts::sign_in(&e.connector, asked).await, &settings, &compose);
+        let form = flow.form_mut().unwrap().clone();
+        assert_eq!((form.name.as_str(), form.ownership), ("Second", Ownership::Client));
+        if connects_meanwhile {
+            assert_eq!(accounts::reconnect_all(&e.connector, &settings, &integ.hub, &compose), 2);
+        }
+        let got = accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &compose).unwrap();
+        assert_ne!(got, first);
+        assert_eq!(got.as_str(), "google-second");
+        assert_eq!(settings.accounts, before);
+    }
+}
+
+fn calendar(integ: &Integration, id: &fini_core::AccountId) -> Arc<dyn fini_provider::calendar::CalendarApi> {
+    integ.hub.calendars.lock().unwrap()[id].clone()
+}
+
+/// An account in Settings whose calendar may be read.
+fn with_calendar(settings: &mut Settings) -> fini_core::AccountId {
+    settings.add_account("google-here", ProviderKind::Gmail, "pat@example.com", "Pat", Ownership::Mine);
+    settings.account_mut("google-here").unwrap().calendar_access = true;
+    fini_core::AccountId::new("google-here")
+}
+
+/// Add Account for an account that works changes its name at most: its sign-in stays, and
+/// with it the calendar. The new one goes, and the access at Google with neither.
+#[tokio::test]
+async fn prv_29_an_account_that_works_keeps_its_sign_in_and_its_calendar() {
+    let e = env().await;
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let mut settings = Settings::default();
+    let id = with_calendar(&mut settings);
+    let token = |id: &fini_core::AccountId| e.secrets.get(&fini_sync::google_refresh_token_key(id)).unwrap().map(|t| t.expose().to_vec());
+    let own = e.mock.issue_calendar_token(MOCK_CLIENT_ID);
+    e.secrets.put(&fini_sync::google_refresh_token_key(&id), &SecretValue::from(own.as_str())).unwrap();
+    let (mut integ, shared, _) = start(&e, &settings);
+    let compose = fini_app::compose::engine(&shared);
+    tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &id)).await;
+    calendar(&integ, &id).calendars().await.unwrap();
+
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(accounts::sign_in(&e.connector, asked.clone()).await, &settings, &compose);
+    let form = flow.form_mut().unwrap();
+    form.name = "Pat at home".into();
+    assert_eq!(accounts::commit(&form.clone(), &e.connector, &mut settings, &integ.hub, &compose).unwrap(), id);
+    assert_eq!(token(&id).as_deref(), Some(own.as_bytes()));
+    assert!(token(&asked).is_none(), "the new one is deleted");
+    assert_eq!(settings.accounts.iter().map(|a| (a.name.as_str(), a.calendar_access)).collect::<Vec<_>>(), [("Pat at home", true)]);
+    assert_eq!(e.mock.count_prefix("POST", "/revoke"), 0);
+    calendar(&integ, &id).calendars().await.unwrap();
+    tick_until(&mut integ, &shared, |s| s.borrow().mailbox.account(&id).is_some_and(|a| a.name == "Pat at home" && !a.needs_reauth())).await;
+    let (integ, ..) = start(&e, &settings);
+    calendar(&integ, &id).calendars().await.expect("also at the next start");
+}
+
+/// Without a sign-in of its own the account gets the new one, for mail alone: the calendar
+/// says that it has no permission. *Sign in again* asks for the calendar too.
+#[tokio::test]
+async fn prv_29_the_calendar_of_an_account_without_a_sign_in() {
+    use fini_app::integration::engine::Cmd;
+    use fini_provider::calendar::CalendarError;
+    for again in [false, true] {
+        let e = env().await;
+        fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+        let mut settings = Settings::default();
+        let id = with_calendar(&mut settings);
+        let (mut integ, shared, _) = start(&e, &settings);
+        let compose = fini_app::compose::engine(&shared);
+        tick_until(&mut integ, &shared, |s| asks(s, &id)).await;
+        assert!(calendar(&integ, &id).calendars().await.is_err());
+        if again {
+            e.mock.with(|s| s.consent_email = Some("pat@example.com".into()));
+            integ.hub.request(Cmd::Reauth(id.clone()));
+            tick_until(&mut integ, &shared, |s| !asks(s, &id)).await;
+            calendar(&integ, &id).calendars().await.unwrap();
+        } else {
+            let mut flow = AddAccount::new();
+            let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+            flow.signed_in(accounts::sign_in(&e.connector, asked).await, &settings, &compose);
+            let form = flow.form_mut().unwrap().clone();
+            assert_eq!(accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &compose).unwrap(), id);
+            assert_eq!(calendar(&integ, &id).calendars().await, Err(CalendarError::NotGranted));
+            assert!(!calendar(&integ, &id).granted(), "what the calendar and Settings go by");
+        }
+        tick_until(&mut integ, &shared, |s| accounts::has_row(&s.borrow().mailbox, &id)).await;
+    }
+}
+
+/// Messages that waited for an account without a sign-in wait on, say what is missing, and
+/// go by themselves after it, each once.
+#[tokio::test]
+async fn cmp_31_messages_wait_for_a_missing_sign_in() {
+    use fini_app::integration::engine::Cmd;
+    const NOW: i64 = 1_765_400_000_000;
+    fini_app::compose::install_human(fini_core::HumanCaller::for_tests());
+    let e = env().await;
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let mut settings = Settings::default();
+    let id = with_calendar(&mut settings);
+    let outbox = e._dir.path().join("outbox-2.json");
+    let held = StoredSend { release_at_ms: NOW - 1_000, ..message(id.as_str(), "held", SendState::Held) };
+    JsonFileStore::new(outbox.clone()).save(&[message(id.as_str(), "queued", waiting()), held]).unwrap();
+    let states = || JsonFileStore::new(outbox.clone()).load().sends.into_iter().map(|s| s.state).collect::<Vec<_>>();
+
+    let (shared, _w) = window();
+    let compose = fini_app::compose::engine(&shared);
+    compose.borrow_mut().set_clock(NOW);
+    fini_app::compose::use_file_store(&shared, outbox.clone());
+    let mut integ = Integration::new(fini_triage::Triage::with_defaults());
+    accounts::reconnect_all(&e.connector, &settings, &integ.hub, &compose);
+    tick_until(&mut integ, &shared, |s| asks(s, &id)).await;
+    let sent = || e.mock.requests().iter().filter(|r| r.method == "POST" && r.path.ends_with("/messages/send")).count();
+    for _ in 0..4 {
+        compose.borrow_mut().release_due(false);
+        fini_app::compose::pump(&compose).await;
+        let says = SendState::Queued { error: "Sign in again to send".into() };
+        assert_eq!(states(), [says.clone(), says]);
+        compose.borrow_mut().advance(16 * 60_000);
+    }
+    assert_eq!(sent(), 0);
+
+    e.mock.with(|s| s.consent_email = Some("pat@example.com".into()));
+    integ.hub.request(Cmd::Reauth(id.clone()));
+    tick_until(&mut integ, &shared, |s| !asks(s, &id)).await;
+    e.mock.script(Some("POST"), "messages/send", 200, r#"{"id":"s1","threadId":"t1"}"#, None, 2);
+    for _ in 0..2 {
+        compose.borrow_mut().release_due(false);
+        fini_app::compose::pump(&compose).await;
+        compose.borrow_mut().advance(16 * 60_000);
+    }
+    assert_eq!((states().len(), sent()), (0, 2));
+}
+
+/// The Keychain refuses the sign-in: the account doesn't connect, and doesn't ask for one
+/// that may be there.
+#[tokio::test]
+async fn prv_10_a_keychain_that_refuses_is_not_a_missing_sign_in() {
+    struct Refuses(Arc<dyn SecretStore>);
+    impl SecretStore for Refuses {
+        fn get(&self, k: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError> {
+            if k.kind == fini_core::SecretKind::GoogleRefreshToken { Err(SecretStoreError::Platform("locked".into())) } else { self.0.get(k) }
+        }
+        fn put(&self, k: &SecretKey, v: &SecretValue) -> Result<(), SecretStoreError> {
+            self.0.put(k, v)
+        }
+        fn add(&self, k: &SecretKey, v: &SecretValue) -> Result<bool, SecretStoreError> {
+            self.0.add(k, v)
+        }
+        fn delete(&self, k: &SecretKey) -> Result<bool, SecretStoreError> {
+            self.0.delete(k)
+        }
+        fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
+            self.0.keys()
+        }
+    }
+    let e = env().await;
+    let mut settings = Settings::default();
+    add(&e, &mut settings).await;
+    let c = Connector { secrets: Arc::new(Refuses(e.secrets.clone())), ..e.connector.clone() };
+    let (shared, _w) = window();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    assert_eq!(accounts::reconnect_all(&c, &settings, &integ.hub, &fini_app::compose::engine(&shared)), 0);
 }
 
 /// Why no account can connect is known, and a later start connects them again

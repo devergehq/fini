@@ -2426,8 +2426,9 @@ impl SettingsView {
         let Some(c) = crate::accounts::connector() else { return };
         Self::on_io(cx, crate::accounts::sign_in(&c, account), |v, r, _| {
             let settings = v.shared.borrow().settings.clone();
+            let compose = crate::compose::engine(&v.shared);
             if let Some(a) = v.adding.as_mut() {
-                a.signed_in(r, &settings);
+                a.signed_in(r, &settings, &compose);
             }
         });
     }
@@ -2449,6 +2450,9 @@ impl SettingsView {
         if let Some(id) = added {
             self.adding = None;
             self.selected_account = Some(id.to_string());
+            // The Google client may be new: those that had none connect too.
+            let settings = self.shared.borrow().settings.clone();
+            crate::accounts::reconnect_all(&c, &settings, &hub, &compose);
         }
         cx.notify();
     }

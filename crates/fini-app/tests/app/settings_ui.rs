@@ -541,6 +541,71 @@ mod add_account {
         assert!(!main.read_with(&vcx, |v, _| v.model.rows().iter().any(|r| r.account == account)));
         runtime::uninstall();
     }
+
+    /// The Keychain is empty: the Google client, typed in by hand, is gone with the
+    /// sign-ins. Add Account asks for it, the account is itself again, and the other one
+    /// connects too and asks to sign in (D263).
+    #[gpui::test]
+    fn prv_29_with_a_new_client_every_account_is_back(cx: &mut TestAppContext) {
+        let h = setup(cx, "lost-client", |s| {
+            s.accounts.clear();
+            for (id, at, name) in [("google-pat", "pat@example.com", "Pat"), ("google-sam", "sam@example.com", "Sam")] {
+                s.add_account(id, fini_core::account::ProviderKind::Gmail, at, name, Ownership::Mine);
+            }
+        });
+        let mock = runtime::runtime().block_on(MockGmail::start());
+        mock.register_client(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
+        let c = Connector {
+            origin: GoogleOrigin::Local(mock.origin()),
+            secrets: Arc::new(fini_core::secret::MemorySecretStore::new()),
+            opener: Arc::new(Allow),
+            clock: ManualClock::new(1_765_400_000_000),
+            store: Arc::new(MemorySyncStore::new()) as Arc<dyn SyncStore>,
+            wipe: None,
+        };
+        accounts::install(c.clone());
+        let mut integ = Integration::new(fini_triage::Triage::with_defaults());
+        runtime::install(integ.hub.clone());
+        let compose = fini_app::compose::engine(&h.shared);
+        let settings = h.shared.borrow().settings.clone();
+        assert_eq!(accounts::reconnect_all(&c, &settings, &integ.hub, &compose), 0, "no client, no account");
+
+        let (sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        click(&mut vcx, "account-add");
+        click(&mut vcx, "add-tile-gmail");
+        sh.update(&mut vcx, |v, _, cx| {
+            match v.adding.as_mut().map(|a| &mut a.step) {
+                Some(Step::Client { client_id, client_secret }) => (*client_id, *client_secret) = (MOCK_CLIENT_ID.into(), MOCK_CLIENT_SECRET.into()),
+                other => panic!("the client is asked for, not {other:?}"),
+            }
+            v.submit_client(cx);
+        })
+        .unwrap();
+        for _ in 0..500 {
+            if matches!(sheet(&sh, &mut vcx), Some(Step::Confirm(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            vcx.executor().advance_clock(Duration::from_millis(60));
+            vcx.run_until_parked();
+        }
+        click(&mut vcx, "add-confirm");
+        let ids: Vec<_> = h.shared.borrow().settings.accounts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids, ["google-pat", "google-sam"]);
+        let (pat, sam) = (fini_core::AccountId::new("google-pat"), fini_core::AccountId::new("google-sam"));
+        let mut seen = 0;
+        for _ in 0..20 {
+            runtime::runtime().block_on(integ.tick(1_765_400_000_000));
+            seen = runtime::mirror_if_changed(&integ.hub, &h.shared, seen);
+        }
+        let s = h.shared.borrow();
+        let asks = |id| s.mailbox.account(id).expect("connected").needs_reauth();
+        assert!(accounts::has_row(&s.mailbox, &pat) && !asks(&pat));
+        assert!(asks(&sam));
+        drop(s);
+        runtime::uninstall();
+    }
 }
 
 // ---- The settings frames (settings-signatures-and-compose, D146) -------------

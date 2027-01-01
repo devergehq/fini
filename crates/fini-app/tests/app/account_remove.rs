@@ -90,7 +90,7 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
         let mut s = shared.borrow_mut();
         let mut flow = AddAccount::new();
         let account = flow.choose(ProviderKind::Gmail, secrets.as_ref(), &s.settings).unwrap();
-        flow.signed_in(rt.block_on(accounts::sign_in(&c, account.clone())), &s.settings);
+        flow.signed_in(rt.block_on(accounts::sign_in(&c, account.clone())), &s.settings, &compose);
         let form = flow.form_mut().unwrap().clone();
         accounts::commit(&form, &c, &mut s.settings, &integ.hub, &compose).unwrap();
         account
@@ -1863,7 +1863,8 @@ fn set_04_an_account_connects_when_the_settings_are_repaired(cx: &mut TestAppCon
     }
 }
 
-/// Without a sign-in an account is tried when the file changes, and not at each look at it.
+/// Without a sign-in an account connects when the file changes, and asks for it (D263). The
+/// Keychain is not asked at each look at the file.
 #[gpui::test]
 fn set_04_an_account_without_a_sign_in_is_not_tried_at_every_poll(cx: &mut TestAppContext) {
     let r = rig(cx);
@@ -1881,7 +1882,31 @@ fn set_04_an_account_without_a_sign_in_is_not_tried_at_every_poll(cx: &mut TestA
     std::fs::write(&path, whole.replace("\"footer\": true", "\"footer\": false")).unwrap();
     (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
     assert!(!r.shared.borrow().settings.footer, "the edit counts");
-    assert_eq!(count(), 1, "once for the change");
+    assert!(count() > 0, "for the change");
+    (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
+    assert_eq!(count(), 0);
+    assert!(compose.borrow().backends.contains_key(&r.account));
+}
+
+/// An account that is being removed is in an old copy of the file. Its address, added
+/// again, is an account of its own.
+#[gpui::test]
+fn prv_29_adding_an_address_does_not_bring_back_an_account_that_is_being_removed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    r.vcx.update(|_, cx| sv::poll(cx));
+    r.remove(ADDRESS);
+    std::fs::write(&path, &whole).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(r.in_settings());
+    let c = accounts::connector().unwrap();
+    let mut settings = r.shared.borrow().settings.clone();
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, r.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(runtime::runtime().block_on(accounts::sign_in(&c, asked.clone())), &settings, &compose);
+    let form = flow.form_mut().unwrap().clone();
+    assert_eq!(accounts::commit(&form, &c, &mut settings, &r.integ.hub, &compose).unwrap(), asked);
     assert!(!compose.borrow().backends.contains_key(&r.account));
 }
 
