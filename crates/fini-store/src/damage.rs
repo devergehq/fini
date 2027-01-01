@@ -282,4 +282,48 @@ mod tests {
         assert_eq!(failing(ffi::SQLITE_IOERR, 1).1, 1);
         assert!(!e.paths.db().exists());
     }
+
+    /// A write that meets a damaged page fails, and nothing of it stays. The writes after it
+    /// that don't need the page work: in the table, for another account, in the outbox.
+    #[test]
+    fn plt_15_a_write_onto_a_damaged_page_stops_no_other() {
+        let (e, leaves) = filled(400);
+        e.flip(&[leaves[30]]);
+        let s = e.open();
+        let key = |i: usize| format!("sync.msg:{i:05}");
+        let bad = (0..400).map(key).find(|k| s.get_state(&a(), k).is_err()).expect("a row that can't be read");
+        let me = AccountId::new("me");
+        let fails: [(&str, Box<dyn Fn() -> bool>); 3] = [
+            ("overwrite", Box::new(|| s.put_state(&a(), &bad, b"new").is_err())),
+            ("delete", Box::new(|| s.delete_state(&a(), &bad).is_err())),
+            ("one of several", Box::new(|| s.put_states(&a(), vec![("half".into(), Some(b"1".to_vec())), (bad.clone(), Some(b"2".to_vec()))]).is_err())),
+        ];
+        let set_up = || {
+            let of = |c: &rusqlite::Connection, p: &str| c.query_row(&format!("PRAGMA {p}"), [], |r| r.get::<_, rusqlite::types::Value>(0));
+            let all = ["journal_mode", "synchronous", "busy_timeout", "foreign_keys", "secure_delete", "cipher_page_size", "user_version"];
+            s.writer().call(move |c| Ok(all.iter().map(|p| of(c, p)).collect::<Result<Vec<_>, _>>()?)).unwrap()
+        };
+        let first = set_up();
+        for (what, fails) in fails {
+            let before = format!("before {what}");
+            s.put_state(&a(), &before, b"1").unwrap();
+            assert!(fails(), "{what}");
+            assert_eq!(set_up(), first, "the new connection is like the first");
+            assert!(s.get_state(&a(), &before).unwrap().is_some(), "what was saved {before} is there");
+            s.put_state(&a(), &format!("z.{what}"), b"1").unwrap_or_else(|e| panic!("a new row after {what}: {e}"));
+            s.put_state(&a(), &key(0), b"1").unwrap_or_else(|e| panic!("a row after {what}: {e}"));
+            s.put_state(&me, "k", b"1").unwrap_or_else(|e| panic!("another account after {what}: {e}"));
+            s.outbox_push(&a(), b"{}", 1).unwrap_or_else(|e| panic!("the outbox after {what}: {e}"));
+        }
+        assert_eq!(s.get_state(&a(), "half").unwrap(), None);
+        assert_eq!(s.outbox(&a()).unwrap().len(), 3);
+        drop(s);
+        e.flip(&[leaves[30]]);
+        let s = e.open();
+        assert_eq!(s.get_state(&a(), &bad).unwrap().unwrap(), vec![b'x'; 600], "as it was");
+        for what in ["overwrite", "delete", "one of several"] {
+            assert!(s.get_state(&a(), &format!("before {what}")).unwrap().is_some(), "saved before {what}, on disk");
+        }
+        assert!(s.get_state(&a(), "z.delete").unwrap().is_some() && s.get_state(&me, "k").unwrap().is_some(), "on disk");
+    }
 }

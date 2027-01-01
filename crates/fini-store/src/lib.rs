@@ -185,7 +185,10 @@ impl Store {
         schema::migrate(&mut conn)?;
         blob::set_mode(&paths.db(), 0o600)?;
         let blobs = BlobCache::new(paths.blobs(), keys.clone())?;
-        Ok(Store { writer: Writer::spawn(conn), readers: Mutex::new(vec![]), damaged: Mutex::default(), told: AtomicBool::new(false), blobs, keys, paths, _lock: lock })
+        let (db, k) = (paths.db(), keys.clone());
+        // Not one in place of a file that is gone.
+        let open = move || db.exists().then(|| schema::open_keyed(&db, &k)).unwrap_or_else(|| Err(StoreError::Other("the store is gone".into())));
+        Ok(Store { writer: Writer::spawn(conn, Box::new(open)), readers: Mutex::new(vec![]), damaged: Mutex::default(), told: AtomicBool::new(false), blobs, keys, paths, _lock: lock })
     }
 
     /// For fini-sendd: `Ok(None)` when the app holds the lock, so the
