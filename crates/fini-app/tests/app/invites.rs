@@ -54,7 +54,7 @@ impl Rig<'_> {
     /// Let the I/O runtime finish what was asked and the UI take it.
     fn settle(&mut self) {
         for _ in 0..12 {
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
             self.pass();

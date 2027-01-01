@@ -370,7 +370,7 @@ pub fn kick(shared: &SharedRef, cx: &mut App) {
     for job in jobs {
         let slot: std::sync::Arc<std::sync::Mutex<Option<invite::Done>>> = Default::default();
         let (to, calendars, shared) = (slot.clone(), calendars.clone(), shared.clone());
-        crate::integration::runtime::spawn(async move {
+        crate::integration::runtime::spawn_calendar(async move {
             let d = invite::run(job, calendars, crate::compose::engine::human()).await;
             *to.lock().unwrap() = Some(d);
         });

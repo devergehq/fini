@@ -39,6 +39,28 @@ where
 }
 
 thread_local! {
+    /// Held by each piece of the calendar's work that this thread has out.
+    static OUT: Arc<()> = Arc::new(());
+}
+
+/// [`spawn`] for the calendar's reads, its answers and the making of its days.
+pub fn spawn_calendar<F>(f: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let out = OUT.with(Arc::clone);
+    spawn(async move {
+        f.await;
+        drop(out);
+    });
+}
+
+/// Whether calendar work that this thread began is still out (for tests).
+pub fn calendar_at_work() -> bool {
+    OUT.with(|o| Arc::strong_count(o) > 1)
+}
+
+thread_local! {
     static HUB: RefCell<Option<Arc<Hub>>> = const { RefCell::new(None) };
 }
 
@@ -365,7 +387,7 @@ impl Days {
         let with: Vec<_> = of.accounts.iter().map(|a| (a.clone(), center.agenda(&a.id).cloned().unwrap_or_default())).collect();
         let slot = self.made.clone();
         (self.making, self.of) = (true, Some(of.clone()));
-        spawn(async move {
+        spawn_calendar(async move {
             let b = tokio::task::spawn_blocking(move || match of.wide {
                 Some((_, first)) => Book::wide(with, of.zone, of.today, of.declined, first),
                 None => Book::new(with, of.zone, of.today, of.declined),
@@ -528,7 +550,7 @@ impl CalendarLoop {
             if api.is_some() {
                 self.reading.insert(account.clone(), fetched.clone());
             }
-            spawn(async move {
+            spawn_calendar(async move {
                 let have = match have {
                     Some(a) => a,
                     None => {
@@ -546,7 +568,7 @@ impl CalendarLoop {
         for (account, wants) in self.center.months_due(&crate::calendar::live::shown_months(), now, &zone) {
             let api = hub.calendars.lock().unwrap().get(&account).cloned();
             let slot = self.loaded.clone();
-            spawn(async move {
+            spawn_calendar(async move {
                 let put = |came| slot.lock().unwrap().push((account.clone(), came));
                 let failed = match api {
                     Some(api) => crate::calendar::months::read(api.as_ref(), wants, now, |m| put(Came::Month(m))).await,
@@ -558,7 +580,7 @@ impl CalendarLoop {
         for of in crate::calendar::live::events_due(now, retried) {
             let api = hub.calendars.lock().unwrap().get(&of.account).cloned();
             let slot = self.loaded.clone();
-            spawn(async move {
+            spawn_calendar(async move {
                 let said = match api {
                     Some(api) => api.event(&of.calendar, &of.id).await,
                     None => Err(CalendarError::Other("the account is not ready".into())),
@@ -614,7 +636,7 @@ impl CalendarLoop {
         let wanted = detail::take_wanted();
         let Some(s) = crate::storage::installed().filter(|_| !wanted.is_empty()) else { return };
         let (slot, zone) = (self.mails.clone(), zone.clone());
-        spawn(async move {
+        spawn_calendar(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 for e in wanted {
                     let t = detail::find(&s.store, &s.raw, &e, &zone);
@@ -805,13 +827,12 @@ impl CalendarLoop {
         }
         if let Some(h) = crate::app::viewer_windows(cx).into_iter().next() {
             open_threads(cx, show.thread.as_slice());
-            let shown = h.update(cx, |v, window, cx| {
+            let shown = h.update(cx, |v, _, cx| {
                 crate::views::reader::invite::show_sheet(&mut v.model, true);
-                window.activate_window();
                 cx.notify();
             });
             if shown.is_ok() {
-                cx.activate(true);
+                crate::app::bring_forward(cx, h, "calendar permission to ask for");
                 return;
             }
         } else if !show.reopened {

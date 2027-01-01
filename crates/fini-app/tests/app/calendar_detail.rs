@@ -362,7 +362,7 @@ fn restore_when(w: &mut Win, cal: &OfflineCalendar, when: impl Fn(&OfflineCalend
             return w.settle();
         }
         w.pass();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        work_done();
         w.vcx.executor().advance_clock(std::time::Duration::from_millis(60));
         w.vcx.run_until_parked();
     }

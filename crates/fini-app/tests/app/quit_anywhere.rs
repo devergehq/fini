@@ -529,6 +529,35 @@ fn cmp_56_a_refused_quit_says_so_once() {
     m.r.quit();
 }
 
+/// With windows open and none in front, as when all are in the Dock, the
+/// alert's window is fetched: for the first alert, and while it is open.
+#[test]
+fn cmp_56_a_refused_quit_fetches_its_window() {
+    let mut m = Mail::idle();
+    write(&m.w, &mut m.r, What::New);
+    std::fs::create_dir_all(m.w.dir.path().join("drafts.json/x")).unwrap();
+    m.w.gmail.go_offline();
+    let dir = tempfile::tempdir().unwrap();
+    let (ring, _on) = crate::reopen::log_ring(dir.path());
+    let fetched = || crate::reopen::window_lines(&ring).iter().filter(|l| l.contains("brought forward") && l.contains("a quit was refused")).count();
+    for n in 1..3 {
+        if let Some(h) = m.active() {
+            VisualTestContext::from_window(h, &mut m.r.cx).deactivate_window();
+        }
+        assert_eq!(m.active(), None);
+        assert!(!m.r.cx.update(compose::quit::may_end));
+        m.r.cx.run_until_parked();
+        assert!(m.active().is_some(), "{n}");
+        assert_eq!(m.r.cx.pending_prompt().unwrap().0, compose::quit::REFUSED);
+        assert_eq!(fetched(), n);
+    }
+    m.r.cx.simulate_prompt_answer("OK");
+    m.r.cx.run_until_parked();
+    assert!(!m.r.cx.has_pending_prompt(), "one alert");
+    m.w.online();
+    m.r.quit();
+}
+
 /// Its window closes with the alert, and the next quit says it in another.
 #[test]
 fn cmp_56_a_refused_quit_says_so_again_when_its_window_is_gone() {
