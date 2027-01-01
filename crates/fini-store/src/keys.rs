@@ -12,7 +12,18 @@ use crate::StoreError;
 use hkdf::Hkdf;
 use fini_core::secret::{SecretKey, SecretStore, SecretValue};
 use sha2::Sha256;
+use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// An empty file is not a store yet. Its log files don't count: without the
+/// file SQLite doesn't read them.
+fn holds_something(db: &Path) -> Result<bool, StoreError> {
+    match std::fs::metadata(db) {
+        Ok(m) => Ok(m.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StoreKeys {
@@ -28,22 +39,26 @@ impl std::fmt::Debug for StoreKeys {
 }
 
 impl StoreKeys {
-    /// Read the root key from `secrets`, generating and storing a fresh
-    /// one on first launch.
-    pub fn load_or_create(secrets: &dyn SecretStore) -> Result<StoreKeys, StoreError> {
+    /// Read the root key from `secrets`, generating and storing a fresh one
+    /// on first launch: only while there is no store at `db`, which no other
+    /// key than its own opens, and never in place of one that is there (D262).
+    pub fn load_or_create(secrets: &dyn SecretStore, db: &Path) -> Result<StoreKeys, StoreError> {
         let key = SecretKey::cache_root();
         let root = match secrets.get(&key)? {
-            Some(v) if v.len() == 32 => v,
-            Some(_) => return Err(StoreError::BadRootKey),
+            Some(v) => v,
+            None if holds_something(db)? => return Err(StoreError::KeyMissing),
             None => {
                 let mut bytes = [0u8; 32];
                 getrandom::fill(&mut bytes).map_err(|e| StoreError::Random(e.to_string()))?;
                 let v = SecretValue::new(bytes.to_vec());
                 bytes.zeroize();
-                secrets.put(&key, &v)?;
-                v
+                // There is one after all: that one, or none.
+                if secrets.add(&key, &v)? { v } else { secrets.get(&key)?.ok_or(StoreError::KeyMissing)? }
             }
         };
+        if root.len() != 32 {
+            return Err(StoreError::BadRootKey);
+        }
         Ok(Self::derive(root.expose()))
     }
 

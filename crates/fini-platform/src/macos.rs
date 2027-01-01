@@ -30,7 +30,7 @@ use objc2_user_notifications::{
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSettings,
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
-use security_framework_sys::base::{errSecItemNotFound, errSecSuccess};
+use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound, errSecSuccess};
 use security_framework_sys::item::{
     kSecAttrAccessGroup, kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
     kSecClassGenericPassword, kSecMatchLimit, kSecMatchLimitAll, kSecReturnAttributes, kSecReturnData, kSecUseDataProtectionKeychain,
@@ -522,6 +522,15 @@ impl KeychainSecretStore {
         CFDictionary::from_CFType_pairs(&pairs)
     }
 
+    /// `SecItemAdd`, which refuses an item that exists.
+    fn add_item(&self, key: &SecretKey, value: &SecretValue) -> i32 {
+        // SAFETY: valid static CFString.
+        let vkey = unsafe { CFString::wrap_under_get_rule(kSecValueData) };
+        let add = Self::dict(&self.spec.add_attributes(key), vec![(vkey, CFData::from_buffer(value.expose()).as_CFType())]);
+        // SAFETY: valid dictionary; no result requested.
+        unsafe { SecItemAdd(add.as_concrete_TypeRef(), std::ptr::null_mut()) }
+    }
+
     fn status_err(status: i32) -> SecretStoreError {
         match status {
             ERR_SEC_MISSING_ENTITLEMENT => SecretStoreError::MissingEntitlement,
@@ -560,12 +569,11 @@ impl SecretStore for KeychainSecretStore {
     }
 
     fn put(&self, key: &SecretKey, value: &SecretValue) -> std::result::Result<(), SecretStoreError> {
-        let value = value.expose();
         // SAFETY: valid static CFString.
         let vkey = unsafe { CFString::wrap_under_get_rule(kSecValueData) };
-        let data = CFData::from_buffer(value);
+        let data = CFData::from_buffer(value.expose());
         let query = Self::dict(&self.spec.attributes(key), vec![]);
-        let update = CFDictionary::from_CFType_pairs(&[(vkey.clone(), data.as_CFType())]);
+        let update = CFDictionary::from_CFType_pairs(&[(vkey, data.as_CFType())]);
         // SAFETY: valid dictionaries.
         let status = unsafe { SecItemUpdate(query.as_concrete_TypeRef(), update.as_concrete_TypeRef()) };
         if status == errSecSuccess {
@@ -574,13 +582,17 @@ impl SecretStore for KeychainSecretStore {
         if status != errSecItemNotFound {
             return Err(Self::status_err(status));
         }
-        let add = Self::dict(&self.spec.add_attributes(key), vec![(vkey, data.as_CFType())]);
-        // SAFETY: valid dictionary; no result requested.
-        let status = unsafe { SecItemAdd(add.as_concrete_TypeRef(), std::ptr::null_mut()) };
-        if status == errSecSuccess {
-            Ok(())
-        } else {
-            Err(Self::status_err(status))
+        match self.add_item(key, value) {
+            s if s == errSecSuccess => Ok(()),
+            s => Err(Self::status_err(s)),
+        }
+    }
+
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> std::result::Result<bool, SecretStoreError> {
+        match self.add_item(key, value) {
+            s if s == errSecSuccess => Ok(true),
+            s if s == errSecDuplicateItem => Ok(false),
+            s => Err(Self::status_err(s)),
         }
     }
 
@@ -664,6 +676,7 @@ mod tests {
         let key = SecretKey::for_account(SecretKind::GoogleRefreshToken, "plt06-probe".into());
         let value = SecretValue::from("1//never-stored");
         assert_eq!(store.put(&key, &value), Err(SecretStoreError::MissingEntitlement));
+        assert_eq!(store.add(&key, &value), Err(SecretStoreError::MissingEntitlement));
         assert_eq!(store.get(&key), Err(SecretStoreError::MissingEntitlement));
         assert_eq!(store.keys(), Err(SecretStoreError::MissingEntitlement));
     }

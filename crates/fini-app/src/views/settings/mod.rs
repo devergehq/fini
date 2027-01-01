@@ -2381,7 +2381,7 @@ impl SettingsView {
     /// A picker tile: Google signs in (after the client step the first time).
     pub fn choose_tile(&mut self, kind: fini_core::ProviderKind, cx: &mut Context<Self>) {
         let Some(c) = crate::accounts::connector() else {
-            self.error = Some("Accounts cannot be added in this build".into());
+            self.error = Some(crate::accounts::cannot_add().into());
             return cx.notify();
         };
         let settings = self.shared.borrow().settings.clone();

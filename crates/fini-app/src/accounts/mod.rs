@@ -63,6 +63,45 @@ pub fn connector() -> Option<Rc<Connector>> {
     CONNECTOR.with(|x| x.borrow().clone())
 }
 
+/// Why this run has no connector. Every start looks again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoConnector {
+    /// The Keychain refuses.
+    Keychain,
+    /// It has no key for the store that is there (D262).
+    KeyMissing,
+    /// The store does not open.
+    Store,
+}
+
+impl NoConnector {
+    fn of(e: &fini_store::StoreError) -> NoConnector {
+        match e {
+            fini_store::StoreError::Secret(_) => NoConnector::Keychain,
+            fini_store::StoreError::KeyMissing => NoConnector::KeyMissing,
+            _ => NoConnector::Store,
+        }
+    }
+}
+
+thread_local! {
+    static WHY_NOT: std::cell::Cell<Option<NoConnector>> = const { std::cell::Cell::new(None) };
+}
+
+/// Accounts can't connect in this run, and this is why.
+pub fn not_available(why: NoConnector) {
+    WHY_NOT.set(Some(why));
+}
+
+pub fn why_not() -> Option<NoConnector> {
+    WHY_NOT.get()
+}
+
+/// What Settings' + says without a connector.
+pub fn cannot_add() -> &'static str {
+    "Accounts cannot be added in this build"
+}
+
 /// A Fini screen of the add-account sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -597,13 +636,25 @@ pub fn store_paths() -> fini_store::StorePaths {
 
 /// The running app's connector: Google's endpoints, the Keychain, the
 /// system browser and the encrypted store opened under `writer.lock`.
-/// `None` when the Keychain or the store is unavailable (an unsigned build
-/// without the access group); Settings then says accounts cannot be added.
-pub fn production(lock: &fini_platform::lock::WriterLock) -> Option<Connector> {
-    let secrets = fini_platform::host().secret_store().ok()?;
-    let paths = store_paths();
-    let store = Arc::new(fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).ok()?);
-    Some(Connector {
+/// An error when the Keychain (an unsigned build without the access group)
+/// or the store is unavailable; Settings then says accounts cannot be added.
+pub fn production(lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
+    let secrets = fini_platform::host().secret_store().map_err(|e| {
+        tracing::error!(error = %e, "accounts: no Keychain, so none connects");
+        NoConnector::Keychain
+    })?;
+    on(secrets, store_paths(), lock)
+}
+
+/// [`production`], on this Keychain and in these folders.
+pub fn on(secrets: Arc<dyn SecretStore>, paths: fini_store::StorePaths, lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
+    let store = fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).map_err(|e| {
+        let why = NoConnector::of(&e);
+        tracing::error!(?why, error = %e.without_path(), "accounts: the store does not open, so none connects");
+        why
+    })?;
+    let store = Arc::new(store);
+    Ok(Connector {
         origin: GoogleOrigin::Google,
         secrets,
         opener: Arc::new(DesktopOpener(Arc::new(crate::attachments::desktop::MacDesktop))),

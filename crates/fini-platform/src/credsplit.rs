@@ -86,6 +86,15 @@ impl<B: CredentialBackend> SecretStore for SplitCredentialStore<B> {
         Ok(())
     }
 
+    /// Credential Manager has no write that refuses to replace, so this looks
+    /// first: the header, and the first chunk of a torn write.
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> Result<bool, SecretStoreError> {
+        if self.backend.read(&Self::header(key))?.is_some() || self.backend.read(&Self::chunk(key, 0))?.is_some() {
+            return Ok(false);
+        }
+        self.put(key, value).map(|()| true)
+    }
+
     fn delete(&self, key: &SecretKey) -> Result<bool, SecretStoreError> {
         let Some(n) = self.count(key)? else { return Ok(false) };
         self.backend.delete(&Self::header(key))?;
@@ -151,6 +160,15 @@ mod tests {
         assert!(entries.values().all(|b| b.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE));
         drop(entries);
         assert_eq!(store.keys().unwrap(), vec![key]);
+    }
+
+    #[test]
+    fn plt_06_windows_add_never_replaces() {
+        let store = SplitCredentialStore::new(MemoryCredentialBackend::default());
+        let key = SecretKey::cache_root();
+        assert!(store.add(&key, &"first".into()).unwrap());
+        assert!(!store.add(&key, &"second".into()).unwrap());
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), b"first");
     }
 
     #[test]

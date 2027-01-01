@@ -57,6 +57,8 @@ pub enum StoreError {
     Secret(SecretStoreError),
     /// The key does not open the database.
     WrongKey,
+    /// There is a `fini.db` and no root key. No new one is made (D262).
+    KeyMissing,
     /// The Keychain's root key is not 32 bytes.
     BadRootKey,
     /// Another process (the app, or fini-sendd) holds `writer.lock`.
@@ -74,6 +76,7 @@ impl std::fmt::Display for StoreError {
             StoreError::Io(e) => write!(f, "store io: {e}"),
             StoreError::Secret(e) => write!(f, "store key: {e}"),
             StoreError::WrongKey => f.write_str("store key does not open fini.db"),
+            StoreError::KeyMissing => f.write_str("the key of fini.db is missing"),
             StoreError::BadRootKey => f.write_str("cache root key has the wrong length"),
             StoreError::Locked => f.write_str("another Fini process holds the store"),
             StoreError::Crypto => f.write_str("blob failed authentication"),
@@ -86,6 +89,15 @@ impl std::fmt::Display for StoreError {
 impl std::error::Error for StoreError {}
 
 impl StoreError {
+    /// For the log: SQLite's own text can name the folder, and so the person.
+    pub fn without_path(&self) -> String {
+        match self {
+            StoreError::Sql(e) => format!("store: {:?}", e.sqlite_error_code()),
+            StoreError::Io(e) => format!("store io: {:?}", e.kind()),
+            e => e.to_string(),
+        }
+    }
+
     /// What SQLCipher says of a page it can't read, and what it goes on saying on that
     /// connection. Another connection may well read it, or at least all the others. Not a
     /// wrong key, a full disk or a file that can't be opened.
@@ -182,7 +194,7 @@ impl Store {
         std::fs::create_dir_all(&paths.data_dir)?;
         blob::set_mode(&paths.data_dir, 0o700)?;
         std::fs::create_dir_all(&paths.cache_dir)?;
-        let keys = StoreKeys::load_or_create(secrets)?;
+        let keys = StoreKeys::load_or_create(secrets, &paths.db())?;
         let mut conn = schema::open_keyed(&paths.db(), &keys)?;
         schema::migrate(&mut conn)?;
         blob::set_mode(&paths.db(), 0o600)?;
