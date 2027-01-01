@@ -656,6 +656,9 @@ async fn sec_29_a_step_that_fails_is_tried_again_at_the_start_after() {
         fn put(&self, k: &SecretKey, v: &SecretValue) -> Result<(), SecretStoreError> {
             self.0.put(k, v)
         }
+        fn add(&self, k: &SecretKey, v: &SecretValue) -> Result<bool, SecretStoreError> {
+            self.0.add(k, v)
+        }
         fn delete(&self, _: &SecretKey) -> Result<bool, SecretStoreError> {
             Err(SecretStoreError::Platform("locked".into()))
         }
@@ -1005,6 +1008,9 @@ async fn prv_29_a_sign_in_that_is_cut_off_is_not_lost() {
         fn put(&self, k: &SecretKey, v: &SecretValue) -> Result<(), SecretStoreError> {
             if self.1 == "put" { Err(SecretStoreError::Platform("locked".into())) } else { self.0.put(k, v) }
         }
+        fn add(&self, k: &SecretKey, v: &SecretValue) -> Result<bool, SecretStoreError> {
+            self.0.add(k, v)
+        }
         fn delete(&self, k: &SecretKey) -> Result<bool, SecretStoreError> {
             if self.1 == "delete" { Err(SecretStoreError::Platform("locked".into())) } else { self.0.delete(k) }
         }
@@ -1081,4 +1087,40 @@ async fn prv_29_only_the_same_account_comes_back() {
     let mut settings = Settings::default();
     assert_eq!(add(&e, &mut settings).await.1, first);
     assert_eq!(add(&e, &mut settings).await.1.as_str(), "a-empty", "the first is in Settings now");
+}
+
+/// Why no account can connect is known, and a later start connects them again
+/// (REQ-SEC-05, D262).
+#[test]
+fn sec_05_the_reason_for_no_connector_is_kept() {
+    use fini_app::accounts::{not_available, on, why_not, NoConnector};
+    use fini_core::secret::{MemorySecretStore, SecretKey};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    let lock = fini_platform::lock::WriterLock::try_acquire(&paths.data_dir).unwrap().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let start = |s: &Arc<MemorySecretStore>| on(s.clone(), paths.clone(), &lock).map(drop);
+    assert_eq!(start(&secrets), Ok(()));
+
+    let key = secrets.get(&SecretKey::cache_root()).unwrap().unwrap();
+    secrets.delete(&SecretKey::cache_root()).unwrap();
+    assert_eq!(start(&secrets), Err(NoConnector::KeyMissing));
+    assert!(secrets.is_empty());
+    assert_eq!(start(&Arc::new(MemorySecretStore::without_entitlement())), Err(NoConnector::Keychain));
+    secrets.put(&SecretKey::cache_root(), &key).unwrap();
+    assert_eq!(start(&secrets), Ok(()));
+
+    // Something that is no store, in its place. SQLite's text has the folder in it.
+    std::fs::remove_file(paths.db()).unwrap();
+    std::fs::create_dir(paths.db()).unwrap();
+    assert_eq!(start(&secrets), Err(NoConnector::Store));
+    let e = fini_store::Store::open_under_lock(paths.clone(), &*secrets, &lock).err().unwrap();
+    let folder = dir.path().to_string_lossy().into_owned();
+    assert!(e.to_string().contains(&folder), "{e}");
+    assert!(!e.without_path().contains(&folder), "{}", e.without_path());
+
+    assert_eq!(why_not(), None);
+    not_available(NoConnector::KeyMissing);
+    assert_eq!(why_not(), Some(NoConnector::KeyMissing));
 }

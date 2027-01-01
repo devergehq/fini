@@ -1810,6 +1810,9 @@ impl SecretStore for Counting {
     fn put(&self, k: &fini_core::SecretKey, v: &fini_core::secret::SecretValue) -> Result<(), fini_core::secret::SecretStoreError> {
         self.0.put(k, v)
     }
+    fn add(&self, k: &fini_core::SecretKey, v: &fini_core::secret::SecretValue) -> Result<bool, fini_core::secret::SecretStoreError> {
+        self.0.add(k, v)
+    }
     fn delete(&self, k: &fini_core::SecretKey) -> Result<bool, fini_core::secret::SecretStoreError> {
         self.0.delete(k)
     }

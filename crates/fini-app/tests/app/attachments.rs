@@ -1314,7 +1314,7 @@ fn sec_06_what_the_app_caches_of_a_message_is_sealed() {
     assert_eq!(hub.raw.get(&account, id).as_deref(), Some(&raw[..]));
     assert_eq!(storage.cache.get(&mut records[0], NOW).unwrap().unwrap().to_vec(), file);
     let source = |byte: u8| {
-        let keys = fini_store::StoreKeys::load_or_create(&root(byte)).unwrap();
+        let keys = fini_store::StoreKeys::load_or_create(&root(byte), &paths.db()).unwrap();
         RawSourceCache::new(paths.cache_dir.join("raw"), &keys.raw_source_key()).get(id)
     };
     assert_eq!(source(7).unwrap().unwrap(), raw);
