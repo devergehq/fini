@@ -1025,6 +1025,17 @@ pub fn answer_quits(cx: &mut App) {
     fini_platform::appevents::answer_quits(move || macos_asks(&cx));
 }
 
+/// Once a quit's last saves are done, the process is gone at once (D259): sync's
+/// threads may still be writing to the store, which takes an end at any moment.
+pub fn end_at_once(cx: &mut App) {
+    cx.on_app_quit(|_| {
+        // Registered now, so after every library's own: macOS calls `exit` next.
+        fini_platform::contain::leave_at_exit();
+        async {}
+    })
+    .detach();
+}
+
 /// macOS asks whether Fini may end. Should it do so while GPUI is in the middle
 /// of an update, the answer is no, and Fini quits by itself once that is over.
 pub fn macos_asks(cx: &AsyncApp) -> bool {

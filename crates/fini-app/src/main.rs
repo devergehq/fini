@@ -23,6 +23,7 @@ fn main() {
     // The lock first: nothing in the support directory is read or written
     // while another Fini, or `fini-sendd`, still uses it.
     application.run(|cx: &mut App| {
+        app::end_at_once(cx);
         launch::links::watch(cx, links);
         launch::handover::when_free(cx, settings::support_dir(), start)
     });
