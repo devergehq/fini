@@ -1175,6 +1175,8 @@ fn commands_with(cx: &mut TestAppContext, change: impl FnOnce(&mut World)) -> Co
     w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1000);
     let (view, vcx) = open(cx, Rc::new(w.backend()));
     let shared = view.read_with(vcx, |v, _| v.model.shared.clone());
+    // In Settings, as every account is: what waits in the Outbox for one that isn't asks (D260).
+    shared.borrow_mut().settings.add_account("a", fini_core::ProviderKind::Gmail, "pat@a.example", "A", fini_core::Ownership::Mine);
     integration::mirror::mirror_shared(&w.integ.hub, &shared);
     w.posted.0.lock().unwrap().clear();
     type_query(&view, vcx, "ledger");

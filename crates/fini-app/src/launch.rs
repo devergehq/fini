@@ -102,7 +102,9 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
                     let storage = crate::storage::Storage::new(store, desktop, crate::storage::downloads_dir());
                     storage.install(Some(&boot.hub));
                     let accounts = settings.accounts.iter().map(|a| a.account_id()).collect();
-                    crate::storage::sweep::later(storage.store, storage.raw, accounts);
+                    if !settings.unopened {
+                        crate::storage::sweep::later(storage.store, storage.raw, accounts);
+                    }
                 }
                 let compose = crate::compose::engine(&shared);
                 crate::accounts::reconnect_all(&c, &settings, &boot.hub, &compose);

@@ -30,6 +30,8 @@ pub struct SyncOutcome {
     pub wrote: bool,
     /// An outside edit was applied to the model.
     pub reloaded: bool,
+    /// The file could not be opened since the start, and now it could.
+    pub opened: bool,
 }
 
 impl SettingsStore {
@@ -45,20 +47,12 @@ impl SettingsStore {
         self.unopened = std::fs::read(self.path()).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
         let mut s = Settings::default();
         self.reload(&mut s);
-        if self.banner.is_some() {
+        if self.banner.is_some() || self.unopened {
             s = Settings::load(&self.dir);
+            self.unopened = s.unopened;
             self.saved = s.clone();
         }
         s
-    }
-
-    /// A store for settings already loaded (the shell loads them at launch).
-    pub fn attach(dir: impl AsRef<Path>, current: &Settings) -> SettingsStore {
-        let dir = dir.as_ref().to_path_buf();
-        let path = Settings::path_in(&dir);
-        let text = std::fs::read_to_string(&path).ok();
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        SettingsStore { dir, saved: current.clone(), saved_text: text, mtime, banner: None, unopened: false }
     }
 
     pub fn dir(&self) -> &Path {
@@ -87,7 +81,8 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Set one key and write the file.
+    /// Set one key and write the file. If that fails, the change stays in
+    /// `s`, and [`Self::sync`] tries again.
     pub fn set(&mut self, s: &mut Settings, key: &str, value: serde_json::Value, now_ms: i64) -> Result<(), String> {
         let value = super::schema::control(key).map(|c| c.clamp(value.clone())).unwrap_or(value);
         s.set(key, value)?;
@@ -134,7 +129,7 @@ impl SettingsStore {
             let now = self.first_read();
             if !self.unopened {
                 *s = now;
-                out.reloaded = true;
+                (out.reloaded, out.opened) = (true, true);
             }
             return out;
         }

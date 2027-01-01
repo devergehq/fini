@@ -180,6 +180,10 @@ fn results(cx: &mut gpui::App) -> Rc<quit::Results> {
 /// The drafts the last quit left on this Mac, each with the name its window
 /// was saved under, ready to be shown.
 pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
+    if shared.borrow().settings.unopened {
+        // Whose they are is not known: they stay in the file for the next start.
+        return vec![];
+    }
     let eng = engine(shared);
     let mut e = eng.borrow_mut();
     let s = shared.borrow();
@@ -219,6 +223,9 @@ pub fn use_store(shared: &SharedRef, store: store::JsonFileStore) {
 /// overdue), and the shared undo stack follows. Returns whether holds were
 /// resumed, so a window puts their countdown up.
 pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
+    if shared.borrow().settings.unopened {
+        return false;
+    }
     fill_arrived(shared, eng);
     let (resume, released) = {
         let mut e = eng.borrow_mut();

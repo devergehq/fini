@@ -2146,10 +2146,10 @@ fn cmp_31_a_waiting_message_says_its_account_was_removed() {
         assert_eq!(line, "Not sent: its account was removed. Edit or Discard");
     }
     assert!(!env.eng.borrow().busy(), "nothing left to wait for");
-    // Added again, it is waited for again.
+    // Added again, nothing goes by itself: the person is asked (D260).
     let send = Arc::new(GmailSendProvider::with_base_url(offline_url(), Arc::new(StaticTokens("ya29.test"))));
     env.eng.borrow_mut().register(AccountId::new("me"), Backend { drafts: env.me.provider.clone(), send });
-    assert!(env.eng.borrow().busy());
+    assert!(!env.eng.borrow().busy() && env.eng.borrow().overdue_asked().is_some());
     env.eng.borrow_mut().unregister(&AccountId::new("me"));
     tick(&env);
     let keys: Vec<String> = env.eng.borrow().sends.iter().map(|s| s.key.clone()).collect();
@@ -2157,6 +2157,143 @@ fn cmp_31_a_waiting_message_says_its_account_was_removed() {
     assert_eq!(env.eng.borrow().get(id).unwrap().subject, "One");
     env.eng.borrow_mut().outbox_action(&keys[1], "discard");
     assert!(env.eng.borrow().sends.is_empty());
+}
+
+/// A start of Fini with what the Outbox file has: whether Settings has the
+/// account, and whether it is connected yet.
+fn start(env: &Env, later: i64, in_settings: bool, connected: bool) -> (SharedRef, EngineRef) {
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mailbox(), Keymap::defaults(Platform::Mac, Preset::Fini))));
+    if in_settings {
+        shared.borrow_mut().settings.add_account("me", fini_core::ProviderKind::Gmail, "pat@example.com", "Me", fini_core::Ownership::Mine);
+    }
+    let eng = compose::engine(&shared);
+    eng.borrow_mut().set_store(Box::new(env.store.clone()));
+    eng.borrow_mut().set_clock(env.eng.borrow().now() + later);
+    if connected {
+        connect(env, &eng);
+    }
+    ticks(env, &shared, &eng);
+    (shared, eng)
+}
+
+fn connect(env: &Env, eng: &EngineRef) {
+    let send = Arc::new(GmailSendProvider::with_base_url(env.me.send.url.clone(), Arc::new(StaticTokens("ya29.test"))));
+    eng.borrow_mut().register(AccountId::new("me"), Backend { drafts: env.me.provider.clone(), send });
+}
+
+fn ticks(env: &Env, shared: &SharedRef, eng: &EngineRef) {
+    for _ in 0..3 {
+        compose::tick_engine(shared, eng);
+        env.rt.block_on(compose::pump(eng));
+    }
+}
+
+/// One message that waits for the network, and one in its hold.
+fn two_waiting(env: &Env) {
+    let mut w = env.window();
+    set_network(env, "me", false);
+    send_titled(env, &mut w, "Waits", "1");
+    env.advance(10_001);
+    tick(env);
+    send_titled(env, &mut w, "Held", "2");
+    assert!(matches!(env.store.load_all()[0].state, SendState::Queued { .. }) && env.store.load_all()[1].state == SendState::Held);
+}
+
+/// Settings lost the account (D257), and it comes back later: nothing that waited
+/// goes by itself, also not after another relaunch. A click sends it.
+#[test]
+fn cmp_40_what_waited_for_an_account_that_was_missing_asks_first() {
+    let env = env();
+    two_waiting(&env);
+    start(&env, 1_000, false, false);
+    assert!(env.store.load_all().iter().all(|s| s.state == SendState::Overdue), "on the disk");
+    for later in [2_000, 20 * 24 * 3_600_000] {
+        let (_shared, eng) = start(&env, later, true, true);
+        assert!(env.sent(&env.me).is_empty(), "sent by itself");
+        assert!(eng.borrow().outbox().iter().all(|(_, l)| l == "Overdue — not sent. Send now, Edit or Discard"), "{:?}", eng.borrow().outbox());
+        assert!(eng.borrow().overdue_asked().is_some());
+    }
+    let (shared, eng) = start(&env, 2_000, true, true);
+    let key = env.store.load_all()[0].key.clone();
+    eng.borrow_mut().outbox_action(&key, "send_now");
+    ticks(&env, &shared, &eng);
+    assert_eq!(env.sent(&env.me).len(), 1);
+}
+
+/// settings.json can't be opened at the start, and can be a moment later (D257). Until
+/// then nothing is marked, sent or cut off from its account; then both messages go.
+#[test]
+fn cmp_40_settings_that_open_late_make_nothing_overdue() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = env();
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("drafts.json");
+    env.eng.borrow_mut().keep_drafts_in(kept.clone());
+    two_waiting(&env);
+    draft(&env, "me", "words-kept");
+    env.eng.borrow_mut().keep_unsaved().unwrap();
+    let words = std::fs::read(&kept).unwrap();
+    let before = env.store.load_all();
+
+    let mut whole = fini_app::settings::Settings::default();
+    whole.add_account("me", fini_core::ProviderKind::Gmail, "pat@example.com", "Me", fini_core::Ownership::Mine);
+    whole.save(dir.path()).unwrap();
+    let mode = |m| std::fs::set_permissions(fini_app::settings::Settings::path_in(dir.path()), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mailbox(), Keymap::defaults(Platform::Mac, Preset::Fini))));
+    let (mut file, loaded) = fini_app::settings::store::SettingsStore::open(dir.path());
+    shared.borrow_mut().settings = loaded;
+    let eng = compose::engine(&shared);
+    eng.borrow_mut().set_store(Box::new(env.store.clone()));
+    eng.borrow_mut().keep_drafts_in(kept.clone());
+    eng.borrow_mut().set_clock(env.eng.borrow().now() + 20_000);
+    assert!(compose::kept_hosts(&shared).is_empty());
+    // A click in Settings can't be saved, and the file is still not known.
+    file.set(&mut shared.borrow_mut().settings, "view.footer", serde_json::json!(false), 0).unwrap_err();
+    assert!(shared.borrow().settings.unopened);
+    ticks(&env, &shared, &eng);
+    eng.borrow_mut().keep_unsaved().unwrap();
+    assert_eq!(env.store.load_all(), before);
+    assert!(eng.borrow().outbox().iter().all(|(_, l)| !l.contains("removed")), "{:?}", eng.borrow().outbox());
+    let now: serde_json::Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+    let was: serde_json::Value = serde_json::from_slice(&words).unwrap();
+    assert_eq!(now["drafts"][0]["composer"]["account"], was["drafts"][0]["composer"]["account"], "the draft keeps its account");
+
+    mode(0o600);
+    assert!(file.sync(&mut shared.borrow_mut().settings, 0).opened);
+    assert!(!shared.borrow().settings.unopened && shared.borrow().settings.footer, "what the file says");
+    connect(&env, &eng);
+    eng.borrow_mut().set_clock(env.eng.borrow().now() + 120_000);
+    ticks(&env, &shared, &eng);
+    assert_eq!(env.sent(&env.me).len(), 2);
+}
+
+/// One that may have gone keeps its own line.
+#[test]
+fn cmp_40_what_may_have_gone_says_so_when_its_account_returns() {
+    let env = env();
+    cut_off(&env, false);
+    start(&env, 1_000, false, false);
+    let (_shared, eng) = start(&env, 3_600_000, true, true);
+    assert_eq!(eng.borrow().outbox()[0].1, "May already have been sent. Send now, Edit or Discard");
+    assert_eq!(env.sent(&env.me).len(), 1, "not a second time");
+}
+
+/// Every normal launch: the account is in Settings and only connects later, or waits
+/// for a sign-in. What waits goes by itself as soon as it is there.
+#[test]
+fn cmp_40_an_account_that_is_slow_to_connect_makes_nothing_overdue() {
+    let env = env();
+    two_waiting(&env);
+    for later in [1_000, 2_000] {
+        start(&env, later, true, false);
+        assert!(!env.store.load_all().iter().any(|s| s.state == SendState::Overdue), "{:?}", env.store.load_all().iter().map(|s| &s.state).collect::<Vec<_>>());
+    }
+    let (shared, eng) = start(&env, 20_000, true, false);
+    connect(&env, &eng);
+    eng.borrow_mut().set_clock(env.eng.borrow().now() + 120_000);
+    ticks(&env, &shared, &eng);
+    assert_eq!(env.sent(&env.me).len(), 2);
 }
 
 #[test]

@@ -1442,6 +1442,16 @@ impl ComposeEngine {
             let s = &mut self.sends[i];
             // The clock was set back: the wait starts again, and is never longer.
             s.unsure_since_ms = s.unsure_since_ms.map(|t| t.min(now));
+            // Settings no longer has its account. If that comes back (D260), the message
+            // may be old by then: the person is asked, also after a relaunch.
+            if matches!(s.state, SendState::Held | SendState::Queued { .. }) && self.removed.contains(&AccountId::new(s.account.clone())) {
+                if s.state == SendState::Held {
+                    out.push(s.key.clone());
+                }
+                s.state = SendState::Overdue;
+                changed = true;
+                continue;
+            }
             if !all && s.state == SendState::Held && now - s.release_at_ms > OVERDUE_MS {
                 tracing::warn!(account = %s.account, key = %s.key, late_ms = now - s.release_at_ms, "send: overdue");
                 s.state = SendState::Overdue;
