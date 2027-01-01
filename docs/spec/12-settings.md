@@ -312,7 +312,7 @@ One row per class in 03's vocabulary, so every message matches exactly one class
 - **Fini runs hidden or with no window for hours.** Polling at a slower rate when hidden would delay Critical banners. Overcome: the interval does not change when hidden, and an App Nap activity assertion (REQ-AGT-32) keeps the poll timer on schedule.
 - **The OS can deny notification permission**, which makes the toggles meaningless. Overcome: the pane shows the live permission state and an "Open System Settings" button, and the Critical class falls back to a Dock badge and a red toolbar chip, which need no permission.
 - **Time Sensitive notifications need an entitlement** that may be denied for a developer-ID build. Overcome: without it, Critical uses a standard banner with sound, and the pane says so.
-- **Hand-edited `settings.json` can be invalid.** Overcome: an invalid file is ignored with a banner naming the line and error. The last valid settings stay in effect, and unknown keys are preserved but ignored.
+- **Hand-edited `settings.json` can be invalid.** Overcome: an invalid file shows a banner naming the line and error, the last valid settings stay in effect, and the file is set aside before the next change is written (decisions.md D257). Unknown keys are preserved but ignored.
 - **Touch ID is unavailable on Windows.** Overcome: Windows Hello is used through the same setting, and the label adapts to the platform.
 
 ## Requirements
@@ -323,8 +323,8 @@ One row per class in 03's vocabulary, so every message matches exactly one class
   Acceptance: Changing Density to Compact updates open windows within one frame, and `settings.json` contains `"appearance": {"density": "compact"}` within 1 s.
 - **REQ-SET-03** On first launch, every control shows the default value listed in this file.
   Acceptance: With no `settings.json`, a snapshot test of all ten panes matches the defaults table values (for example undo send 10 s, MCP off, remote content Block).
-- **REQ-SET-04** Editing `settings.json` while Fini runs applies valid changes live; an invalid file shows a banner with the line number and keeps the last valid settings.
-  Acceptance: Writing `"theme": "dark"` flips the theme within 1 s; writing a trailing comma shows "settings.json line 12: …" and the theme stays dark.
+- **REQ-SET-04** Editing `settings.json` while Fini runs applies valid changes live; an invalid file shows a banner with the line number and keeps the last valid settings. At a start, what can be read of a damaged file counts, and the defaults for the rest; an account or a signature counts whole or not at all. A damaged file is set aside as `settings.unreadable-1.json` before Fini writes a new one, and a file that cannot be opened is never written over. An account that is missing for that reason is not one that was removed: its mail and its sign-in stay (decisions.md D257).
+  Acceptance: Writing `"theme": "dark"` flips the theme within 1 s; writing a trailing comma shows "settings.json line 12: …" and the theme stays dark. With one of three accounts damaged in the file, the next start has the other two and every other setting; the first change then leaves the old file, byte for byte, beside the new one.
 - **REQ-SET-05** The Settings search field filters controls across all panes and highlights each match.
   Acceptance: Typing "undo" shows matches in Inbox & Triage (Undo history, Undo toast stays for) and in Signatures & Compose (Undo send delay), each highlighted.
 - **REQ-SET-06** Each pane's Restore Defaults resets only that pane's controls.
