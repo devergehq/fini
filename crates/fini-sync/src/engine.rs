@@ -77,6 +77,10 @@ pub const SOURCE_CONCURRENCY: usize = 8;
 /// Messages asked for by id at each tick between two syncs (REQ-PRV-13): few, so that
 /// a message the user opens waits for one round trip at most.
 pub const LOOK_UPS_PER_TICK: usize = 3;
+
+/// With so much mail whose rows could not be saved, no more is fetched until some can be
+/// (D255): on a full disk a first sync would list the whole mailbox there.
+pub const UNSAVED_MAX: usize = 1000;
 /// How long messages that can't be read are left alone before they are tried again.
 const UNREAD_MS: u64 = 60_000;
 /// Saved state: a mark for each inbox message whose source is still to come, by id.
@@ -197,6 +201,11 @@ pub struct AccountSync {
     gone_at: u64,
     /// Of `unlisted`, what can't be read is tried again after this time.
     look_up_at: u64,
+    /// Messages whose row could not be saved, until they are on the list `unlisted`.
+    unsaved: BTreeSet<String>,
+    /// Of the mail fetched in this run, what could not be saved, or not whole: when it is,
+    /// it counts as just arrived.
+    saved_late: HashSet<String>,
     /// Messages the provider said are deleted, which could not be deleted here: they are
     /// not shown, and deleted when they can be.
     gone: HashSet<String>,
@@ -298,6 +307,8 @@ impl AccountSync {
             unlisted: VecDeque::new(),
             look_up_paused: true,
             look_up_at: 0,
+            unsaved: BTreeSet::new(),
+            saved_late: HashSet::new(),
             gone_at: 0,
             gone_unsaved: false,
             gone: HashSet::new(),
@@ -605,9 +616,10 @@ impl AccountSync {
 
     /// Applies label operations to the local cache at once and queues them for the
     /// provider (REQ-PLT-16). Works offline and in every auth state; nothing is dropped.
-    /// Answers each operation's number in the outbox.
-    pub fn apply_local(&mut self, ops: Vec<LabelOp>) -> Vec<u64> {
-        let seqs = ops.into_iter().map(|op| self.apply_one(op, |store, a, op| Ok(store.enqueue(a, op))).unwrap_or(0)).collect();
+    /// Answers each operation's number in the outbox, or why the outbox does not have it:
+    /// then nothing was changed.
+    pub fn apply_local(&mut self, ops: Vec<LabelOp>) -> Vec<Result<u64, String>> {
+        let seqs = ops.into_iter().map(|op| self.apply_one(op, |store, a, op| store.enqueue(a, op))).collect();
         self.refresh_pending();
         seqs
     }
@@ -684,7 +696,9 @@ impl AccountSync {
                 for l in &op.remove {
                     let _ = m.mailboxes.insert(l.clone());
                 }
-                self.store.put_message(&self.account, m);
+                if !self.store.put_message(&self.account, m) {
+                    unread.push(id.clone());
+                }
             }
         }
         let keep = |l: &String| !these(names.get(l).unwrap_or(l));
@@ -813,6 +827,7 @@ impl AccountSync {
         self.check_names();
         with_priority(Priority::Interactive, self.flush_outbox()).await?;
         self.fetch_owed().await?;
+        self.room_to_save().await?;
         let budget = self.fetch_per_cycle.saturating_mul(WITH_SOURCE);
         let backfilling = |p: &Option<FullSyncProgress>| p.as_ref().is_some_and(|p| p.reason == FullSyncReason::Initial && p.phase.in_background());
         let mut fetched = 0;
@@ -1122,7 +1137,9 @@ impl AccountSync {
                     _ => {}
                 }
             }
-            self.store.put_message(&self.account, m);
+            if !self.store.put_message(&self.account, m) {
+                unread.push(id.to_string());
+            }
         }
         Ok((changes, unread))
     }
@@ -1312,7 +1329,7 @@ impl AccountSync {
         }
         self.progressed |= !answered.is_empty();
         for meta in &metas {
-            self.store.put_message(&self.account, meta.clone());
+            self.keep_fetched(meta.clone());
         }
         self.arrived.extend(metas.iter().map(|m| m.provider_message_id.clone()));
         (answered, metas, err)
@@ -1329,7 +1346,7 @@ impl AccountSync {
             self.progressed |= !kept.is_empty();
             for (id, got) in kept {
                 if let Some((meta, raw)) = got {
-                    self.store.put_message(&self.account, meta.clone());
+                    self.keep_fetched(meta.clone());
                     self.arrived.push(id.clone());
                     if let Some(raw) = raw {
                         cache.put(&self.account, &id, &raw);
@@ -1362,7 +1379,7 @@ impl AccountSync {
         let mut left = all.incomplete;
         for mut m in all.messages {
             if names_to_ids(&mut m, &names) {
-                self.store.put_message(&self.account, m.clone());
+                left |= !self.store.put_message(&self.account, m.clone());
             }
             left |= name_left(&m, &names);
         }
@@ -1412,8 +1429,8 @@ impl AccountSync {
             for id in ops.iter().flat_map(|op| &op.message_ids) {
                 match self.store.message(&self.account, id) {
                     Ok(Some(mut m)) => {
-                        if names_to_ids(&mut m, &names) {
-                            self.store.put_message(&self.account, m);
+                        if names_to_ids(&mut m, &names) && !self.store.put_message(&self.account, m) {
+                            unread.push(id.clone());
                         }
                     }
                     Ok(None) => {}
@@ -1507,6 +1524,10 @@ impl AccountSync {
                 // What loads in the background gets its sources when all rows are in.
                 if !later {
                     err = self.need_sources(&metas).await.err().or(err);
+                }
+                // After the new mail is noted: what is saved of it is held at the next round.
+                if let Err(e) = self.list_unsaved() {
+                    return Err(err.unwrap_or(e));
                 }
                 progress.messages_fetched += answered.len() as u32;
                 fetched = fetched.saturating_add((answered.len() as u32).saturating_mul(each));
@@ -1618,7 +1639,11 @@ impl AccountSync {
         }
         // Newest first: what the user sees is right soonest.
         held.sort_by_key(|m| std::cmp::Reverse(m.internal_date_ms));
+        // What is on the list already stays there: its row could not be saved.
+        let before = std::mem::take(&mut self.unlisted);
         self.unlisted = held.into_iter().map(|m| m.provider_message_id).chain(unread).collect();
+        let now: HashSet<String> = self.unlisted.iter().cloned().collect();
+        self.unlisted.extend(before.into_iter().filter(|id| !now.contains(id)));
         tracing::info!(account = %self.account.as_str(), listed = listed.len(), unlisted = self.unlisted.len(), "sync: resync listed all mail");
         self.save(UNLISTED, &self.unlisted)?;
         self.forget_listed()
@@ -1632,10 +1657,15 @@ impl AccountSync {
     /// Asks for the next few unlisted messages. One that is there has its labels brought
     /// up to date; one the provider does not find leaves, as when the history says so.
     async fn look_up_unlisted(&mut self) {
-        let now = self.clock.now_ms();
-        if self.unlisted.is_empty() || self.look_up_paused || now < self.look_up_at || !self.lists_read || self.status.state != SyncState::Ok {
-            return;
+        if !self.unlisted.is_empty() && !self.look_up_paused && self.clock.now_ms() >= self.look_up_at && self.lists_read && self.status.state == SyncState::Ok {
+            // The error is in the log, and the next round meets it itself.
+            let _ = self.look_up_some().await;
         }
+    }
+
+    /// Answers the provider's first error.
+    async fn look_up_some(&mut self) -> Result<(), ProviderError> {
+        let now = self.clock.now_ms();
         let (mut ids, mut unread) = (vec![], 0);
         for _ in 0..self.unlisted.len() {
             if ids.len() == LOOK_UPS_PER_TICK {
@@ -1643,14 +1673,8 @@ impl AccountSync {
             }
             let Some(id) = self.unlisted.pop_front() else { break };
             match self.store.message(&self.account, &id) {
-                Ok(Some(_)) => ids.push(id),
-                // The history deleted it meanwhile, unless its row is there and not
-                // understood: the answer replaces it.
-                Ok(None) => {
-                    if !self.not_here(&id) {
-                        ids.push(id);
-                    }
-                }
+                // Also one that is not here: its row could not be saved, or is not understood.
+                Ok(_) => ids.push(id),
                 // An answer could not be saved: it is asked for when it can be read.
                 Err(_) => {
                     unread += 1;
@@ -1660,12 +1684,24 @@ impl AccountSync {
         }
         if unread > 0 && ids.is_empty() {
             self.look_up_at = now + UNREAD_MS;
-            return;
+            return Ok(());
         }
+        let mut failed = None;
+        let (asked, mut unsaved) = (ids.len(), 0);
         let answers = futures::future::join_all(ids.iter().map(|id| self.provider.look_up(id))).await;
         for (id, answer) in ids.into_iter().zip(answers) {
             match answer {
-                Ok(Some(meta)) => self.store.put_message(&self.account, meta),
+                Ok(Some(meta)) => {
+                    let new = self.saved_late.contains(&id) || self.not_here(&id);
+                    if !self.store.put_message(&self.account, meta) {
+                        unsaved += 1;
+                        self.unlisted.push_back(id);
+                    } else if new {
+                        self.saved_late.remove(&id);
+                        self.arrived.push(id.clone());
+                        self.owed.push(id);
+                    }
+                }
                 Ok(None) => {
                     self.forget_message(id);
                 }
@@ -1673,8 +1709,12 @@ impl AccountSync {
                     tracing::warn!(account = %self.account.as_str(), error = ?e, "sync: could not ask for a message");
                     self.unlisted.push_back(id);
                     self.look_up_paused = true;
+                    failed = failed.or(Some(e));
                 }
             }
+        }
+        if asked > 0 && unsaved == asked {
+            self.look_up_at = now + UNREAD_MS;
         }
         if self.unlisted.is_empty() {
             self.save_unlisted();
@@ -1682,6 +1722,61 @@ impl AccountSync {
         if self.gone_unsaved {
             self.gone_unsaved = self.save_gone().is_err();
         }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// [`AccountSync::keep`] for a message that was just fetched.
+    fn keep_fetched(&mut self, meta: MessageMeta) {
+        let id = meta.provider_message_id.clone();
+        self.keep(meta);
+        if self.unsaved.contains(&id) {
+            self.saved_late.insert(id);
+        }
+    }
+
+    /// Saves a message's row, or notes that it has to be asked for again.
+    fn keep(&mut self, meta: MessageMeta) {
+        let id = meta.provider_message_id.clone();
+        if self.store.put_message(&self.account, meta) {
+            self.unsaved.remove(&id);
+        } else {
+            self.unsaved.insert(id);
+        }
+    }
+
+    /// Messages whose row could not be saved go on the list, which is saved before the
+    /// provider's answer counts as taken. An error: nothing counts as taken.
+    fn list_unsaved(&mut self) -> Result<(), ProviderError> {
+        if self.unsaved.is_empty() {
+            return Ok(());
+        }
+        let asked: HashSet<&String> = self.unlisted.iter().collect();
+        let more: Vec<String> = self.unsaved.iter().filter(|id| !asked.contains(id)).cloned().collect();
+        self.unlisted.extend(more);
+        self.save(UNLISTED, &self.unlisted).map_err(|e| Unreadable(e.to_string()))?;
+        self.unsaved.clear();
+        Ok(())
+    }
+
+    /// With [`UNSAVED_MAX`] messages that could not be saved, a few are tried again. An
+    /// error: the provider's, or they still can't be saved.
+    async fn room_to_save(&mut self) -> Result<(), ProviderError> {
+        if self.missing_rows() < UNSAVED_MAX {
+            return Ok(());
+        }
+        self.look_up_some().await?;
+        match self.missing_rows() < UNSAVED_MAX {
+            true => Ok(()),
+            false => Err(Unreadable("mail can't be saved".into()).into()),
+        }
+    }
+
+    /// How much mail on the list has no row here.
+    fn missing_rows(&self) -> usize {
+        if self.unlisted.len() < UNSAVED_MAX {
+            return 0;
+        }
+        self.unlisted.iter().filter(|id| self.not_here(id)).count()
     }
 
     /// Asks for these again: they came past the history, which may have told
@@ -1794,8 +1889,6 @@ impl AccountSync {
         let mut seen: HashSet<String> = HashSet::new();
         let mut label_ids: HashSet<String> = HashSet::new();
         let names = self.store.label_names(&self.account)?;
-        // What changed in messages that can't be read: they are asked for later.
-        let mut unread: Vec<String> = vec![];
         for ch in cs.changes {
             match ch {
                 Change::MessageAdded(r) => {
@@ -1806,6 +1899,7 @@ impl AccountSync {
                     }
                 }
                 Change::MessageDeleted { provider_message_id } => {
+                    self.unlisted.retain(|id| *id != provider_message_id);
                     self.forget_message(provider_message_id);
                 }
                 Change::LabelsAdded { provider_message_id, mailbox_ids } => {
@@ -1815,16 +1909,17 @@ impl AccountSync {
                             for l in mailbox_ids {
                                 let _ = m.mailboxes.insert(l);
                             }
-                            self.store.put_message(&self.account, m);
+                            self.keep(m);
                         }
                         Ok(None) if self.not_here(&provider_message_id) => {}
-                        _ => unread.push(provider_message_id),
+                        // It can't be read: it is asked for later.
+                        _ => drop(self.unsaved.insert(provider_message_id)),
                     }
                 }
                 Change::LabelsRemoved { provider_message_id, mailbox_ids } => {
                     let m = self.store.message(&self.account, &provider_message_id).ok().flatten();
                     if m.is_none() && !self.not_here(&provider_message_id) {
-                        unread.push(provider_message_id);
+                        self.unsaved.insert(provider_message_id);
                     } else if let Some(mut m) = m {
                         for l in &mailbox_ids {
                             // The Screener's label keeps its name here: mail in the
@@ -1836,7 +1931,7 @@ impl AccountSync {
                                 _ => take_label(&mut m, l, &names),
                             }
                         }
-                        self.store.put_message(&self.account, m);
+                        self.keep(m);
                     }
                 }
             }
@@ -1855,12 +1950,7 @@ impl AccountSync {
             self.refresh_labels().await?;
         }
         // Saved before the cursor moves: the history does not say it twice.
-        let asked: HashSet<&String> = self.unlisted.iter().collect();
-        let more: BTreeSet<String> = unread.into_iter().filter(|id| !asked.contains(id)).collect();
-        if !more.is_empty() {
-            self.unlisted.extend(more);
-            self.save(UNLISTED, &self.unlisted)?;
-        }
+        self.list_unsaved()?;
         if self.gone_unsaved {
             self.save_gone()?;
             self.gone_unsaved = false;

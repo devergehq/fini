@@ -123,6 +123,95 @@ async fn prv_42_first_sync_of_5000_shows_inbox_rows_within_56_calls() {
     assert_eq!(h.sync.status().first_sync, Some((50, 5000)));
 }
 
+/// Nothing can be saved during a first sync: Fini stops fetching before the whole mailbox
+/// is on the list of mail to ask for again, and asks for a few a round. When it can save
+/// again, all mail comes.
+#[tokio::test]
+async fn prv_42_a_first_sync_that_cannot_save_does_not_go_on_for_ever() {
+    let mock = MockGmail::start_empty().await;
+    let ids = mock.add_mailbox(1300, 40, now_ms());
+    let mut h = harness(mock).await;
+    h.store.fail_reads(Some(Arc::new(|k| k.starts_with("write/"))));
+    for _ in 0..1800 {
+        h.tick().await;
+    }
+    assert!(matches!(h.sync.status().state, fini_sync::SyncState::Stopped { .. }), "{:?}", h.sync.status().state);
+    let list: Vec<String> = serde_json::from_slice(&h.store.saved_state(&h.account(), "resync/unlisted").unwrap().unwrap()).unwrap();
+    let unique: std::collections::HashSet<&String> = list.iter().collect();
+    assert!(list.len() <= 1000 + 2 * FETCH_PER_CYCLE as usize && unique.len() == list.len(), "{}", list.len());
+    h.mock.clear_requests();
+    for _ in 0..600 {
+        h.tick().await;
+    }
+    assert!(h.metadata_gets() <= 20 * 3 && h.raw_gets().is_empty(), "three a round, not {}", h.metadata_gets());
+    h.store.fail_reads(None);
+    for _ in 0..1500 {
+        h.tick().await;
+    }
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), ids.len());
+    assert_eq!(h.sync.status().state, fini_sync::SyncState::Ok);
+}
+
+/// With so much mail that can't be saved, the account still says what Gmail answers: that a
+/// sign-in is needed, or that it is offline.
+#[tokio::test]
+async fn prv_08_a_sign_in_that_is_needed_shows_also_when_nothing_can_be_saved() {
+    for offline in [false, true] {
+        let mock = MockGmail::start_empty().await;
+        mock.add_mailbox(1300, 40, now_ms());
+        let mut h = harness(mock).await;
+        h.store.fail_reads(Some(Arc::new(|k| k.starts_with("write/"))));
+        for _ in 0..1800 {
+            h.tick().await;
+        }
+        assert!(matches!(h.sync.status().state, fini_sync::SyncState::Stopped { .. }));
+        match offline {
+            true => h.mock.go_offline(),
+            false => h.mock.revoke_grant(),
+        }
+        for _ in 0..90 {
+            h.tick().await;
+        }
+        match h.sync.status().state {
+            fini_sync::SyncState::Offline => assert!(offline),
+            fini_sync::SyncState::NeedsReauth { .. } => assert!(!offline),
+            ref s => panic!("offline {offline}: {s:?}"),
+        }
+    }
+}
+
+/// New mail whose row could not be saved has its DKIM result once the row is here, and its
+/// source is fetched once.
+#[tokio::test]
+async fn sec_14_mail_saved_late_is_verified() {
+    for key in ["write", "half"] {
+        let mock = MockGmail::start_empty().await;
+        mock.add_synthetic(3, "example.org");
+        let mut h = harness(mock).await;
+        for _ in 0..40 {
+            h.tick().await;
+        }
+        let new = h.mock.add_synthetic(1, "new.example").remove(0);
+        let fails = format!("{key}/{new}");
+        h.store.fail_reads(Some(Arc::new(move |k| k == fails)));
+        h.mock.clear_requests();
+        for _ in 0..40 {
+            h.tick().await;
+        }
+        assert_eq!(h.store.held(&h.account(), &new), Ok(key == "half"));
+        assert!(h.store.local_auth(&h.account(), &new).unwrap().is_none());
+        h.sync.take_arrivals();
+        h.store.fail_reads(None);
+        for _ in 0..130 {
+            h.tick().await;
+        }
+        assert_eq!(h.store.held(&h.account(), &new), Ok(true));
+        assert!(h.store.local_auth(&h.account(), &new).unwrap().is_some(), "{key}");
+        assert!(h.sync.take_arrivals().contains(&new), "{key}");
+        assert!(h.mock.requests().iter().filter(|r| r.path.ends_with(&new) && r.query.contains("format=raw")).count() <= 1);
+    }
+}
+
 /// The rest backfills: recent inbox mail whole, in one call each, everything else as
 /// metadata only. No message is asked for twice.
 #[tokio::test]

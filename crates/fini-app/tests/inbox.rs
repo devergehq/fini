@@ -8066,6 +8066,28 @@ fn plt_15_a_saved_label_of_unreadable_mail_is_handed_over() {
     integration::runtime::uninstall();
 }
 
+/// Labels saved on this Mac that the outbox does not take stay here until it does.
+#[test]
+fn plt_16_a_saved_label_waits_until_the_outbox_takes_it() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    world.own(Ownership::Client);
+    world.tick();
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    assert_eq!(world.label_rows(), ["l1"]);
+    world.accts[0].store.fail_pushes(true);
+    world.own(Ownership::Mine);
+    (0..3).for_each(|_| world.tick());
+    assert_eq!(world.label_rows(), ["l1"], "still saved here");
+    world.accts[0].store.fail_pushes(false);
+    (0..3).for_each(|_| world.tick());
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    assert!(world.label_rows().is_empty());
+    integration::runtime::uninstall();
+}
+
 /// An account made Local only while a decision on a message waits, and the message can't be
 /// read, or its row is not understood: the decision is kept on this Mac.
 #[test]
