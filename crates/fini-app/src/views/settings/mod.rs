@@ -223,8 +223,9 @@ pub struct SettingsGlobal {
     pub opening: bool,
     pub keymap_path: PathBuf,
     pub preview: PreviewSource,
-    /// The signature that was being edited when Settings closed, in memory only.
-    unsaved: Option<sig_editor::Unsaved>,
+    /// Signatures with text that is not saved and whose editor is not open, in
+    /// memory only (D258).
+    unsaved: Vec<sig_editor::Unsaved>,
 }
 
 impl Global for SettingsGlobal {}
@@ -264,7 +265,7 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
         st
     };
     let preview: PreviewSource = Rc::new(|_| (Pipeline::shipped(), vec![], now_ms()));
-    cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview, unsaved: None });
+    cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview, unsaved: vec![] });
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(Duration::from_millis(POLL_MS)).await;
         let _ = cx.update(poll);
@@ -318,24 +319,44 @@ fn keep_signature_images(cx: &mut App, shared: &SharedRef, store: &Rc<RefCell<Se
     }
 }
 
-/// The stored pictures of an open signature editor, and of one that closed with
-/// Settings. The editor of `removed`, an account that is no longer here, closes
-/// instead.
+/// The stored pictures of an open signature editor, and of the texts that wait
+/// for theirs. What `removed`, an account that is no longer here, has of them
+/// goes instead.
 pub fn editor_pictures(cx: &mut App, removed: Option<&str>) -> Vec<String> {
     if !cx.has_global::<SettingsGlobal>() {
         return vec![];
     }
     let g = cx.global_mut::<SettingsGlobal>();
-    g.unsaved.take_if(|u| Some(u.account.as_str()) == removed);
-    let closed = g.unsaved.as_ref().map(|u| u.pictures()).unwrap_or_default();
-    let Some(h) = g.window else { return closed };
+    g.unsaved.retain(|u| Some(u.account.as_str()) != removed);
+    let waiting: Vec<String> = g.unsaved.iter().flat_map(|u| u.pictures()).collect();
+    let Some(h) = g.window else { return waiting };
     let open = h.update(cx, |v, window, cx| {
         if v.sig_editor.as_ref().is_some_and(|e| Some(e.account.as_str()) == removed) {
             v.cancel_signature(window, cx);
         }
         v.sig_editor.as_ref().map(|e| e.pictures()).unwrap_or_default()
     });
-    closed.into_iter().chain(open.unwrap_or_default()).collect()
+    waiting.into_iter().chain(open.unwrap_or_default()).collect()
+}
+
+/// An editor goes: its text stays until it is saved or cancelled, or Fini ends.
+fn keep_unsaved(cx: &mut App, ed: sig_editor::SigEditor, open: bool) {
+    let Some(u) = ed.unsaved(open) else { return };
+    if cx.has_global::<SettingsGlobal>() {
+        cx.global_mut::<SettingsGlobal>().unsaved.push(u);
+    }
+}
+
+/// The text that waits for this signature. Not when `html`, the stored one, is
+/// another than the editing began with: then it is gone.
+fn take_unsaved(cx: &mut App, account: &str, address: &str, html: &str) -> Option<sig_editor::Unsaved> {
+    let all = &mut cx.global_mut::<SettingsGlobal>().unsaved;
+    let u = all.remove(all.iter().position(|u| u.is_of(account, address))?);
+    let same = u.began_as(html);
+    if !same {
+        tracing::info!("settings: the signature being edited is another by now; the typed text is gone");
+    }
+    same.then_some(u)
 }
 
 /// Use a different preview source (the app's store and pipeline; tests' fixtures).
@@ -780,16 +801,21 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Open the signature editor on one From address (D175). Its page
-    /// posts to an inbox; each post wakes this view to handle it.
+    /// Open the signature editor on one From address (D175), with the text that
+    /// was typed there and not saved. The one that was open keeps its own (D258).
     pub fn open_signature_editor(&mut self, account: &str, address: &str, html: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_signature_editor(account, address, html, window, cx);
+        if let Some(ed) = self.sig_editor.take() {
+            keep_unsaved(cx, ed, false);
+        }
+        let typed = take_unsaved(cx, account, address, html);
+        self.show_signature_editor(account, address, html, typed, window, cx);
         if let Some(nv) = self.sig_editor.as_ref().and_then(|e| e.native.as_ref()) {
             window.focus(&nv.focus_handle(cx), cx);
         }
     }
 
-    fn show_signature_editor(&mut self, account: &str, address: &str, html: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// The editor's page posts to an inbox; each post wakes this view to handle it.
+    fn show_signature_editor(&mut self, account: &str, address: &str, html: &str, typed: Option<sig_editor::Unsaved>, window: &mut Window, cx: &mut Context<Self>) {
         use futures::StreamExt;
         let t = self.shared.borrow().theme();
         let dir = crate::compose::sig_images::dir_for(Self::store(cx).borrow().dir());
@@ -816,6 +842,9 @@ impl SettingsView {
             }
         })
         .detach();
+        if let Some(u) = typed {
+            ed.again(u);
+        }
         self.editing = None;
         self.sig_editor = Some(ed);
         cx.notify();
@@ -825,21 +854,21 @@ impl SettingsView {
     /// again. Not when the stored one is another by now, or its address gone.
     fn edit_signature_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.on_release(|v, cx| {
-            let Some(ed) = v.sig_editor.take() else { return };
-            if cx.has_global::<SettingsGlobal>() {
-                cx.global_mut::<SettingsGlobal>().unsaved = ed.unsaved();
+            if let Some(ed) = v.sig_editor.take() {
+                keep_unsaved(cx, ed, true);
             }
         })
         .detach();
-        let Some(u) = cx.global_mut::<SettingsGlobal>().unsaved.take() else { return };
-        let same = self.settings().signature_table().iter().any(|(a, _, address, html)| *a == u.account && address.eq_ignore_ascii_case(&u.address) && u.began_as(html));
-        if !same {
-            tracing::info!("settings: the signature being edited is another by now; its editor stays closed");
+        let Some(u) = cx.global_mut::<SettingsGlobal>().unsaved.iter_mut().find(|u| u.open) else { return };
+        u.open = false;
+        let (account, address) = (u.account.clone(), u.address.clone());
+        let stored = self.settings().signature_table().into_iter().find(|(a, _, x, _)| *a == account && x.eq_ignore_ascii_case(&address)).map(|t| t.3);
+        let Some(html) = stored else {
+            cx.global_mut::<SettingsGlobal>().unsaved.retain(|u| !u.is_of(&account, &address));
             return;
-        }
-        self.show_signature_editor(&u.account, &u.address, &u.was, window, cx);
-        if let Some(ed) = self.sig_editor.as_mut() {
-            ed.again(u);
+        };
+        if let Some(u) = take_unsaved(cx, &account, &address, &html) {
+            self.show_signature_editor(&account, &address, &html, Some(u), window, cx);
         }
     }
 
@@ -855,6 +884,7 @@ impl SettingsView {
 
     /// *Upload from file…*: the open panel, then the image into the page.
     fn pick_signature_image(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(of) = self.sig_editor.as_ref().map(|e| e.inbox.clone()) else { return };
         if let Some(p) = sig_editor::image_picker() {
             let path = p();
             if let Some(ed) = self.sig_editor.as_mut() {
@@ -866,7 +896,8 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let path = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next());
             let _ = this.update(cx, |v, cx| {
-                if let Some(ed) = v.sig_editor.as_mut() {
+                // Another signature may be open by now: the picture is not for it.
+                if let Some(ed) = v.sig_editor.as_mut().filter(|e| Rc::ptr_eq(&e.inbox, &of)) {
                     ed.picked(&id, path);
                 }
                 cx.notify();

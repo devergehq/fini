@@ -169,7 +169,8 @@ fn rand_seed() -> u64 {
     h.finish()
 }
 
-/// What an editor leaves when Settings closes, until it opens again.
+/// What an editor leaves when another signature is opened or Settings closes,
+/// until it is opened again.
 pub struct Unsaved {
     pub account: String,
     pub address: String,
@@ -177,9 +178,15 @@ pub struct Unsaved {
     pub was: String,
     html: String,
     stored: Vec<String>,
+    /// It was open when Settings closed, and opens with it again.
+    pub open: bool,
 }
 
 impl Unsaved {
+    pub fn is_of(&self, account: &str, address: &str) -> bool {
+        self.account == account && self.address.eq_ignore_ascii_case(address)
+    }
+
     /// Whether `html` is the signature the editing began with. Fini may have
     /// put its own copy of a web image in meanwhile (D183).
     pub fn began_as(&self, html: &str) -> bool {
@@ -290,11 +297,11 @@ impl SigEditor {
         pictures(&self.html, &self.stored)
     }
 
-    /// Settings closes: what was typed and not saved. The page sends its HTML
-    /// with every change, so there is nothing to ask it for.
-    pub fn unsaved(mut self) -> Option<Unsaved> {
+    /// The editor goes: what was typed and not saved. The page sends its HTML
+    /// with every change, so there is nothing to ask it for. `open`: [`Unsaved::open`].
+    pub fn unsaved(mut self, open: bool) -> Option<Unsaved> {
         self.drain();
-        (self.html != self.was).then(|| Unsaved { account: self.account, address: self.address, was: self.was, html: self.html, stored: self.stored })
+        (self.html != self.was).then(|| Unsaved { account: self.account, address: self.address, was: self.was, html: self.html, stored: self.stored, open })
     }
 
     /// Go on with `u`. Before the page is ready: it loads this text.
