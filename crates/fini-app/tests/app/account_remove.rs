@@ -162,7 +162,7 @@ impl Rig<'_> {
     fn untouched(&self) {
         assert!(self.listed() && self.in_settings() && self.token());
         assert!(self.mock.has_grant(MOCK_CLIENT_ID));
-        assert!(!self.store.messages(&self.account).is_empty());
+        assert!(!self.store.messages(&self.account).unwrap().messages.is_empty());
     }
 }
 
@@ -181,7 +181,7 @@ fn mnu_12_revoke_and_remove_revokes_wipes_and_the_account_stays_gone(cx: &mut Te
     let said = r.said();
     assert!(!r.mock.has_grant(MOCK_CLIENT_ID), "revoked at Google");
     assert!(!r.token(), "its Keychain items are deleted");
-    assert!(r.store.messages(&r.account).is_empty(), "its mail is wiped");
+    assert!(r.store.messages(&r.account).unwrap().messages.is_empty(), "its mail is wiped");
     assert!(!r.in_settings());
     assert_eq!(said, format!("Removed {ADDRESS}."));
     accounts::leaving::settle(&r.integ.hub, &r.shared);
@@ -273,7 +273,7 @@ fn sec_29_the_mark_is_written_first_and_goes_last(cx: &mut TestAppContext) {
     let file: serde_json::Value = serde_json::from_str(&r.settings_file()).unwrap();
     assert_eq!(file["accounts"], serde_json::json!([]));
     assert_eq!(file["removing"], serde_json::json!([{ "id": r.account.as_str(), "address": ADDRESS }]));
-    assert!(r.token() && !r.store.messages(&r.account).is_empty(), "nothing deleted yet");
+    assert!(r.token() && !r.store.messages(&r.account).unwrap().messages.is_empty(), "nothing deleted yet");
     assert_eq!(r.said(), format!("Removed {ADDRESS}."));
     accounts::leaving::settle(&r.integ.hub, &r.shared);
     r.vcx.update(|_, cx| sv::poll(cx));
@@ -299,7 +299,7 @@ fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
     let after = Duration::from_secs(1);
     r.vcx.update(|_, cx| accounts::leaving::finish(cx, &shared, &c, &hub, vec![], after));
     std::thread::sleep(after / 2);
-    assert!(r.token() && !r.store.messages(&r.account).is_empty(), "nothing done while the window opens");
+    assert!(r.token() && !r.store.messages(&r.account).unwrap().messages.is_empty(), "nothing done while the window opens");
     for _ in 0..500 {
         if r.integ.hub.wiped.lock().unwrap().contains(&r.account) {
             break;
@@ -311,7 +311,7 @@ fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
     let invite = String::from_utf8(r.store.state_with_prefix(&other, "invite:").unwrap()[0].1.clone()).unwrap();
     fini_app::storage::uninstall();
     assert!(!invite.contains(r.account.as_str()), "that calendar cannot be asked any more: {invite}");
-    assert!(!r.token() && r.store.messages(&r.account).is_empty());
+    assert!(!r.token() && r.store.messages(&r.account).unwrap().messages.is_empty());
     r.vcx.executor().advance_clock(Duration::from_millis(60));
     r.vcx.run_until_parked();
     assert!(r.shared.borrow().mailbox.notices.is_empty(), "and says nothing");
@@ -407,7 +407,7 @@ fn cmp_04_a_synced_copy_of_a_discarded_draft_is_not_marked(cx: &mut TestAppConte
     r.clock.advance(120_000);
     assert!(marked(&mut r, &t));
     assert_eq!(copy(&r), 1, "the copy is the thread's last message");
-    let synced = r.store.messages(&r.account).iter().filter(|m| m.provider_thread_id == t.as_str() && m.mailboxes.iter().any(|l| l == "DRAFT")).count();
+    let synced = r.store.messages(&r.account).unwrap().messages.iter().filter(|m| m.provider_thread_id == t.as_str() && m.mailboxes.iter().any(|l| l == "DRAFT")).count();
     assert_eq!(synced, 1, "Gmail's copy has synced");
     r.run("fini.reply", None);
     r.run("fini.compose.discard", None);
@@ -977,7 +977,7 @@ fn prv_13_mail_moved_to_trash_while_fini_was_away_leaves_the_inbox(cx: &mut Test
 #[gpui::test]
 fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut TestAppContext) {
     let mut r = rig(cx);
-    let ids: Vec<String> = r.store.messages(&r.account).into_iter().map(|m| m.provider_message_id).collect();
+    let ids: Vec<String> = r.store.messages(&r.account).unwrap().messages.into_iter().map(|m| m.provider_message_id).collect();
     r.mock.with(|s| s.unlisted.extend(ids.iter().cloned()));
     r.away_too_long(0);
     assert!(ids.len() > fini_sync::engine::LOOK_UPS_PER_TICK && r.questions() == 1, "still asking");
@@ -991,7 +991,7 @@ fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut
     }
     assert!(r.mock.requests().is_empty(), "{:?}", r.mock.requests());
     assert_eq!(r.questions(), 0);
-    assert!(r.store.messages(&r.account).is_empty());
+    assert!(r.store.messages(&r.account).unwrap().messages.is_empty());
 }
 
 /// Its calendar goes too: the connection, what was read of it, the answers

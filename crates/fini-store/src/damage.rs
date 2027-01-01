@@ -38,6 +38,8 @@ pub struct Rows {
     pub unreadable: Option<usize>,
     /// `unreadable` is told for the first time.
     pub news: bool,
+    /// Not all of the file was looked at yet: the next list may have more.
+    pub looking: bool,
 }
 
 impl Store {
@@ -99,7 +101,7 @@ impl Store {
         let news = unreadable.is_some() && !d.told;
         d.told |= news;
         self.damaged.lock().unwrap().insert(account.clone(), d);
-        Ok(Rows { rows, unreadable, news })
+        Ok(Rows { rows, unreadable, news, looking: unreadable.is_none() })
     }
 
     /// Try the bad rows again with the next list, not only after a minute.

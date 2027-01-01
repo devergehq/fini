@@ -261,7 +261,7 @@ async fn first_sync(gmail: &Arc<Gmail>) -> (Run, Arc<MemorySyncStore>) {
     let (mut first_rows, mut first_page) = (None, None);
     loop {
         sync.tick().await;
-        let n = store.messages(&id).len();
+        let n = store.messages(&id).unwrap().messages.len();
         if n > done {
             still = still.max(moved.elapsed());
             (done, moved) = (n, Instant::now());
@@ -272,7 +272,7 @@ async fn first_sync(gmail: &Arc<Gmail>) -> (Run, Arc<MemorySyncStore>) {
         if n >= 50 {
             first_page.get_or_insert(t0.elapsed());
         }
-        if n > 0 && store.full_sync(&id).is_none() && store.cursor(&id).is_some() {
+        if n > 0 && store.full_sync(&id).unwrap().is_none() && store.cursor(&id).unwrap().is_some() {
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(12 * 3600), "never finished: {n} messages");
@@ -291,7 +291,7 @@ async fn first_sync(gmail: &Arc<Gmail>) -> (Run, Arc<MemorySyncStore>) {
 
 /// Nothing is missing, and nothing Gmail answered was asked for again.
 fn everything_once(gmail: &Gmail, store: &MemorySyncStore) {
-    assert_eq!(store.messages(&AccountId::new("pat")).len(), gmail.mail.len());
+    assert_eq!(store.messages(&AccountId::new("pat")).unwrap().messages.len(), gmail.mail.len());
     let s = gmail.seen.lock().unwrap();
     let recent_inbox = gmail.mail.iter().filter(|m| m.2 && m.1 > NOW_MS - 90 * DAY_MS).count();
     assert_eq!(s.metadata.len(), gmail.mail.len() - recent_inbox, "recent inbox mail comes whole");

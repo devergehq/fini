@@ -502,7 +502,7 @@ impl CalendarLoop {
                 self.center.resume_months(a);
             }
         }
-        answers::load(crate::calendar::live::accounts(&settings).into_iter().map(|a| a.id));
+        answers::load(crate::calendar::live::accounts(&settings).into_iter().map(|a| a.id), now);
         {
             let desk = crate::reader::invite::desk();
             let mut desk = desk.borrow_mut();

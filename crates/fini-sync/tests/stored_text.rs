@@ -31,33 +31,33 @@ fn plt_15_text_of_earlier_versions_is_read() {
     put("sync.labels", r#"{"Label_7":"Fini/Critical"}"#);
     put("sync.send_as", SEND_AS);
 
-    let m = SyncStore::message(&*s, &a, "18c1").expect("a message");
+    let m = SyncStore::message(&*s, &a, "18c1").unwrap().expect("a message");
     assert_eq!((m.provider_thread_id.as_str(), m.subject.as_deref(), m.internal_date_ms), ("18c0", Some("Plans"), 1_765_400_000_000));
     assert!(m.mailboxes.contains("INBOX") && m.mailboxes.contains("Label_7"));
-    assert_eq!(SyncStore::messages(&*s, &a), std::slice::from_ref(&m));
-    assert_eq!(s.cursor(&a).unwrap().0, "42");
-    assert_eq!(s.label_names(&a)["Label_7"], "Fini/Critical");
-    let (aliases, at) = s.send_as(&a);
+    assert_eq!(SyncStore::messages(&*s, &a).unwrap().messages, std::slice::from_ref(&m));
+    assert_eq!(s.cursor(&a).unwrap().unwrap().0, "42");
+    assert_eq!(s.label_names(&a).unwrap()["Label_7"], "Fini/Critical");
+    let (aliases, at) = s.send_as(&a).unwrap();
     assert_eq!((aliases[0].email.as_str(), aliases[0].is_default, at), ("pat@example.com", true, Some(1_765_400_000_000)));
 
     put("sync.full_sync", FIRST_SYNC);
-    let p = s.full_sync(&a).expect("a first sync from before phases");
+    let p = s.full_sync(&a).unwrap().expect("a first sync from before phases");
     assert_eq!((p.reason, p.phase, p.pages_done), (FullSyncReason::Initial, FullSyncPhase::Backfill, 1));
     put("sync.full_sync", RESYNC);
-    assert_eq!(s.full_sync(&a).expect("a resync").total, Some(900));
+    assert_eq!(s.full_sync(&a).unwrap().expect("a resync").total, Some(900));
     s.delete_state(&a, "sync.full_sync").unwrap();
 
     for text in [CHANGE, REFUSED] {
         s.outbox_push(&a, text.as_bytes(), 1).unwrap();
     }
-    let outbox = SyncStore::outbox(&*s, &a);
+    let outbox = SyncStore::outbox(&*s, &a).unwrap();
     assert_eq!(outbox.len(), 2);
     assert_eq!((outbox[0].queued.op.add[0].as_str(), &outbox[0].queued.refused), ("Fini/Critical", &None));
     assert_eq!(outbox[1].queued.refused, Some((400, "Invalid label".into())));
 
     s.upsert_synced_message(&fini_provider::model::to_core_message(&m, &a, |_| None)).unwrap();
     s.set_auth_verdict(&a, &"18c1".into(), VERDICT).unwrap();
-    assert_eq!(s.local_auth(&a, "18c1").expect("a verdict").dmarc_domain.as_deref(), Some("people.example"));
+    assert_eq!(s.local_auth(&a, "18c1").unwrap().expect("a verdict").dmarc_domain.as_deref(), Some("people.example"));
 }
 
 /// The marks of sources still to come, and the ids a resync has to ask for.

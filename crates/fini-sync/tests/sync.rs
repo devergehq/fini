@@ -108,7 +108,7 @@ impl H {
     }
 
     fn cached_labels(&self, id: &str) -> Vec<String> {
-        self.store.message(&self.account(), id).map(|m| m.mailboxes.iter().cloned().collect()).unwrap_or_default()
+        self.store.message(&self.account(), id).unwrap().map(|m| m.mailboxes.iter().cloned().collect()).unwrap_or_default()
     }
 
     fn done(&self, id: &str) -> LabelOp {
@@ -215,7 +215,7 @@ async fn set_21_trouble_is_tried_again_at_every_interval() {
         let took = h.until(40, |h| h.sync.status().state == SyncState::Ok).await;
         assert!(took <= 30, "{took} s");
         assert_eq!(h.sync.status().pending, 0);
-        assert!(h.store.message(&h.account(), &new).is_some(), "with what came meanwhile");
+        assert!(h.store.message(&h.account(), &new).unwrap().is_some(), "with what came meanwhile");
         h.mock.clear_requests();
         h.run(600).await;
         assert!(h.mock.requests().is_empty());
@@ -252,7 +252,7 @@ async fn set_21_a_resync_and_a_sign_in_are_finished_manually_too() {
     h.run(1).await;
     assert!(matches!(h.sync.status().state, SyncState::FullResync { .. }));
     h.mock.clear_requests();
-    h.until(200, |h| h.store.full_sync(&h.account()).is_none()).await;
+    h.until(200, |h| h.store.full_sync(&h.account()).unwrap().is_none()).await;
     assert_eq!(h.mock.count("GET", "/history"), 0, "not while it runs");
     assert_eq!(polls(&mut h, 600).await, [30], "once at the end");
 
@@ -263,7 +263,7 @@ async fn set_21_a_resync_and_a_sign_in_are_finished_manually_too() {
     h.until(90, |h| matches!(h.sync.status().state, SyncState::NeedsReauth { .. })).await;
     let new = h.mock.add_synthetic(1, "example.org").remove(0);
     assert_eq!(h.sync.reauthenticate().await, ReauthOutcome::Completed);
-    assert!(h.store.message(&h.account(), &new).is_some(), "asked at once after the sign-in");
+    assert!(h.store.message(&h.account(), &new).unwrap().is_some(), "asked at once after the sign-in");
 }
 
 #[tokio::test]
@@ -296,7 +296,7 @@ async fn prv_13_history_404_runs_resumable_full_resync_with_triage_working() {
     mock.add_synthetic(1600, "example.org"); // 1,608 messages: 4 pages of 500
     let mut h = harness_with(mock, "pat", ManualClock::new(T0)).await;
     h.sync.tick().await;
-    assert_eq!(h.store.messages(&h.account()).len(), 1608);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 1608);
     // The stored historyId ages out of the retention window.
     h.mock.expire_history();
     h.sync.pages_per_cycle = 1;
@@ -318,7 +318,7 @@ async fn prv_13_history_404_runs_resumable_full_resync_with_triage_working() {
     // Second page, then quit.
     h.clock.advance(DEFAULT_POLL_MS);
     h.sync.tick().await;
-    let progress = h.store.full_sync(&h.account()).unwrap();
+    let progress = h.store.full_sync(&h.account()).unwrap().unwrap();
     assert_eq!(progress.pages_done, 2);
     assert_eq!(progress.next_page_token.as_deref(), Some("1000"));
     let H { mock, clock, store, browser: _, creds, sync } = h;
@@ -348,8 +348,8 @@ async fn prv_13_history_404_runs_resumable_full_resync_with_triage_working() {
     assert!(!lists.iter().any(|r| !r.query.contains("pageToken") && !r.query.contains("labelIds=")), "did not restart from page 1");
     assert!(!mock.labels_of("18c1a0000000a001").contains("INBOX"), "Done reached Gmail");
     assert_eq!(sync.status().state, SyncState::Ok);
-    assert!(store.full_sync(&AccountId::new("pat")).is_none());
-    assert!(store.cursor(&AccountId::new("pat")).is_some());
+    assert!(store.full_sync(&AccountId::new("pat")).unwrap().is_none());
+    assert!(store.cursor(&AccountId::new("pat")).unwrap().is_some());
 }
 
 // ---------------- mail deleted while Fini was away (REQ-PRV-13) ----------------
@@ -360,7 +360,7 @@ async fn away(n: usize) -> (H, Vec<String>) {
     let ids = mock.add_synthetic(n, "example.org");
     let mut h = harness_with(mock, "pat", ManualClock::new(T0)).await;
     h.sync.tick().await;
-    assert_eq!(h.store.messages(&h.account()).len(), n);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), n);
     h.sync.take_new_mail();
     h.mock.clear_requests();
     (h, ids)
@@ -375,7 +375,7 @@ impl H {
     }
 
     fn held(&self, id: &str) -> bool {
-        self.store.message(&self.account(), id).is_some()
+        self.store.message(&self.account(), id).unwrap().is_some()
     }
 
     /// How often Gmail was asked for this one message.
@@ -464,13 +464,13 @@ async fn prv_13_going_offline_while_messages_are_asked_for_removes_nothing() {
     ids[..9].iter().for_each(|id| h.mock.external_delete(id));
     h.back().await;
     h.run(1).await;
-    assert_eq!(h.store.messages(&h.account()).len(), 17);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 17);
     h.mock.go_offline();
     h.run(65).await;
-    assert_eq!(h.store.messages(&h.account()).len(), 17);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 17);
     h.mock.go_online().await;
     h.run(65).await;
-    assert_eq!(h.store.messages(&h.account()).len(), 11);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 11);
 }
 
 /// Mail in Trash and Spam is not in Gmail's list of all mail. What Fini knows to
@@ -498,7 +498,7 @@ async fn prv_13_trash_and_spam_are_told_from_deleted_mail() {
         let labels = h.cached_labels(id);
         assert!(labels.contains(&label.to_string()) && !labels.contains(&"INBOX".to_string()), "{label}: {labels:?}");
     }
-    assert_eq!(h.store.messages(&h.account()).len(), 19, "nothing was added");
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 19, "nothing was added");
 }
 
 /// Mail in Trash that Fini never held is not brought in.
@@ -537,17 +537,17 @@ async fn prv_13_a_quit_during_the_list_or_the_questions_forgets_nothing() {
     gone.iter().for_each(|id| h.mock.external_delete(id));
     h.sync.pages_per_cycle = 1;
     h.back().await;
-    assert_eq!(h.store.full_sync(&h.account()).unwrap().pages_done, 1);
+    assert_eq!(h.store.full_sync(&h.account()).unwrap().unwrap().pages_done, 1);
     h.relaunched();
     h.sync.tick().await;
-    assert!(h.store.full_sync(&h.account()).is_none(), "listed to the end");
+    assert!(h.store.full_sync(&h.account()).unwrap().is_none(), "listed to the end");
     assert_eq!(h.unlisted().len(), gone.len(), "the pages before the quit count");
     h.run(2).await;
     h.relaunched();
     h.sync.tick().await;
     h.run(10).await;
     assert!(gone.iter().all(|id| !h.held(id)));
-    assert_eq!(h.store.messages(&h.account()).len(), 1_200 - gone.len());
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 1_200 - gone.len());
     assert!(h.store.saved_states(&h.account(), "resync/").unwrap().is_empty(), "nothing is left behind");
 }
 
@@ -603,7 +603,7 @@ async fn prv_13_a_second_gap_while_messages_are_asked_for() {
     ids[60..70].iter().for_each(|id| h.mock.external_delete(id));
     h.back().await;
     h.run(40).await;
-    let mut left: Vec<String> = h.store.messages(&h.account()).into_iter().map(|m| m.provider_message_id).collect();
+    let mut left: Vec<String> = h.store.messages(&h.account()).unwrap().messages.into_iter().map(|m| m.provider_message_id).collect();
     left.sort();
     let mut want = ids[70..].to_vec();
     want.sort();
@@ -726,11 +726,11 @@ async fn prv_13_pages_that_cannot_be_read_back_remove_nothing() {
     h.store.fail_state_reads(true);
     h.back().await;
     h.run(20).await;
-    assert_eq!(h.store.messages(&h.account()).len(), 10);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 10);
     assert_eq!(h.mock.count_prefix("GET", "/messages/"), 0);
     h.store.fail_state_reads(false);
     h.run(700).await;
-    assert_eq!(h.store.messages(&h.account()).len(), 9, "the next try finds it");
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), 9, "the next try finds it");
 }
 
 // ---------------- REQ-PRV-28 ----------------
@@ -891,7 +891,7 @@ async fn prv_10_reauth_replays_three_queued_actions_without_redownloading() {
     h.run(120).await;
     assert_eq!(h.sync.status().pending, 3);
     assert!(h.mock.requests().is_empty());
-    let cached_before = h.store.messages(&h.account()).len();
+    let cached_before = h.store.messages(&h.account()).unwrap().messages.len();
     // One keystroke: fini.reauth_account, then consent completes in the browser.
     assert_eq!(h.sync.reauthenticate().await, ReauthOutcome::Completed);
     assert_eq!(h.browser.opens.load(Ordering::SeqCst), 1);
@@ -902,7 +902,7 @@ async fn prv_10_reauth_replays_three_queued_actions_without_redownloading() {
     // The local cache was kept: no message fetched again.
     let refetched = h.mock.requests().iter().filter(|r| r.method == "GET" && r.path.contains("/messages/")).count();
     assert_eq!(refetched, 0);
-    assert_eq!(h.store.messages(&h.account()).len(), cached_before);
+    assert_eq!(h.store.messages(&h.account()).unwrap().messages.len(), cached_before);
     assert_eq!(h.sync.status().state, SyncState::Ok);
 }
 
@@ -1008,12 +1008,12 @@ async fn prv_22_message_in_two_accounts_shows_once_each_with_marker_and_done_is_
     b.sync.tick().await;
     let mut idx = AlsoInIndex::new();
     for h in [&a, &b] {
-        for m in h.store.messages(&h.account()) {
+        for m in h.store.messages(&h.account()).unwrap().messages {
             idx.insert(&h.account(), m.rfc822_message_id.as_deref().unwrap());
         }
     }
-    let ra = a.store.message(&a.account(), &ida).unwrap();
-    let rb = b.store.message(&b.account(), &idb).unwrap();
+    let ra = a.store.message(&a.account(), &ida).unwrap().unwrap();
+    let rb = b.store.message(&b.account(), &idb).unwrap().unwrap();
     assert_eq!(a.sync.inbox().len(), 1, "one row in account A");
     assert_eq!(b.sync.inbox().len(), 1, "one row in account B");
     assert_eq!(idx.also_in(&a.account(), ra.rfc822_message_id.as_deref().unwrap()), vec![b.account()]);
@@ -1177,7 +1177,7 @@ async fn plt_16_outbox_replays_in_order_and_survives_relaunch() {
     };
     // Done, undo (Move to Inbox), Done again: the final state must be "not in INBOX".
     h.sync.apply_local(vec![inbox(false), inbox(true), inbox(false)]);
-    assert_eq!(h.store.outbox(&h.account()).len(), 3);
+    assert_eq!(h.store.outbox(&h.account()).unwrap().len(), 3);
     h.mock.go_online().await;
     h.until(60, |h| h.sync.status().pending == 0).await;
     assert!(!h.mock.labels_of(id).contains("INBOX"), "replayed in order");
@@ -1214,7 +1214,7 @@ async fn plt_18_explicit_states_and_a_revoked_account_prompts_while_others_keep_
     assert!(banner.offers_reauth(), "one-key re-auth prompt");
     // B keeps syncing.
     assert_eq!(core(&mgr, 1), fini_core::AccountState::UpToDate);
-    assert!(sb.message(&AccountId::new("work"), "18c1a0000000a001").unwrap().mailboxes.contains("Label_1"));
+    assert!(sb.message(&AccountId::new("work"), "18c1a0000000a001").unwrap().unwrap().mailboxes.contains("Label_1"));
     // No silent retry loop for A, B keeps polling.
     ma.clear_requests();
     mb.clear_requests();
@@ -1266,7 +1266,7 @@ async fn prv_28_one_refused_label_is_asked_for_once_per_cycle_not_once_per_chang
         .collect();
     h.sync.apply_local(ops);
     let new = h.mock.add_synthetic(1, "after.example");
-    h.until(120, |h| h.store.message(&h.account(), &new[0]).is_some()).await;
+    h.until(120, |h| h.store.message(&h.account(), &new[0]).unwrap().is_some()).await;
     assert_eq!(h.sync.status().pending, 0);
     assert_eq!(h.sync.take_rejections().len(), 40, "every change needing the label is set aside");
     // The Sync Activity window reads these.
@@ -1286,7 +1286,7 @@ async fn prv_28_refused_label_creation_sets_change_aside_and_sync_continues() {
     h.mock.script(Some("POST"), "/labels", 400, r#"{"error":{"code":400,"message":"Invalid label name"}}"#, None, 1000);
     h.sync.apply_local(vec![LabelOp { message_ids: vec![id.into()], add: vec!["fini/refused".into()], remove: vec![] }]);
     let new = h.mock.add_synthetic(1, "after.example");
-    h.until(120, |h| h.store.message(&h.account(), &new[0]).is_some()).await;
+    h.until(120, |h| h.store.message(&h.account(), &new[0]).unwrap().is_some()).await;
     assert_eq!(h.sync.status().pending, 0, "the refused change left the outbox");
     assert_ne!(h.sync.status().state, SyncState::Error { reason: String::new() });
     let r = h.sync.take_rejections();
@@ -1307,7 +1307,7 @@ impl H {
 
     /// (by id, by name): how the row of `id` holds `Fini/Muted`.
     fn muted(&self, id: &str) -> (bool, bool) {
-        let (names, row) = (self.store.label_names(&self.account()), self.cached_labels(id));
+        let (names, row) = (self.store.label_names(&self.account()).unwrap(), self.cached_labels(id));
         (row.iter().any(|l| names.get(l).is_some_and(|n| n == MUTED)), row.iter().any(|l| l == MUTED))
     }
 }
@@ -1389,19 +1389,19 @@ async fn tri_48_rows_are_marked_as_checked_per_account_and_only_with_the_ids_kno
     let mut h = harness().await;
     h.until(60, |h| h.sync.status().state == SyncState::Ok).await;
     let (pat, other) = (h.account(), AccountId::new("other"));
-    let mut row = h.store.messages(&pat)[0].clone();
+    let mut row = h.store.messages(&pat).unwrap().messages[0].clone();
     let id = row.provider_message_id.clone();
     row.mailboxes.insert(MUTED).unwrap();
     for a in [&pat, &other] {
         h.store.put_message(a, row.clone());
         h.store.save_state(a, MARK, None).unwrap();
     }
-    let mut names = h.store.label_names(&pat);
+    let mut names = h.store.label_names(&pat).unwrap();
     names.insert("Label_77".into(), MUTED.into());
     h.store.set_label_names(&pat, names.clone());
     h.mock.go_offline();
     let state = |h: &H, a: &AccountId| {
-        let m = h.store.message(a, &id).unwrap().mailboxes;
+        let m = h.store.message(a, &id).unwrap().unwrap().mailboxes;
         (m.contains("Label_77"), m.contains(MUTED), h.store.saved_state(a, MARK).unwrap().is_some())
     };
     for known in [false, true] {
@@ -1416,4 +1416,345 @@ async fn tri_48_rows_are_marked_as_checked_per_account_and_only_with_the_ids_kno
         assert_eq!(state(&h, &pat), (true, false, true), "{known}");
         assert_eq!(state(&h, &other), (known, !known, known));
     }
+}
+
+// ---------------------------------------------------------------- D250
+
+impl H {
+    /// Every read of a key for which `bad` holds fails, until this is called with `None`.
+    fn unreadable(&self, bad: Option<&'static str>, id: &str) {
+        let key = bad.map(|b| format!("{b}{id}"));
+        self.store.fail_reads(key.map(|key| Arc::new(move |k: &str| k == key) as fini_sync::store::ReadFails));
+    }
+
+    /// The rows are what Gmail has.
+    fn same_as_gmail(&self, ids: &[String], at: &str) {
+        for id in ids {
+            let there: Vec<String> = self.mock.labels_of(id).into_iter().collect();
+            assert_eq!(self.cached_labels(id), there, "{at}: {id}");
+        }
+    }
+
+    fn lists(&self) -> usize {
+        self.mock.count("GET", "/messages")
+    }
+}
+
+/// Whichever read fails once in rounds with new mail, a star, a deletion and a change of the
+/// user's: nothing of it is lost, no mail is announced twice and no first sync begins.
+#[tokio::test]
+async fn prv_12_a_read_that_fails_once_loses_nothing() {
+    let (mut n, mut failed) = (0, true);
+    while failed {
+        n += 1;
+        let (mut h, ids) = away(6).await;
+        h.run(40).await;
+        h.sync.take_new_mail();
+        let lists = h.lists();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        h.store.fail_reads(Some(Arc::new(move |k| !k.starts_with("write/") && count.fetch_add(1, Ordering::SeqCst) + 1 == n)));
+        h.mock.external_modify(&ids[0], &["STARRED"], &["UNREAD"]);
+        h.mock.external_delete(&ids[1]);
+        let new = h.mock.add_synthetic(1, "new.example").remove(0);
+        h.sync.apply_local(vec![h.done(&ids[2])]);
+        h.run(130).await;
+        h.store.fail_reads(None);
+        failed = reads.load(Ordering::SeqCst) >= n;
+        let at = format!("read {n}");
+        h.run(1).await;
+        let mut all = vec![new.clone()];
+        all.extend(ids.iter().filter(|id| **id != ids[1]).cloned());
+        h.same_as_gmail(&all, &at);
+        assert!(!h.mock.labels_of(&ids[2]).contains("INBOX"), "{at}: the change was sent");
+        // A round that ended reads the same history again: the app takes the ids as a set.
+        let told: std::collections::BTreeSet<String> = h.sync.take_removed().into_iter().collect();
+        assert!(!h.held(&ids[1]) && told.into_iter().eq([ids[1].clone()]), "{at}: the deletion");
+        assert!(!h.sync.is_gone(&ids[1]), "{at}: and nothing of it is left");
+        assert_eq!(h.sync.take_new_mail(), [new], "{at}: announced once");
+        assert!(h.sync.waiting().unwrap().is_empty() && h.unlisted().is_empty(), "{at}: nothing left to do");
+        assert_eq!(h.lists(), lists, "{at}: no sync from the start");
+        assert_eq!(h.sync.status().state, SyncState::Ok, "{at}");
+        if n > 400 {
+            break;
+        }
+    }
+    assert!((30..400).contains(&n), "{n} reads tried");
+}
+
+/// What Gmail says and the user does about a message that can't be read is kept over a
+/// relaunch, and done when it can be read.
+#[tokio::test]
+async fn prv_12_a_message_that_cannot_be_read_is_brought_up_to_date_later() {
+    for relaunch in [false, true] {
+        let (mut h, ids) = away(6).await;
+        h.run(40).await;
+        h.sync.take_new_mail();
+        let (bad, lost) = (ids[0].clone(), ids[1].clone());
+        let keys = [format!("msg/{bad}"), format!("msg/{lost}"), format!("write/{bad}"), format!("write/{lost}")];
+        h.store.fail_reads(Some(Arc::new(move |k| keys.iter().any(|x| x == k))));
+        h.mock.external_modify(&bad, &["STARRED"], &[]);
+        h.mock.external_delete(&lost);
+        h.run(40).await;
+        h.sync.apply_local(vec![h.done(&bad)]);
+        h.run(40).await;
+        assert!(!h.mock.labels_of(&bad).contains("INBOX"), "the change was sent, without the row");
+        assert_eq!(h.sync.status().state, SyncState::Ok);
+        assert_eq!(h.sync.take_removed(), [lost.clone()], "the window is told at once");
+        assert!(h.sync.is_gone(&lost) && !h.sync.is_gone(&bad));
+        assert_eq!(h.unlisted(), [bad.clone()]);
+        let asked = h.asked(&bad);
+        h.run(200).await;
+        assert_eq!(h.asked(&bad), asked, "not asked while the answer can't be saved");
+        if relaunch {
+            h.relaunched();
+            h.run(2).await;
+            assert!(h.sync.is_gone(&lost), "known after a relaunch");
+        }
+        h.store.fail_reads(None);
+        h.run(130).await;
+        h.same_as_gmail(&[bad.clone()], "can be read again");
+        assert!(!h.held(&lost) && !h.sync.is_gone(&lost));
+        assert!(h.unlisted().is_empty());
+        assert!(h.sync.take_new_mail().is_empty(), "neither is new");
+        assert_eq!(h.store.saved_state(&h.account(), "resync/gone").unwrap(), None);
+    }
+}
+
+/// While the cursor, the outbox or the progress can't be read: no sync from the start and no
+/// error of Gmail's. One round shows nothing; from the second the account says that Fini
+/// couldn't sync it, and it goes on by itself.
+#[tokio::test]
+async fn prv_12_a_cursor_that_cannot_be_read_starts_no_first_sync() {
+    for key in ["cursor", "full_sync", "outbox"] {
+        for relaunch in [false, true] {
+            let (mut h, ids) = away(4).await;
+            h.run(40).await;
+            h.sync.take_new_mail();
+            let lists = h.lists();
+            h.unreadable(Some(key), "");
+            if relaunch {
+                h.relaunched();
+            }
+            h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+            let new = h.mock.add_synthetic(1, "new.example").remove(0);
+            let before = h.sync.status().state.clone();
+            let mut rounds = 0;
+            while rounds < 1 {
+                rounds += h.run(1).await.len();
+            }
+            assert_eq!(h.sync.status().state, before, "{key}: one bad moment shows nothing");
+            rounds += h.run(95).await.len();
+            assert!((3..=5).contains(&rounds), "{key}: {rounds} rounds");
+            assert!(matches!(h.sync.status().state, SyncState::Stopped { .. }), "{key}: {:?}", h.sync.status().state);
+            assert_eq!(h.lists(), lists, "{key}: no sync from the start");
+            assert!(!h.held(&new), "{key}: nothing is taken in");
+            h.unreadable(None, "");
+            h.run(65).await;
+            h.same_as_gmail(&[ids[0].clone(), new.clone()], key);
+            assert_eq!(h.sync.take_new_mail(), [new], "{key}");
+            assert_eq!((h.lists(), &h.sync.status().state), (lists, &SyncState::Ok), "{key}");
+        }
+    }
+}
+
+/// Label names that can't be read are asked for once and kept while Fini runs: the account
+/// goes on.
+#[tokio::test]
+async fn prv_12_label_names_that_cannot_be_read_are_asked_for() {
+    let (mut h, ids) = away(4).await;
+    h.run(40).await;
+    h.sync.take_new_mail();
+    let (lists, names) = (h.lists(), h.store.label_names(&h.account()).unwrap());
+    h.unreadable(Some("labels"), "");
+    h.relaunched();
+    let asked = h.mock.count("GET", "/labels");
+    h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+    let new = h.mock.add_synthetic(1, "new.example").remove(0);
+    h.run(95).await;
+    assert_eq!(h.mock.count("GET", "/labels"), asked + 1, "once");
+    assert_eq!(h.store.label_names(&h.account()).unwrap(), names);
+    h.same_as_gmail(&[ids[0].clone(), new.clone()], "goes on");
+    assert_eq!(h.sync.take_new_mail(), [new]);
+    assert_eq!((h.lists(), &h.sync.status().state), (lists, &SyncState::Ok));
+}
+
+/// A row that is read and not understood, another version's, is there: it is not new mail,
+/// and it is asked for when something changes in it.
+#[tokio::test]
+async fn prv_12_a_row_that_is_not_understood_is_asked_for_again() {
+    let (mut h, ids) = away(4).await;
+    h.run(40).await;
+    h.sync.take_new_mail();
+    h.unreadable(Some("old/"), &ids[0]);
+    h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+    let asked = h.asked(&ids[0]);
+    h.run(100).await;
+    assert_eq!(h.asked(&ids[0]), asked + 1);
+    h.unreadable(None, "");
+    h.same_as_gmail(&ids[..1], "the answer replaced it");
+    assert!(h.sync.take_new_mail().is_empty() && h.unlisted().is_empty());
+}
+
+/// In the store on disk: what is not understood counts as not there, a waiting change that
+/// is not understood stays in its place while the others go on, and names on a damaged page
+/// are kept while the store is open.
+#[test]
+fn prv_12_the_store_tells_not_understood_from_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secrets = fini_core::secret::MemorySecretStore::new();
+    let paths = || fini_store::StorePaths { data_dir: tmp.path().join("d"), cache_dir: tmp.path().join("c") };
+    let open = || fini_store::Store::open(paths(), &secrets).unwrap();
+    let a = AccountId::new("pat");
+    let s = open();
+    for key in ["sync.cursor", "sync.full_sync", "sync.labels", "sync.msg:x"] {
+        s.put_state(&a, key, b"[from another version").unwrap();
+    }
+    assert!(matches!((s.cursor(&a), s.full_sync(&a), SyncStore::message(&s, &a, "x")), (Ok(None), Ok(None), Ok(None))));
+    assert_eq!(s.held(&a, "x"), Ok(true));
+    // Of the names it says so: without them mail would be loaded without its class.
+    assert!(s.label_names(&a).is_err());
+    s.set_label_names(&a, Default::default());
+    assert_eq!(s.label_names(&a), Ok(Default::default()), "asked for");
+    assert!(s.messages(&a).unwrap().incomplete);
+    let op = |id: &str| fini_sync::store::QueuedOp { op: LabelOp { message_ids: vec![id.into()], add: vec!["STARRED".into()], remove: vec![] }, unchanged: vec![], refused: None };
+    s.enqueue(&a, op("m1"));
+    s.outbox_push(&a, b"[from another version", 0).unwrap();
+    s.enqueue(&a, op("m2"));
+    let known: Vec<String> = SyncStore::outbox(&s, &a).unwrap().into_iter().flat_map(|e| e.queued.op.message_ids).collect();
+    assert_eq!((known, fini_store::Store::outbox(&s, &a).unwrap().len()), (vec!["m1".to_string(), "m2".into()], 3));
+
+    let names = std::collections::HashMap::from([("Label_1".to_string(), "Work".to_string())]);
+    s.put_states(&a, (0..40).map(|i| (format!("other{i:02}"), Some(vec![b'x'; 900]))).collect()).unwrap();
+    s.put_state(&a, "sync.labels", &[&serde_json::to_vec(&names).unwrap()[..], &[b' '; 3000]].concat()).unwrap();
+    let pages: Vec<usize> = s.read(|c| Ok(c.prepare("SELECT pageno FROM dbstat WHERE name='account_state' AND pagetype='leaf'")?.query_map([], |r| r.get::<_, i64>(0))?.map(|p| p.unwrap() as usize).collect())).unwrap();
+    drop(s);
+    let flip = |page: usize| {
+        let mut b = std::fs::read(paths().db()).unwrap();
+        b[(page - 1) * 4096 + 2000] ^= 0xff;
+        std::fs::write(paths().db(), b).unwrap();
+    };
+    let page = pages.into_iter().find(|p| {
+        flip(*p);
+        let bad = open().label_names(&a).is_err();
+        if !bad {
+            flip(*p);
+        }
+        bad
+    });
+    let page = page.expect("the page of the names");
+    let s = open();
+    assert!(s.label_names(&a).is_err());
+    let newer = std::collections::HashMap::from([("Label_1".to_string(), "Office".to_string())]);
+    s.set_label_names(&a, newer.clone());
+    assert_eq!(s.label_names(&a), Ok(newer), "kept");
+    drop(s);
+    assert!(open().label_names(&a).is_err(), "only while it is open");
+    flip(page);
+    assert_eq!(open().label_names(&a), Ok(names));
+}
+
+/// Label names that can't be saved are kept until Fini quits, also where the store can
+/// still be read: with what is there not understood, or older.
+#[test]
+fn prv_12_label_names_that_cannot_be_saved_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secrets = fini_core::secret::MemorySecretStore::new();
+    let paths = || fini_store::StorePaths { data_dir: tmp.path().join("d"), cache_dir: tmp.path().join("c") };
+    let open = || fini_store::Store::open(paths(), &secrets);
+    let a = AccountId::new("pat");
+    let older = std::collections::HashMap::from([("Label_1".to_string(), "Work".to_string())]);
+    // So many that they need the store's free pages.
+    let newer: std::collections::HashMap<String, String> = (0..2000).map(|i| (format!("Label_{i}"), format!("Name {i}"))).collect();
+    for understood in [false, true] {
+        let s = open().unwrap();
+        s.put_state(&a, "big", &[b'x'; 200_000]).unwrap();
+        let stored = if understood { serde_json::to_vec(&older).unwrap() } else { b"[from another version".to_vec() };
+        s.put_state(&a, "sync.labels", &stored).unwrap();
+        s.delete_state(&a, "big").unwrap();
+        drop(s);
+        let whole = std::fs::read(paths().db()).unwrap();
+        // The first free page is damaged: what is there can be read, and nothing is saved.
+        let damaged = (1..whole.len() / 4096).find(|page| {
+            let mut b = whole.clone();
+            b[page * 4096 + 2000] ^= 0xff;
+            std::fs::write(paths().db(), &b).unwrap();
+            let fails = open().is_ok_and(|s| s.get_state(&a, "sync.labels").is_ok_and(|v| v.is_some()) && s.put_state(&a, "big", &[b'x'; 50_000]).is_err());
+            std::fs::write(paths().db(), if fails { &b } else { &whole }).unwrap();
+            fails
+        });
+        assert!(damaged.is_some(), "a page that only writing needs");
+        let s = open().unwrap();
+        assert_eq!(s.label_names(&a).ok(), understood.then(|| older.clone()));
+        s.set_label_names(&a, newer.clone());
+        assert_eq!(s.get_state(&a, "sync.labels").unwrap(), Some(stored), "not saved");
+        assert_eq!(s.label_names(&a), Ok(newer.clone()), "kept, understood {understood}");
+        drop(s);
+        std::fs::write(paths().db(), &whole).unwrap();
+        let s = open().unwrap();
+        s.set_label_names(&a, newer.clone());
+        drop(s);
+        assert_eq!(open().unwrap().label_names(&a), Ok(newer.clone()), "saved");
+    }
+}
+
+/// The history says a change once. What it says of a message that can't be read is saved
+/// before the cursor moves on: a stop in between loses nothing.
+#[tokio::test]
+async fn prv_12_a_change_to_unreadable_mail_is_saved_before_the_cursor() {
+    use futures::FutureExt as _;
+    let (mut h, ids) = away(4).await;
+    h.run(40).await;
+    let cursor = h.store.cursor(&h.account()).unwrap();
+    let keys = [format!("msg/{}", ids[0]), format!("write/{}", ids[0])];
+    h.store.fail_reads(Some(Arc::new(move |k| keys.iter().any(|x| x == k))));
+    h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+    h.store.panic_in(Some("save_states"));
+    h.clock.advance(DEFAULT_POLL_MS);
+    let stopped = std::panic::AssertUnwindSafe(h.sync.tick()).catch_unwind().await;
+    assert!(stopped.is_err(), "it stopped while it saved");
+    h.store.panic_in(None);
+    assert_eq!(h.store.cursor(&h.account()).unwrap(), cursor);
+    h.relaunched();
+    h.run(40).await;
+    assert_ne!(h.store.cursor(&h.account()).unwrap(), cursor);
+    h.store.fail_reads(None);
+    h.run(130).await;
+    h.same_as_gmail(&ids[..1], "after a stop");
+}
+
+/// A resync does not take a message that can't be read for new, and asks for it later.
+#[tokio::test]
+async fn prv_13_a_resync_knows_mail_that_cannot_be_read() {
+    let (mut h, ids) = away(6).await;
+    h.run(40).await;
+    h.sync.take_new_mail();
+    let keys = [format!("msg/{}", ids[0]), format!("write/{}", ids[0])];
+    h.store.fail_reads(Some(Arc::new(move |k| keys.iter().any(|x| x == k))));
+    h.mock.external_modify(&ids[0], &["STARRED"], &[]);
+    h.back().await;
+    h.run(40).await;
+    assert!(h.sync.take_new_mail().is_empty(), "known mail");
+    assert_eq!(h.unlisted(), [ids[0].clone()]);
+    h.unreadable(None, "");
+    h.run(100).await;
+    h.same_as_gmail(&ids[..1], "can be read again");
+}
+
+/// What is still to be done and can't be read at the start is not written over.
+#[tokio::test]
+async fn prv_13_a_list_that_cannot_be_read_is_kept() {
+    let (mut h, ids) = away(6).await;
+    h.run(40).await;
+    let list = serde_json::to_vec(&ids[..1]).unwrap();
+    h.store.save_state(&h.account(), "resync/unlisted", Some(&list)).unwrap();
+    h.mock.external_delete(&ids[0]);
+    h.unreadable(Some("saved/"), "resync/unlisted");
+    h.relaunched();
+    h.sync.ask_again([ids[1].clone()]);
+    h.run(10).await;
+    h.unreadable(None, "");
+    assert_eq!(h.unlisted(), ids[..1], "as it was");
+    h.run(60).await;
+    assert!(h.asked(&ids[1]) > 0 && !h.held(&ids[0]), "both were asked for");
 }

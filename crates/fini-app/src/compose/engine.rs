@@ -2430,5 +2430,6 @@ pub fn signature_error_kind(e: &ProviderError) -> String {
         ProviderError::Http { status: 403, .. } => "permission refused (HTTP 403)".into(),
         ProviderError::Http { status, .. } => format!("HTTP {status}"),
         ProviderError::CursorExpired | ProviderError::Protocol(_) => "unreadable response".into(),
+        ProviderError::Unreadable(_) => "not read on this Mac".into(),
     }
 }

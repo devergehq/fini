@@ -140,6 +140,8 @@ pub struct Store {
     readers: Mutex<Vec<Connection>>,
     /// The accounts whose list has rows that can't be read.
     damaged: Mutex<std::collections::HashMap<AccountId, damage::Damage>>,
+    /// See [`Store::keep_for_run`].
+    kept: Mutex<std::collections::HashMap<(AccountId, String), Vec<u8>>>,
     /// The log has a failed read.
     told: AtomicBool,
     blobs: BlobCache,
@@ -188,7 +190,7 @@ impl Store {
         let (db, k) = (paths.db(), keys.clone());
         // Not one in place of a file that is gone.
         let open = move || db.exists().then(|| schema::open_keyed(&db, &k)).unwrap_or_else(|| Err(StoreError::Other("the store is gone".into())));
-        Ok(Store { writer: Writer::spawn(conn, Box::new(open)), readers: Mutex::new(vec![]), damaged: Mutex::default(), told: AtomicBool::new(false), blobs, keys, paths, _lock: lock })
+        Ok(Store { writer: Writer::spawn(conn, Box::new(open)), readers: Mutex::new(vec![]), damaged: Mutex::default(), kept: Mutex::default(), told: AtomicBool::new(false), blobs, keys, paths, _lock: lock })
     }
 
     /// For fini-sendd: `Ok(None)` when the app holds the lock, so the

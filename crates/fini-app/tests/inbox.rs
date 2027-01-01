@@ -272,6 +272,10 @@ impl Provider for FakeGmail {
         };
         Ok(ids.iter().filter_map(row).collect())
     }
+    async fn look_up(&self, id: &str) -> ProviderResult<Option<MessageMeta>> {
+        self.check()?;
+        Ok(self.s.lock().unwrap().messages.get(id).map(|m| self.meta(id, m)))
+    }
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
         self.check()?;
         self.raw_order.lock().unwrap().push(id.to_string());
@@ -599,7 +603,7 @@ impl World {
         use fini_sync::SyncStore as _;
         for _ in 0..100 {
             self.tick();
-            if self.accts.iter().all(|a| a.store.full_sync(&a.id).is_none() && a.store.cursor(&a.id).is_some()) {
+            if self.accts.iter().all(|a| a.store.full_sync(&a.id).unwrap().is_none() && a.store.cursor(&a.id).unwrap().is_some()) {
                 return;
             }
         }
@@ -2252,7 +2256,7 @@ fn rdr_29_opened_message_stays_read_through_a_stale_sync_and_is_sent_once(cx: &m
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.remove.iter().any(|l| l == "UNREAD")).count()
+        store.outbox(&AccountId::new("dev")).unwrap().iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.remove.iter().any(|l| l == "UNREAD")).count()
     };
     assert_eq!(queued, 1, "exactly one modify queued for the opened message");
     world.tick();
@@ -2481,7 +2485,7 @@ fn tri_trash_reaches_gmail_and_a_stale_sync_does_not_resurrect_it() {
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.add.iter().any(|l| l == "TRASH")).count()
+        store.outbox(&AccountId::new("dev")).unwrap().iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.add.iter().any(|l| l == "TRASH")).count()
     };
     assert_eq!(queued, 1, "one trash queued for Gmail");
     world.tick();
@@ -3223,7 +3227,7 @@ fn tri_47_block_allow_and_always_for_this_sender_survive_a_relaunch() {
 /// The labels the saved row of message `id` holds, as they are written there.
 fn saved_row(world: &World, id: &str) -> Vec<String> {
     use fini_sync::SyncStore;
-    world.accts[0].store.message(&AccountId::new("me"), id).unwrap().mailboxes.iter().map(|l| l.to_string()).collect()
+    world.accts[0].store.message(&AccountId::new("me"), id).unwrap().unwrap().mailboxes.iter().map(|l| l.to_string()).collect()
 }
 
 /// More syncs than a change made here is laid over what Gmail reports.
@@ -3398,14 +3402,14 @@ fn tri_48_rows_hold_the_labels_id_once_gmail_gave_one() {
     world.tick();
     let me = AccountId::new("me");
     let name = "Fini/Screened Out".to_string();
-    let id = world.accts[0].store.label_names(&me).into_iter().find(|(_, n)| *n == name).unwrap().0;
+    let id = world.accts[0].store.label_names(&me).unwrap().into_iter().find(|(_, n)| *n == name).unwrap().0;
     let has = |world: &World| (saved_row(world, "b1").contains(&id), saved_row(world, "b1").contains(&name));
     assert_eq!(has(&world), (true, false));
 
     let store = world.accts[0].store.clone();
     let mark = "rows/names-checked";
     let by_name = || {
-        let mut row = store.message(&me, "b1").unwrap();
+        let mut row = store.message(&me, "b1").unwrap().unwrap();
         row.mailboxes.remove(&id);
         row.mailboxes.insert(name.clone()).unwrap();
         store.put_message(&me, row);
@@ -3447,14 +3451,14 @@ fn tri_48_a_block_label_taken_off_elsewhere_leaves_blocked_here() {
         let me = AccountId::new("me");
         let out = "Fini/Screened Out".to_string();
         let store = world.accts[0].store.clone();
-        let name_of = |l: &String| store.label_names(&me).get(l).cloned().unwrap_or_else(|| l.clone());
+        let name_of = |l: &String| store.label_names(&me).unwrap().get(l).cloned().unwrap_or_else(|| l.clone());
         for (id, class) in [("n1", "Fini/Notification"), ("i1", "Fini/Important")] {
             assert_eq!(listed_in(&world.hub(), &format!("th-{id}")), vec![View::ScreenedOut]);
             let classes: Vec<_> = saved_row(&world, id).iter().map(name_of).filter(|n| ["Fini/Critical", "Fini/Important", "Fini/Notification", "Fini/Marketing"].contains(&n.as_str())).collect();
             assert_eq!(classes, [class], "{id}");
             if by_name {
-                let lid = store.label_names(&me).into_iter().find(|(_, n)| *n == out).unwrap().0;
-                let mut row = store.message(&me, id).unwrap();
+                let lid = store.label_names(&me).unwrap().into_iter().find(|(_, n)| *n == out).unwrap().0;
+                let mut row = store.message(&me, id).unwrap().unwrap();
                 assert!(row.mailboxes.remove(&lid));
                 row.mailboxes.insert(out.clone()).unwrap();
                 store.put_message(&me, row);
@@ -5572,7 +5576,7 @@ fn a_store_without_its_mail_removes_nothing_from_the_window() {
     let mut w = viewer(&hub);
     w.go(View::Important);
     let id = AccountId::new("dev");
-    for m in world.accts[0].store.messages(&id) {
+    for m in world.accts[0].store.messages(&id).unwrap().messages {
         world.accts[0].store.remove_message(&id, &m.provider_message_id);
     }
     world.tick();
@@ -6869,7 +6873,7 @@ fn tri_24_a_refusal_is_said_once_while_the_outbox_cannot_be_saved() {
         let mut world = World::quiet(&["a", "b"]);
         world.refuse("STARRED");
         world.act("a", TriageAction::ToggleStar);
-        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).len();
+        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).unwrap().len();
         // The answer is saved; what comes after is not.
         world.accts[0].store.fail_outbox_saves(Some(1), panics);
         for pass in 0..5 {
@@ -6921,7 +6925,7 @@ fn tri_24_answers_that_cannot_be_saved_are_asked_for_again() {
         for _ in 0..12 {
             world.tick();
         }
-        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).len()), (2, 0), "panics {panics}: each said once");
+        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).unwrap().len()), (2, 0), "panics {panics}: each said once");
         for id in ["a", "b"] {
             assert_eq!((world.has(id, Label::Starred), world.has(id, Label::Inbox)), (OFF, OFF), "panics {panics}: {id}");
         }
@@ -7225,7 +7229,7 @@ fn prv_41_old_mail_without_a_class_asks_for_no_source() {
     let mut w = two_accounts(|_| {});
     let dev = AccountId::new("dev");
     for n in 0..80 {
-        let mut row = w.accts[0].store.message(&dev, "d0").unwrap();
+        let mut row = w.accts[0].store.message(&dev, "d0").unwrap().unwrap();
         row.provider_message_id = format!("arch{n}");
         row.provider_thread_id = format!("th-arch{n}");
         row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["CATEGORY_UPDATES".to_string()]).unwrap();
@@ -7240,7 +7244,7 @@ fn prv_41_old_mail_without_a_class_asks_for_no_source() {
     }
     // Inbox mail whose class was taken off: "d0" has its source here, "d1" has not.
     for id in ["d0", "d1"] {
-        let mut row = w.accts[0].store.message(&dev, id).unwrap();
+        let mut row = w.accts[0].store.message(&dev, id).unwrap().unwrap();
         row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["INBOX".to_string()]).unwrap();
         w.accts[0].store.put_message(&dev, row);
         w.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().labels = ["INBOX".to_string()].into();
@@ -7507,7 +7511,7 @@ fn prv_12_removing_and_connecting_again_wait_for_the_turn() {
         w.tick();
     }
     assert!(w.listed("dev-0"));
-    assert!(fini_sync::SyncStore::message(&*store, &dev, "dev-0").is_some(), "in its new store");
+    assert!(fini_sync::SyncStore::message(&*store, &dev, "dev-0").unwrap().is_some(), "in its new store");
     assert_eq!(w.gmail("dev").most_open.load(Ordering::SeqCst), 1);
 }
 
@@ -7748,7 +7752,14 @@ impl OnDisk {
 
     fn quit(&mut self) {
         self.w.integ = Integration::new(Triage::with_defaults());
-        self.store = None;
+        // A write on a thread of its own may still hold the store: the file is whole, and
+        // another launch may open it, when no one does.
+        let Some(store) = self.store.take() else { return };
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while Arc::strong_count(&store) > 1 {
+            assert!(std::time::Instant::now() < until, "someone still holds the store");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn store(&self) -> &fini_store::Store {
@@ -7840,5 +7851,293 @@ fn plt_15_mail_on_a_damaged_page_comes_back_as_known_mail() {
         assert_eq!(news, ["new1", "new2"], "nothing known is announced");
         let now = d.saved();
         assert!(saved.iter().filter(|(k, _)| k.starts_with("triage.labels:")).all(|old| now.contains(old)), "what is saved of it stays");
+    }
+}
+
+/// Which reads fail (`MemorySyncStore::fail_reads`).
+type Fails = Option<fini_sync::store::ReadFails>;
+
+fn these_fail(keys: &[&str]) -> Fails {
+    let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    Some(Arc::new(move |k: &str| keys.iter().any(|x| x == k)))
+}
+
+impl World {
+    /// Six messages, loaded.
+    fn with_mail(local: bool) -> World {
+        let mut w = World::with(&[("me", "ME")], |a| if local { a.account.state_storage = fini_core::account::StateStorage::LocalOnly });
+        for (id, class) in [("a", MailClass::Important), ("b", MailClass::Notification), ("c", MailClass::Marketing), ("d", MailClass::Important), ("e", MailClass::Critical), ("f", MailClass::Important)] {
+            w.deliver("me", id, class);
+        }
+        w.tick_until_synced();
+        w.round();
+        w.round();
+        w
+    }
+
+    fn fails(&self, f: Fails) {
+        self.accts[0].store.fail_reads(f);
+    }
+
+    fn does(&mut self, id: &str, action: TriageAction) {
+        let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+        let now = self.clock_ms();
+        self.hub().triage.lock().unwrap().act(action, &[k], now);
+        self.hub().save_triage();
+    }
+
+    /// A poll, and a tick between two polls: that is when sync asks for single messages.
+    fn round(&mut self) {
+        self.tick();
+        self.clock.advance(1_000);
+        let now = self.clock_ms();
+        self.rt.block_on(self.integ.tick(now));
+    }
+
+    /// As the app quits: what waits is saved first.
+    fn quits(&mut self) {
+        assert!(self.hub().finish_waiting(std::time::Instant::now() + Duration::from_secs(5)));
+        self.relaunch();
+    }
+
+    /// Starred on another device.
+    fn starred_elsewhere(&self, id: &str) {
+        let mut s = self.gmail("me").s.lock().unwrap();
+        s.messages.get_mut(id).unwrap().labels.insert("STARRED".into());
+        s.hid += 1;
+        let h = s.hid;
+        s.history.push((h, Change::LabelsAdded { provider_message_id: id.into(), mailbox_ids: vec!["STARRED".into()] }));
+    }
+
+    /// Each message in the window, with its labels there and at Gmail.
+    fn everything(&self) -> BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> {
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let of = |m: &fini_core::Message| m.labels.iter().map(Label::name).collect();
+        t.inbox.messages().map(|(k, m)| (k.message.to_string(), (of(m), self.gmail("me").label_names(k.message.as_str())))).collect()
+    }
+
+    fn announced(&self) -> Vec<String> {
+        self.notes.0.lock().unwrap().iter().map(|n| n.message.to_string()).collect()
+    }
+}
+
+/// Changes of the user's, changes elsewhere, new mail and a deletion, with a quit while
+/// one change still waits. What all of it comes to.
+fn a_day(local: bool, fails: Fails) -> (BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, Vec<String>) {
+    let mut w = World::with_mail(local);
+    let told = w.announced().len();
+    w.fails(fails);
+    w.does("a", TriageAction::ToggleStar);
+    w.starred_elsewhere("b");
+    w.gmail("me").erase("f");
+    w.deliver("me", "new", MailClass::Important);
+    (0..3).for_each(|_| w.round());
+    w.does("c", TriageAction::Done);
+    let mut news = w.announced().split_off(told);
+    w.quits();
+    (0..5).for_each(|_| w.round());
+    w.fails(None);
+    (0..3).for_each(|_| w.round());
+    news.extend(w.announced());
+    (w.everything(), news)
+}
+
+/// Whichever read fails once, before or after a relaunch, the day ends the same.
+#[test]
+fn plt_15_a_read_that_fails_once_changes_nothing_in_the_window() {
+    let _shared = timing_shared();
+    for local in [false, true] {
+        let want = a_day(local, None);
+        assert_eq!(want.0.len(), 6, "f is gone and there is a new one");
+        assert!(want.0["a"].1.contains("STARRED") && want.0["b"].0.contains("STARRED") && !want.0["c"].1.contains("INBOX"));
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        a_day(local, Some(Arc::new(move |k| !k.starts_with("write/") && c.fetch_add(1, Ordering::SeqCst) == usize::MAX)));
+        let reads = count.load(Ordering::SeqCst);
+        assert!(reads > 100, "{reads}");
+        let one = |n: usize| {
+            let (c, key) = (AtomicUsize::new(0), Arc::new(Mutex::new(String::new())));
+            let k2 = key.clone();
+            let got = a_day(local, Some(Arc::new(move |k| {
+                let hit = !k.starts_with("write/") && c.fetch_add(1, Ordering::SeqCst) == n;
+                if hit {
+                    *k2.lock().unwrap() = k.into();
+                }
+                hit
+            })));
+            assert_eq!(got, want, "local {local}: read {n} of {reads}, {}", key.lock().unwrap());
+        };
+        std::thread::scope(|s| (0..4).for_each(|t| drop(s.spawn(move || (t..reads).step_by(4).for_each(one)))));
+    }
+}
+
+/// Without the label names nothing is loaded: mail would come without its class, and mail
+/// in the Screener or snoozed would look as if it were not. They are asked for, and then it
+/// is loaded, though they still can't be read. While the list can't be read, the account
+/// says that Fini couldn't sync it.
+#[test]
+fn plt_15_mail_waits_for_the_label_names() {
+    for key in ["labels", "messages"] {
+        let mut w = World::with_mail(false);
+        let want = w.everything();
+        w.fails(these_fail(&[key]));
+        w.gmail("me").offline.store(key == "labels", Ordering::SeqCst);
+        w.quits();
+        (0..4).for_each(|_| w.round());
+        assert!(w.everything().is_empty(), "{key}");
+        assert!(w.announced().is_empty());
+        match w.state("me") {
+            SyncState::Stopped { address } => assert!(key == "messages" && address.contains('@'), "{address}"),
+            s => assert!(key == "labels" && s == SyncState::Offline, "{key}: {s:?}"),
+        }
+        if key == "labels" {
+            w.gmail("me").offline.store(false, Ordering::SeqCst);
+            (0..3).for_each(|_| w.round());
+            assert_eq!(w.everything(), want, "asked for");
+            assert_eq!(w.state("me"), SyncState::Ok);
+        }
+        w.fails(None);
+        (0..3).for_each(|_| w.round());
+        assert_eq!(w.everything(), want, "{key}");
+        assert!(w.announced().is_empty(), "{key}: known mail");
+    }
+}
+
+/// While the outbox can't be read the account says that Fini couldn't sync it, from the
+/// second round on and without a break, until a round works.
+#[test]
+fn plt_15_an_account_that_cannot_be_read_says_so() {
+    for quit in [false, true] {
+        let mut w = World::with_mail(false);
+        w.fails(these_fail(&["outbox"]));
+        if quit {
+            w.quits();
+        }
+        w.round();
+        assert!(!matches!(w.state("me"), SyncState::Stopped { .. }), "one bad moment");
+        w.round();
+        for _ in 0..4 {
+            let SyncState::Stopped { address } = w.state("me") else { panic!("quit {quit}: {:?}", w.state("me")) };
+            assert!(address.contains('@'), "{address}");
+            w.round();
+        }
+        assert_eq!(w.everything().len(), 6, "its mail is there");
+        w.fails(None);
+        w.round();
+        w.round();
+        assert_eq!(w.state("me"), SyncState::Ok, "quit {quit}");
+    }
+}
+
+/// An account that goes back to labels at Gmail: what was decided here is handed over,
+/// also for a message that can't be read or is not understood.
+#[test]
+fn plt_15_a_saved_label_of_unreadable_mail_is_handed_over() {
+    let _shared = timing_shared();
+    for (key, quit) in [("msg/l1", false), ("msg/l1", true), ("old/l1", true)] {
+        let mut world = screened_world(|_| {});
+        for id in ["l1", "l2"] {
+            arrive(&mut world, id, &format!("{id}@x.example"));
+        }
+        world.own(Ownership::Client);
+        world.tick();
+        for id in ["l1", "l2"] {
+            decide(&world.hub(), &format!("th-{id}"), &["fini.screener.allow"]);
+        }
+        world.tick();
+        assert_ne!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+        world.fails(these_fail(&[key, "write/l1"]));
+        world.own(Ownership::Mine);
+        (0..4).for_each(|_| world.tick());
+        for id in ["l1", "l2"] {
+            assert_eq!(world.fini_at_gmail(id), ["Fini/Important"], "{key}, quit {quit}: {id}");
+        }
+        if quit {
+            world.quits();
+            world.tick();
+        }
+        world.fails(None);
+        (0..6).for_each(|_| world.round());
+        assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"], "{key}, quit {quit}");
+        assert_eq!(world.lists("l1"), IMPORTANT, "{key}, quit {quit}");
+        assert!(world.label_rows().is_empty(), "{key}, quit {quit}: nothing is owed");
+    }
+    integration::runtime::uninstall();
+}
+
+/// An account made Local only while a decision on a message waits, and the message can't be
+/// read, or its row is not understood: the decision is kept on this Mac.
+#[test]
+fn plt_15_a_waiting_label_of_unreadable_mail_is_kept_once_local_only() {
+    let _shared = timing_shared();
+    for (key, damaged) in [("msg/l1", true), ("old/l1", false)] {
+        let mut world = screened_world(|_| {});
+        arrive(&mut world, "l1", "l1@x.example");
+        let asked = world.fini_asked();
+        world.gmail("me").offline.store(true, Ordering::SeqCst);
+        decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+        world.tick();
+        assert!(world.integ.outbox_len(&AccountId::new("me")) > 0, "it waits");
+        // A row that is not understood can be replaced, by what Gmail says of it.
+        let keys = if damaged { vec![key, "write/l1"] } else { vec![key] };
+        world.fails(these_fail(&keys));
+        world.own_and_die(Ownership::Client);
+        world.tick();
+        assert_eq!(world.integ.outbox_len(&AccountId::new("me")), 0, "{key}: taken out of the outbox");
+        world.gmail("me").offline.store(false, Ordering::SeqCst);
+        (0..3).for_each(|_| world.round());
+        world.fails(None);
+        for launch in 1..3 {
+            world.quits();
+            (0..3).for_each(|_| world.round());
+            assert_eq!(world.lists("l1"), IMPORTANT, "{key}, launch {launch}: the decision holds");
+        }
+        assert_eq!(world.fini_asked(), asked, "{key}: no Fini label is sent");
+    }
+    integration::runtime::uninstall();
+}
+
+/// A change to a message that can't be read is sent all the same, once, also over a quit.
+#[test]
+fn plt_15_a_waiting_change_to_mail_that_cannot_be_read_is_sent() {
+    for quit in [false, true] {
+        let mut w = World::with_mail(false);
+        w.fails(these_fail(&["msg/c", "write/c"]));
+        w.does("c", TriageAction::Done);
+        if quit {
+            w.quits();
+        }
+        (0..5).for_each(|_| w.tick());
+        assert!(!w.gmail("me").label_names("c").contains("INBOX"), "quit {quit}");
+        let sent = w.gmail("me").accepted.lock().unwrap().iter().filter(|op| op.message_ids.contains(&"c".to_string()) && op.remove.contains(&"INBOX".to_string())).count();
+        assert_eq!(sent, 1, "quit {quit}");
+        w.fails(None);
+        (0..6).for_each(|_| w.round());
+        assert!(!w.everything()["c"].0.contains("INBOX"), "quit {quit}");
+    }
+}
+
+/// Mail deleted in Gmail that can't be deleted here leaves the window, and is not back after
+/// a relaunch, whether or not it can be read by then.
+#[test]
+fn plt_15_deleted_mail_that_stays_in_the_store_is_not_shown() {
+    for readable in [false, true] {
+        let mut w = World::with_mail(false);
+        w.fails(these_fail(&["msg/c", "write/c"]));
+        w.gmail("me").erase("c");
+        w.round();
+        w.round();
+        assert!(!w.everything().contains_key("c"));
+        if readable {
+            w.fails(these_fail(&["write/c"]));
+        }
+        w.quits();
+        (0..3).for_each(|_| w.round());
+        assert_eq!(w.everything().len(), 5, "readable {readable}: {:?}", w.everything().keys());
+        w.fails(None);
+        (0..4).for_each(|_| w.round());
+        use fini_sync::SyncStore as _;
+        assert!(!w.accts[0].store.held(&AccountId::new("me"), "c").unwrap(), "deleted when it can be");
     }
 }

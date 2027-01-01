@@ -168,6 +168,8 @@ pub struct Entry {
     /// What went wrong with the last click.
     pub error: Option<String>,
     pub remembered: Remembered,
+    /// What is remembered of it could not be read.
+    pub unread: bool,
     /// The answer on its way was given in the Calendar view: offline it waits.
     pub ask: Option<Ask>,
     pub fold: Fold,
@@ -895,7 +897,10 @@ impl Desk {
 
     /// The invite's entry, its remembered answer read from the store the first time.
     pub fn entry(&mut self, key: &Key) -> &mut Entry {
-        self.entries.entry(key.clone()).or_insert_with(|| Entry { remembered: recall(key), ..Entry::default() })
+        self.entries.entry(key.clone()).or_insert_with(|| {
+            let was = recall(key);
+            Entry { unread: was.is_err(), remembered: was.unwrap_or_default(), ..Entry::default() }
+        })
     }
 
     /// An answer to this meeting, one of its dates or its series, is on its way.
@@ -1113,7 +1118,7 @@ impl Desk {
                         e.remembered.answer = Some(word(answer).into());
                         e.remembered.at_ms = now_ms;
                         e.remembered.start = start;
-                        remember(&key, &e.remembered);
+                        remember(&key, e);
                     }
                     Err(Lookup::Failed(CalendarError::Offline(_))) if ask.is_some() => ask.into_iter().for_each(|a| self.keep(a, now_ms)),
                     Err(l) => {
@@ -1142,7 +1147,7 @@ impl Desk {
                         e.remembered.answer = said(ask.answer).map(|a| word(a).into());
                         (e.remembered.at_ms, e.remembered.start, e.remembered.told) = (now_ms, String::new(), !ev.imported);
                         e.lookup = Lookup::Found(ev);
-                        remember(&key, &e.remembered);
+                        remember(&key, e);
                     }
                     // It goes on waiting for the next good read.
                     Err(Kept::Failed(CalendarError::Offline(_) | CalendarError::Busy { .. })) => answers::unreached(&ask.account),
@@ -1164,7 +1169,7 @@ impl Desk {
                     Ok(ev) => {
                         e.lookup = Lookup::Found(ev);
                         e.remembered.calendar = (calendar != key.account).then(|| calendar.to_string());
-                        remember(&key, &e.remembered);
+                        remember(&key, e);
                     }
                     Err(x) => e.error = Some(format!("{} The event wasn't added.", trouble(&x))),
                 }
@@ -1215,7 +1220,7 @@ impl Desk {
     pub fn mailed(&mut self, key: &Key, a: Answer, send: String) {
         let e = self.entry(key);
         e.remembered.email = Some((send, word(a).into(), false));
-        remember(key, &e.remembered);
+        remember(key, e);
     }
 
     /// Undo took the email back (`sent` false), or it went. An invite not
@@ -1223,7 +1228,7 @@ impl Desk {
     fn mail_ended(&mut self, m: &MailEnd) {
         if let Some((k, e)) = self.entries.iter_mut().find(|(k, e)| k.account == m.account && e.remembered.email_key() == Some(&m.send)) {
             e.remembered.email_ended(m.sent);
-            remember(k, &e.remembered);
+            remember(k, e);
             return;
         }
         let Some(s) = crate::storage::installed() else { return };
@@ -1248,15 +1253,28 @@ struct MailEnd {
     sent: bool,
 }
 
-fn recall(key: &Key) -> Remembered {
-    crate::storage::installed()
-        .and_then(|s| s.store.get_state(&key.account, &key.state()).ok().flatten())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn recall(key: &Key) -> Result<Remembered, fini_store::StoreError> {
+    let Some(s) = crate::storage::installed() else { return Ok(Remembered::default()) };
+    let stored = s.store.get_state(&key.account, &key.state())?;
+    Ok(stored.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
 }
 
-fn remember(key: &Key, r: &Remembered) {
-    put(&key.account, &key.state(), r);
+/// What could not be read before is read first: it is not written over.
+fn remember(key: &Key, e: &mut Entry) {
+    if e.unread {
+        let was = match recall(key) {
+            Ok(was) => was,
+            Err(why) => return tracing::warn!(error = %why, "invite: answer not remembered"),
+        };
+        let r = &mut e.remembered;
+        if r.answer.is_none() {
+            (r.answer, r.at_ms, r.start, r.told) = (was.answer, was.at_ms, was.start, was.told);
+        }
+        r.calendar = r.calendar.take().or(was.calendar);
+        r.email = r.email.take().or(was.email);
+        e.unread = false;
+    }
+    put(&key.account, &key.state(), &e.remembered);
 }
 
 fn put(account: &AccountId, state: &str, r: &Remembered) {

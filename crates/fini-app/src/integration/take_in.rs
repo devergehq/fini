@@ -114,7 +114,7 @@ async fn get(hub: &Arc<Hub>, account: &AccountId, thread: &ThreadId, have: Vec<(
     let inbox = |m: &MessageMeta| m.mailboxes.contains("INBOX");
     // What came a moment ago is new mail, and sync brings it as that: screened
     // and announced. A first sync still on its way brings it as this does.
-    if metas.iter().any(inbox) && store.cursor(account).is_some() {
+    if metas.iter().any(inbox) && !matches!(store.cursor(account), Ok(None)) {
         let (tell, told) = tokio::sync::oneshot::channel();
         hub.looks.lock().unwrap().push((account.clone(), tell));
         hub.request(Cmd::PollAccount(account.clone()));
@@ -148,14 +148,17 @@ async fn get(hub: &Arc<Hub>, account: &AccountId, thread: &ThreadId, have: Vec<(
     let mut verdicts = HashMap::new();
     for m in metas.iter().filter(|m| inbox(m)) {
         let id = &m.provider_message_id;
-        let verdict = match (store.local_auth(account, id), hub.raw.get(&pid, id), dns.clone()) {
+        let verdict = match (store.local_auth(account, id).ok().flatten(), hub.raw.get(&pid, id), dns.clone()) {
             (Some(v), _, _) => Some(v),
             (None, Some(raw), Some(dns)) => tokio::task::spawn_blocking(move || caught_now(|| fini_mime::localauth::verify_at_sync(&raw, &*dns)).ok()).await.ok().flatten(),
             _ => None,
         };
         verdicts.extend(verdict.map(|v| (id.clone(), v)));
     }
-    let names = store.label_names(account);
+    let names = store.label_names(account).map_err(|why| {
+        tracing::error!(account = %account.as_str(), %why, "search: a conversation could not be taken in");
+        Why::Other
+    })?;
     let read = |m: &MessageMeta| read_mail(account, m, &names, hub.raw.get(&pid, &m.provider_message_id).as_deref(), verdicts.get(&m.provider_message_id).cloned());
     // From here on the loop waits for the command, or for the drop.
     let mut taken = TakenIn { hub: hub.clone(), account: account.clone(), mail: vec![], ids: vec![] };
@@ -178,7 +181,7 @@ async fn get(hub: &Arc<Hub>, account: &AccountId, thread: &ThreadId, have: Vec<(
     for (row, r) in rows {
         let id = &row.provider_message_id;
         // Sync may have stored it first, and knows it better.
-        let Some(now) = store.message(account, id) else { return Err(Why::Other) };
+        let Ok(Some(now)) = store.message(account, id) else { return Err(Why::Other) };
         let r = if now == row { r } else { read(&now) };
         if let Some(v) = verdicts.get(id) {
             store.set_local_auth(account, id, v);
