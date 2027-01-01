@@ -1649,19 +1649,7 @@ impl ComposeArea {
                 tick_engine(&w.shared, &eng);
                 true
             }
-            "app.quit" => {
-                let asking = eng.borrow().asking();
-                if !asking.is_empty() {
-                    let mut e = eng.borrow_mut();
-                    e.focus_requests.extend(asking);
-                    drop(e);
-                    crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
-                    return true;
-                }
-                let mut e = eng.borrow_mut();
-                e.save_again();
-                e.ask_to_quit()
-            }
+            "app.quit" => quit::asks(&w.shared, &eng),
             "fini.quit.send_now" => {
                 let released = {
                     let mut e = eng.borrow_mut();

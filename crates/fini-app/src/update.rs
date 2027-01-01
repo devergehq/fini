@@ -162,7 +162,7 @@ pub fn start(cx: &mut App, shared: SharedRef) {
                     Ok(orig) => {
                         tracing::info!(from = %b.display(), to = %orig.display(), "update: leaving App Translocation, relaunching");
                         if std::process::Command::new("/usr/bin/open").arg("-n").arg(&orig).spawn().is_ok() {
-                            cx.quit();
+                            crate::compose::quit::end(cx);
                             return;
                         }
                     }
@@ -285,7 +285,7 @@ pub fn offer_install(cx: &mut App, window: gpui::WindowHandle<MainView>) {
                 InstallDecision::Install => {
                     shared.borrow_mut().update.relaunch = true;
                     tracing::info!(%version, "update: install and relaunch chosen; quitting");
-                    if !crate::compose::quit::quit(cx) {
+                    if !crate::compose::quit::ask(cx) {
                         shared.borrow_mut().update.relaunch = false;
                     }
                 }
