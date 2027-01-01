@@ -198,6 +198,12 @@ pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
         .collect()
 }
 
+/// Whether the file of kept drafts is in use. Not if it can't be read and
+/// can't be set aside either: it stays as it is, for the next start.
+pub fn keeps_drafts(shared: &SharedRef) -> bool {
+    engine(shared).borrow().kept_file.is_some()
+}
+
 /// The name a window's unsaved draft is kept under.
 pub fn kept_key(shared: &SharedRef, host: &HostDraft) -> Option<String> {
     let eng = engine(shared);

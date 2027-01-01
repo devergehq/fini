@@ -1988,3 +1988,23 @@ fn prv_29_connecting_one_account_keeps_the_sign_in_of_another(cx: &mut TestAppCo
     assert!(r.token(), "the sign-in of the account that is connected");
     assert_eq!(SyncStore::saved_state(&*r.store, &second, "sign_in.copy").unwrap(), None, "the note is done with");
 }
+
+/// The words of a removed account leave the file of windows at once. If it can't be written,
+/// the person is told and the mark stays (D264).
+#[gpui::test]
+fn sec_29_a_removal_clears_the_file_of_windows(cx: &mut TestAppContext) {
+    for blocked in [false, true] {
+        let mut r = rig(cx);
+        let dir = r.dir.path().join("settings");
+        crate::accounts::windows_of(&[&r.account]).save(&dir).unwrap();
+        if blocked {
+            std::fs::create_dir_all(dir.join(".windows.json.tmp/x")).unwrap();
+        }
+        r.remove(ADDRESS);
+        assert_eq!(r.said() == format!("Removed {ADDRESS}."), !blocked);
+        let text = std::fs::read_to_string(fini_app::state::session::Session::path_in(&dir)).unwrap();
+        assert_eq!(text.contains("window-"), blocked);
+        accounts::leaving::settle(&r.integ.hub, &r.shared);
+        assert_eq!(r.shared.borrow().settings.removing.len(), blocked as usize, "the mark");
+    }
+}

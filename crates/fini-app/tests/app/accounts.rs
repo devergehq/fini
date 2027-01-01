@@ -632,6 +632,47 @@ async fn sec_29_an_earlier_outbox_goes_with_the_account() {
     }
 }
 
+/// The windows of the last quit: a mail window with a reply and a compose window for each account.
+pub fn windows_of(accounts: &[&AccountId]) -> fini_app::state::session::Session {
+    use fini_app::state::{layout::{Frame, WindowKind}, session::{SavedWindow, Session}};
+    let w = |kind, a: &AccountId| SavedWindow {
+        kind,
+        frame: Frame { x: 0., y: 0., w: 700., h: 600. },
+        view: "Inbox".into(),
+        selection: None,
+        layout: Default::default(),
+        draft_body: Some(format!("window-{a}")),
+        draft_cursor: 0,
+        draft_account: Some(a.to_string()),
+        kept: None,
+        filter: vec![],
+    };
+    Session { windows: accounts.iter().flat_map(|a| [w(WindowKind::Viewer, a), w(WindowKind::Compose, a)]).collect() }
+}
+
+/// A removal finished at a start takes the account's words out of the file of windows too;
+/// if it can't be written, the mark stays for the next start (D264).
+#[tokio::test]
+async fn sec_29_a_finished_removal_clears_the_file_of_windows() {
+    use fini_app::state::session::Session;
+    let mut s = synced().await;
+    s.cut_off(&[]);
+    let (gone, other) = (s.account.clone(), AccountId::new(OTHER));
+    windows_of(&[&gone, &other]).save(&s.dir()).unwrap();
+    let blocked = s.dir().join(".windows.json.tmp/x");
+    std::fs::create_dir_all(&blocked).unwrap();
+    assert_eq!(s.start().left, [gone.clone()], "it can't be written");
+    std::fs::remove_dir_all(blocked.parent().unwrap()).unwrap();
+    assert!(s.start().left.is_empty());
+    let text = std::fs::read_to_string(Session::path_in(&s.dir())).unwrap();
+    assert!(!text.contains(gone.as_str()), "{text}");
+    assert_eq!(text.matches(&format!("window-{other}")).count(), 2);
+    assert_eq!(Session::load(&s.dir()).windows.len(), 3, "the mail window stays, without the reply");
+    // One that can't be read may have its words, and opens nothing.
+    std::fs::write(Session::path_in(&s.dir()), format!("window-{gone}")).unwrap();
+    assert!(s.start().left.is_empty() && !Session::path_in(&s.dir()).exists());
+}
+
 /// Offline at the next start: the token is deleted, and the person is told
 /// that the access is still there.
 #[tokio::test]
