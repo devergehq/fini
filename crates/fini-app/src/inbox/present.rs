@@ -67,7 +67,7 @@ pub const NO_CRITICAL: &str = "No critical mail";
 /// Build one row of `view` from the mailbox.
 pub fn row_view(mb: &Mailbox, view: &View, index: usize, row: &Row) -> RowView {
     let (thread, account, critical) = (&row.thread, &row.account, row.critical_band);
-    let msg = mb.shown_mail(view, thread);
+    let msg = mb.row_mail(view, row);
     let acc = mb.account(account);
     RowView {
         index,

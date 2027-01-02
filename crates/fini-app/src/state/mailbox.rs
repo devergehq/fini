@@ -763,6 +763,28 @@ impl Mailbox {
         fini_core::mail::sender_mail(self.no_drafts(id, there.clone()), own).or_else(|| self.newest_mail_in(id, there))
     }
 
+    /// The message a conversation shows its name and text from, in `view` and
+    /// wherever it is spoken, marked or titled there (decisions.md D244): the
+    /// newest that counts and is not a draft. In Trash and Spam the newest mail
+    /// there; in Drafts the draft; in the Screener's lists the mail whose sender
+    /// Allow and Block mean.
+    pub fn shown_mail(&self, view: &View, id: &ThreadId) -> Option<&Message> {
+        let mail = match view {
+            _ if view.there().is_some() => self.newest_mail_in(id, view.there()),
+            View::Drafts => None,
+            View::Folder { folder, .. } if folder == "Drafts" => None,
+            View::Screener | View::ScreenedOut => self.sender_mail(id, None),
+            _ => self.newest_mail(id),
+        };
+        mail.or_else(|| self.latest(id))
+    }
+
+    /// [`Mailbox::shown_mail`] for a row: one in the Critical band is not the
+    /// Screener's, whatever view it stands in.
+    pub fn row_mail(&self, view: &View, row: &Row) -> Option<&Message> {
+        self.shown_mail(if row.critical_band && matches!(view, View::Screener | View::ScreenedOut) { &View::Critical } else { view }, &row.thread)
+    }
+
     /// This mailbox is what a mirror of `now` would make it.
     pub(crate) fn is_mirror_of(&self, now: &crate::integration::mirror::Shown, marks: &DraftMarks) -> bool {
         self.shown.as_ref() == Some(now) && self.marks.as_ref() == Some(marks) && self.mirrored_at == self.stamp()
@@ -842,12 +864,6 @@ impl Mailbox {
         mail
     }
 
-    /// The message a conversation shows its name and text from, in `view` and
-    /// wherever it is spoken, marked or titled there: the newest that counts.
-    pub fn shown_mail(&self, view: &View, id: &ThreadId) -> Option<&Message> {
-        view.there().and_then(|l| self.newest_mail_in(id, Some(l))).or_else(|| self.latest(id))
-    }
-
     fn has(&self, id: &ThreadId, l: &Label) -> bool {
         self.thread_messages(id).iter().any(|m| m.labels.contains(l))
     }
@@ -903,7 +919,7 @@ impl Mailbox {
     /// The class for display even when done.
     pub fn display_class(&self, id: &ThreadId) -> MailClass {
         self.class(id)
-            .or_else(|| self.latest(id).and_then(|m| class_of(&m.labels)))
+            .or_else(|| self.newest_mail(id).and_then(|m| class_of(&m.labels)))
             .unwrap_or(MailClass::Notification)
     }
 

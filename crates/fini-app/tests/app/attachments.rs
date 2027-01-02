@@ -911,6 +911,35 @@ fn att_27_the_strip_has_the_files_of_the_message_that_counts() {
     }
 }
 
+/// Beside a newer draft the files are the mail's, and the draft's in Drafts (D244).
+/// In the Screener's lists they are the newest mail's, also the person's own.
+#[test]
+fn att_27_the_strip_has_the_files_of_the_mail_beside_a_newer_draft() {
+    use fini_core::label::Label;
+    let (draft, sent) = (Label::Draft, Label::Sent);
+    let cases = [(&draft, View::Inbox, "mail.pdf"), (&draft, View::AllMail, "mail.pdf"), (&draft, View::Drafts, "mine.pdf"), (&draft, View::Screener, "mail.pdf"), (&draft, View::ScreenedOut, "mail.pdf"), (&sent, View::AllMail, "mine.pdf"), (&sent, View::Screener, "mine.pdf"), (&sent, View::ScreenedOut, "mine.pdf")];
+    for (label, view, file) in cases {
+        let mut r = reader(&[("mine.pdf", pdf("1"))]);
+        let cache = r.env.cache(cache::DEFAULT_CAP);
+        cache.put(&mut record("r9", "t1-r1", "mail.pdf", 9), &pdf("2"), NOW).unwrap();
+        let also: &[Label] = match view {
+            View::Screener => &[Label::Screener],
+            View::ScreenedOut => &[Label::ScreenedOut],
+            _ => &[],
+        };
+        let mut mb = Builder::default().account("a", "A", "pat@a.example").thread("a", "t1", "pat@a.example", "Invoice", MailClass::Important, also).at("t1", 2_000).earlier("t1", 1, "Vendor", "billing@vendor.example", "text", 1_000).build();
+        mb.messages.get_mut(&"t1-m1".into()).unwrap().labels = [label.clone()].into();
+        mb.touch();
+        r.w.shared.borrow_mut().mailbox = mb;
+        r.w.go(view.clone());
+        assert_eq!(r.w.rows().len(), 1, "set-up: {label:?}, {view:?}");
+        r.w.focus = Pane::Reader;
+        key(&mut r.w, "tab");
+        let have = att::area(&mut r.w, |a, _| a.strip.records.iter().map(|r| r.filename.clone()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(have, [file], "{label:?}, {view:?}");
+    }
+}
+
 // ---- REQ-ATT-28 ---------------------------------------------------------
 
 #[test]
