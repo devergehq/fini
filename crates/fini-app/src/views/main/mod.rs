@@ -2411,7 +2411,7 @@ impl MainView {
                 // The palette's sheet, with a check mark on the labels that
                 // the conversations have and a dash where only some do (D229).
                 let empty = l.query.text.is_empty();
-                let query = if empty { "Label as…".to_string() } else { l.query.text.clone() };
+                let query = if empty { l.title().to_string() } else { l.query.text.clone() };
                 let mut list = div().debug_selector(|| "label-rows".into()).flex_none().flex().flex_col().p(px(6.));
                 for (i, name, on) in l.visible() {
                     let state = match on {
@@ -2455,7 +2455,7 @@ impl MainView {
                     .id("overlay")
                     .debug_selector(|| "label-list".into())
                     .role(Role::Dialog)
-                    .aria_label("Label as…")
+                    .aria_label(l.title())
                     .w(px(600.))
                     .rounded(px(RADIUS_POPOVER))
                     .bg(h(t, "bg.raised"))
@@ -2470,7 +2470,7 @@ impl MainView {
                             .id("label-query")
                             .debug_selector(|| "label-query".into())
                             .role(Role::SearchInput)
-                            .aria_label("Label as…")
+                            .aria_label(l.title())
                             .h(px(46.))
                             .flex_none()
                             .flex()

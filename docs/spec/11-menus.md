@@ -340,7 +340,7 @@ The order follows the design frame Context Menus — Message Row (D150): open fi
 | Star / Unstar | `fini.star` | `S` | |
 | Mark as Read / Unread | `fini.toggle_read` | `⇧U` | |
 | Mute | `fini.mute` | `⇧M` | |
-| Move to ▸ (recent five, then "Other…") | `fini.move` | `V` | |
+| Move to… (opens the Label list, REQ-TRI-52) | `fini.move` | `V` | |
 | Label… (opens the Label list, REQ-TRI-51) | `fini.label` | `L` | |
 | — | | | |
 | Reply / Reply All / Forward | `fini.reply` / `reply_all` / `forward` | `R` / `A` / `F` | *single* only |
@@ -514,7 +514,7 @@ Every ⌘ shortcut, single key and chord in this file is a binding in 09's table
   Acceptance: Press `E` on a thread, open the Edit menu: the item reads "Undo Done"; choosing it returns the thread to the inbox in Gmail.
 - **REQ-MNU-07** Send exists only in the Message menu and compose context and is never exposed as an MCP tool or palette command callable by an agent.
   Acceptance: The MCP `tools/list` response contains no send, forward or redirect tool, and the Send action's handler rejects any invocation whose origin is not a human UI event.
-- **REQ-MNU-08** Items for unshipped features (Snooze, Snoozed, Send Later, Redirect, Empty Trash, Empty Spam) are absent from menus, the palette and context menus until their feature flag is enabled. So are the commands with nothing behind them yet: Pause Agents, Quit and Keep Windows, Print, Save As, All Headers, Go to Label or View, Mark All as Read in View, Edit Saved Searches, Rules, Create Rule, Account ▸ Full Resync and Pause Sync, Forward as Attachment, Move to, Unsubscribe, the four Agent Draft items, Quote Level, Find in a draft, the spelling panel and Check Document Now, Message Viewer, Agent Activity, the attachment strip's layout, source and duplicates keys, and all of Help but Keyboard Shortcuts and the phone help. They are absent from the shortcut list and the footer too, and their keys do nothing. Each comes back when it works.
+- **REQ-MNU-08** Items for unshipped features (Snooze, Snoozed, Send Later, Redirect, Empty Trash, Empty Spam) are absent from menus, the palette and context menus until their feature flag is enabled. So are the commands with nothing behind them yet: Pause Agents, Quit and Keep Windows, Print, Save As, All Headers, Go to Label or View, Mark All as Read in View, Edit Saved Searches, Rules, Create Rule, Account ▸ Full Resync and Pause Sync, Forward as Attachment, Unsubscribe, the four Agent Draft items, Quote Level, Find in a draft, the spelling panel and Check Document Now, Message Viewer, Agent Activity, the attachment strip's layout, source and duplicates keys, and all of Help but Keyboard Shortcuts and the phone help. They are absent from the shortcut list and the footer too, and their keys do nothing. Each comes back when it works.
   Acceptance: In an MVP build, searching the menu tree and the palette for "Snooze" and "Send Later" returns no results.
 - **REQ-MNU-09** The Dock menu offers New Message, New Viewer Window, Sync All Accounts, Go Offline/Online, Pause/Resume Agents (hidden until a pause works, REQ-KEY-31), and one line per account in an error or auth-expired state. Its items work with Fini in the background and with no window open (D252).
   Acceptance: With the Acme token revoked, right-clicking the Dock icon shows "Acme: sign-in expired", and clicking it opens the Acme OAuth flow.

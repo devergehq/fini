@@ -1871,7 +1871,10 @@ fn change_name(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> &'static str 
         (true, false) if only(remove, Label::Inbox) => "Done",
         _ if add.contains(&Label::Trash) => "Move to Trash",
         _ if add.contains(&Label::Spam) => "Report Spam",
-        _ if add.iter().chain(remove).any(is_own) => "Label",
+        _ if add.iter().chain(remove).any(is_own) => match add.contains(&Label::Inbox) || remove.contains(&Label::Inbox) {
+            true => "Move",
+            false => "Label",
+        },
         _ => "the change",
     }
 }

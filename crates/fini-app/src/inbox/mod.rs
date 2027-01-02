@@ -133,16 +133,17 @@ pub fn to_inbox(view: &View) -> TriageAction {
     view.there().map_or(TriageAction::MoveToInbox, TriageAction::MoveToInboxFrom)
 }
 
-/// What the Label list runs, with the label's name.
+/// What the Label list and Move to… run, with the label's name.
 const LABEL_ON: &str = "fini.label.on";
 const LABEL_OFF: &str = "fini.label.off";
+const MOVE_TO: &str = "fini.move.to";
 
 /// The commands that act on conversations.
-const ON_THREADS: [&str; 19] = [
+const ON_THREADS: [&str; 20] = [
     "fini.done", "fini.undone", "fini.star", "fini.mute", "fini.toggle_read", "fini.trash", "fini.spam", "fini.classify.critical",
     "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
     "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
-    LABEL_ON, LABEL_OFF,
+    LABEL_ON, LABEL_OFF, MOVE_TO,
 ];
 
 /// Run a triage command against the hub. Returns `None` when the command is
@@ -171,7 +172,7 @@ fn run_for(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>, targets
 #[allow(clippy::too_many_arguments)]
 fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &[ThreadKey], cmd: &str, arg: Option<&str>, view: &View, later: bool) -> Option<bool> {
     let now = now_ms(w);
-    const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam", "fini.screener.block"];
+    const TAKE_AWAY: [&str; 6] = ["fini.done", MOVE_TO, "fini.mute", "fini.trash", "fini.spam", "fini.screener.block"];
     if ON_THREADS.contains(&cmd) && keys.is_empty() {
         return Some(true);
     }
@@ -195,6 +196,7 @@ fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &
         "fini.trash" => Some(t.act(TriageAction::Trash, keys, now)),
         "fini.spam" => Some(t.act(TriageAction::Spam, keys, now)),
         LABEL_ON => Some(t.act(TriageAction::AddLabel(arg?.into()), keys, now)),
+        MOVE_TO => Some(t.act(TriageAction::Move(arg?.into()), keys, now)),
         LABEL_OFF => Some(t.act(TriageAction::RemoveLabel(arg?.into()), keys, now)),
         "fini.toggle_read" => {
             let unread = keys.iter().any(|k| t.inbox.is_unread(k));
@@ -416,8 +418,8 @@ impl Area for InboxArea {
             return true;
         }
         let Some(hub) = live_hub() else { return false };
-        if cmd == "fini.label" {
-            labels::open(w);
+        if matches!(cmd, "fini.label" | "fini.move") {
+            labels::open(w, cmd == "fini.move");
             return true;
         }
         if cmd == "fini.reauth_account" {

@@ -1545,6 +1545,7 @@ pub fn action_name(a: &TriageAction) -> String {
         TriageAction::Trash => "Move to Trash".into(),
         TriageAction::Spam => "Report Spam".into(),
         TriageAction::AddLabel(_) | TriageAction::RemoveLabel(_) => "Label".into(),
+        TriageAction::Move(_) => "Move".into(),
     }
 }
 
