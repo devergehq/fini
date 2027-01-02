@@ -435,7 +435,7 @@ fn win_05_win_20_windows_restore_with_layout_and_content() {
     let c = WindowModel::compose_window(shared.clone(), d);
     let f = |x| Frame { x, y: 100.0, w: 1280.0, h: 800.0 };
     let session = Session { windows: vec![v1.saved(f(0.0)), v2.saved(f(2000.0)), c.saved(f(100.0))] };
-    let dir = std::env::temp_dir().join(format!("fini-win20-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-win20-{}", std::process::id()));
     session.save(&dir).unwrap();
     let back = Session::load(&dir);
     assert_eq!(back, session);

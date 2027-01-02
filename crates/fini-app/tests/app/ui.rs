@@ -302,7 +302,7 @@ fn cmp_22_cmd_v_pastes_image_inline_and_attach_uses_file_picker(cx: &mut TestApp
     assert_eq!(atts.len(), 1, "{atts:?}");
     assert!(atts[0].1.is_some() && atts[0].0 == "image.png", "inline part: {atts:?}");
     // Attach… with no paths asks the picker; the chosen file is attached.
-    let file = std::env::temp_dir().join(format!("fini-cmp22-{}.txt", std::process::id()));
+    let file = crate::scratch::dir().join(format!("fini-cmp22-{}.txt", std::process::id()));
     std::fs::write(&file, b"notes").unwrap();
     let (f2, asked) = (file.clone(), Rc::new(std::cell::Cell::new(0)));
     let a2 = asked.clone();

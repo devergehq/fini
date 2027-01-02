@@ -71,7 +71,8 @@ pub fn install(hub: Arc<Hub>) {
 }
 
 pub fn uninstall() {
-    HUB.with(|h| *h.borrow_mut() = None);
+    // As the thread ends it may be gone already.
+    let _ = HUB.try_with(|h| h.borrow_mut().take());
 }
 
 /// The installed hub, if the integration is running.

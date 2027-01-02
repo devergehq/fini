@@ -43,7 +43,7 @@ fn render_with(frame: &str, scene: &str, dark: bool, window: &str, w: f32, h: f3
     cx.update(|cx| fini_app::app::init(cx, s2));
     let handle: gpui::AnyWindowHandle = match window {
         "settings" => {
-            let dir = std::env::temp_dir().join(format!("fini-pixels-{frame}-{}", std::process::id()));
+            let dir = crate::scratch::dir().join(format!("fini-pixels-{frame}-{}", std::process::id()));
             std::fs::remove_dir_all(&dir).ok();
             std::fs::create_dir_all(&dir).unwrap();
             shared.borrow().settings.save(&dir).unwrap();
@@ -395,7 +395,7 @@ fn settings_shot_with(
     let shared = fini_app::design_capture::shared("settings-compose", dark);
     let s2 = shared.clone();
     cx.update(|cx| fini_app::app::init(cx, s2));
-    let dir = std::env::temp_dir().join(format!("fini-shots-{name}-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-shots-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     seed(&mut shared.borrow_mut().settings, &dir);
@@ -502,7 +502,7 @@ fn shots_compose_signature() {
         let shared = fini_app::design_capture::shared("compose", dark);
         let s2 = shared.clone();
         cx.update(|cx| fini_app::app::init(cx, s2));
-        let dir = std::env::temp_dir().join(format!("fini-shots-compose-sig-{mode}-{}", std::process::id()));
+        let dir = crate::scratch::dir().join(format!("fini-shots-compose-sig-{mode}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         {

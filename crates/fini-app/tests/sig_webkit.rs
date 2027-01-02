@@ -53,13 +53,13 @@ mod mac {
         web: Rc<WebEditor>,
         ed: RefCell<SigEditor>,
         logo: String,
+        files: tempfile::TempDir,
     }
 
     impl Page {
         fn open(dark: bool, html: &str) -> Page {
-            let dir = std::env::temp_dir().join(format!("fini-sig-webkit-{}-{}", std::process::id(), if dark { "dark" } else { "light" }));
-            std::fs::remove_dir_all(&dir).ok();
-            let images = SigImages::new(dir.join("signature-images"));
+            let files = tempfile::tempdir().unwrap();
+            let images = SigImages::new(files.path().join("signature-images"));
             let logo = images.put(LOGO).unwrap();
             let made: Rc<RefCell<Option<Rc<WebEditor>>>> = Rc::default();
             let m2 = made.clone();
@@ -74,7 +74,7 @@ mod mac {
             let web = made.borrow().clone().expect("a WKWebView");
             web.set_dark(dark);
             webedit::host_offscreen(&web);
-            let p = Page { web, ed: RefCell::new(ed), logo };
+            let p = Page { web, ed: RefCell::new(ed), logo, files };
             assert!(p.until(Duration::from_secs(20), |p| p.ed.borrow().ready), "page ready");
             p.settle();
             p
@@ -367,7 +367,7 @@ mod mac {
             assert!(p.until(Duration::from_secs(5), |p| p.js("const i = document.querySelector('#editor img'); return i && i.naturalWidth") == "360"), "fini-sig image loaded");
         }),
         ("cmp_16_webkit_image_by_file_pick", |p| {
-            let fixture = std::env::temp_dir().join(format!("fini-sig-webkit-pick-{}.png", std::process::id()));
+            let fixture = p.files.path().join("pick.png");
             std::fs::write(&fixture, LOGO).unwrap();
             let f2 = fixture.clone();
             sig_editor::set_image_picker(Some(Rc::new(move || Some(f2.clone()))));
@@ -494,6 +494,8 @@ mod mac {
                 failed.push("cmp_16_webkit_editor_snapshots");
             }
         }
+        // Its files go with it, before an exit.
+        drop(page);
         let secs = started.elapsed().as_secs_f64();
         if failed.is_empty() {
             println!("\ntest result: ok. {ok} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in {secs:.2}s\n");

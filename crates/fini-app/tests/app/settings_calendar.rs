@@ -30,7 +30,7 @@ fn open(cx: &mut TestAppContext, name: &str, cal: OfflineCalendar) -> Rig {
     let cal = Arc::new(cal);
     let _ = fini_app::integration::runtime::spawn(async {});
     fini_app::integration::hub().expect("the offline hub").calendars.lock().unwrap().insert(AccountId::new("client"), cal.clone());
-    let dir = std::env::temp_dir().join(format!("fini-settings-calendar-{name}-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-settings-calendar-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     shared.borrow().settings.save(&dir).unwrap();

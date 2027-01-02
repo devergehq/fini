@@ -146,6 +146,11 @@ pub fn shared() -> Rc<RefCell<ReaderShared>> {
     SHARED.with(Rc::clone)
 }
 
+/// [`shared`], unless it is gone already as the thread ends.
+pub(crate) fn shared_if_any() -> Option<Rc<RefCell<ReaderShared>>> {
+    SHARED.try_with(Rc::clone).ok()
+}
+
 /// A message's raw source as the reader has it in memory (stored, or a
 /// search result's), without asking the provider.
 pub fn raw_in_memory(account: &fini_core::ids::AccountId, id: &MessageId) -> Option<Vec<u8>> {

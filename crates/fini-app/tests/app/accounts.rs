@@ -1272,6 +1272,8 @@ async fn prv_29_of_two_accounts_with_one_address_the_unconnected_one_is_signed_i
         assert_ne!(got, first);
         assert_eq!(got.as_str(), "google-second");
         assert_eq!(settings.accounts, before);
+        // The next window opens no files in this folder, which goes now.
+        fini_app::storage::uninstall();
     }
 }
 

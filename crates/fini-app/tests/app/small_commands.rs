@@ -35,7 +35,7 @@ struct Opened<'a> {
 fn open(cx: &mut TestAppContext, mb: Mailbox) -> Opened<'_> {
     let shared: SharedRef = Rc::new(RefCell::new(Shared::new(mb, Keymap::defaults(Platform::Mac, Preset::Fini))));
     let (s2, s3) = (shared.clone(), shared.clone());
-    let dir = std::env::temp_dir().join(format!("fini-small-commands-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-small-commands-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     cx.update(|cx| {
         app::init(cx, s2);
