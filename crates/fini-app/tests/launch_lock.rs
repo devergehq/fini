@@ -393,7 +393,7 @@ fn plt_10_a_waiting_fini_that_is_quit_opens_no_link(cx: &mut TestAppContext) {
 fn set_28_an_invite_banner_clicked_during_the_wait_opens_its_mail_after_the_start(cx: &mut TestAppContext) {
     let mut m = mac();
     let key = fini_triage::ThreadKey { account: "deverge".into(), thread: "t-xero".into() };
-    let n = fini_platform::UserNotification { id: ["fini-invite", "deverge", "t-xero", "uid", ""].join("\u{1f}"), title: "Xero".into(), subtitle: None, body: "Re".into(), sound: None, actions: vec![] };
+    let n = fini_platform::UserNotification { id: ["fini-invite", "deverge", "t-xero", "uid", ""].join("\u{1f}"), title: "Xero".into(), subtitle: None, body: "Re".into(), sound: None, actions: vec![], note: None };
     m.platform.post_notification(&n).unwrap();
     m.start(cx);
     wait(cx, Duration::from_secs(1));
@@ -422,7 +422,7 @@ fn set_28_an_invite_banner_clicked_during_the_wait_opens_its_mail_after_the_star
 fn tri_42_a_notification_clicked_during_the_wait_opens_its_mail_after_the_start(cx: &mut TestAppContext) {
     let mut m = mac();
     let key = fini_triage::ThreadKey { account: "deverge".into(), thread: "t-xero".into() };
-    let n = fini_platform::UserNotification { id: notification_id(&key), title: "Xero".into(), subtitle: None, body: "Re".into(), sound: None, actions: vec![] };
+    let n = fini_platform::UserNotification { id: notification_id(&key), title: "Xero".into(), subtitle: None, body: "Re".into(), sound: None, actions: vec![], note: None };
     m.platform.post_notification(&n).unwrap();
     m.start(cx);
     wait(cx, Duration::from_secs(1));

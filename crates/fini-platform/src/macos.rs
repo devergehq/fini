@@ -19,13 +19,13 @@ use objc2::runtime::{Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSSpellChecker, NSStatusBar, NSStatusItem, NSWorkspace};
 use objc2_foundation::{
-    NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSError, NSFileManager, NSObjectProtocol, NSProcessInfo, NSSet,
+    NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSDictionary, NSError, NSFileManager, NSObjectProtocol, NSProcessInfo, NSSet,
     NSString, NSURL,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions, UNNotificationContent,
     UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSettings,
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
@@ -354,6 +354,9 @@ impl PlatformServices for MacPlatform {
         if let Some(s) = &n.sound {
             content.setSound(Some(&notification_sound(s)));
         }
+        if let Some(note) = &n.note {
+            keep_note(&content, note);
+        }
         if !n.actions.is_empty() {
             content.setCategoryIdentifier(&NSString::from_str(&register_category(&n.actions)));
         }
@@ -374,6 +377,23 @@ impl PlatformServices for MacPlatform {
         }
         let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
         UNUserNotificationCenter::currentNotificationCenter().removeDeliveredNotificationsWithIdentifiers(&ids);
+        Ok(())
+    }
+
+    fn delivered_notifications(&self, then: Box<dyn FnOnce(Vec<crate::DeliveredNotification>) + Send>) -> Result<()> {
+        if !in_app_bundle() {
+            return Err(PlatformError::NotInAppBundle);
+        }
+        let then = std::sync::Mutex::new(Some(then));
+        let block = RcBlock::new(move |list: std::ptr::NonNull<NSArray<UNNotification>>| {
+            // SAFETY: the system passes a valid array for the length of the call.
+            let list = unsafe { list.as_ref() };
+            let found = list.iter().map(|n| n.request()).map(|r| crate::DeliveredNotification { id: r.identifier().to_string(), note: note_of(&r.content()) }).collect();
+            if let Some(then) = then.lock().unwrap().take() {
+                then(found);
+            }
+        });
+        UNUserNotificationCenter::currentNotificationCenter().getDeliveredNotificationsWithCompletionHandler(&block);
         Ok(())
     }
 
@@ -644,6 +664,20 @@ impl SecretStore for KeychainSecretStore {
     }
 }
 
+/// The key of [`UserNotification::note`] in the notification's `userInfo`.
+const NOTE: &str = "fini";
+
+fn keep_note(content: &UNMutableNotificationContent, note: &str) {
+    let info = NSDictionary::from_slices(&[&*NSString::from_str(NOTE)], &[&*NSString::from_str(note)]);
+    // SAFETY: a dictionary of strings, which is a property list as `userInfo` has to be.
+    unsafe { content.setUserInfo(&Retained::cast_unchecked::<NSDictionary>(info)) };
+}
+
+fn note_of(content: &UNNotificationContent) -> Option<String> {
+    let value = content.userInfo().objectForKey(&NSString::from_str(NOTE))?;
+    value.downcast::<NSString>().ok().map(|s| s.to_string())
+}
+
 /// macOS looks a named sound up as a file, `/System/Library/Sounds` included,
 /// and plays its default when there is none.
 fn notification_sound(s: &crate::Sound) -> Retained<UNNotificationSound> {
@@ -662,6 +696,17 @@ mod tests {
         assert_eq!(glass, super::notification_sound(&Sound::Named("Glass".into())));
         assert_ne!(glass, super::notification_sound(&Sound::Default));
         assert!(std::path::Path::new("/System/Library/Sounds/Glass.aiff").exists());
+    }
+
+    /// The note is in the notification's `userInfo`, alone, and is read back from it. Nothing is
+    /// posted here.
+    #[test]
+    fn tri_42_a_notification_keeps_its_note() {
+        let content = UNMutableNotificationContent::new();
+        assert_eq!(note_of(&content), None, "one without a note");
+        keep_note(&content, "m-1\u{1f}ui");
+        assert_eq!(note_of(&content).as_deref(), Some("m-1\u{1f}ui"));
+        assert_eq!(content.userInfo().count(), 1);
     }
 
     use super::*;

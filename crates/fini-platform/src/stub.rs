@@ -72,6 +72,9 @@ impl PlatformServices for StubPlatform {
     fn withdraw_notification(&self, _: &str) -> Result<()> {
         no("user notifications")
     }
+    fn delivered_notifications(&self, _: Box<dyn FnOnce(Vec<crate::DeliveredNotification>) + Send>) -> Result<()> {
+        no("user notifications")
+    }
     fn set_notification_click_handler(&self, _: crate::NotificationClickHandler) -> Result<()> {
         no("user notifications")
     }

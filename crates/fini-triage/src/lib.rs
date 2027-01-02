@@ -26,7 +26,7 @@ pub use counts::{BadgeSource, SidebarCounts};
 pub use engine::{lane_name, AllowedSender, IngestOutcome, MarkAllConfirm, Toast, Triage, TriageSettings, UiState};
 pub use model::{AccountHealth, AccountInfo, Inbox, MessageKey, ThreadKey};
 pub use nav::GoTo;
-pub use notify::{Alert, NotificationRequest, NotifyPolicy, QuietRange};
+pub use notify::{Alert, NotificationRequest, NotifyPolicy, QuietRange, Standing};
 pub use queue::{Batch, Kept, LabelSink, OpQueue, ProviderError};
 pub use screener::{Decision, ScreenerBook};
 pub use snooze::SnoozePreset;

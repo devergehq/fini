@@ -23,7 +23,7 @@ use fini_sync::auth::{AccountAuth, Clock};
 use fini_sync::{with_priority, AccountStatus, AccountSync, MemoryRawCache, Priority, RawCache, ReauthOutcome, SharedTxtSource, SyncState, SyncStore};
 use fini_sync::status::stopped_text;
 use fini_triage::queue::{Batch, LabelSink, ProviderError as QueueError, Rejection};
-use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, ThreadKey, Triage, View};
+use fini_triage::{AccountFilter, AccountHealth, AccountInfo, BadgeSource, NotificationRequest, Standing, ThreadKey, Triage, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -47,6 +47,31 @@ pub fn thread_of_notification(id: &str) -> Option<ThreadKey> {
     Some(ThreadKey { account: AccountId::new(a), thread: ThreadId::new(t) })
 }
 
+/// What a conversation's notification shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// The message, and how it stood when this was posted.
+    Message(MessageId, Standing),
+    /// Posted by a version that kept no note with it.
+    Thread,
+}
+
+impl Shown {
+    /// What Fini adds to what the notification shows: the message's id and three
+    /// flags (D267).
+    fn note(message: &MessageId, s: Standing) -> String {
+        let flags: String = [(s.unread, 'u'), (s.in_inbox, 'i'), (s.done, 'd')].into_iter().filter_map(|(on, c)| on.then_some(c)).collect();
+        format!("{}\u{1f}{flags}", message.as_str())
+    }
+
+    fn from_note(note: Option<&str>) -> Shown {
+        match note.and_then(|n| n.split_once('\u{1f}')) {
+            Some((m, f)) => Shown::Message(MessageId::new(m), Standing { unread: f.contains('u'), in_inbox: f.contains('i'), done: f.contains('d') }),
+            None => Shown::Thread,
+        }
+    }
+}
+
 /// Posts through `fini_platform::PlatformServices::post_notification`:
 /// sender as title, account as subtitle, subject as body; the id names the
 /// thread so a click opens it (REQ-TRI-42). With *Show message preview* off
@@ -62,6 +87,7 @@ impl Notifier for PlatformNotifier {
             body: n.subject.clone(),
             sound: n.sound.clone().map(fini_platform::Sound::Named),
             actions: vec![],
+            note: Some(Shown::note(&n.message, n.standing)),
         };
         // Refused (permission off, Focus) is not an error to surface here:
         // Settings › Notifications shows `notification_status`.
@@ -86,6 +112,30 @@ pub fn route_notification_clicks(platform: &dyn fini_platform::PlatformServices,
             hub.bump();
         }
     }));
+}
+
+/// At the start, ask the system which mail notifications of earlier runs are
+/// still there, so that they go like those of this one (D267). Those of an
+/// account that Settings does not have go at once; with a Settings file that
+/// could not be opened, nobody knows that of any.
+pub fn take_up_notifications(platform: &Arc<dyn fini_platform::PlatformServices>, hub: &Arc<Hub>, s: &crate::settings::Settings) {
+    let known: Option<BTreeSet<AccountId>> = (!s.unopened).then(|| s.accounts.iter().map(|a| a.account_id()).collect());
+    let (weak, p) = (Arc::downgrade(hub), platform.clone());
+    let asked = platform.delivered_notifications(Box::new(move |found| {
+        let Some(hub) = weak.upgrade() else { return };
+        for n in found.iter().filter(|n| !crate::calendar::is_calendar_notification(&n.id)) {
+            let Some(k) = thread_of_notification(&n.id) else { continue };
+            if known.as_ref().is_some_and(|a| !a.contains(&k.account)) && !hub.addresses.lock().unwrap().contains_key(&k.account) {
+                let _ = p.withdraw_notification(&n.id);
+                continue;
+            }
+            // Not in place of one that this run has posted since.
+            hub.notified.lock().unwrap().entry(k).or_insert_with(|| Shown::from_note(n.note.as_deref()));
+        }
+    }));
+    if let Err(e) = asked {
+        tracing::info!(error = %e, "notifications of earlier runs: not asked for");
+    }
 }
 
 /// Records notifications (tests, and the app until the platform call exists).
@@ -232,8 +282,8 @@ pub struct Hub {
     pub calendar_clicks: Mutex<Vec<(String, Option<String>)>>,
     /// Invites the user chose "Badge only" for, until they are read (REQ-SET-28).
     pub badged_invites: Mutex<BTreeSet<ThreadKey>>,
-    /// The message each conversation's notification shows, since the launch.
-    pub notified: Mutex<HashMap<ThreadKey, MessageId>>,
+    /// What each conversation's notification shows, those of earlier runs too.
+    pub notified: Mutex<HashMap<ThreadKey, Shown>>,
     /// Accounts the UI connected, for the next tick to add.
     pub adds: Mutex<Vec<NewAccount>>,
     /// Accounts the UI removed, for the next tick to drop.
@@ -431,6 +481,19 @@ impl Hub {
         self.addresses.lock().unwrap().iter().any(|(a, at)| a != id && at.eq_ignore_ascii_case(address))
     }
 
+    /// Post a mail's notification, unless the person has dealt with the mail
+    /// since it was asked for (D267).
+    pub fn post_mail(&self, notifier: &mut dyn Notifier, n: &NotificationRequest) {
+        let message = fini_triage::MessageKey { account: n.thread.account.clone(), message: n.message.clone() };
+        let over = self.triage.lock().unwrap().inbox.message(&message).is_some_and(|m| n.standing.dealt_with(m));
+        if over {
+            return;
+        }
+        let mut shown = self.notified.lock().unwrap();
+        notifier.post(n);
+        shown.insert(n.thread.clone(), Shown::Message(n.message.clone(), n.standing));
+    }
+
     /// Sync let go of the account.
     fn finish_late(&self, id: &AccountId) {
         let f = self.late.lock().unwrap().remove(id);
@@ -523,6 +586,8 @@ pub struct Linked {
     /// each is said once in one run of Fini.
     told: HashSet<u64>,
     connected: bool,
+    /// The model has all mail the store has.
+    all_loaded: bool,
     own: Vec<String>,
     /// New and just fetched mail whose source is still to come: it is not in the inbox
     /// yet, because it would be classified for good without it (REQ-PRV-41).
@@ -911,7 +976,7 @@ impl Integration {
             pending.extend(e.queued.op.message_ids.into_iter().map(|m| Pending { seq: e.seq, message: MessageId::new(m), add: add.clone(), remove: remove.clone(), since_accepted: 0 }));
         }
         let told = self.accounts.remove(&id).map(|l| l.told).unwrap_or_default();
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, told, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], taken_in: HashSet::new(), looks: vec![], syncing: false, sign_in: false, send_as: false, labels: false, failure: None, slow: false });
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, told, connected: false, all_loaded: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], taken_in: HashSet::new(), looks: vec![], syncing: false, sign_in: false, send_as: false, labels: false, failure: None, slow: false });
         self.hub.bump();
     }
 
@@ -926,6 +991,10 @@ impl Integration {
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
         self.hub.triage.lock().unwrap().remove_account(id);
+        {
+            let (mut notifier, mut shown) = (self.notifier.lock().unwrap(), self.hub.notified.lock().unwrap());
+            shown.extract_if(|k, _| k.account == *id).for_each(|(k, _)| notifier.withdraw(&k));
+        }
         self.hub.taking.lock().unwrap().retain(|(a, _), _| a != id);
         self.hub.finish_late(id);
         self.hub.bump();
@@ -1004,23 +1073,33 @@ impl Integration {
             self.give_turn(&id, stopped, now_ms).await;
         }
         self.take_back();
-        self.withdraw_deleted();
+        self.withdraw_dealt_with();
         if let Err(place) = caught_now(|| self.hub.update_badge()) {
             tracing::error!(%place, "badge: stopped with a panic");
         }
     }
 
-    /// Take away the notifications whose message is in Trash or Spam by now, put
-    /// there in Fini or elsewhere (decisions.md D249).
-    fn withdraw_deleted(&mut self) {
+    /// Take away the notifications whose message was read, marked Done, moved out of
+    /// the inbox or deleted by now, in Fini or elsewhere (decisions.md D249, D267).
+    /// Mail that is not loaded, or that the store can't give, says nothing.
+    fn withdraw_dealt_with(&mut self) {
         let shown = self.hub.notified.lock().unwrap().clone();
         if shown.is_empty() {
             return;
         }
-        let gone: Vec<(ThreadKey, MessageId)> = {
+        let gone: Vec<(ThreadKey, Shown)> = {
             let t = self.hub.triage.lock().unwrap();
-            let message = |k: &ThreadKey, m: MessageId| t.inbox.message(&fini_triage::MessageKey { account: k.account.clone(), message: m });
-            shown.into_iter().filter(|(k, m)| message(k, m.clone()).is_some_and(|m| m.is_away())).collect()
+            let message = |k: &ThreadKey, m: &MessageId| t.inbox.message(&fini_triage::MessageKey { account: k.account.clone(), message: m.clone() });
+            let over = |k: &ThreadKey, s: &Shown| match s {
+                Shown::Message(m, then) => message(k, m).is_some_and(|m| then.dealt_with(m)),
+                // All of the conversation has to be here to say that none of it waits.
+                Shown::Thread => {
+                    let mail = if self.accounts.get(&k.account).is_some_and(|l| l.all_loaded) { t.inbox.thread_messages(k) } else { vec![] };
+                    let waits = Standing { unread: true, in_inbox: true, done: false };
+                    !mail.is_empty() && mail.iter().all(|m| waits.dealt_with(m))
+                }
+            };
+            shown.into_iter().filter(|(k, s)| over(k, s)).collect()
         };
         for (k, m) in gone {
             let (mut notifier, mut shown) = (self.notifier.lock().unwrap(), self.hub.notified.lock().unwrap());
@@ -1414,6 +1493,7 @@ impl Linked {
 
     async fn after_sync(&mut self, hub: &Hub, notifier: &SharedNotifier, now_ms: i64) {
         let (id, l) = (&self.sync.account.clone(), self);
+        l.all_loaded = false;
         // 0. Mail deleted for good: before the refused changes, so that one to
         // a message that is gone is not said to be refused.
         let removed: BTreeSet<String> = l.sync.take_removed().into_iter().collect();
@@ -1746,20 +1826,15 @@ impl Linked {
         if cached.iter().any(|m| !l.taken_in.contains(&m.provider_message_id)) {
             l.connected = true;
         }
-        for n in &posted {
-            let message = fini_triage::MessageKey { account: id.clone(), message: n.message.clone() };
-            // Not what went to Trash or Spam while this turn ran.
-            if hub.triage.lock().unwrap().inbox.message(&message).is_some_and(|m| m.is_away()) {
-                continue;
-            }
-            let (mut notifier, mut shown) = (notifier.lock().unwrap(), hub.notified.lock().unwrap());
-            notifier.post(n);
-            shown.insert(n.thread.clone(), n.message.clone());
+        // The newest last: it takes the place of the others of its conversation.
+        for n in posted.iter().rev() {
+            hub.post_mail(&mut **notifier.lock().unwrap(), n);
         }
         // New mail the list could not give stays new until it does.
         let listed: HashSet<&String> = if incomplete { cached.iter().map(|m| &m.provider_message_id).collect() } else { HashSet::new() };
         let missing = new_mail.iter().filter(|id| incomplete && !listed.contains(id) && !l.sync.is_gone(id));
         l.held_new = held.iter().filter(|id| new_mail.contains(*id)).chain(missing).cloned().collect();
+        l.all_loaded = !incomplete && held.is_empty();
         l.held_arrived = held.into_iter().filter(|id| arrived.contains(id)).collect();
         if let Some(h) = hook {
             let (due, later) = std::mem::take(&mut l.owed_records).into_iter().partition(|o: &OwedRecords| o.due_ms <= now_ms);

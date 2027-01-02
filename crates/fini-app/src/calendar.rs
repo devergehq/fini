@@ -240,6 +240,7 @@ pub fn not_sent(s: &Settings, thread: &ThreadKey, uid: &str, title: &str, why: S
         body,
         sound: None,
         actions: vec![],
+        note: None,
     }
 }
 
@@ -605,7 +606,7 @@ impl Center {
             (false, "Cancelled") => ("Cancelled invite".into(), account, String::new()),
             (false, _) => (kind.into(), account, String::new()),
         };
-        Post::Banner(UserNotification { id, title, subtitle: Some(subtitle), body, sound: None, actions })
+        Post::Banner(UserNotification { id, title, subtitle: Some(subtitle), body, sound: None, actions, note: None })
     }
 
     /// What a click means.
@@ -693,5 +694,6 @@ fn reminder(account: &AccountId, e: &Upcoming, now: i64, s: &Settings, zone: &Ti
         body,
         sound: Some(&s.calendar.reminders.sound).filter(|n| *n != "none").map(|n| Sound::Named(n.clone())),
         actions,
+        note: None,
     }
 }

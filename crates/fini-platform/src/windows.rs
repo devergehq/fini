@@ -294,6 +294,10 @@ impl PlatformServices for WindowsPlatform {
         Ok(())
     }
 
+    fn delivered_notifications(&self, _: Box<dyn FnOnce(Vec<crate::DeliveredNotification>) + Send>) -> Result<()> {
+        Ok(())
+    }
+
     fn set_notification_click_handler(&self, _: crate::NotificationClickHandler) -> Result<()> {
         Ok(())
     }

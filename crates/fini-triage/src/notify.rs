@@ -4,7 +4,8 @@
 //! posts it and the app opens the thread on click.
 
 use crate::model::ThreadKey;
-use fini_core::{AccountId, MailClass, MessageId};
+use fini_core::triage::DONE_LABEL;
+use fini_core::{AccountId, Label, MailClass, Message, MessageId};
 use std::collections::BTreeMap;
 
 /// Settings › Notifications popup values.
@@ -84,11 +85,36 @@ pub struct NotificationRequest {
     pub thread: ThreadKey,
     /// The message it shows.
     pub message: MessageId,
+    pub standing: Standing,
     pub account: String,
     pub sender: String,
     pub subject: String,
     /// The alert sound to play, by name.
     pub sound: Option<String>,
+}
+
+/// How a message stood when its notification was asked for. Only what changes
+/// after that says that the person has dealt with it: mail can be read already
+/// and still be worth a notification, such as mail a rule notifies about, or
+/// mail that comes back later (D267).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Standing {
+    pub unread: bool,
+    pub in_inbox: bool,
+    pub done: bool,
+}
+
+impl Standing {
+    /// Taken once everything that comes with the notification is on `m`.
+    pub fn of(m: &Message) -> Standing {
+        Standing { unread: m.is_unread(), in_inbox: m.in_inbox(), done: m.labels.contains(&Label::User(DONE_LABEL.into())) }
+    }
+
+    /// It was read, left the inbox or was marked Done since, here or elsewhere.
+    pub fn dealt_with(self, m: &Message) -> bool {
+        let now = Standing::of(m);
+        m.is_away() || self.unread && !now.unread || self.in_inbox && !now.in_inbox || !self.done && now.done
+    }
 }
 
 impl NotifyPolicy {

@@ -157,6 +157,16 @@ pub struct UserNotification {
     pub sound: Option<Sound>,
     /// The banner's buttons, in order. Clicking the banner itself reports no button.
     pub actions: Vec<NotificationAction>,
+    /// Kept with it by the system and given back by
+    /// [`PlatformServices::delivered_notifications`]. Ids and flags only, never text of a mail.
+    pub note: Option<String>,
+}
+
+/// A notification the system still shows, maybe from an earlier run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredNotification {
+    pub id: String,
+    pub note: Option<String>,
 }
 
 /// What a notification plays.
@@ -255,6 +265,9 @@ pub trait PlatformServices: Send + Sync {
     fn post_notification(&self, n: &UserNotification) -> Result<()>;
     /// Takes the notification posted with this id out of Notification Centre.
     fn withdraw_notification(&self, id: &str) -> Result<()>;
+    /// Asks which notifications are in Notification Centre. Returns at once; `then` gets the
+    /// answer on an arbitrary thread.
+    fn delivered_notifications(&self, then: Box<dyn FnOnce(Vec<DeliveredNotification>) + Send>) -> Result<()>;
     /// Installs the handler clicks are reported to (replacing any earlier one).
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()>;
 
