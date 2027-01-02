@@ -18,6 +18,7 @@ use gpui::{
     SharedString, Subscription, UniformListScrollHandle, Window, WindowAppearance,
 };
 use crate::keymap::keystroke::Stroke;
+use crate::compose::copies;
 use crate::views::question;
 use model::{account_and_address, Dialog, Overlay, Pane, Placement, WindowModel, AUTH_MARK};
 
@@ -513,6 +514,17 @@ impl Render for MainView {
             });
             // A file that could not be read: the way to it (REQ-SET-04).
             let file = crate::settings::unread::notice(&self.model.shared.borrow()).filter(|(line, _)| *line == b.text).map(|(_, file)| file);
+            // The same for drafts and messages (REQ-CMP-56), which the person can delete.
+            let aside = copies::of_line(&self.model.shared.borrow(), &b.text);
+            let delete = aside.clone().filter(|a| a.may_delete()).map(|a| {
+                let line = b.text.clone();
+                crate::views::reader::button(&t, ("banner-delete-file", i), "banner-delete-file".into(), "Delete".into()).flex_none().on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.model.dialog = Some(Dialog::DeleteFile { file: a.file.clone(), line: line.clone() });
+                    this.after_change(window, cx);
+                }))
+            });
+            let file = file.or(aside.map(|a| a.file));
             let show = file.map(|file| {
                 crate::views::reader::button(&t, ("banner-show-in-finder", i), "banner-show-in-finder".into(), "Show in Finder".into()).flex_none().on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
@@ -538,6 +550,7 @@ impl Render for MainView {
                     .child(label(&t, b.text, if b.critical { "critical.text" } else { "warning.text" }, "font.ui").flex_1().min_w_0())
                     .children(open)
                     .children(show)
+                    .children(delete)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if is_update {
                             if let Some(h) = window.window_handle().downcast::<MainView>() {
@@ -2630,11 +2643,15 @@ impl MainView {
             Dialog::Revoke { account, .. } => self.model.shared.borrow().settings.signatures_line(account.as_str()),
             _ => None,
         };
+        let files = match d {
+            Dialog::Revoke { account, .. } => copies::asked(&self.model.shared.borrow(), account.as_str()),
+            _ => vec![],
+        };
         let mut sheet = div()
             .id("dialog")
             .debug_selector(|| "dialog".into())
             .role(Role::AlertDialog)
-            .aria_label(unsent.iter().chain(&signatures).fold(d.title(), |t, l| format!("{t} {l}")))
+            .aria_label(unsent.iter().chain(&signatures).chain(files.iter().map(|f| &f.line)).fold(d.text().map_or(d.title(), |l| format!("{} {l}", d.title())), |t, l| format!("{t} {l}")))
             .w(px(420.))
             .p(px(SPACING[4]))
             .rounded(px(RADIUS_CARD))
@@ -2643,8 +2660,35 @@ impl MainView {
             .flex_col()
             .gap(px(SPACING[3]))
             .child(label(t, d.title(), "text.primary", "font.ui"))
+            .children(d.text().map(|l| div().debug_selector(|| "dialog-text".into()).child(label(t, l, "text.secondary", "font.ui"))))
             .children(unsent.map(|l| div().debug_selector(|| "dialog-unsent".into()).child(label(t, l, "text.primary", "font.ui"))))
-            .children(signatures.map(|l| div().debug_selector(|| "dialog-signatures".into()).child(label(t, l, "text.primary", "font.ui"))));
+            .children(signatures.map(|l| div().debug_selector(|| "dialog-signatures".into()).child(label(t, l, "text.primary", "font.ui"))))
+            .children(files.into_iter().enumerate().map(|(i, f)| {
+                let pair = [(copies::KEEP[i], "Keep it", !f.delete), (copies::DELETE[i], "Delete it too", f.delete)];
+                let buttons = pair.map(|(id, name, on)| {
+                    let button = div()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .role(Role::Button)
+                        .aria_label(name)
+                        .aria_selected(on)
+                        .px(px(SPACING[2]))
+                        .rounded(px(RADIUS_INPUT))
+                        .border_1()
+                        .border_color(h(t, "border.subtle"))
+                        .when(on, |d| d.bg(t.accent_hsla(AccentRole::Selection)))
+                        .child(label(t, name, "text.primary", "font.ui"))
+                        .on_click(cx.listener(move |this, _, window, cx| question::press(this, id, window, cx)));
+                    question::ringed(t, &self.model, id, button)
+                });
+                div()
+                    .debug_selector(move || format!("dialog-copy-{i}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACING[1]))
+                    .child(label(t, f.line, "text.primary", "font.ui"))
+                    .child(div().flex().gap(px(SPACING[1])).children(buttons))
+            }));
         if let Some(cb) = d.checkbox() {
             sheet = sheet.child(div().id("dialog-checkbox").role(Role::CheckBox).aria_label(cb.clone()).child(label(t, cb, "text.primary", "font.ui")).on_click(cx.listener(|this, _, _, cx| {
                 this.model.dialog_toggle_checkbox();
@@ -2657,9 +2701,10 @@ impl MainView {
         let confirm = match d {
             Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. } => "Remove",
             Dialog::ReplyAnyway { .. } | Dialog::SendAnyway { .. } => "Reply Anyway",
+            Dialog::DeleteFile { .. } => "Delete",
             Dialog::MarkAllDone { .. } => "OK",
         };
-        let destructive = matches!(d, Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. });
+        let destructive = matches!(d, Dialog::DeleteFile { .. } | Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. });
         sheet = sheet.child(
             div()
                 .flex()

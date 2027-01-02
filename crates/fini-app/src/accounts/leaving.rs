@@ -54,8 +54,9 @@ pub fn texts(shared: &SharedRef, dir: &Path) -> Vec<AccountId> {
         }
     }
     let gone = |id: &AccountId| {
-        let windows = forget_windows(dir, id);
-        compose.borrow_mut().finish_removal(id).written && windows
+        let unassigned = shared.borrow().settings.removing.iter().find(|r| r.id == id.as_str()).map(|r| r.copies.clone()).unwrap_or_default();
+        let files = forget_files(dir, id, &unassigned);
+        compose.borrow_mut().finish_removal(id).written && files
     };
     let left = marks.into_iter().map(|(id, _)| id).filter(|id| !gone(id)).collect();
     let line = unconfirmed(&shared.borrow().settings);
@@ -65,8 +66,15 @@ pub fn texts(shared: &SharedRef, dir: &Path) -> Vec<AccountId> {
     left
 }
 
+/// What no other part of Fini has open: the file of windows, and the files that were set
+/// aside. Whether nothing of the account is left there.
+pub(super) fn forget_files(dir: &Path, account: &AccountId, unassigned: &[crate::settings::model::SetAside]) -> bool {
+    let windows = forget_windows(dir, account);
+    crate::compose::copies::forget(dir, account, unassigned) && windows
+}
+
 /// Its drafts leave the file of windows (D264). Whether nothing of them is left there.
-pub(super) fn forget_windows(dir: &Path, account: &AccountId) -> bool {
+fn forget_windows(dir: &Path, account: &AccountId) -> bool {
     let r = crate::state::session::Session::forget(dir, account);
     if let Err(e) = &r {
         tracing::warn!(kind = ?e.kind(), "account removal: the file of windows could not be written");

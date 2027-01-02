@@ -18,6 +18,7 @@ use crate::settings::model::VIEWS;
 use crate::settings::rules::{self, Field, Preview, RuleDraft};
 use crate::settings::schema::{self, Control, Kind, Pane};
 use crate::settings::store::{SettingsStore, POLL_MS};
+use crate::compose::copies;
 use crate::settings::unread::Unread;
 use crate::settings::{keys, Settings};
 use crate::theme::{tokens::ACCOUNT_COLORS, AccentRole, Theme, RADIUS_CHIP, RADIUS_INPUT, SPACING};
@@ -268,6 +269,7 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
         // The launch may have read it, and now it can't be opened: what was read counts.
         let changed = Settings::path_in(&dir).exists() && !loaded.unopened && s.settings != loaded;
         let opened = s.settings.unopened && !loaded.unopened;
+        s.folder.get_or_insert_with(|| dir.clone());
         if changed {
             s.settings = loaded;
         }
@@ -1048,7 +1050,10 @@ impl SettingsView {
                 Step::Confirm(_) => Question::new("add-confirm-screen", &["add-cancel", "add-confirm"], Some("add-confirm"), "add-cancel"),
             });
         }
-        self.removing.as_ref().map(|_| Question::new("remove-confirm", &["remove-cancel", "remove-confirm-button"], Some("remove-cancel"), "remove-cancel"))
+        self.removing.as_ref().map(|id| {
+            let buttons = [copies::buttons(&self.shared.borrow(), id), vec!["remove-cancel", "remove-confirm-button"]].concat();
+            Question::new("remove-confirm", &buttons, Some("remove-cancel"), "remove-cancel")
+        })
     }
 
     /// Whether the question took the key. Shortcuts with ⌘ go on to the menus,
@@ -1107,6 +1112,11 @@ impl SettingsView {
             "add-client-continue" => self.submit_client(cx),
             "add-confirm" => self.confirm_add(cx),
             "remove-cancel" => self.removing = None,
+            id if id.starts_with("copy-") => {
+                if let Some(account) = &self.removing {
+                    copies::choose(&self.shared, account, id);
+                }
+            }
             "remove-confirm-button" => self.confirm_remove(cx),
             "consent-continue" | "consent-try-again" => self.ask_google(cx),
             "consent-open-google" => {
@@ -2179,6 +2189,7 @@ impl SettingsView {
             .child(acct_button(t, "account-add".into(), "+", false).aria_label("Add Account…").on_click(cx.listener(|this, _, _, cx| this.open_add_account(cx))))
             .child(acct_button(t, "account-remove".into(), "−", false).aria_label("Remove Account…").when_some(sel, |d, id| {
                 d.on_click(cx.listener(move |this, _, _, cx| {
+                    copies::look(&this.shared, &id);
                     this.removing = Some(id.clone());
                     cx.notify();
                 }))
@@ -2369,6 +2380,7 @@ impl SettingsView {
                 0 => this.account_cmd(crate::integration::engine::Cmd::Reauth(fini_core::AccountId::new(id2.as_str())), "Signing in again in your browser…", cx),
                 1 => this.account_cmd(crate::integration::engine::Cmd::FullResync(fini_core::AccountId::new(id2.as_str())), "Full resync started", cx),
                 _ => {
+                    copies::look(&this.shared, &id2);
                     this.removing = Some(id2.clone());
                     cx.notify();
                 }
@@ -2664,6 +2676,18 @@ impl SettingsView {
             .child(text(t, "Fini revokes its access at Google and deletes this account's mail, drafts and Keychain items from this Mac. Mail in Gmail is not touched.", "text.secondary", "font.ui"))
             .children(unsent.map(|l| div().debug_selector(|| "remove-unsent".into()).child(text(t, l, "text.primary", "font.ui"))))
             .children(s.signatures_line(&id).map(|l| div().debug_selector(|| "remove-signatures".into()).child(text(t, l, "text.primary", "font.ui"))))
+            .children(copies::asked(&self.shared.borrow(), &id).into_iter().enumerate().map(|(i, a)| {
+                let pair = [(copies::KEEP[i], "Keep it", !a.delete), (copies::DELETE[i], "Delete it too", a.delete)];
+                div()
+                    .debug_selector(move || format!("remove-copy-{i}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACING[1]))
+                    .child(text(t, a.line, "text.primary", "font.ui"))
+                    .child(div().flex().flex_row().gap(px(SPACING[1])).children(pair.map(|(id, label, on)| {
+                        self.ringed(t, id, chip(t, id, label, on).aria_selected(on).on_click(cx.listener(move |this, _, _, cx| this.press(id, cx))))
+                    })))
+            }))
             .child(
                 div()
                     .flex()

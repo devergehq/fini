@@ -14,6 +14,7 @@ pub mod addr;
 pub mod back;
 pub mod composer;
 pub mod contacts;
+pub mod copies;
 pub mod elsewhere;
 pub mod engine;
 pub mod identity;
@@ -157,10 +158,14 @@ pub fn sync_signatures(shared: &SharedRef, eng: &EngineRef) -> bool {
 /// draft at this one (REQ-CMP-56). Before the hooks that save the windows
 /// and install an update, which run in the order they were added.
 pub fn keep_drafts(cx: &mut gpui::App, shared: &SharedRef, path: std::path::PathBuf) -> Rc<quit::Results> {
+    let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+    let before = copies::before(&dir);
     let read = engine(shared).borrow_mut().keep_drafts_in(path);
     if !read {
         let some = !engine(shared).borrow().kept.is_empty();
-        crate::views::main::model::notice(shared, if some { kept::SOME_UNREADABLE } else { kept::UNREADABLE }.into());
+        let line = if some { kept::SOME_UNREADABLE } else { kept::UNREADABLE };
+        copies::noticed(shared, &dir, &before, line);
+        crate::views::main::model::notice(shared, line.into());
     }
     let results = results(cx);
     let (at_quit, r) = (shared.clone(), results.clone());
@@ -226,8 +231,11 @@ pub fn use_file_store(shared: &SharedRef, path: std::path::PathBuf) {
 
 /// Take up the messages of this Outbox, and say what could not be read.
 pub fn use_store(shared: &SharedRef, store: store::JsonFileStore) {
+    let dir = store.folder().to_path_buf();
+    let before = copies::before(&dir);
     let say = engine(shared).borrow_mut().set_store(Box::new(store));
     if let Some(line) = say {
+        copies::noticed(shared, &dir, &before, line);
         crate::views::main::model::notice(shared, line.into());
     }
 }

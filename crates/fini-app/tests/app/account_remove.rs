@@ -1045,6 +1045,87 @@ fn sec_29_the_question_names_the_draft_that_goes(cx: &mut TestAppContext) {
     assert!(eng.borrow().composers.is_empty(), "and the text does not come back");
 }
 
+// ---- files that were set aside (D275) ---------------------------------------
+
+const COPY: &str = "outbox-2.unreadable-1.json";
+const LOST: &str = "\u{1}a message whose account is lost";
+
+/// Such a file, with a message of the account, one of another and one of nobody.
+fn set_aside(r: &Rig) -> (std::path::PathBuf, String) {
+    let line = |a: &str| format!(r#"{{"key":"k","account":"{a}","rfc822":"text of {a}"}}"#);
+    let file = r.dir.path().join("settings").join(COPY);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("{{\"version\":2,\"messages\":3}}\n{}\n{LOST}\n{}\n", line(r.account.as_str()), line("google-9"))).unwrap();
+    (file, line("google-9"))
+}
+
+impl Rig<'_> {
+    fn press(&mut self, id: &'static str) {
+        let b = self.vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn"));
+        self.vcx.simulate_click(b.center(), Modifiers::none());
+        self.vcx.run_until_parked();
+    }
+    /// The dialog, *Delete it too* if `delete`, the address and *Remove*.
+    fn remove_with(&mut self, delete: bool) {
+        self.run("fini.account.remove", Some(self.account.to_string()));
+        assert!(self.vcx.debug_bounds("dialog-copy-0").is_some(), "it asks about the file");
+        if delete {
+            self.press("copy-delete-0");
+        }
+        self.view.update(self.vcx, |v, cx| {
+            v.model.edit(Some(ADDRESS));
+            cx.notify();
+        });
+        self.vcx.run_until_parked();
+        self.press("dialog-confirm");
+    }
+}
+
+/// What nobody can assign goes only when the person says so.
+#[gpui::test]
+fn sec_29_the_question_asks_about_a_file_that_was_set_aside(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (file, other) = set_aside(&r);
+    // Chosen, and then not removed: the next question starts with Keep it.
+    r.run("fini.account.remove", Some(r.account.to_string()));
+    r.press("copy-delete-0");
+    r.press("dialog-cancel");
+    let before = std::fs::read_to_string(&file).unwrap();
+    r.untouched();
+    r.remove_with(false);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(before.contains(r.account.as_str()) && !text.contains(r.account.as_str()), "{text}");
+    assert!(text.contains(LOST) && text.contains(&other), "{text}");
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+}
+
+/// The disk refuses: the removal goes on, the choice stays with the mark, the line about
+/// the file stays, and the next start does the rest without asking again.
+#[gpui::test]
+fn sec_29_a_file_that_cannot_be_cleaned_goes_at_the_next_start(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (file, other) = set_aside(&r);
+    let before = std::fs::read(&file).unwrap();
+    let dir = r.dir.path().join("settings");
+    fini_app::compose::copies::noticed(&r.shared, &dir, &[], "A line about it.");
+    let locked = |on: &str| assert!(std::process::Command::new("/usr/bin/chflags").arg(on).arg(&file).status().unwrap().success());
+    locked("uchg");
+    r.remove_with(true);
+    let said = r.said();
+    locked("nouchg");
+    assert_eq!(said, format!("Removed {ADDRESS}, but some of its files could not be deleted from this Mac."));
+    assert!(!r.in_settings() && !r.token(), "the removal goes on");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(fini_app::compose::copies::of_line(&r.shared.borrow(), "A line about it.").is_some());
+    accounts::leaving::settle(&r.integ.hub, &r.shared);
+    assert_eq!(r.shared.borrow().settings.removing[0].copies.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [COPY]);
+    let saved: serde_json::Value = serde_json::from_str(&r.settings_file()).unwrap();
+    assert_eq!(saved["removing"][0]["copies"][0]["name"], COPY, "saved with the mark");
+    assert!(accounts::leaving::texts(&r.shared, &dir).is_empty());
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains(r.account.as_str()) && !text.contains(LOST) && text.contains(&other), "{text}");
+}
+
 // ---- its signatures (D203) -------------------------------------------------
 
 const SAM: &str = "sam@example.com";

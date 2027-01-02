@@ -551,7 +551,7 @@ pub fn remove_within(
     remove_rest(account, address, c, hub, compose, wait, true)
 }
 
-/// `windows`: the file of windows has nothing of the account any more.
+/// `windows`: the file of windows and the files set aside have nothing of the account any more.
 fn remove_rest(
     account: &AccountId,
     address: &str,
@@ -650,19 +650,25 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
     // the write fails, nothing is touched.
     let before = shared.borrow().settings.clone();
     let mut address = String::new();
+    // What the person chose about files in which a part is nobody's.
+    let unassigned = shared.borrow_mut().unassigned.remove(account.as_str()).map(|u| u.to_delete()).unwrap_or_default();
     let saved = crate::views::settings::change(cx, shared, |s| {
         // Pictures downloaded since the last look: their files are known now.
         for r in &mut s.compose.signatures {
             r.html = crate::compose::sig_fetch::localise(&r.html).unwrap_or_else(|| std::mem::take(&mut r.html));
         }
         address = s.remove_account(account.as_str()).ok_or("it is not in Settings")?.address;
+        if let Some(mark) = s.removing.iter_mut().find(|r| r.id == account.as_str()) {
+            mark.copies = unassigned.clone();
+        }
         Ok(())
     });
     if let Err(e) = saved {
         shared.borrow_mut().settings = before;
         return Err(format!("The account was not removed: {e}"));
     }
-    let windows = crate::views::settings::dir(cx).is_none_or(|d| leaving::forget_windows(&d, account));
+    let windows = crate::views::settings::dir(cx).is_none_or(|d| leaving::forget_files(&d, account, &unassigned));
+    crate::compose::copies::settle(shared);
     let wipe = remove_rest(account, &address, &c, &hub, &compose, LET_GO, windows);
     shared.borrow_mut().mailbox.undo.remove_texts_of(account);
     // The windows of its drafts close now, not when something next waits, and
