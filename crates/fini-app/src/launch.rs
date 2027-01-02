@@ -61,6 +61,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
     let mut shared = Shared::new(Mailbox::empty(), file.keymap.clone());
     // Accounts that are in a file which can't be opened are not missing (D257).
     let first_launch = settings.accounts.is_empty() && !settings.unopened;
+    shared.folder = Some(l.dir.clone());
     shared.unread_settings = crate::settings::unread::Unread::after_read(&l.dir, &settings);
     shared.keymap_issues = file.issues.clone();
     shared.settings = settings;

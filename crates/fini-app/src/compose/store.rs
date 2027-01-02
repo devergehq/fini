@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// The Outbox's file in the support folder.
 pub const FILE: &str = "outbox-2.json";
 /// The one before it: a JSON list, with each message as a list of numbers.
-const OLD_FILE: &str = "outbox.json";
+pub(super) const OLD_FILE: &str = "outbox.json";
 const VERSION: u32 = 2;
 /// The permission of a file that is out of date. A change of permission needs
 /// no room on the disk, and an earlier Fini cannot read such a file.
@@ -400,6 +400,10 @@ impl JsonFileStore {
         }
     }
 
+    pub(super) fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
     fn known(&self) -> MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -662,7 +666,7 @@ impl SendStore for JsonFileStore {
 }
 
 /// `None` when there is no file.
-fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = if is_marked(path) {
         // It has its mark at every moment.
         set_mode(path, OPENING)?;

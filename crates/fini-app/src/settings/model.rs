@@ -415,6 +415,15 @@ impl Default for AppearanceMore {
     }
 }
 
+/// A file that was set aside. A later one can get the same name, so its time counts too.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetAside {
+    pub name: String,
+    /// When it was last changed, in nanoseconds since 1970.
+    pub modified: u64,
+}
+
 /// An account that was removed, until the last of it is gone from this Mac.
 /// Its address is only for what the person is told, and is never logged.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -431,6 +440,10 @@ pub struct Leaving {
     /// each is deleted or found in another signature (D203).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<String>,
+    /// Files that were set aside and in which a part is nobody's: that part goes too
+    /// (`compose::copies`). Saved before any of it is deleted, so nobody is asked twice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<SetAside>,
 }
 
 // ---------------------------------------------------------------- Signatures & Compose

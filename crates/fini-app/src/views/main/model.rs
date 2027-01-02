@@ -56,6 +56,12 @@ pub struct Shared {
     pub not_opened: Option<String>,
     /// What could not be read of `settings.json` (D257).
     pub unread_settings: crate::settings::unread::Unread,
+    /// The drafts or messages that were set aside at this start.
+    pub set_aside: Vec<crate::compose::copies::Noticed>,
+    /// Fini's folder, once it is known.
+    pub folder: Option<std::path::PathBuf>,
+    /// By account: the files set aside that the question before its removal asks about.
+    pub unassigned: std::collections::BTreeMap<String, crate::compose::copies::Unassigned>,
     /// Commands on search results that are not on this Mac yet (D240).
     pub when_here: crate::inbox::when_here::WhenHere,
 }
@@ -85,6 +91,9 @@ impl Shared {
             update: crate::update::UpdateState::default(),
             not_opened: None,
             unread_settings: Default::default(),
+            set_aside: vec![],
+            folder: None,
+            unassigned: Default::default(),
             when_here: Default::default(),
         }
     }
@@ -199,6 +208,8 @@ pub enum Dialog {
     ReplyAnyway { question: String, message: MessageId, all: bool, arg: Option<String> },
     /// The same at Send, when the sender was checked only after Reply (D265).
     SendAnyway { question: String, composer: ComposerId, done: bool },
+    /// A file that was set aside, and the line of the banner about it.
+    DeleteFile { file: std::path::PathBuf, line: String },
 }
 
 impl Dialog {
@@ -211,8 +222,14 @@ impl Dialog {
                 format!("Mark {n} threads done?")
             }
             Dialog::ReplyAnyway { question, .. } | Dialog::SendAnyway { question, .. } => question.clone(),
+            Dialog::DeleteFile { .. } => "Delete this file?".into(),
             Dialog::Revoke { address, .. } => format!("Revoke access and remove {address}? Type the address to confirm."),
         }
+    }
+
+    /// What it says under its title.
+    pub fn text(&self) -> Option<&'static str> {
+        matches!(self, Dialog::DeleteFile { .. }).then_some("It may hold drafts or messages that are nowhere else. Fini can't bring them back.")
     }
 
     /// "Also mark the N Critical threads done" (REQ-MNU-21).
@@ -2164,7 +2181,10 @@ impl WindowModel {
                 };
                 let address = account.as_ref().and_then(|a| self.shared.borrow().mailbox.account(a).map(|e| e.account.email.clone()));
                 match (account, address) {
-                    (Some(account), Some(address)) => self.dialog = Some(Dialog::Revoke { account, address, typed: String::new() }),
+                    (Some(account), Some(address)) => {
+                        crate::compose::copies::look(&self.shared, account.as_str());
+                        self.dialog = Some(Dialog::Revoke { account, address, typed: String::new() });
+                    }
                     _ => self.requests.push(Request::Accounts),
                 }
             }
@@ -2801,6 +2821,16 @@ impl WindowModel {
             Dialog::EmptySpam { account, .. } => {
                 if let Some(a) = self.shared.borrow_mut().mailbox.account_mut(&account) {
                     a.spam = 0;
+                }
+            }
+            Dialog::DeleteFile { file, line } => {
+                if crate::compose::copies::delete(&self.shared, &file) {
+                    // Its line may be about another file too.
+                    if crate::compose::copies::of_line(&self.shared.borrow(), &line).is_none() {
+                        self.click_banner(&line);
+                    }
+                } else {
+                    notice(&self.shared, crate::compose::copies::NOT_DELETED.into());
                 }
             }
             Dialog::Revoke { account, address, .. } => self.requests.push(Request::RemoveAccount { account, address }),

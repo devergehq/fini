@@ -122,9 +122,14 @@ pub fn over(w: &WindowModel) -> Option<Question> {
             Dialog::EmptyTrash { .. } => ("empty-trash", Some("dialog-cancel")),
             Dialog::EmptySpam { .. } => ("empty-spam", Some("dialog-cancel")),
             Dialog::Revoke { .. } => ("revoke", None),
+            Dialog::DeleteFile { .. } => ("delete-file", Some("dialog-cancel")),
             Dialog::ReplyAnyway { .. } | Dialog::SendAnyway { .. } => ("reply-anyway", Some("dialog-confirm")),
         };
-        let mut q = Question::new(name, &["dialog-cancel", "dialog-confirm"], default, "dialog-cancel");
+        let files = match d {
+            Dialog::Revoke { account, .. } => crate::compose::copies::buttons(&w.shared.borrow(), account.as_str()),
+            _ => vec![],
+        };
+        let mut q = Question::new(name, &[files, vec!["dialog-cancel", "dialog-confirm"]].concat(), default, "dialog-cancel");
         q.typing = matches!(d, Dialog::Revoke { .. });
         if !d.confirm_enabled() {
             q.buttons.pop();
@@ -229,6 +234,12 @@ pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<M
         }
         "dialog-cancel" => {
             v.model.dialog_cancel();
+            return v.after_change(window, cx);
+        }
+        id if id.starts_with("copy-") => {
+            if let Some(Dialog::Revoke { account, .. }) = &v.model.dialog {
+                crate::compose::copies::choose(&v.model.shared, account.as_str(), id);
+            }
             return v.after_change(window, cx);
         }
         "dialog-confirm" => {

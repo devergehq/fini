@@ -1686,6 +1686,37 @@ fn sec_29_remove_account_names_unsent_text(cx: &mut TestAppContext) {
     assert_eq!(eng.borrow().composers.len(), 2);
 }
 
+/// It asks about each file that was set aside with a part nobody can assign (D275), and
+/// keeps it unless the person says otherwise. Tab reaches both answers.
+#[gpui::test]
+fn sec_29_remove_account_asks_about_files_set_aside(cx: &mut TestAppContext) {
+    let h = setup(cx, "remove-copies", accounts);
+    for n in [1, 3] {
+        std::fs::write(h.dir.join(format!("drafts.unreadable-{n}.json")), "not a list").unwrap();
+    }
+    std::fs::write(h.dir.join("outbox-2.unreadable-1.json"), "{\"key\":\"k\",\"account\":\"b\"}\n").unwrap();
+    let (_, mut vcx) = open(cx);
+    pane(&mut vcx, Pane::Accounts);
+    let chosen = || h.shared.borrow().unassigned["a"].to_delete().into_iter().map(|f| f.name).collect::<Vec<_>>();
+    click(&mut vcx, "account-remove");
+    assert!(has(&mut vcx, "remove-copy-0") && has(&mut vcx, "remove-copy-1") && !has(&mut vcx, "remove-copy-2"));
+    assert!(chosen().is_empty(), "Keep it");
+    click(&mut vcx, "copy-delete-1");
+    assert_eq!(chosen(), ["drafts.unreadable-3.json"]);
+    click(&mut vcx, "copy-keep-1");
+    assert!(chosen().is_empty());
+    // From Cancel: Revoke and Remove, then the first file's answers.
+    keys(&mut vcx, "tab tab tab enter");
+    assert_eq!(chosen(), ["drafts.unreadable-1.json"]);
+    keys(&mut vcx, "escape");
+    assert!(!has(&mut vcx, "remove-confirm"));
+    click(&mut vcx, "account-remove");
+    assert!(chosen().is_empty(), "a new question");
+    keys(&mut vcx, "enter");
+    assert!(!has(&mut vcx, "remove-confirm"), "Enter is Cancel");
+    assert!(h.dir.join("drafts.unreadable-1.json").exists());
+}
+
 /// So does it for a signature with content, and only then (D203).
 #[gpui::test]
 fn sec_29_remove_account_names_its_signature(cx: &mut TestAppContext) {
