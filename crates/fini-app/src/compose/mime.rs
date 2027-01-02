@@ -127,6 +127,10 @@ pub fn build(c: &Composer, date_secs: i64) -> Option<Vec<u8>> {
 
 fn written(c: &Composer, date_secs: i64) -> Option<Vec<u8>> {
     fini_core::fault::at("build", c.body.as_bytes());
+    if date_secs > 0 {
+        // Not the build that only measures.
+        fini_core::fault::at("dated", c.body.as_bytes());
+    }
     fini_core::fault::at("from", c.from_name.as_deref().unwrap_or_default().as_bytes());
     let mut b = MessageBuilder::new()
         .subject(one_line(&c.subject))

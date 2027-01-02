@@ -79,6 +79,7 @@ impl Run {
         let mut e = self.eng.borrow_mut();
         let key = e.sends[0].key.clone();
         e.cancel_hold(&key).unwrap();
+        crate::outbox_beside::disk(&mut e);
     }
 }
 
@@ -107,7 +108,8 @@ fn cut_off(what: What, has: Has) -> World {
         }
         e.edited(c.id);
     }
-    let hold = catch_unwind(AssertUnwindSafe(|| r.eng.borrow_mut().hold(c.id, None).is_some()));
+    r.eng.borrow_mut().hold(c.id, None).unwrap();
+    let hold = catch_unwind(AssertUnwindSafe(|| crate::outbox_beside::disk(&mut r.eng.borrow_mut())));
     assert!(hold.is_err(), "cut off");
     r.ended();
     w.online();
@@ -251,16 +253,17 @@ fn cmp_56_a_message_that_was_taken_back_is_opened() {
     let c = r.with(TEXT);
     let id = c.id;
     r.eng.borrow_mut().hold(id, None).unwrap();
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
     let other = r.another(&c.account);
     r.eng.borrow_mut().hold(other, None).unwrap();
-    let block = w.outbox().with_extension("tmp");
-    std::fs::create_dir(&block).unwrap();
+    crate::outbox_beside::disk(&mut r.eng.borrow_mut());
+    w.disk_full(true);
     r.undo();
     r.eng.borrow_mut().save_now(id);
     go(&w, &t, &mut r, 6, 500);
     assert!(w.kept_texts()[0].contains(TEXT));
     r.ended();
-    std::fs::remove_dir(&block).unwrap();
+    w.disk_full(false);
     let r = w.with_outbox();
     assert_eq!(r.places(), (1, 2), "the draft, and a question about each message");
     assert!(r.eng.borrow().sends.iter().all(|s| s.asks_if_sent()));
@@ -283,7 +286,8 @@ fn cmp_56_a_draft_of_the_last_quit_that_was_sent_is_not_opened() {
         assert_eq!(w.kept()[0]["saved"], online);
         let r = w.with_outbox();
         let id = r.with(TEXT).id;
-        assert!(catch_unwind(AssertUnwindSafe(|| r.eng.borrow_mut().hold(id, None).is_some())).is_err());
+        r.eng.borrow_mut().hold(id, None).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| crate::outbox_beside::disk(&mut r.eng.borrow_mut()))).is_err());
         r.ended();
         if !online {
             w.online();

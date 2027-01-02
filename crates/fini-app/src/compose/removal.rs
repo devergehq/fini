@@ -4,9 +4,11 @@
 
 use super::composer::ComposerId;
 use super::engine::{ComposeEngine, Done, Job, UNREACHED};
+use super::outbox_write::SAVE_WAIT;
 use super::store::{SendState, StoredSend};
 use fini_core::ids::AccountId;
 use fini_core::SendError;
+use std::time::Instant;
 
 /// An account's text that is only on this Mac.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,7 +48,7 @@ pub struct Removed {
 impl ComposeEngine {
     /// Its send can still be stopped: the provider does not have it yet.
     fn stoppable(&self, s: &StoredSend, account: &AccountId) -> bool {
-        let waits = || self.jobs.iter().any(|j| matches!(j, Job::Send { key, .. } if *key == s.key));
+        let waits = || self.waits_for_write(&s.key) || self.jobs.iter().any(|j| matches!(j, Job::Send { key, .. } if *key == s.key));
         s.account == account.as_str() && (s.state != SendState::Sending || waits())
     }
 
@@ -88,6 +90,7 @@ impl ComposeEngine {
             self.filled.remove(id);
         }
         self.originals_left(account);
+        self.outbox_left(account);
         self.parked.retain(|_, id| !ids.contains(id));
         self.ended.extend(ids);
         self.discarded.retain(|_, c| c.account != *account);
@@ -104,7 +107,7 @@ impl ComposeEngine {
             // Its window waits for an answer, and gets one.
             Job::OpenDraft { .. } => true,
             // It does not land any more once the file is written below.
-            Job::WriteKept(_) => true,
+            Job::WriteKept(_) | Job::WriteSends { .. } => true,
             Job::ReadBack { entry, .. } => entry.account != account.as_str(),
             Job::SaveDraft { account: a, .. }
             | Job::DropDraft { account: a, .. }
@@ -115,7 +118,7 @@ impl ComposeEngine {
             | Job::ListDrafts { account: a, .. } => a != account,
         });
 
-        let sends = self.save_sends().is_ok() && self.store.is_all();
+        let sends = self.save_sends(Instant::now() + SAVE_WAIT) == Some(Ok(())) && self.store.is_all();
         if !sends {
             tracing::warn!("account removal: the Outbox could not be written, or an older file of it is left");
         }

@@ -29,6 +29,7 @@ mod links;
 mod menus;
 mod nav_unread;
 mod offered;
+mod outbox_beside;
 mod outbox_file;
 mod parity;
 mod pixels;

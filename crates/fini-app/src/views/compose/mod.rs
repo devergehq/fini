@@ -139,11 +139,6 @@ struct PreviewCache {
     height: f32,
 }
 
-/// The message as it will be sent, rendered by the reader's engine (Blitz)
-/// at the body's width, light: a picture of the `text/html` part, or the
-/// `text/plain` part when sending plain text only. Nothing is fetched: the
-/// signature's logo is a stored image (D175, D183), and the quote's remote
-/// content stays unloaded.
 /// What the preview shows: its HTML with the pictures, and its text.
 fn preview_parts(c: &Composer) -> (crate::compose::sig_render::Prepared, String) {
     let html = if c.plain_only {
@@ -167,6 +162,11 @@ fn preview_parts(c: &Composer) -> (crate::compose::sig_render::Prepared, String)
 
 const NO_PREVIEW: &str = "Fini couldn't show the preview.";
 
+/// The message as it will be sent, rendered by the reader's engine (Blitz)
+/// at the body's width, light: a picture of the `text/html` part, or the
+/// `text/plain` part when sending plain text only. Nothing is fetched: the
+/// signature's logo is a stored image (D175, D183), and the quote's remote
+/// content stays unloaded.
 fn preview(t: &Theme, c: &Composer, tight: bool) -> AnyElement {
     let (prepared, plain) = match caught_now(|| preview_parts(c)) {
         Ok(p) => p,

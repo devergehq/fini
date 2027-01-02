@@ -14,11 +14,13 @@ use fini_send::mock::StaticTokens;
 use fini_send::GmailSendProvider;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const NOW: i64 = super::compose::T0;
 const FILE: &str = "outbox-2.json";
@@ -34,7 +36,7 @@ fn message(words: &str) -> StoredSend {
         account: "me".into(),
         draft: None,
         thread: None,
-        rfc822: format!("From: pat@example.com\r\nTo: kate@client.example\r\nMessage-ID: <{words}@example.com>\r\nSubject: {words}\r\n\r\nä {words}\r\n").into_bytes(),
+        rfc822: format!("From: pat@example.com\r\nTo: kate@client.example\r\nMessage-ID: <{words}@example.com>\r\nSubject: {words}\r\n\r\nä {words}\r\n").into_bytes().into(),
         release_at_ms: NOW,
         state: SendState::Queued { error: "x".into() },
         done_thread: None,
@@ -52,7 +54,7 @@ fn message(words: &str) -> StoredSend {
 /// An entry as `outbox.json` has it: the message as a list of numbers.
 fn old_entry(s: &StoredSend) -> Value {
     let mut v = serde_json::to_value(s).unwrap();
-    v["rfc822"] = json!(s.rfc822);
+    v["rfc822"] = json!(*s.rfc822);
     v
 }
 
@@ -108,10 +110,9 @@ fn start(env: &Env, dir: &Path, now: i64) -> Start {
 /// A folder whose changes are not sure to last, from the call `works` on.
 fn unsure_folder(dir: &Path, works: usize) -> JsonFileStore {
     let mut store = JsonFileStore::new(dir.join(FILE));
-    let calls = Cell::new(0);
-    store.sync_folder = Rc::new(move |_| {
-        calls.set(calls.get() + 1);
-        if calls.get() > works { Err(std::io::Error::other("no sync")) } else { Ok(()) }
+    let calls = AtomicUsize::new(0);
+    store.sync_folder = Arc::new(move |_| {
+        if calls.fetch_add(1, SeqCst) + 1 > works { Err(std::io::Error::other("no sync")) } else { Ok(()) }
     });
     store
 }
@@ -170,6 +171,7 @@ impl Start {
         let c = e.get_mut(id).unwrap();
         (c.to, c.subject, c.body) = ("kate@client.example".into(), words.into(), words.into());
         e.hold(id, None).unwrap();
+        crate::outbox_beside::disk(&mut e);
     }
 }
 
@@ -549,14 +551,13 @@ fn cmp_31_a_damaged_file_keeps_its_name_until_there_is_a_new_one() {
         let bytes = if file == OLD { old_file(&[later, message("two")]) } else { new_file(&[later, message("two")], None) };
         let cut = &bytes[..bytes.len() - 40];
         std::fs::write(dir.path().join(file), cut).unwrap();
-        // A folder with the name of the temporary file is in the way.
-        let blocks = dir.path().join("outbox-2.tmp");
-        std::fs::create_dir(&blocks).unwrap();
+        // Folders with the names of the temporary file are in the way.
+        no_room(dir.path());
         let s = start(&env, dir.path(), NOW);
         assert_eq!((s.told(), s.subjects()), (vec![SOME.to_string()], vec!["one".to_string()]));
         assert_eq!(s.banners(), [NOT_SAVED, SOME]);
         assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), cut, "{file}");
-        std::fs::remove_dir(&blocks).unwrap();
+        room(dir.path());
         let s = start(&env, dir.path(), NOW + 100_000);
         assert_eq!((s.told(), sent(&env)), (vec![SOME.to_string()], vec!["one".to_string()]));
         assert_eq!(aside(dir.path()).len(), 1, "{file}: set aside once");
@@ -649,9 +650,12 @@ fn sec_29_a_removal_is_not_done_while_an_older_outbox_is_left() {
     assert_eq!(names(dir.path()), [FILE]);
 }
 
-/// A folder where the new file is written: no save works.
+/// The names under which a new file is written.
+const MADE: [&str; 2] = ["outbox-2.beside.tmp", "outbox-2.tmp"];
+
+/// Folders where the new file is written: no save works.
 fn no_room(dir: &Path) {
-    std::fs::create_dir(dir.join("outbox-2.tmp")).unwrap();
+    MADE.iter().for_each(|n| std::fs::create_dir(dir.join(n)).unwrap());
 }
 
 /// A store that has loaded `sends`, on a disk that takes no new file.
@@ -735,21 +739,21 @@ fn cmp_31_the_new_file_is_not_deleted_before_the_old_one() {
         assert_eq!(took(dir.path()), Some(hash(&old)));
         no_room(dir.path());
         if undeletable {
-            store.sync_folder = Rc::new(|_| Ok(()));
+            store.sync_folder = Arc::new(|_| Ok(()));
             std::fs::remove_file(dir.path().join(OLD)).unwrap();
             std::fs::create_dir(dir.path().join(OLD)).unwrap();
         }
         assert!(store.save(&[]).is_err(), "undeletable: {undeletable}");
         assert_eq!(took(dir.path()), Some(hash(&old)), "undeletable: {undeletable}");
         // Once it can go, both do.
-        store.sync_folder = Rc::new(|_| Ok(()));
+        store.sync_folder = Arc::new(|_| Ok(()));
         if undeletable {
             std::fs::remove_dir(dir.path().join(OLD)).unwrap();
             std::fs::write(dir.path().join(OLD), &old).unwrap();
         }
         store.save(&[]).unwrap();
-        assert_eq!(names(dir.path()), ["outbox-2.tmp"]);
-        std::fs::remove_dir(dir.path().join("outbox-2.tmp")).unwrap();
+        assert_eq!(names(dir.path()), MADE);
+        room(dir.path());
         // And the next message is saved without the name of the old one.
         store.save(&[message("two")]).unwrap();
         assert_eq!(took(dir.path()), None);
@@ -767,7 +771,7 @@ fn cmp_31_a_deletion_that_fails_is_a_failed_save() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = full(dir.path(), &[message("one")]);
-    store.sync_folder = Rc::new(|_| Err(std::io::Error::other("no sync")));
+    store.sync_folder = Arc::new(|_| Err(std::io::Error::other("no sync")));
     assert!(store.save(&[]).is_err());
 }
 
@@ -791,10 +795,11 @@ fn discarded_before_the_next_start(files: &[&str], state: SendState) {
     assert_eq!(sent(&env), Vec::<String>::new(), "{files:?}: nothing is due");
     let key = s.eng.borrow().sends.iter().find(|m| m.snapshot.subject == "one").unwrap().key.clone();
     s.eng.borrow_mut().outbox_action(&key, "discard");
+    crate::outbox_beside::disk(&mut s.eng.borrow_mut());
     assert_eq!(s.subjects(), ["two"], "{files:?}");
     assert!(s.eng.borrow().save_failed, "{files:?}");
     drop(s);
-    std::fs::remove_dir(dir.path().join("outbox-2.tmp")).unwrap();
+    room(dir.path());
     let s = start(&env, dir.path(), NOW + 1_000);
     for _ in 0..3 {
         s.eng.borrow_mut().advance(120_000);
@@ -835,18 +840,17 @@ fn waits(w: &str) -> StoredSend {
 }
 
 fn room(dir: &Path) {
-    std::fs::remove_dir(dir.join("outbox-2.tmp")).unwrap();
+    MADE.iter().for_each(|n| std::fs::remove_dir(dir.join(n)).unwrap());
 }
 
 /// A store that counts how often it marks a file, and fails to `fails` times.
-fn counting(dir: &Path, fails: usize) -> (JsonFileStore, Rc<Cell<usize>>) {
+fn counting(dir: &Path, fails: usize) -> (JsonFileStore, Arc<AtomicUsize>) {
     let mut store = JsonFileStore::new(dir.join(FILE));
-    let (calls, n) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (calls, n) = (Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
     let (seen, does) = (calls.clone(), store.mark_file.clone());
-    store.mark_file = Rc::new(move |p| {
-        seen.set(seen.get() + 1);
-        n.set(n.get() + 1);
-        if n.get() <= fails { Err(std::io::Error::other("no")) } else { does(p) }
+    store.mark_file = Arc::new(move |p| {
+        seen.fetch_add(1, SeqCst);
+        if n.fetch_add(1, SeqCst) + 1 <= fails { Err(std::io::Error::other("no")) } else { does(p) }
     });
     (store, calls)
 }
@@ -962,6 +966,7 @@ fn cmp_31_the_mark_comes_before_the_send() {
     no_room(dir.path());
     s.eng.borrow_mut().advance(50_000);
     compose::tick_engine(&s.shared, &s.eng);
+    crate::outbox_beside::disk(&mut s.eng.borrow_mut());
     assert_eq!((mode_of(&dir.path().join(FILE)), sent(&env).len()), (MARK, 0));
     s.go(&env);
     assert_eq!(sent(&env), ["one", "two"]);
@@ -979,16 +984,16 @@ fn cmp_31_a_file_is_marked_once() {
         let left: Vec<StoredSend> = left.iter().map(|w| waits(w)).collect();
         assert!(store.save(&left).is_err());
     }
-    assert_eq!((calls.get(), mode_of(&dir.path().join(FILE))), (1, MARK));
+    assert_eq!((calls.load(SeqCst), mode_of(&dir.path().join(FILE))), (1, MARK));
     // A new file needs a mark of its own.
     room(dir.path());
     store.save(&["two", "three"].map(waits)).unwrap();
     no_room(dir.path());
     assert!(store.save(&[waits("three")]).is_err());
-    assert_eq!((calls.get(), mode_of(&dir.path().join(FILE))), (2, MARK));
+    assert_eq!((calls.load(SeqCst), mode_of(&dir.path().join(FILE))), (2, MARK));
 }
 
-/// The mark fails: Fini goes on, sends, and tries again at the next save.
+/// The mark fails: a later try saves and marks again, and then it goes.
 #[test]
 fn cmp_31_a_mark_that_fails_is_tried_again() {
     let (env, dir) = (env(), tempfile::tempdir().unwrap());
@@ -1000,11 +1005,98 @@ fn cmp_31_a_mark_that_fails_is_tried_again() {
     no_room(dir.path());
     s.eng.borrow_mut().advance(50_000);
     compose::tick_engine(&s.shared, &s.eng);
-    assert_eq!((calls.get(), mode_of(&file)), (1, 0o600));
+    crate::outbox_beside::disk(&mut s.eng.borrow_mut());
+    assert_eq!((calls.load(SeqCst), mode_of(&file)), (1, 0o600));
     s.go(&env);
-    assert_eq!(sent(&env), ["one"], "the send goes on");
-    assert_eq!((calls.get(), mode_of(&file)), (2, MARK));
+    assert_eq!((sent(&env).len(), calls.load(SeqCst)), (0, 1), "the file lists it as waiting");
+    s.eng.borrow_mut().advance(120_000);
+    s.go(&env);
+    assert_eq!(sent(&env), ["one"]);
+    assert_eq!((calls.load(SeqCst), mode_of(&file)), (2, MARK));
     assert!(s.eng.borrow().save_failed);
+}
+
+const UNSAVED: &str = "Not sent: Could not save the Outbox.";
+
+/// The file lists the message as waiting, and can't be changed or marked: the
+/// provider is not asked. The message waits, and goes once, at the next start
+/// or when the disk works again; or never, if it is discarded meanwhile.
+#[test]
+fn cmp_38_a_message_the_file_lists_as_waiting_is_not_sent() {
+    for then in ["start", "disk", "discard"] {
+        let (env, dir) = (env(), tempfile::tempdir().unwrap());
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, new_file(&[StoredSend { attempts: 0, ..waits("one") }], None)).unwrap();
+        let (store, calls) = counting(dir.path(), 0);
+        let s = start_with(&env, store, NOW);
+        crate::outbox_beside::refuses(&file, true);
+        s.eng.borrow_mut().advance(50_000);
+        s.go(&env);
+        let first = (sent(&env).len(), s.statuses(), calls.load(SeqCst), s.eng.borrow().sends[0].attempts);
+        // The usual wait, and then a try that saves first.
+        s.eng.borrow_mut().advance(59_000);
+        s.go(&env);
+        let early = calls.load(SeqCst);
+        s.eng.borrow_mut().advance(1_001);
+        s.go(&env);
+        let again = (sent(&env).len(), calls.load(SeqCst));
+        if then == "discard" {
+            s.eng.borrow_mut().outbox_action("k-one", "discard");
+        }
+        let waits = s.eng.borrow().taken_back_waits();
+        crate::outbox_beside::refuses(&file, false);
+        assert_eq!(first, (0, vec![UNSAVED.to_string()], 1, 0), "{then}");
+        assert_eq!((early, again), (1, (0, 2)), "{then}");
+        assert_eq!(waits, then == "discard");
+        if then == "disk" {
+            s.eng.borrow_mut().advance(60_001);
+            s.go(&env);
+            assert_eq!((sent(&env), s.subjects().len()), (vec!["one".to_string()], 0));
+        }
+        if then == "discard" {
+            s.window().run("app.quit");
+        }
+        for later in [200_000, 300_000] {
+            start(&env, dir.path(), NOW + later);
+            assert_eq!(sent(&env).len(), usize::from(then != "discard"), "{then}");
+        }
+    }
+}
+
+/// The file never had the message: it goes, though nothing can be saved.
+#[test]
+fn cmp_38_a_message_the_file_never_had_is_sent() {
+    let (env, dir) = (env(), tempfile::tempdir().unwrap());
+    let file = dir.path().join(FILE);
+    let later = StoredSend { next_try_ms: NOW + 500_000, ..waits("one") };
+    std::fs::write(&file, new_file(&[later], None)).unwrap();
+    let s = start(&env, dir.path(), NOW);
+    crate::outbox_beside::refuses(&file, true);
+    s.send("two");
+    s.eng.borrow_mut().advance(10_001);
+    s.go(&env);
+    let (out, left) = (sent(&env), s.subjects());
+    crate::outbox_beside::refuses(&file, false);
+    assert_eq!((out, left), (vec!["two".to_string()], vec!["one".to_string()]));
+}
+
+/// What a start would do is not known: that counts as waiting. A file left
+/// alone has nothing of this run.
+#[test]
+fn cmp_38_a_file_that_was_not_read_may_list_it_as_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), new_file(&[waits("one")], None)).unwrap();
+    no_room(dir.path());
+    let goes = StoredSend { state: SendState::Sending, ..waits("one") };
+    let (store, _) = counting(dir.path(), 1);
+    assert!(store.save(&[goes.clone()]).is_err());
+    assert!(store.still_waits(&goes));
+    assert!(store.save(&[goes.clone()]).is_err());
+    assert!(!store.still_waits(&goes), "it is marked");
+    mode(&dir.path().join(FILE), 0);
+    let store = JsonFileStore::new(dir.path().join(FILE));
+    store.load();
+    assert!(!store.still_waits(&goes), "left alone");
 }
 
 /// A file left alone gets no mark, and permission 000 is none.
@@ -1024,8 +1116,9 @@ fn cmp_31_a_file_left_alone_is_not_marked() {
         s.eng.borrow_mut().save_failed = false;
         let key = s.eng.borrow().sends[0].key.clone();
         s.eng.borrow_mut().outbox_action(&key, "discard");
+    crate::outbox_beside::disk(&mut s.eng.borrow_mut());
         assert!(s.eng.borrow().save_failed);
-        assert_eq!((calls.get(), mode_of(&path), names(dir.path())), (0, 0, vec![file.to_string()]));
+        assert_eq!((calls.load(SeqCst), mode_of(&path), names(dir.path())), (0, 0, vec![file.to_string()]));
         // Once it can be read, its message goes as ever.
         mode(&path, 0o600);
         start(&env, dir.path(), NOW + 1_000);
@@ -1139,4 +1232,110 @@ fn cmp_31_a_start_writes_a_marked_file_anew_or_leaves_its_mark() {
             assert!(JsonFileStore::new(file).load().sends[0].asks_if_sent(), "and says so");
         }
     }
+}
+
+/// One message in the file, byte for byte, and read back from both forms.
+#[test]
+fn cmp_38_a_message_is_written_the_same_and_shares_its_bytes() {
+    let mut s = message("a");
+    s.rfc822 = b"Hi\r\n\xff".to_vec().into();
+    let line = serde_json::to_string(&s).unwrap();
+    assert!(line.starts_with(r#"{"key":"k-a","account":"me","draft":null,"thread":null,"rfc822":"SGkNCv8=","release_at_ms":"#), "{line}");
+    assert_eq!(serde_json::from_str::<StoredSend>(&line).unwrap(), s);
+    assert_eq!(serde_json::from_value::<StoredSend>(old_entry(&s)).unwrap(), s);
+    // A copy has the same bytes in the same place, until one of them changes.
+    let mut copy = s.clone();
+    assert_eq!(copy.rfc822.as_ptr(), s.rfc822.as_ptr());
+    copy.rfc822.push(b'!');
+    assert_eq!((copy.rfc822.len(), s.rfc822.len()), (6, 5));
+}
+
+fn subjects_in(dir: &Path) -> Vec<String> {
+    JsonFileStore::new(dir.join(FILE)).load().sends.into_iter().map(|s| s.snapshot.subject).collect()
+}
+
+/// A snapshot written on another thread makes the same file as a save.
+#[test]
+fn cmp_38_a_snapshot_written_beside_makes_the_same_file() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let all = [message("one"), message("two")];
+    JsonFileStore::new(a.path().join(FILE)).save(&all).unwrap();
+    let snap = JsonFileStore::new(b.path().join(FILE)).snap(&all).unwrap();
+    assert!(std::thread::spawn(move || snap.land()).join().unwrap().unwrap());
+    let file = |d: &Path| (std::fs::read(d.join(FILE)).unwrap(), mode_of(&d.join(FILE)), names(d));
+    assert_eq!(file(a.path()), file(b.path()));
+}
+
+/// The newest one counts, whichever is ready first.
+#[test]
+fn cmp_38_an_older_snapshot_does_not_land_after_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonFileStore::new(dir.path().join(FILE));
+    let older = store.snap(&[message("one")]).unwrap();
+    store.save(&[message("two")]).unwrap();
+    assert!(!older.land().unwrap());
+    assert_eq!((subjects_in(dir.path()), names(dir.path())), (vec!["two".to_string()], vec![FILE.to_string()]));
+    // In their order both land.
+    let next = store.snap(&[message("three")]).unwrap();
+    assert!(next.land().unwrap());
+    assert_eq!(subjects_in(dir.path()), ["three"]);
+}
+
+/// A newer save that failed has marked the file: an older snapshot leaves the mark.
+#[test]
+fn cmp_31_an_older_snapshot_does_not_land_after_a_newer_one_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonFileStore::new(dir.path().join(FILE));
+    store.save(&[message("one"), message("two")]).unwrap();
+    let older = store.snap(&[message("one"), message("two")]).unwrap();
+    no_room(dir.path());
+    assert!(store.save(&[message("two")]).is_err());
+    assert!(!older.land().unwrap());
+    assert_eq!(mode_of(&dir.path().join(FILE)), MARK);
+}
+
+/// A write that hangs does not hold up a save, and does not land after it.
+#[test]
+fn cmp_38_a_snapshot_that_hangs_holds_up_no_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = JsonFileStore::new(dir.path().join(FILE));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (tell, told) = std::sync::mpsc::channel();
+    let (wait, there) = (Mutex::new(wait), tell.clone());
+    store.on_ready = Arc::new(move |p| {
+        if p.ends_with("outbox-2.beside.tmp") {
+            there.send(None).unwrap();
+            wait.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    let snap = store.snap(&[message("one")]).unwrap();
+    std::thread::spawn(move || tell.send(Some(snap.land().unwrap())));
+    let soon = Duration::from_secs(10);
+    assert_eq!(told.recv_timeout(soon).unwrap(), None, "it is under way");
+    let (saved, ended) = std::sync::mpsc::channel();
+    let same = store.clone();
+    std::thread::spawn(move || saved.send(same.save(&[message("two")]).is_ok()));
+    assert_eq!(ended.recv_timeout(soon), Ok(true), "the save does not wait for it");
+    assert_eq!(subjects_of(dir.path()), ["two"]);
+    go.send(()).unwrap();
+    assert_eq!(told.recv_timeout(soon).unwrap(), Some(false), "it did not land");
+    assert_eq!((subjects_of(dir.path()), names(dir.path())), (vec!["two".to_string()], vec![FILE.to_string()]));
+}
+
+/// The subjects in the file, read past the store's own clean-up at a start.
+fn subjects_of(dir: &Path) -> Vec<String> {
+    let file = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    file.lines().skip(1).map(|l| serde_json::from_str::<StoredSend>(l).unwrap().snapshot.subject).collect()
+}
+
+/// After a removal no half-written copy is left, of either name.
+#[test]
+fn sec_29_a_half_written_snapshot_goes_with_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonFileStore::new(dir.path().join(FILE));
+    store.save(&[]).unwrap();
+    std::fs::write(dir.path().join("outbox-2.beside.tmp"), "half").unwrap();
+    assert!(store.is_all());
+    assert_eq!(names(dir.path()), [FILE]);
 }

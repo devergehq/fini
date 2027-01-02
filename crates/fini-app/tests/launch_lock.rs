@@ -126,7 +126,7 @@ fn on_its_way() -> StoredSend {
         account: "deverge".into(),
         draft: None,
         thread: None,
-        rfc822: b"Subject: Plans\r\n\r\nHello".to_vec(),
+        rfc822: b"Subject: Plans\r\n\r\nHello".to_vec().into(),
         release_at_ms: 0,
         state: SendState::Sending,
         done_thread: None,

@@ -454,7 +454,7 @@ fn message(account: &str, words: &str, state: SendState) -> StoredSend {
         account: account.into(),
         draft: None,
         thread: None,
-        rfc822: format!("Subject: Plans\r\n\r\n{words}").into_bytes(),
+        rfc822: format!("Subject: Plans\r\n\r\n{words}").into_bytes().into(),
         release_at_ms: 0,
         state,
         done_thread: None,
@@ -611,7 +611,7 @@ async fn sec_29_an_earlier_outbox_goes_with_the_account() {
             .iter()
             .map(|m| {
                 let mut v = serde_json::to_value(m).unwrap();
-                v["rfc822"] = serde_json::json!(m.rfc822);
+                v["rfc822"] = serde_json::json!(*m.rfc822);
                 v
             })
             .collect();

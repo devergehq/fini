@@ -339,7 +339,7 @@ fn cmp_56_a_file_says_whether_some_of_it_opened() {
 /// A message in the Outbox after a start, of which only the words are left.
 fn words_left(what: What) -> (World, Run) {
     let (w, r) = waiting(what, SMALL);
-    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec();
+    r.eng.borrow_mut().sends[0].rfc822 = b"x".to_vec().into();
     (w, r)
 }
 

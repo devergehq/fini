@@ -328,6 +328,38 @@ fn tri_24_a_quit_does_not_wait_for_a_disk_longer_than_its_time() {
     r.quit(Quit::Command);
 }
 
+/// The Outbox's file and the store of the changes are both on a disk that does
+/// not answer: one quit, one time for both (D236, D242).
+#[test]
+fn cmp_56_a_quit_has_one_time_for_the_outbox_and_the_changes() {
+    let w = world();
+    let mut r = w.start();
+    let eng = fini_app::compose::engine(&r.shared);
+    let gate = crate::outbox_beside::Gate::default();
+    {
+        let mut e = eng.borrow_mut();
+        e.online = false;
+        e.set_store(Box::new(gate.store(w.dir.path().join("outbox-2.json"))));
+        e.recovered = true;
+        let id = e.new_message(&AccountId::new("me"));
+        let c = e.get_mut(id).unwrap();
+        (c.to, c.subject, c.body) = ("kate@example.net".into(), "Lunch".into(), "Shall we meet at noon".into());
+        gate.shut(true);
+        e.hold(id, None).unwrap();
+    }
+    let free = r.busy_disk();
+    r.keys("e");
+    let (shared, results) = (r.shared.clone(), fini_app::compose::quit::Results::default());
+    let began = Instant::now();
+    r.cx.update(|cx| fini_app::compose::quit::before_quit(cx, &shared, &results, Duration::from_secs(2))).unwrap();
+    let took = began.elapsed();
+    // The Outbox's last save has half a second of its own at least.
+    assert!(took >= Duration::from_secs(2) && took < Duration::from_millis(3_400), "{took:?}");
+    gate.shut(false);
+    drop((free, shared, results, eng));
+    r.quit(Quit::Crash);
+}
+
 /// Sync is stuck handing a change to the outbox: the quit still keeps the open
 /// draft on this Mac, ends in its time, and the Done stays in the list.
 #[test]

@@ -22,6 +22,7 @@ pub mod kept_write;
 pub mod markdown;
 pub mod mime;
 pub mod original;
+pub mod outbox_write;
 pub mod quit;
 pub mod quote;
 pub mod quote_remote;
@@ -88,6 +89,12 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
     let results = keep_drafts(cx, shared, crate::settings::support_dir().join("drafts.json"));
     // After the drafts: of two lines, the banner shows the last.
     use_file_store(shared, crate::settings::support_dir().join(store::FILE));
+    drive(cx, shared, results);
+}
+
+/// Run the engine's calls and writes on the app's tokio executor, and apply
+/// their results on the UI thread as they come.
+pub fn drive(cx: &mut gpui::App, shared: &SharedRef, results: Rc<quit::Results>) {
     let acx = cx.to_async();
     let weak = Rc::downgrade(shared);
     crate::views::compose::set_driver(Rc::new(move |eng: &EngineRef| {
@@ -109,8 +116,9 @@ pub fn boot(cx: &mut gpui::App, shared: &SharedRef, human: Option<fini_core::Hum
                     }
                     crate::views::compose::kick(&eng);
                     cx.update(|cx| {
-                        // A fetched draft opens now, not at the next tick.
-                        if let Some(shared) = weak.upgrade().filter(|_| { let e = eng.borrow(); e.has_opened() || e.has_filled() }) {
+                        // A fetched draft opens now, not at the next tick, and
+                        // so does the toast of a message that is saved.
+                        if let Some(shared) = weak.upgrade().filter(|_| { let e = eng.borrow(); e.has_opened() || e.has_filled() || e.toast_begins() }) {
                             crate::views::compose::tick_app(cx, &shared);
                         }
                         cx.refresh_windows()
@@ -243,7 +251,9 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
         let resume = if e.recovered { vec![] } else { e.recover() };
         e.autosave();
         e.tidy_opened();
-        (resume, e.release_due(false))
+        let released = e.release_due(false);
+        e.toasts_shown();
+        (resume, released)
     };
     {
         let mut s = shared.borrow_mut();
@@ -287,8 +297,15 @@ fn undoable(w: &WindowModel, eng: &EngineRef, account: &AccountId, key: &str, re
 /// a message sent from a composer (REQ-ATT-41).
 pub fn held(w: &mut WindowModel, eng: &EngineRef, account: &AccountId, key: &str, release_at_ms: i64) {
     undoable(w, eng, account, key, release_at_ms);
-    countdown(w, eng, true);
+    toast_once_saved(w, eng, key);
     crate::views::compose::kick(eng);
+}
+
+/// The toast of the send `key` comes up in this window once the Outbox's file
+/// has the message, at once if it has it already (REQ-CMP-38).
+fn toast_once_saved(w: &mut WindowModel, eng: &EngineRef, key: &str) {
+    w.awaits_toast = Some(key.to_string());
+    countdown(w, eng, false);
 }
 
 /// The toast of a send (REQ-CMP-28): the countdown, then "Sending…" until the
@@ -299,10 +316,15 @@ pub fn held(w: &mut WindowModel, eng: &EngineRef, account: &AccountId, key: &str
 /// comes back after it.
 pub fn countdown(w: &mut WindowModel, eng: &EngineRef, start: bool) {
     let e = eng.borrow();
+    let begins = w.awaits_toast.take_if(|k| !e.toast_waits(k)).filter(|k| e.settings.undo_secs > 0 && e.sends.iter().any(|s| s.key == *k));
+    let start = start || begins.is_some();
     let shown = w.toast.as_ref().and_then(|t| t.send_key()).map(str::to_string);
     let covered = w.toast.is_some() && shown.is_none();
     if shown.is_some() {
         w.following = shown.clone(); // also a toast handed over by another window
+    }
+    if begins.is_some() {
+        w.following = begins;
     }
     let next = if let Some(s) = e.counting_down().filter(|_| start || w.following.is_some() || w.kind == WindowKind::Viewer) {
         w.following = Some(s.key.clone());
@@ -976,6 +998,19 @@ impl ComposeArea {
         true
     }
 
+    /// Send and Done without its send: the Done entry sits right under the
+    /// hold (live mail keeps it on triage's stack: undo_done_of).
+    fn undo_done(w: &mut WindowModel, t: &ThreadId) {
+        if crate::inbox::undo_done_of(w, t).is_some() {
+            return;
+        }
+        let mut s = w.shared.borrow_mut();
+        let is_done = matches!(s.mailbox.undo.peek(), Some(UndoEntry::Triage { action: TriageAction::Done, deltas }) if deltas.iter().any(|(_, d)| s.mailbox.messages.get(&d.message).is_some_and(|m| m.thread_id == *t)));
+        if is_done {
+            s.mailbox.undo();
+        }
+    }
+
     /// Undo the newest entry when it is a send in its hold or a discarded
     /// draft. `only_send` is Undo Send: the held send `key`, or the last one.
     fn undo(&self, w: &mut WindowModel, eng: &EngineRef, only_send: bool, key: Option<&str>) -> bool {
@@ -1010,14 +1045,8 @@ impl ComposeArea {
                     return true;
                 }
                 if let Some((id, done)) = r {
-                    if let Some(t) = done.filter(|t| crate::inbox::undo_done_of(w, t).is_none()) {
-                        // Send and Done: the Done entry sits right under the hold
-                        // (live mail keeps it on triage's stack: undo_done_of).
-                        let mut s = w.shared.borrow_mut();
-                        let is_done = matches!(s.mailbox.undo.peek(), Some(UndoEntry::Triage { action: TriageAction::Done, deltas }) if deltas.iter().any(|(_, d)| s.mailbox.messages.get(&d.message).is_some_and(|m| m.thread_id == t)));
-                        if is_done {
-                            s.mailbox.undo();
-                        }
+                    if let Some(t) = done {
+                        Self::undo_done(w, &t);
                     }
                     let thread = eng.borrow().get(id).and_then(|c| c.reply_thread.clone());
                     self.show(w, eng, id, thread);
@@ -1098,12 +1127,18 @@ impl ComposeArea {
         // Live mail: Done goes through triage, so it reaches Gmail; the
         // window's mailbox alone is a mirror the next sync overwrites. A
         // thread that is Done already has no Done to undo with the send.
+        let toast = w.toast.clone();
         let done = thread.clone().filter(|t| {
             let t = std::slice::from_ref(t);
             and_done && crate::inbox::act_live(w, TriageAction::Done, t).unwrap_or_else(|| w.shared.borrow_mut().mailbox.triage(TriageAction::Done, t))
         });
         let held = eng.borrow_mut().hold(id, done.clone());
         let Some((key, release)) = held else {
+            // Not sent, so not Done either.
+            if let Some(t) = &done {
+                Self::undo_done(w, t);
+                w.toast = toast;
+            }
             if let Some(c) = eng.borrow_mut().get_mut(id) {
                 c.refused = Some((c.rev, engine::NOT_PREPARED.into()));
             }
@@ -1112,12 +1147,16 @@ impl ComposeArea {
         };
         let account = eng.borrow().sends.iter().find(|s| s.key == key).map(|s| AccountId::new(s.account.clone())).unwrap_or_else(|| AccountId::new(""));
         undoable(w, eng, &account, &key, release);
+        if done.is_some() && eng.borrow().settings.undo_secs > 0 {
+            // The send's toast is about both, and comes once it is saved.
+            w.toast = toast;
+        }
         if let Some(t) = thread.as_ref().filter(|_| and_done && done.is_none()) {
             crate::inbox::when_here::done_later(w, &account, t, &key);
         }
         Self::clear_marker(w, &thread);
         self.close_host(w);
-        countdown(w, eng, true);
+        toast_once_saved(w, eng, &key);
         if done.is_some() {
             let n = w.list().len();
             if w.cursor >= n {

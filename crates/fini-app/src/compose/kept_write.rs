@@ -6,7 +6,7 @@
 
 use super::composer::ComposerId;
 use super::engine::{ComposeEngine, Job};
-use super::kept::{write_private, File};
+use super::kept::{write_private, File, Sent};
 use fini_core::guard::caught_now;
 use std::collections::HashMap;
 use std::io;
@@ -35,6 +35,8 @@ pub(super) struct Writer {
 struct OnWay {
     no: u64,
     revs: Vec<(ComposerId, u64)>,
+    /// The messages of the Outbox it has.
+    sent: Vec<Sent>,
 }
 
 /// One snapshot, ready to be written.
@@ -140,7 +142,7 @@ impl ComposeEngine {
         let Some(w) = self.snapshot(&ids) else { return };
         let revs = self.revs(&ids);
         self.kept_revs.extend(revs.iter().copied());
-        self.writer.on_way = Some(OnWay { no: w.no, revs });
+        self.writer.on_way = Some(OnWay { no: w.no, revs, sent: self.sent_here() });
         self.jobs.push(Job::WriteKept(Box::new(w)));
         self.wake();
     }
@@ -168,8 +170,7 @@ impl ComposeEngine {
             }
             self.kept_revs.extend(revs);
             self.filed = ids.into_iter().collect();
-            self.sent_told = self.sent_here();
-            self.sent_filed = self.sent_told.clone();
+            self.sent_filed = self.sent_here();
         }
         r
     }
@@ -217,6 +218,10 @@ impl ComposeEngine {
                     self.writer.failed.remove(id);
                 }
                 self.filed = w.revs.into_iter().map(|(id, _)| id).collect();
+                self.sent_filed = w.sent;
+                // The Outbox's file may have had its answer first.
+                let now = self.sent_here();
+                self.writer.again |= self.sent_filed.iter().any(|s| !now.contains(s));
             }
             // Thrown away for one that then failed itself.
             Ok(false) if newest => self.writer.again = true,
