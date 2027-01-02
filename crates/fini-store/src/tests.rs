@@ -79,7 +79,7 @@ const SUBJECT: &str = "Quarterly zanzibarite invoice";
 fn seeded() -> (Env, Store) {
     let e = env();
     let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
-    s.upsert_account(&gmail("acct-p", "patrick@gmail.com")).unwrap();
+    s.upsert_account(&gmail("acct-p", "sam.sample@personal.example")).unwrap();
     s.upsert_message(&msg("acct-p", "m1", SUBJECT), "Please pay the zanzibarite amount by Friday.", "").unwrap();
     (e, s)
 }
@@ -485,7 +485,7 @@ fn sec_38_plt_26_fts5_inside_sqlcipher() {
 fn sec_30_wipe_account_and_report_also_sec_28_29() {
     let (e, s) = seeded();
     let (p, d): (AccountId, AccountId) = ("acct-p".into(), "acct-d".into());
-    s.upsert_account(&gmail("acct-d", "patrick@deverge.com.au")).unwrap();
+    s.upsert_account(&gmail("acct-d", "sam.sample@deverge.example")).unwrap();
     s.upsert_message(&msg("acct-d", "d1", "Deverge board pack"), "keep this", "").unwrap();
     e.secrets.put(&SecretKey::for_account(SecretKind::GoogleRefreshToken, p.clone()), &"1//refresh-p".into()).unwrap();
     e.secrets.put(&SecretKey::for_account(SecretKind::GoogleRefreshToken, d.clone()), &"1//refresh-d".into()).unwrap();
@@ -561,8 +561,8 @@ fn sec_01_google_half_secrets_only_in_secret_store() {
     }
     {
         let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
-        s.upsert_account(&gmail("acct-p", "patrick@gmail.com")).unwrap();
-        s.upsert_account(&gmail("acct-d", "patrick@deverge.com.au")).unwrap();
+        s.upsert_account(&gmail("acct-p", "sam.sample@personal.example")).unwrap();
+        s.upsert_account(&gmail("acct-d", "sam.sample@deverge.example")).unwrap();
         for i in 0..5 {
             s.upsert_message(&msg("acct-p", &format!("p{i}"), "hello"), "body", "").unwrap();
             s.blobs().put(&"acct-d".into(), &format!("d{i}").into(), &BlobKind::Body, b"Subject: x\r\n\r\nbody").unwrap();
@@ -598,7 +598,7 @@ fn sec_02_google_half_access_token_zeroized_and_never_on_disk() {
     let e = env();
     {
         let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
-        s.upsert_account(&gmail("acct-p", "patrick@gmail.com")).unwrap();
+        s.upsert_account(&gmail("acct-p", "sam.sample@personal.example")).unwrap();
         for (i, tok) in captured.iter().enumerate() {
             // A sync session: the token authorises requests and is dropped.
             let token = AccessToken::new(*tok, 3_600_000);

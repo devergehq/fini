@@ -45,8 +45,8 @@ fn msg(account: &str, id: &str, from: &str, subject: &str, labels: &[Label], dat
 
 fn two_accounts() -> Settings {
     let mut s = Settings::default();
-    s.add_account("a", ProviderKind::Gmail, "pat@gmail.com", "Patrick", Ownership::Mine);
-    s.add_account("b", ProviderKind::Gmail, "pat@deverge.com.au", "Patrick (Deverge)", Ownership::Administered);
+    s.add_account("a", ProviderKind::Gmail, "sam@personal.example", "Patrick", Ownership::Mine);
+    s.add_account("b", ProviderKind::Gmail, "sam@deverge.example", "Patrick (Deverge)", Ownership::Administered);
     s
 }
 
@@ -507,7 +507,7 @@ fn set_16_tracking_pixel_not_fetched_on_fresh_install() {
 #[test]
 fn set_17_crash_reports_off_and_scrubbed() {
     let mut s = Settings::default();
-    let raw = "panic in reader: thread 'main' at src/reader.rs:10 while showing \"Invoice 4411 overdue\" from jane.doe@client.example to pat@deverge.com.au";
+    let raw = "panic in reader: thread 'main' at src/reader.rs:10 while showing \"Invoice 4411 overdue\" from jane.doe@client.example to sam@deverge.example";
     let subjects = vec!["Invoice 4411 overdue".to_string()];
     assert_eq!(s.crash_report(raw, &subjects), None, "off by default: nothing is sent");
     assert!(schema::controls(Pane::PrivacySecurity).any(|c| c.label == "Usage analytics"));
@@ -546,9 +546,9 @@ fn item(account: &str, id: &str, from: &str, subject: &str) -> MailItem {
 #[test]
 fn set_19_screener_follows_ownership_and_machine_mail_bypasses() {
     let mut s = Settings::default();
-    s.add_account("mine", ProviderKind::Gmail, "pat@gmail.com", "Pat", Ownership::Mine);
+    s.add_account("mine", ProviderKind::Gmail, "sam@personal.example", "Pat", Ownership::Mine);
     s.add_account("acme", ProviderKind::Gmail, "pat@acme.example", "Acme", Ownership::Client);
-    s.add_account("dev", ProviderKind::Gmail, "pat@deverge.com.au", "Deverge", Ownership::Administered);
+    s.add_account("dev", ProviderKind::Gmail, "sam@deverge.example", "Deverge", Ownership::Administered);
     assert!(s.screener_on("mine") && !s.screener_on("acme") && !s.screener_on("dev"), "D35");
     let mut t = fini_triage::Triage::new(Pipeline::shipped(), s.keyword_list(), s.triage_settings());
     for id in ["mine", "acme", "dev"] {
@@ -584,9 +584,9 @@ fn set_21_interval_ignores_visibility_and_prompt_once_after_first_account() {
     let fake = fini_platform::fake::FakePlatform::default();
     assert!(!s.account_connected(&fake), "no prompt with no accounts");
     assert_eq!(fake.state.lock().unwrap().authorization_requests, 0);
-    s.add_account("a", ProviderKind::Gmail, "pat@gmail.com", "Pat", Ownership::Mine);
+    s.add_account("a", ProviderKind::Gmail, "sam@personal.example", "Pat", Ownership::Mine);
     assert!(s.account_connected(&fake));
-    s.add_account("b", ProviderKind::Gmail, "pat@deverge.com.au", "Pat", Ownership::Administered);
+    s.add_account("b", ProviderKind::Gmail, "sam@deverge.example", "Pat", Ownership::Administered);
     assert!(!s.account_connected(&fake), "never again");
     assert_eq!(fake.state.lock().unwrap().authorization_requests, 1);
     // It survives a relaunch.
@@ -642,7 +642,7 @@ fn set_24_undo_history_bounds_and_five_second_toast() {
     let s = Settings::default();
     let mut t = fini_triage::Triage::new(Pipeline::shipped(), s.keyword_list(), s.triage_settings());
     let mut d = Settings::default();
-    d.add_account("a", ProviderKind::Gmail, "pat@gmail.com", "Pat", Ownership::Mine);
+    d.add_account("a", ProviderKind::Gmail, "sam@personal.example", "Pat", Ownership::Mine);
     t.add_account(fini_triage::AccountInfo::new(d.core_account("a").unwrap(), "ME", "account.1"));
     let o = t.ingest(item("a", "x1", "boss@work.example", "status"), NOW);
     let toast = t.act(fini_core::TriageAction::Done, &[o.key], NOW);
@@ -713,10 +713,10 @@ fn agt_25_preview_lists_matching_cached_mail_and_changes_nothing() {
 fn set_07_account_name_defaults_and_shows_in_the_sidebar() {
     use fini_app::settings::accounts::{account_name, default_name};
     assert_eq!(default_name("pat@gmail.com"), "Personal");
-    assert_eq!(default_name("patrick.dorival@deverge.com.au"), "Deverge");
+    assert_eq!(default_name("sam.sample@harbour-sample.com.au"), "Harbour-sample");
     assert_eq!(default_name("pat@acme.example"), "Acme");
     // What onboarding stored before D158 (the address, or nothing) is not a name.
-    assert_eq!(account_name("patrick.dorival@deverge.com.au", "patrick.dorival@deverge.com.au"), "Deverge");
+    assert_eq!(account_name("sam.sample@harbour-sample.com.au", "sam.sample@harbour-sample.com.au"), "Harbour-sample");
     assert_eq!(account_name("  ", "pat@gmail.com"), "Personal");
     assert_eq!(account_name("Client", "pat@acme.example"), "Client");
     // A Description that is only the sender's own name is not an account name.

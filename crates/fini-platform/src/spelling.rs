@@ -147,7 +147,7 @@ mod tests {
         let n = crate::UserNotification {
             id: "acct-p/t-42".into(),
             title: "Billing <billing@example.com>".into(),
-            subtitle: Some("patrick@gmail.com".into()),
+            subtitle: Some("sam.sample@personal.example".into()),
             body: "Invoice overdue".into(),
             sound: Some(crate::Sound::Default), actions: vec![] };
         fake.post_notification(&n).unwrap();

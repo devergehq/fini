@@ -2136,7 +2136,7 @@
    "fontWeight": "normal",
    "fill": "$muted",
    "fontFamily": "$sans",
-   "content": "[tc-portal] Review requested on #9512"
+   "content": "[shop-site] Review requested on #2048"
   },
   {
    "path": "Window — Unified Inbox — Dark / Body / Message List / Rows / Row 5 / Row Main 5 / Snippet Gap 5",
@@ -2161,7 +2161,7 @@
    "fontWeight": "normal",
    "fill": "$faint",
    "fontFamily": "$sans",
-   "content": "Patrick, you have been requested to review: Refactor billing"
+   "content": "Patrick, you have been requested to review: Simplify deliver"
   },
   {
    "path": "Window — Unified Inbox — Dark / Body / Message List / Rows / Row 5 / Row Divider 5",
