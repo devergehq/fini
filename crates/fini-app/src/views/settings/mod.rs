@@ -2560,7 +2560,10 @@ impl SettingsView {
         let Some(c) = crate::accounts::connector() else { return };
         let settings = self.shared.borrow().settings.clone();
         match self.adding.as_mut().map(|a| a.submit_client(c.secrets.as_ref(), &settings)) {
-            Some(Ok(account)) => self.start_sign_in(account, cx),
+            Some(Ok(account)) => {
+                crate::accounts::opening::client_is_here(&self.shared);
+                self.start_sign_in(account, cx)
+            }
             Some(Err(e)) => self.error = Some(e),
             None => {}
         }

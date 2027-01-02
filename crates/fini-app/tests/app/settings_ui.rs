@@ -766,6 +766,8 @@ mod add_account {
             v.submit_client(cx);
         })
         .unwrap();
+        // Both accounts waited for a client, and connect with it (D271).
+        assert_eq!(compose.borrow().backends.len(), 2);
         for _ in 0..500 {
             if matches!(sheet(&sh, &mut vcx), Some(Step::Confirm(_))) {
                 break;

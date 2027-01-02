@@ -22,12 +22,12 @@ pub fn disk(e: &mut ComposeEngine) {
     }
 }
 
-struct Rig {
-    env: Env,
+pub struct Rig {
+    pub env: Env,
     dir: tempfile::TempDir,
 }
 
-fn rig() -> Rig {
+pub fn rig() -> Rig {
     let r = Rig { env: env(), dir: tempfile::tempdir().unwrap() };
     let mut e = r.env.eng.borrow_mut();
     e.set_store(Box::new(JsonFileStore::new(r.outbox())));
@@ -42,7 +42,7 @@ fn rig() -> Rig {
 struct UnderWay(Vec<JobFuture>);
 
 impl Rig {
-    fn outbox(&self) -> PathBuf {
+    pub fn outbox(&self) -> PathBuf {
         self.dir.path().join("outbox-2.json")
     }
     fn drafts(&self) -> PathBuf {
@@ -55,14 +55,14 @@ impl Rig {
         std::fs::read_to_string(self.drafts()).is_ok_and(|t| t.contains(words))
     }
     /// No write of the Outbox works, or they work again.
-    fn outbox_blocked(&self, yes: bool) {
+    pub fn outbox_blocked(&self, yes: bool) {
         for name in ["outbox-2.tmp", "outbox-2.beside.tmp"] {
             let p = self.dir.path().join(name);
             if yes { std::fs::create_dir(p) } else { std::fs::remove_dir(p) }.unwrap();
         }
     }
     /// A message that no save to Gmail was started for.
-    fn written(&self, words: &str) -> ComposerId {
+    pub fn written(&self, words: &str) -> ComposerId {
         let mut e = self.env.eng.borrow_mut();
         let id = e.new_message(&AccountId::new("me"));
         let c = e.get_mut(id).unwrap();
@@ -70,7 +70,7 @@ impl Rig {
         c.touch(0);
         id
     }
-    fn send(&self, id: ComposerId) -> String {
+    pub fn send(&self, id: ComposerId) -> String {
         self.env.eng.borrow_mut().hold(id, None).unwrap().0
     }
     /// Take what was started. It goes on when the test says so.
@@ -87,7 +87,7 @@ impl Rig {
     fn tick(&self) {
         compose::tick_engine(&self.env.shared, &self.env.eng);
     }
-    fn go(&self) {
+    pub fn go(&self) {
         for _ in 0..3 {
             self.tick();
             self.env.rt.block_on(compose::pump(&self.env.eng));
@@ -99,7 +99,7 @@ impl Rig {
         let n = |f: fn(&Job) -> bool| e.jobs.iter().filter(|j| f(j)).count();
         (n(|j| matches!(j, Job::WriteSends { .. })), n(|j| matches!(j, Job::Send { .. })))
     }
-    fn sent(&self) -> usize {
+    pub fn sent(&self) -> usize {
         self.env.sent(&self.env.me).len()
     }
     fn unsaved(&self) -> usize {

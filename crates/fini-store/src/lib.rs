@@ -23,6 +23,7 @@ pub mod keys;
 pub mod queue;
 pub mod schema;
 pub mod search;
+pub mod swap;
 pub mod wipe;
 pub mod writer;
 
@@ -60,6 +61,8 @@ pub enum StoreError {
     /// There is a `fini.db` and no root key: the secret store said so twice, in two
     /// ways (D270). No new one is made (D262).
     KeyMissing,
+    /// Another store is taking the place of this one: [`swap::settle`] comes first.
+    Swapping,
     /// The Keychain's root key is not 32 bytes.
     BadRootKey,
     /// Another process (the app, or fini-sendd) holds `writer.lock`.
@@ -78,6 +81,7 @@ impl std::fmt::Display for StoreError {
             StoreError::Secret(e) => write!(f, "store key: {e}"),
             StoreError::WrongKey => f.write_str("store key does not open fini.db"),
             StoreError::KeyMissing => f.write_str("the key of fini.db is missing"),
+            StoreError::Swapping => f.write_str("the store is being replaced"),
             StoreError::BadRootKey => f.write_str("cache root key has the wrong length"),
             StoreError::Locked => f.write_str("another Fini process holds the store"),
             StoreError::Crypto => f.write_str("blob failed authentication"),
@@ -195,6 +199,12 @@ impl Store {
         std::fs::create_dir_all(&paths.data_dir)?;
         blob::set_mode(&paths.data_dir, 0o700)?;
         std::fs::create_dir_all(&paths.cache_dir)?;
+        if let Err(e) = keys::forget_looks(&paths.data_dir) {
+            tracing::warn!(error = %e.kind(), "store: an old copy could not be deleted; the next start tries again");
+        }
+        if swap::under_way(&paths)? {
+            return Err(StoreError::Swapping);
+        }
         let keys = StoreKeys::load_or_create(secrets, &paths.db())?;
         let mut conn = schema::open_keyed(&paths.db(), &keys)?;
         schema::migrate(&mut conn)?;

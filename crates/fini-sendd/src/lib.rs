@@ -58,6 +58,8 @@ pub trait ScheduledQueue {
 pub enum RunOutcome {
     /// The app holds `writer.lock`; nothing was opened.
     AppRunning,
+    /// The store can't be opened before the app has run. Nothing was sent; a later run tries again.
+    Later,
     Ran { sent: Vec<String>, overdue: Vec<String>, failed: Vec<String>, retry: Vec<String>, remaining: usize },
 }
 
@@ -79,7 +81,7 @@ impl std::fmt::Display for RunError {
 /// One `fini-sendd` run. `open_queue` is called only while the lock is held.
 pub async fn run<Q: ScheduledQueue>(
     store_dir: &Path,
-    open_queue: impl FnOnce(&WriterLock) -> Result<Q, String>,
+    open_queue: impl FnOnce(&WriterLock) -> Result<Option<Q>, String>,
     caller: &HumanCaller,
     provider: &dyn SendProvider,
     platform: &dyn PlatformServices,
@@ -88,7 +90,9 @@ pub async fn run<Q: ScheduledQueue>(
     let Some(lock) = WriterLock::try_acquire(store_dir).map_err(RunError::Lock)? else {
         return Ok(RunOutcome::AppRunning);
     };
-    let mut queue = open_queue(&lock).map_err(RunError::Queue)?;
+    let Some(mut queue) = open_queue(&lock).map_err(RunError::Queue)? else {
+        return Ok(RunOutcome::Later);
+    };
     let (mut sent, mut overdue, mut failed, mut retry) = (vec![], vec![], vec![], vec![]);
     for item in queue.due(now_ms).map_err(RunError::Queue)? {
         let outcome = if now_ms - item.due_at_ms > MAX_OVERDUE.as_millis() as i64 {

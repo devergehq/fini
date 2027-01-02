@@ -4,6 +4,7 @@
 //! or the offline provider (`integration::offline`) — so a capture draws
 //! exactly what a person's launch draws.
 
+use crate::accounts::opening::Place;
 use crate::integration::offline::{self, OfflineMail};
 use crate::keymap::user::KeymapFile;
 use crate::keymap::Platform;
@@ -84,6 +85,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
     let mut boot = crate::integration::runtime::boot(cx, shared.clone(), integration, l.lock);
     // Compose: the HumanCaller for sends, the on-disk Outbox, the provider driver.
     crate::compose::boot(cx, &shared, boot.human.take());
+    let boot: &'static crate::integration::runtime::Boot = Box::leak(Box::new(boot)); // holds writer.lock for the app's life
     // A removal that was cut off: its texts go before anything can be sent.
     let left = crate::accounts::leaving::texts(&shared, &l.dir);
     match l.mail {
@@ -97,23 +99,17 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             }
             // Accounts: Google, the Keychain, the browser and the encrypted store
             // under writer.lock; configured accounts reconnect (REQ-PRV-29).
-            if let Ok(c) = crate::accounts::production(&boot.writer_lock).map_err(|why| crate::accounts::not_available(&shared, why)) {
-                // The store behind the reader (raw cache), the attachment strip and
-                // sync's per-message hook (cache::from_source), before any window opens.
-                let settings = shared.borrow().settings.clone();
-                if let Some(store) = c.wipe.clone() {
-                    let desktop = Arc::new(crate::attachments::desktop::MacDesktop);
-                    let storage = crate::storage::Storage::new(store, desktop, crate::storage::downloads_dir());
-                    storage.install(Some(&boot.hub));
-                    let accounts = settings.accounts.iter().map(|a| a.account_id()).collect();
-                    if !settings.unopened {
-                        crate::storage::sweep::later(storage.store, storage.raw, accounts);
-                    }
+            let desktop = Arc::new(crate::attachments::desktop::MacDesktop);
+            match fini_platform::host().secret_store() {
+                Ok(secrets) => {
+                    let (paths, downloads) = (crate::accounts::store_paths(), crate::storage::downloads_dir());
+                    let place = Place { secrets, paths, lock: &boot.writer_lock, hub: boot.hub.clone(), origin: fini_sync::GoogleOrigin::Google, desktop, downloads, left, after: crate::accounts::leaving::AFTER };
+                    crate::accounts::opening::open(cx, &shared, place);
                 }
-                let compose = crate::compose::engine(&shared);
-                crate::accounts::reconnect_all(&c, &settings, &boot.hub, &compose);
-                crate::accounts::leaving::finish(cx, &shared, &c, &boot.hub, left, crate::accounts::leaving::AFTER);
-                crate::accounts::install(c);
+                Err(e) => {
+                    tracing::error!(error = %e, "accounts: no Keychain, so none connects");
+                    crate::accounts::not_available(&shared, crate::accounts::NoConnector::Keychain);
+                }
             }
         }
         MailSource::Offline(mail) => {
@@ -124,7 +120,6 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             offline::connect(&settings, &mail, &boot.hub, &crate::compose::engine(&shared), store);
         }
     }
-    Box::leak(Box::new(boot)); // holds writer.lock for the app's life
     crate::app::init(cx, shared.clone());
     Started { shared, keymap: file, first_launch }
 }

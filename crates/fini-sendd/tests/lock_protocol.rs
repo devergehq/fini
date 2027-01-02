@@ -63,7 +63,7 @@ async fn plt_25_sendd_never_opens_queue_while_app_holds_lock() {
     let platform = FakePlatform::default();
     let human = HumanCaller::for_tests();
     let mut opened = false;
-    let r = run(dir.path(), |_| { opened = true; Ok(MemoryQueue::default()) }, &human, &provider, &platform, 0).await;
+    let r = run(dir.path(), |_| { opened = true; Ok(Some(MemoryQueue::default())) }, &human, &provider, &platform, 0).await;
     assert_eq!(r.unwrap(), RunOutcome::AppRunning);
     assert!(!opened, "the store must not be opened without the lock");
     assert!(gmail.sent().is_empty());
@@ -82,7 +82,7 @@ async fn plt_25_app_quit_due_message_reaches_gmail_sent_and_agent_unregisters() 
 
     // A run before the due time sends nothing and keeps the agent.
     let mut queue = Some(MemoryQueue { items: vec![scheduled("s1", due)], ..Default::default() });
-    let r = run(dir.path(), |_| Ok(queue.take().unwrap()), &human, &provider, &platform, due - 30_000).await.unwrap();
+    let r = run(dir.path(), |_| Ok(Some(queue.take().unwrap())), &human, &provider, &platform, due - 30_000).await.unwrap();
     assert!(matches!(r, RunOutcome::Ran { ref sent, remaining: 1, .. } if sent.is_empty()));
     assert_eq!(platform.state.lock().unwrap().send_agent, ServiceStatus::Enabled);
 
@@ -90,7 +90,7 @@ async fn plt_25_app_quit_due_message_reaches_gmail_sent_and_agent_unregisters() 
     let mut q = MemoryQueue { items: vec![scheduled("s1", due)], ..Default::default() };
     let now = due + 30_000;
     let mut q_ref = Some(&mut q);
-    let r = run(dir.path(), |_| Ok(QueueRef(q_ref.take().unwrap())), &human, &provider, &platform, now)
+    let r = run(dir.path(), |_| Ok(Some(QueueRef(q_ref.take().unwrap()))), &human, &provider, &platform, now)
         .await
         .unwrap();
     assert_eq!(r, RunOutcome::Ran { sent: vec!["s1".into()], overdue: vec![], failed: vec![], retry: vec![], remaining: 0 });
@@ -115,7 +115,7 @@ async fn plt_25_sendd_leaves_messages_over_15_minutes_overdue_for_the_app() {
     let human = HumanCaller::for_tests();
     let now = 1_800_000_000_000i64;
     let q = MemoryQueue { items: vec![scheduled("late", now - 16 * MIN_MS), scheduled("ok", now - 14 * MIN_MS)], ..Default::default() };
-    let r = run(dir.path(), move |_| Ok(q), &human, &provider, &platform, now).await.unwrap();
+    let r = run(dir.path(), move |_| Ok(Some(q)), &human, &provider, &platform, now).await.unwrap();
     assert_eq!(
         r,
         RunOutcome::Ran { sent: vec!["ok".into()], overdue: vec!["late".into()], failed: vec![], retry: vec![], remaining: 1 }
@@ -137,7 +137,7 @@ async fn cmp_54_sendd_leaves_a_send_whose_draft_is_gone_for_the_app() {
     let now = 1_800_000_000_000i64;
     let mut q = MemoryQueue { items: vec![scheduled("s1", now - MIN_MS)], ..Default::default() };
     let mut q_ref = Some(&mut q);
-    let r = run(dir.path(), |_| Ok(QueueRef(q_ref.take().unwrap())), &human, &provider, &platform, now).await.unwrap();
+    let r = run(dir.path(), |_| Ok(Some(QueueRef(q_ref.take().unwrap()))), &human, &provider, &platform, now).await.unwrap();
     assert!(matches!(&r, RunOutcome::Ran { sent, failed, retry, .. } if sent.is_empty() && retry.is_empty() && failed == &["s1".to_string()]), "{r:?}");
     assert_eq!(q.results[0].1, ScheduledOutcome::DraftGone);
     assert!(gmail.sent().is_empty());
@@ -155,7 +155,7 @@ async fn cmp_31_sendd_never_repeats_an_unconfirmed_send() {
     let mut q = MemoryQueue { items: vec![scheduled("s1", now - MIN_MS)], ..Default::default() };
     for _ in 0..2 {
         let mut q_ref = Some(&mut q);
-        run(dir.path(), |_| Ok(QueueRef(q_ref.take().unwrap())), &HumanCaller::for_tests(), &provider, &FakePlatform::default(), now).await.unwrap();
+        run(dir.path(), |_| Ok(Some(QueueRef(q_ref.take().unwrap()))), &HumanCaller::for_tests(), &provider, &FakePlatform::default(), now).await.unwrap();
         *gmail.drop_reply.lock().unwrap() = false;
     }
     assert_eq!(gmail.sent().len(), 1);

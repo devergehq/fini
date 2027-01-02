@@ -54,6 +54,7 @@ mod settings_ui;
 mod settings;
 mod shell;
 mod small_commands;
+mod start_again;
 mod sweep;
 mod text_rendering;
 mod text_keys;

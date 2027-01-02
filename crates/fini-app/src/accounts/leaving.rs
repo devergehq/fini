@@ -148,7 +148,7 @@ pub async fn finish_all(c: &Connector, hub: &Arc<Hub>, marks: Vec<(AccountId, St
         // Never connected in this run: sync has nothing to let go of.
         let r = wipe(&store, c, hub, &id, &address).await;
         match &r {
-            Ok(_) if !left.contains(&id) => {
+            Ok(rep) if !left.contains(&id) && !rep.texts_left => {
                 tracing::info!(account = %id.as_str(), "account removal: finished, it was cut off");
                 hub.wiped.lock().unwrap().insert(id);
             }

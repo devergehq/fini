@@ -71,6 +71,10 @@ fn main() -> ExitCode {
             eprintln!("fini-sendd: Fini is running and sends due messages itself; exiting");
             ExitCode::SUCCESS
         }
+        Ok(RunOutcome::Later) => {
+            tracing::info!("the store is being replaced: nothing sent in this run");
+            ExitCode::SUCCESS
+        }
         Ok(RunOutcome::Ran { sent, overdue, failed, retry, remaining }) => {
             tracing::info!(sent = sent.len(), overdue = overdue.len(), failed = failed.len(), retry = retry.len(), remaining, "fini-sendd run");
             ExitCode::SUCCESS

@@ -1554,6 +1554,35 @@ impl ComposeEngine {
         resume
     }
 
+    /// Before the store is set aside (D271): every message in the Outbox waits for the
+    /// person's answer. The mail may come from another Mac that has the same Outbox, so each
+    /// may already have been sent, and *Send now* looks in Sent first.
+    ///
+    /// `Ok`: the file says so, and these keys' undo entries leave the stack. `Err`: the disk
+    /// refuses, or has not answered by `until`. Then all is as it was, and if the file is
+    /// marked as out of date the next start asks about each message (D223).
+    pub fn all_ask(&mut self, until: Instant) -> Result<Vec<String>, String> {
+        let now = self.now();
+        let was: Vec<_> = self.sends.iter().map(|s| (s.state.clone(), s.unsure_since_ms)).collect();
+        for s in &mut self.sends {
+            s.state = SendState::Overdue;
+            s.unsure_since_ms.get_or_insert(now);
+        }
+        // Also with none: a file that could not be read may have some.
+        let saved = self.save_sends(until);
+        if let Some(Ok(())) = saved {
+            self.aside.clear();
+            self.wake();
+            return Ok(self.sends.iter().zip(was).filter(|(_, w)| w.0 == SendState::Held).map(|(s, _)| s.key.clone()).collect());
+        }
+        for (s, (state, unsure)) in self.sends.iter_mut().zip(was) {
+            (s.state, s.unsure_since_ms) = (state, unsure);
+        }
+        // A write without an answer may still land.
+        self.persist();
+        Err(saved.and_then(Result::err).unwrap_or_else(|| "no answer".into()))
+    }
+
     /// The overdue send the user is asked about now.
     pub fn overdue_asked(&self) -> Option<&StoredSend> {
         self.sends.iter().find(|s| s.state == SendState::Overdue && !self.aside.contains(&s.key))

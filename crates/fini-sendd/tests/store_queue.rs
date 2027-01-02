@@ -118,3 +118,47 @@ fn sec_05_sendd_makes_no_key_beside_a_store() {
         assert!(secrets.is_empty());
     }
 }
+
+/// Another store is taking the place of this one (D271): only the app finishes that. Nothing
+/// is sent, nothing is changed, and it is no error.
+#[tokio::test]
+async fn cmp_40_sendd_sends_nothing_while_the_store_is_being_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StorePaths { data_dir: tmp.path().join("data"), cache_dir: tmp.path().join("cache") };
+    let secrets = Arc::new(MemorySecretStore::new());
+    let now = 1_800_000_000_000i64;
+    Store::open(paths.clone(), &*secrets)
+        .unwrap()
+        .schedule_send(&ScheduledRow {
+            id: "s1".into(),
+            provider: "gmail".into(),
+            message: OutgoingMessage { account: "acct-gmail".into(), draft: Some("draft-s1".into()), thread: None, rfc822: vec![] },
+            due_at_ms: now - MIN_MS,
+        })
+        .unwrap();
+    // The app's own Outbox is beside it, and sendd does not read it.
+    std::fs::write(paths.data_dir.join("outbox-2.json"), "the app's messages").unwrap();
+    let send = SendMock::start();
+    let provider = GmailSendProvider::with_base_url(send.url.clone(), Arc::new(fini_send::mock::StaticTokens("ya29.fake")));
+    let (platform, human) = (FakePlatform::default(), HumanCaller::for_tests());
+    let dyn_secrets: Arc<dyn SecretStore> = secrets.clone();
+    let open = |lock: &WriterLock| StoreQueue::open(paths.clone(), &*dyn_secrets, lock);
+
+    std::fs::write(paths.data_dir.join("store-swap.json"), "{}").unwrap();
+    let r = run(&paths.data_dir, open, &human, &provider, &platform, now).await.unwrap();
+    assert_eq!(r, RunOutcome::Later);
+    assert!(send.sent().is_empty() && paths.data_dir.join("store-swap.json").exists());
+
+    // Start Again is done: the new store has nothing due, and the Outbox is as it was.
+    std::fs::remove_file(paths.data_dir.join("store-swap.json")).unwrap();
+    secrets.delete(&fini_core::secret::SecretKey::cache_root()).unwrap();
+    {
+        use fini_store::swap::{begin, go, Settled, Swap};
+        let lock = WriterLock::try_acquire(&paths.data_dir).unwrap().unwrap();
+        assert_eq!(begin(&paths, &*secrets, &lock, Swap::StartAgain, &go).unwrap(), Settled::Done);
+    }
+    let r = run(&paths.data_dir, open, &human, &provider, &platform, now).await.unwrap();
+    assert_eq!(r, RunOutcome::Ran { sent: vec![], overdue: vec![], failed: vec![], retry: vec![], remaining: 0 });
+    assert!(send.sent().is_empty());
+    assert_eq!(std::fs::read(paths.data_dir.join("outbox-2.json")).unwrap(), b"the app's messages");
+}
