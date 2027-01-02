@@ -49,12 +49,17 @@ pub fn plain_part(c: &Composer) -> String {
     out
 }
 
+/// What the HTML part begins with, before the person's words.
+pub(super) const WORDS: &str = "<div dir=\"ltr\">";
+/// What stands between the words and the signature, after the words' `</div>`.
+pub(super) const SIGNATURE: &str = "<br><div dir=\"ltr\" class=\"gmail_signature\">";
+
 /// The `text/html` part, also what the preview shows (REQ-CMP-18).
 pub fn html_part(c: &Composer) -> String {
     fini_core::fault::at("html", c.body.as_bytes());
-    let mut out = format!("<div dir=\"ltr\">{}</div>", markdown::to_html(&c.markdown()));
+    let mut out = format!("{WORDS}{}</div>", markdown::to_html(&c.markdown()));
     if let Some(sig) = c.live_signature() {
-        out.push_str(&format!("<br><div dir=\"ltr\" class=\"gmail_signature\">{}</div>", sig_images::to_cid(&signature::sanitize(sig))));
+        out.push_str(&format!("{SIGNATURE}{}</div>", sig_images::to_cid(&signature::sanitize(sig))));
     }
     if let Some(q) = c.live_quote() {
         out.push_str("<br>");

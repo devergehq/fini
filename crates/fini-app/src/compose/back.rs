@@ -4,6 +4,7 @@
 //! read from the message itself.
 
 use super::composer::{Composer, ComposerId, Kind, SigState};
+use super::mime::{SIGNATURE, WORDS};
 use super::{markdown, mime};
 use super::original::{field_text, Attachment};
 use super::quote::{cid_refs, escape, Quote};
@@ -21,9 +22,6 @@ pub const WORDS_ONLY: &str = "Fini could bring back only the words of this messa
 
 /// Longer messages (256 KB) are read beside the window's thread, at the start.
 pub const LONG: usize = 1 << 18;
-
-const BODY: &str = "<div dir=\"ltr\">";
-const SIGNATURE: &str = "<br><div dir=\"ltr\" class=\"gmail_signature\">";
 
 /// The composer, as a text Gmail does not have, and whether it is the whole
 /// message. If it is not, it has the words, and no draft in Gmail is its own.
@@ -88,9 +86,11 @@ fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
 /// What the HTML has under the person's words, which can hold HTML too. One
 /// that was drawn by another version of Fini is told by its marks.
 fn under_words<'a>(c: &Composer, html: &'a str) -> Option<&'a str> {
-    let html = html.strip_prefix(BODY)?;
-    if let Some(rest) = after(html, &markdown::to_html(&c.markdown())).and_then(|r| r.strip_prefix("</div>")) {
-        return Some(rest);
+    let html = html.strip_prefix(WORDS)?;
+    for drawn in [markdown::to_html, markdown::to_html_before_d266] {
+        if let Some(rest) = after(html, &drawn(&c.markdown())).and_then(|r| r.strip_prefix("</div>")) {
+            return Some(rest);
+        }
     }
     let quote = fini_render::form::quote_start(html).map(|q| html[..q].strip_suffix("<br>").map_or(q, str::len)).unwrap_or(html.len());
     let end = html[..quote].rfind(SIGNATURE).unwrap_or(quote);
