@@ -97,13 +97,15 @@ pub fn fill(c: &mut Composer, p: Parts) -> bool {
             // one below the quote, stays where the draft has it.
             let block = Form::signature(own).is_some_and(|s| c.live_signature().is_some_and(|l| s == Form::words(l)));
             let form = Form::read(&markdown::unstyled(own), block);
-            let same = |body: &str| Form::read(&markdown::unstyled(&markdown::to_html(body)), false) == form;
+            let draws = |html: String| Form::read(&markdown::unstyled(&html), false) == form;
+            let same = |body: &str| draws(markdown::to_html(body));
             // Fini writes its Markdown in the text part, as it was typed.
             let typed = own_text(&p.text, c.live_signature().filter(|_| block));
             // Text from a link (REQ-CMP-50) stands there as it was typed too.
             let linked = markdown::adds_picture(&typed, own) && same(&markdown::as_written(&typed));
-            c.body = if linked || same(&typed) { typed } else { form.markdown() };
-            lost = !linked && !same(&c.body);
+            let earlier = before_d266(own, &typed) && draws(markdown::to_html_before_d266(&typed));
+            c.body = if linked || earlier || same(&typed) { typed } else { form.markdown() };
+            lost = !linked && !earlier && !same(&c.body);
             keep_as_written(c, own);
             if !block {
                 c.sig = SigState::Converted;
@@ -133,6 +135,22 @@ pub fn fill(c: &mut Composer, p: Parts) -> bool {
     lost
 }
 
+/// Fini wrote this HTML for `typed` before D266, so the line ends in `typed`
+/// are the person's. Only when it is exactly what Fini wrote: another program
+/// may have wrapped its text part, and those line ends are nobody's.
+fn before_d266(own: &str, typed: &str) -> bool {
+    use super::mime::{SIGNATURE, WORDS};
+    let lines = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
+    let own = lines(own.trim_end());
+    let wrote = |words: &str| {
+        let under = own.strip_prefix(WORDS).and_then(|o| o.strip_prefix(lines(&markdown::to_html_before_d266(words)).as_str())).and_then(|o| o.strip_prefix("</div>"));
+        under.is_some_and(|u| u.is_empty() || u == "<br>" || u.starts_with(SIGNATURE))
+    };
+    // A signature that is not the alias's own is in `typed` too.
+    let without = || typed.strip_suffix(html_to_text(own.rsplit_once(SIGNATURE)?.1).trim_end());
+    wrote(typed) || without().is_some_and(|words| wrote(words.trim_end()))
+}
+
 /// A draft does not say which text was to stay as written: a picture that its
 /// own HTML does not have must not appear.
 fn keep_as_written(c: &mut Composer, html: &str) {
@@ -142,6 +160,10 @@ fn keep_as_written(c: &mut Composer, html: &str) {
 /// The text part without what compose added to it, and without `signature`.
 fn own_text(text: &str, signature: Option<&str>) -> String {
     let body = super::engine::strip_added(text);
+    // Under its delimiter it is gone already: words that end like it stay.
+    if text.lines().any(|l| l == "-- ") {
+        return body;
+    }
     let sig = signature.map(html_to_text).unwrap_or_default();
     match body.trim_end().strip_suffix(sig.trim_end()) {
         Some(b) if !sig.trim().is_empty() => b.trim_end().to_string(),

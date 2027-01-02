@@ -1228,6 +1228,29 @@ fn cmp_17_markdown_sent_as_multipart_alternative() {
     assert!(html.contains("<a href=\"https://example.com\">link</a>"));
 }
 
+/// One Enter is a new line in the HTML part and in the preview, wherever it is
+/// in a paragraph. The text part is what was typed (D266).
+#[test]
+fn cmp_17_one_enter_is_a_new_line() {
+    let env = env();
+    let mut w = env.window();
+    w.run("fini.compose");
+    let mut cw = env.compose_window(&mut w);
+    env.type_field(&mut cw, "kate@client.example");
+    let body = "Hi Kate,\nthanks for **the\nplan**.\n\n- one\n  more of one\n- two\n\n> hers\n> and hers\n\n```\nlet a = 1;\nlet b = 2;\n```\n\nSee `x\ny` and ![a\nb](https://img.example/p.png)\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nPat";
+    env.type_body(&mut cw, body);
+    let preview = compose::mime::html_part(env.eng.borrow().get(env.active(&cw)).unwrap());
+    send_and_release(&env, &mut cw);
+    let raw = sent_one(&env, &env.me);
+    assert!(text_part(&raw).replace("\r\n", "\n").starts_with(body));
+    let html = html_part(&raw).unwrap().replace("\r\n", "\n");
+    assert_eq!(html.trim_end(), preview.trim_end());
+    for there in ["Hi Kate,<br />\nthanks for <strong>the<br />\nplan</strong>.</p>", "one<br />\nmore of one</li>", "hers<br />\nand hers</p>", "let a = 1;\nlet b = 2;\n</code>", "<code>x y</code>", "alt=\"a b\""] {
+        assert!(html.contains(there), "{there:?} in {html}");
+    }
+    assert_eq!(html.matches("<br />\n").count(), 4, "and nowhere else: {html}");
+}
+
 #[test]
 fn cmp_18_preview_toggle_and_plain_text_only() {
     let env = env();
@@ -4358,6 +4381,63 @@ fn sec_29_messages_carry_their_pictures_whatever_becomes_of_the_files() {
     for raw in &sent {
         assert_eq!(logo(raw).as_deref(), Some(LOGO));
     }
+}
+
+/// A draft as multipart, its two parts as given.
+fn two_parts(text: &str, html: &str) -> String {
+    format!("From: pat@example.com\nTo: kate@client.example\nSubject: Plan\nMIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=\"a\"\n\n--a\nContent-Type: text/plain; charset=utf-8\n\n{text}\n--a\nContent-Type: text/html; charset=utf-8\n\n{html}\n--a--\n")
+}
+
+/// A draft that Fini saved before D266 has no line breaks in its HTML. It opens
+/// as it was typed, and gets them with the next save (D266).
+#[test]
+fn cmp_47_a_draft_from_before_d266_keeps_its_lines() {
+    let signature = |html: &str| format!("<br><div dir=\"ltr\" class=\"gmail_signature\">{html}</div>");
+    let quote = "<br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On Monday, Kate wrote:<br></div><blockquote class=\"gmail_quote\">Hi</blockquote></div>";
+    let quoted = "\n\nOn Monday, Kate wrote:\n> Hi";
+    let (own, own_text) = (signature(ME_SIG), "Pat Example\npat.example.com <https://pat.example.com>");
+    let words = "Dear Kate,\nfirst *line*\nsecond\n\n- a\n  b";
+    let cases = [
+        ("words", words, String::new(), String::new(), ""),
+        ("a signature", words, own.clone(), format!("\n\n-- \n{own_text}"), ""),
+        ("words that end like the signature", "Thanks,\nPat Example\npat.example.com <https://pat.example.com>", own.clone(), format!("\n\n-- \n{own_text}"), ""),
+        ("a signature and a quote", words, own, format!("\n\n{own_text}{quoted}"), quote),
+        ("a quote", words, String::new(), quoted.to_string(), quote),
+        ("another signature and a quote", words, signature("<div>Sales</div>"), format!("\n\nSales{quoted}"), quote),
+    ];
+    for (case, words, sig, under, quote) in cases {
+        let now = compose::markdown::to_html(words);
+        let before = now.replace("<br />\n", "\n");
+        assert_ne!(now, before, "{case}");
+        let l = Later::new(&two_parts(&format!("{words}{under}"), &format!("<div dir=\"ltr\">{before}</div>{sig}{quote}")), false);
+        let mut cw = l.open();
+        let c = l.composer(&cw);
+        let typed = if case.starts_with("another") { format!("{words}\n\nSales") } else { words.to_string() };
+        assert_eq!((c.body.as_str(), c.formatted.is_none(), c.dirty()), (typed.as_str(), true, false), "{case}");
+        l.env.type_body(&mut cw, "Hey. ");
+        l.settle(&mut cw);
+        let saved = html_part(&l.gmail()).unwrap().replace("\r\n", "\n");
+        assert_eq!(saved.matches("<br />\n").count(), now.matches("<br />\n").count(), "{case}: {saved}");
+    }
+}
+
+/// Another program wraps its text part at a width, and its HTML has one long
+/// line: those line ends are not the person's (D266).
+#[test]
+fn cmp_47_lines_another_program_wrapped_do_not_become_line_breaks() {
+    for html in [
+        "<div dir=\"ltr\">A long line that another program wrapped here, and then goes on.</div>",
+        "<p>A long line that another program wrapped here, and then goes on.</p>",
+        "<div dir=\"ltr\"><p>A long line that another program wrapped\nhere, and then goes on.</p>\n</div>",
+    ] {
+        let l = Later::new(&two_parts("A long line that another program wrapped\nhere, and then goes on.", html), false);
+        let cw = l.open();
+        assert_eq!(l.composer(&cw).body, "A long line that another program wrapped here, and then goes on.", "{html}");
+    }
+    // Lines that its HTML has, too, are the person's.
+    let l = Later::new(&two_parts("One\nTwo", "<div dir=\"ltr\"><div>One</div><div>Two</div></div>"), false);
+    let cw = l.open();
+    assert_eq!(l.composer(&cw).body, "One\nTwo");
 }
 
 /// A reply whose conversation this list does not have opens in a window, not

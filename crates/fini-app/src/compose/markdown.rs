@@ -1,8 +1,9 @@
 //! The body is Markdown (05 D2, REQ-CMP-17/19): CommonMark plus GFM tables,
-//! strikethrough and autolinks, converted to style-inlined HTML at send.
+//! strikethrough and autolinks, converted to style-inlined HTML at send. A
+//! line end in a paragraph is a line break (decisions.md D266).
 
 use fini_render::form::Form;
-use pulldown_cmark::{html, Options, Parser};
+use pulldown_cmark::{html, Event, Options, Parser};
 
 /// Inline styles for the elements Markdown produces, so clients that drop
 /// `<style>` still render the message sensibly.
@@ -109,12 +110,22 @@ fn harmless(s: &str) -> bool {
 
 /// Markdown to the HTML part's body.
 pub fn to_html(md: &str) -> String {
+    drawn(md, |e| if e == Event::SoftBreak { Event::HardBreak } else { e })
+}
+
+/// The same as Fini drew it before D266: a line end in a paragraph was only
+/// white space. To recognise what was written then, never to write.
+pub(super) fn to_html_before_d266(md: &str) -> String {
+    drawn(md, |e| e)
+}
+
+fn drawn(md: &str, each: fn(Event) -> Event) -> String {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     let src = autolink(md);
     let mut out = String::new();
-    html::push_html(&mut out, Parser::new_ext(&src, opts));
+    html::push_html(&mut out, Parser::new_ext(&src, opts).map(each));
     for (from, to) in STYLES {
         out = out.replace(from, to);
     }

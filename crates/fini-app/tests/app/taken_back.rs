@@ -279,6 +279,29 @@ fn cmp_29_a_message_of_another_version_comes_back_whole() {
     }
 }
 
+/// A message that waited in the Outbox since before D266 has no line breaks in
+/// its HTML. It comes back whole, and has them when it is sent again.
+#[test]
+fn cmp_29_a_message_from_before_d266_comes_back_whole() {
+    let mut old = 0;
+    for (name, mut c) in messages().into_iter().filter(|(_, c)| !c.plain_only && !c.body.is_empty() && c.as_written.is_none() && c.body.lines().all(|l| !l.ends_with("  "))) {
+        c.body = format!("First\nsecond\n\n{}", c.body);
+        let dir = tempfile::tempdir().unwrap();
+        let (body, kind) = (c.body.clone(), c.kind);
+        let (mut e, stored) = sent(dir.path(), c);
+        let html = &mut e.sends[0].rfc822;
+        while html.windows(6).any(|w| w == b"<br />") {
+            swap(html, "<br />", "");
+            old += 1;
+        }
+        let now = back(&mut e, false);
+        assert_eq!((&now.body, now.kind), (&body, kind), "{name}");
+        assert!(now.warnings.is_empty(), "{name}: {:?}", now.warnings);
+        assert_eq!(said(&stored.rfc822), said(&mime::build(&now, 9).unwrap()), "{name}");
+    }
+    assert!(old > 10, "{old}");
+}
+
 /// Send, a start and Undo, again and again.
 #[test]
 fn cmp_29_it_stays_the_same_message_each_time() {
