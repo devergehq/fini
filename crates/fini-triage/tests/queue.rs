@@ -337,3 +337,40 @@ fn tri_24_a_refusal_leaves_what_the_user_decided_about_a_sender() {
     assert_eq!(t.inbox.thread(&key(PERSONAL, "a")).unwrap().class_override, Some(Notification), "the thread's own class");
     assert_eq!(t.pipeline.memory.get(&me, &sender), Some(Marketing));
 }
+
+/// A change the person makes says so, and what Fini queues by itself does not (D246).
+#[test]
+fn tri_24_only_the_persons_changes_are_pressed() {
+    use fini_core::ids::{AccountId, MessageId};
+    use std::collections::BTreeSet;
+    #[derive(Default)]
+    struct Pressed(Vec<bool>);
+    impl LabelSink for Pressed {
+        fn batch_modify(&mut self, _: &AccountId, _: &[MessageId], _: &BTreeSet<Label>, _: &BTreeSet<Label>) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        fn take(&mut self, b: &Batch) -> Result<(), ProviderError> {
+            self.0.push(b.pressed);
+            Ok(())
+        }
+    }
+    fn queued(t: &mut Triage) -> Vec<bool> {
+        let mut p = Pressed::default();
+        t.sync_queue(NOW, &mut p, usize::MAX);
+        p.0
+    }
+    let mut t = triage();
+    let k = key(DEVERGE, "t");
+    t.ingest(important(DEVERGE, "t", NOW), NOW);
+    assert_eq!(queued(&mut t), [false], "sorted");
+    t.act(TriageAction::ToggleStar, std::slice::from_ref(&k), NOW);
+    assert_eq!(queued(&mut t), [true], "Star");
+    t.undo(NOW);
+    assert_eq!(queued(&mut t), [true], "Undo");
+    t.redo(NOW);
+    assert_eq!(queued(&mut t), [true], "Redo");
+    t.act(TriageAction::Snooze { until_ms: NOW + 1 }, std::slice::from_ref(&k), NOW);
+    assert_eq!(queued(&mut t), [true], "Snooze");
+    assert_eq!(t.wake_snoozed(NOW + 1), [k]);
+    assert_eq!(queued(&mut t), [false], "snoozed mail that is due");
+}

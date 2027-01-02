@@ -1164,6 +1164,39 @@ async fn plt_16_offline_done_applies_at_once_and_replays_in_order_on_reconnect()
     assert_eq!(h.sync.status().state, SyncState::Ok);
 }
 
+/// A change that waited counts when it reaches Gmail, whatever came first (REQ-PLT-16):
+/// the history read after it is the same in both orders.
+async fn done_and_moved_back_at_gmail(done_first: bool) {
+    let id = "18c1a0000000a005";
+    let mut h = harness().await;
+    h.sync.tick().await;
+    h.mock.go_offline();
+    if done_first {
+        h.sync.apply_local(vec![h.done(id)]);
+    }
+    h.mock.external_modify(id, &[], &["INBOX"]);
+    h.mock.external_modify(id, &["INBOX"], &[]);
+    if !done_first {
+        h.sync.apply_local(vec![h.done(id)]);
+    }
+    h.run(31).await;
+    assert_eq!((&h.sync.status().state, h.sync.status().pending), (&SyncState::Offline, 1));
+    h.mock.go_online().await;
+    h.run(65).await;
+    assert_eq!((&h.sync.status().state, h.sync.status().pending), (&SyncState::Ok, 0));
+    assert!(!h.mock.labels_of(id).contains("INBOX") && !h.cached_labels(id).contains(&"INBOX".to_string()));
+}
+
+#[tokio::test]
+async fn plt_16_a_done_that_waited_counts_when_the_mail_was_moved_back_at_gmail_meanwhile() {
+    done_and_moved_back_at_gmail(true).await;
+}
+
+#[tokio::test]
+async fn plt_16_a_done_pressed_after_the_mail_was_moved_back_at_gmail_counts() {
+    done_and_moved_back_at_gmail(false).await;
+}
+
 #[tokio::test]
 async fn plt_16_outbox_replays_in_order_and_survives_relaunch() {
     let mut h = harness().await;
@@ -1944,4 +1977,195 @@ async fn tri_51_a_label_that_is_not_finis_is_never_made() {
     let made: Vec<String> = h.mock.requests().into_iter().filter(|r| r.method == "POST" && r.path.ends_with("/labels")).map(|r| r.body).collect();
     assert!(!made.is_empty() && made.iter().all(|b| b.contains("Fini")), "{made:?}");
     assert!(h.mock.count("GET", "/labels") <= 2, "looked for once, not once per change");
+}
+
+// ---------------- A press does not wait for the poll (D246) ----------------
+
+const MAIL: &str = "18c1a0000000a005";
+
+/// Synced, the next poll 30 s away, and no request counted yet.
+async fn synced() -> H {
+    let mut h = harness().await;
+    h.sync.tick().await;
+    assert_eq!(h.sync.status().state, SyncState::Ok);
+    h.mock.clear_requests();
+    h
+}
+
+impl H {
+    fn press(&mut self, op: LabelOp) {
+        self.sync.apply_local(vec![op]);
+        self.sync.send_soon();
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.mock.requests().into_iter().map(|r| format!("{} {}", r.method, r.path.rsplit('/').next().unwrap())).collect()
+    }
+
+    fn undone(&self, id: &str) -> LabelOp {
+        LabelOp { message_ids: vec![id.into()], add: vec!["INBOX".into()], remove: vec![] }
+    }
+}
+
+#[tokio::test]
+async fn tri_24_a_press_is_sent_a_second_later_and_nothing_else_is_asked() {
+    let mut h = synced().await;
+    let poll = h.sync.next_due_ms();
+    h.press(h.done(MAIL));
+    h.sync.tick().await;
+    assert!(h.calls().is_empty(), "another press may follow");
+    assert!(h.run(1).await.is_empty(), "no cycle");
+    assert_eq!(h.calls(), ["POST batchModify"]);
+    assert!(!h.mock.labels_of(MAIL).contains("INBOX"));
+    assert_eq!(h.sync.status().pending, 0);
+    assert_eq!(h.sync.next_due_ms(), poll, "the poll stays where it was");
+    h.run(10).await;
+    assert_eq!(h.calls().len(), 1, "sent once");
+    // What nobody pressed waits for the poll.
+    h.sync.apply_local(vec![h.undone(MAIL)]);
+    h.run(10).await;
+    assert_eq!(h.calls().len(), 1);
+}
+
+/// One of the person's own labels: Gmail's list of labels is read first, and no mail (D229).
+#[tokio::test]
+async fn tri_24_a_label_is_sent_a_second_after_the_press_too() {
+    let mut h = synced().await;
+    let round = h.sync.next_due_ms();
+    h.press(LabelOp { message_ids: vec![MAIL.into()], add: vec!["Label_2".into()], remove: vec![] });
+    h.run(1).await;
+    assert_eq!(h.calls(), ["GET labels", "POST batchModify"]);
+    assert!(h.mock.labels_of(MAIL).contains("Label_2"));
+    assert_eq!((h.sync.status().pending, h.sync.next_due_ms()), (0, round));
+}
+
+#[tokio::test]
+async fn tri_24_presses_in_a_row_go_together_and_wait_four_seconds_at_most() {
+    let mut h = synced().await;
+    let star = |id: &str| LabelOp { message_ids: vec![id.into()], add: vec!["STARRED".into()], remove: vec![] };
+    let mut sent_at = None;
+    for s in 0..8u64 {
+        for half in 0..2 {
+            h.press(star(["18c1a0000000a002", MAIL][half]));
+            h.clock.advance(500);
+        }
+        h.sync.tick().await;
+        if sent_at.is_none() && !h.calls().is_empty() {
+            sent_at = Some(s + 1);
+        }
+    }
+    assert_eq!(sent_at, Some(4), "seconds after the first press");
+    assert_eq!(h.calls(), ["POST batchModify"; 2], "one request for each four seconds");
+}
+
+#[tokio::test]
+async fn tri_24_an_undo_right_after_goes_out_behind_the_change() {
+    // The Undo comes before the send, or right after it.
+    for (between, together) in [(0, true), (2, false)] {
+        let mut h = synced().await;
+        h.press(h.done(MAIL));
+        h.run(between).await;
+        assert_eq!(h.calls().is_empty(), together);
+        h.press(h.undone(MAIL));
+        h.run(2).await;
+        assert_eq!(h.calls(), ["POST batchModify"; 2]);
+        assert!(h.mock.labels_of(MAIL).contains("INBOX"), "the Undo is the last word");
+        h.run(40).await;
+        assert!(h.mock.labels_of(MAIL).contains("INBOX"));
+        assert!(h.cached_labels(MAIL).contains(&"INBOX".to_string()));
+    }
+}
+
+#[tokio::test]
+async fn tri_24_a_press_shortens_no_wait() {
+    // Refused as too much: the next request comes after Gmail's 20 s.
+    let mut h = synced().await;
+    h.mock.script(Some("POST"), "batchModify", 429, fixtures::ERROR_429, Some(20), 1);
+    h.press(h.done(MAIL));
+    h.run(1).await;
+    assert_eq!(h.calls().len(), 1);
+    let until = h.sync.next_due_ms();
+    assert!(until >= h.clock.now_ms() + 20_000 && h.sync.status().catching_up, "waits as after any refusal");
+    while h.clock.now_ms() + 1000 < until {
+        h.press(h.done(MAIL));
+        h.run(1).await;
+        assert_eq!(h.calls().len(), 1, "at {}", h.clock.now_ms() - T0);
+        assert_eq!(h.sync.next_due_ms(), until);
+    }
+    h.run(2).await;
+    assert_eq!(h.sync.status().pending, 0);
+
+    // Offline: the failed send changes nothing about the poll that was to come.
+    let mut h = synced().await;
+    let poll = h.sync.next_due_ms();
+    h.mock.go_offline();
+    h.press(h.done(MAIL));
+    h.run(1).await;
+    assert_eq!((&h.sync.status().state, h.sync.next_due_ms()), (&SyncState::Offline, poll));
+    h.mock.go_online().await;
+    h.mock.clear_requests();
+    while h.clock.now_ms() + 1000 < poll {
+        h.press(h.done(MAIL));
+        h.run(1).await;
+        assert!(h.calls().is_empty());
+    }
+    h.run(2).await;
+    assert_eq!(h.sync.status().pending, 0, "sent with the poll");
+}
+
+/// A press sends under Manually too, and asks for no mail; neither time moves (D247).
+#[tokio::test]
+async fn set_21_a_press_is_sent_a_second_later_at_every_interval() {
+    for ms in [300_000, NEVER_MS] {
+        let mut h = manually().await;
+        h.sync.set_poll_interval_ms(ms);
+        h.run(7).await;
+        h.mock.clear_requests();
+        let (round, next, synced) = (h.sync.next_due_ms(), h.sync.status().next_due_ms, h.sync.status().last_ok_ms);
+        h.press(h.done(MAIL));
+        h.run(1).await;
+        assert_eq!(h.calls(), ["POST batchModify"], "{ms}");
+        assert_eq!((h.sync.next_due_ms(), h.sync.status().next_due_ms, h.sync.status().last_ok_ms), (round, next, synced), "{ms}");
+        assert_eq!(next.is_none(), ms == NEVER_MS);
+        assert!(h.sync.unread_since_send(), "a stale answer can still come");
+        h.run(60).await;
+        assert_eq!(h.calls().len(), 1, "{ms}: nothing more");
+    }
+}
+
+/// An outbox that can't be read at a press is no error yet: the rounds find out (D254).
+#[tokio::test]
+async fn tri_24_an_outbox_that_cannot_be_read_at_a_press_waits_for_the_round() {
+    let mut h = synced().await;
+    let round = h.sync.next_due_ms();
+    h.press(h.done(MAIL));
+    h.unreadable(Some("outbox"), "");
+    h.run(3).await;
+    assert!(h.calls().is_empty());
+    assert_eq!((&h.sync.status().state, h.sync.next_due_ms()), (&SyncState::Ok, round));
+    h.run(28).await;
+    assert_eq!(h.sync.status().state, SyncState::Ok, "one bad round shows nothing");
+    h.unreadable(None, "");
+    h.run(31).await;
+    assert_eq!((&h.sync.status().state, h.sync.status().pending), (&SyncState::Ok, 0));
+    assert!(!h.mock.labels_of(MAIL).contains("INBOX"));
+}
+
+/// An error that lasts, and a sign-in that ended, keep their times too.
+#[tokio::test]
+async fn tri_24_a_press_sends_nothing_from_an_account_in_trouble() {
+    for (status, body) in [(500, "{}"), (403, r#"{"error":{"code":403,"message":"no","errors":[{"reason":"domainPolicy"}]}}"#)] {
+        let mut h = synced().await;
+        h.mock.script(Some("GET"), "/history", status, body, None, 100);
+        h.run(31).await;
+        assert_ne!(h.sync.status().state, SyncState::Ok, "{status}");
+        h.mock.clear_requests();
+        let due = h.sync.next_due_ms();
+        for _ in 0..5 {
+            h.press(h.done(MAIL));
+            h.run(1).await;
+        }
+        assert!(h.calls().is_empty(), "{status}: {:?}", h.calls());
+        assert_eq!(h.sync.next_due_ms(), due);
+    }
 }

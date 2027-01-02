@@ -36,6 +36,7 @@ mod parity;
 mod pixels;
 mod privacy;
 mod remote_pictures;
+mod press_sends;
 mod quit;
 mod quit_done;
 mod reopen;
