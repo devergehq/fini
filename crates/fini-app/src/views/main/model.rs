@@ -1409,10 +1409,10 @@ impl WindowModel {
         if self.highlight.is_empty() {
             return (vec![], vec![]);
         }
-        let Some(r) = self.list().get(i).map(|r| r.thread.clone()) else { return (vec![], vec![]) };
+        let Some(r) = self.list().get(i).cloned() else { return (vec![], vec![]) };
         let s = self.shared.borrow();
-        let subject = s.mailbox.thread(&r).map(|t| t.subject.clone()).unwrap_or_default();
-        let snippet = s.mailbox.shown_mail(&self.view, &r).map(|m| m.snippet.clone()).unwrap_or_default();
+        let subject = s.mailbox.thread(&r.thread).map(|t| t.subject.clone()).unwrap_or_default();
+        let snippet = s.mailbox.row_mail(&self.view, &r).map(|m| m.snippet.clone()).unwrap_or_default();
         (crate::search::local::highlight(&subject, &self.highlight), crate::search::local::highlight(&snippet, &self.highlight))
     }
 

@@ -21,6 +21,7 @@ use crate::areas::{with_area, Area, Slot};
 use crate::menus::model::MenuState;
 use crate::state::compose::Draft;
 use crate::views::main::model::{notice, Pane, Request, WindowModel};
+use crate::state::mailbox::View;
 use crate::views::main::MainView;
 use cache::Cache;
 use gpui::{AnyElement, Context};
@@ -204,8 +205,10 @@ impl AttachmentsArea {
     /// Load the strip for the message the focused thread is shown from: from its raw
     /// source in memory, else from the store, when nothing was shown for it yet.
     fn load(&mut self, w: &WindowModel) {
+        // The Screener's rows name a sender; the files are those of the newest mail there too.
+        let view = if matches!(w.view, View::Screener | View::ScreenedOut) { &View::AllMail } else { &w.view };
         if let Some(t) = w.focused_thread() {
-            let newest = w.shared.borrow().mailbox.shown_mail(&w.view, &t).map(|m| m.id.clone());
+            let newest = w.shared.borrow().mailbox.shown_mail(view, &t).map(|m| m.id.clone());
             if let Some(id) = newest {
                 if self.strip.records.first().is_some_and(|r| r.message == id) {
                     return;
@@ -218,7 +221,7 @@ impl AttachmentsArea {
         let Some(t) = w.focused_thread() else { return };
         let msg = {
             let s = w.shared.borrow();
-            s.mailbox.shown_mail(&w.view, &t).map(|m| (m.account_id.clone(), m.id.clone()))
+            s.mailbox.shown_mail(view, &t).map(|m| (m.account_id.clone(), m.id.clone()))
         };
         let (Some((account, message)), Some(s)) = (msg, self.services.as_ref()) else { return };
         if self.strip.records.first().is_some_and(|r| r.message == message) {

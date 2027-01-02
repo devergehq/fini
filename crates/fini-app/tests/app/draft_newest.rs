@@ -502,3 +502,17 @@ fn tri_16_a_mail_to_oneself_does_not_wait_in_the_screener(cx: &mut TestAppContex
     assert!(!r.integ.hub.triage.lock().unwrap().inbox.in_screener(&k));
     assert_eq!(r.known(ME), NONE);
 }
+
+/// The list says whose mail it is, also with a newer draft from elsewhere
+/// that the sync brought (decisions.md D244).
+#[gpui::test]
+fn cmp_04_the_synced_row_shows_the_mail_beside_a_draft_from_elsewhere(cx: &mut TestAppContext) {
+    use fini_app::inbox::present::{lines, Line};
+    let mut r = rig(cx, false);
+    r.mine(ZOE, DRAFT);
+    for (view, want) in [(View::AllMail, ("Sam Vendor", "Text of sams")), (View::Drafts, ("Me", "Text of mine"))] {
+        r.choose(view.clone(), "t");
+        let rows: Vec<_> = r.view.read_with(r.vcx, |v, _| lines(&v.model).into_iter().filter_map(|l| if let Line::Row(r) = l { Some((r.sender, r.snippet)) } else { None }).collect());
+        assert_eq!(rows, [(want.0.to_string(), want.1.to_string())], "{view:?}");
+    }
+}

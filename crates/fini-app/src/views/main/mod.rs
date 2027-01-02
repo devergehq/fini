@@ -1388,7 +1388,7 @@ impl MainView {
         for (k, r) in band.iter().enumerate() {
             let unscreened = mb.awaiting_screen(&r.thread);
             let selected = on == Some(k);
-            let sender = mb.shown_mail(&self.model.view, &r.thread).map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default();
+            let sender = mb.row_mail(&self.model.view, r).map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default();
             let subject = mb.thread(&r.thread).map(|t| t.subject.clone()).unwrap_or_default();
             let color = mb.account(&r.account).map(|a| a.color).unwrap_or(0);
             card = card.child(
@@ -1550,7 +1550,7 @@ impl MainView {
         let m = &self.model;
         let s = m.shared.borrow();
         let mb = &s.mailbox;
-        let msg = mb.shown_mail(&m.view, &r.thread);
+        let msg = mb.row_mail(&m.view, r);
         // A provider-only search result (older mail never synced): its row data.
         let remote = hit.filter(|_| mb.thread(&r.thread).is_none());
         let sender = match remote {
