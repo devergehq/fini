@@ -1,7 +1,8 @@
-//! Select All, Copy and Cut in a text field: by key as macOS gives it, and by
-//! the menu (decisions.md D272).
+//! Select All, Copy, Cut, Paste, Undo and Redo in a text field: by key as macOS
+//! gives it, and by the menu (decisions.md D272, D273).
 
 use super::*;
+use fini_app::views::main::model::Overlay;
 
 impl Mail {
     fn model<R>(&mut self, h: AnyWindowHandle, f: impl FnOnce(&mut WindowModel) -> R) -> R {
@@ -80,7 +81,7 @@ impl Mail {
         self.r.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(MARK.into())));
     }
 
-    /// Select All, Copy or Cut, by its key or by the menu. Whether the menu had it.
+    /// An item of the Edit menu, by its key or by the menu. Whether the menu had it.
     fn edit(&mut self, menu: bool, title: &str) -> bool {
         if menu {
             return self.choose(|t, _| t == title);
@@ -88,7 +89,11 @@ impl Mail {
         self.stroke(match title {
             "Select All" => "cmd-a",
             "Copy" => "cmd-c",
-            _ => "cmd-x",
+            "Cut" => "cmd-x",
+            "Paste" => "cmd-v",
+            "Undo" => "cmd-z",
+            "Redo" => "cmd-shift-z",
+            _ => panic!("{title}"),
         })
     }
 
@@ -255,7 +260,7 @@ fn key_25_a_field_takes_the_keys_before_the_menu() {
         }
         m.stroke("a");
         m.stroke("b");
-        for key in ["cmd-a", "cmd-c", "cmd-x"] {
+        for key in ["cmd-a", "cmd-c", "cmd-x", "cmd-v", "cmd-z", "cmd-shift-z"] {
             let took = h.update(&mut m.r.cx, |_, w, cx| w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx)).unwrap();
             m.r.cx.run_until_parked();
             assert!(took, "{front:?}: {key}");
@@ -276,4 +281,149 @@ fn mnu_02_select_all_selects_no_mail_in_a_window_without_a_list() {
     });
     assert!(rows > 0);
     assert_eq!(selected, 0);
+}
+
+impl Mail {
+    fn put_on_clipboard(&mut self, text: &str) {
+        self.r.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into())));
+    }
+}
+
+/// Settings: what is pasted is one line, and Undo and Redo are about the field.
+#[test]
+fn key_25_paste_undo_and_redo_in_settings() {
+    let fields = [None, Some(sv::EditTarget::ShortcutFilter), Some(sv::EditTarget::AddClientId), Some(sv::EditTarget::AddClientSecret)];
+    for (field, menu) in fields.into_iter().flat_map(|f| [(f.clone(), false), (f, true)]) {
+        let case = format!("{field:?}, menu {menu}");
+        let mut m = Mail::idle();
+        m.put(Front::SettingsOverMail);
+        let w = m.active().unwrap().downcast::<sv::SettingsView>().unwrap();
+        w.update(&mut m.r.cx, |v, _, cx| {
+            v.editing = field.map(|f| (f, Default::default()));
+            cx.notify();
+        })
+        .unwrap();
+        m.r.cx.run_until_parked();
+        let main = m.main;
+        let n = m.model(main, |m| m.rows().len());
+        let text = |m: &mut Mail| w.read_with(&m.r.cx, |v, _| v.editing.as_ref().map_or(&v.query, |(_, b)| b).text.clone()).unwrap();
+        m.put_on_clipboard("one\r\n\r\ntwo\tthree\u{7}\n");
+        m.edit(menu, "Paste");
+        assert_eq!(text(&mut m), "one two three", "{case}");
+        m.stroke("x");
+        m.edit(menu, "Undo");
+        assert_eq!(text(&mut m), "one two three", "{case}: the letter is undone");
+        m.edit(menu, "Undo");
+        assert_eq!(text(&mut m), "", "{case}: and the paste");
+        m.edit(menu, "Undo");
+        m.edit(menu, "Redo");
+        assert_eq!(text(&mut m), "one two three", "{case}: redone");
+        m.edit(menu, "Select All");
+        m.put_on_clipboard("four");
+        m.edit(menu, "Paste");
+        assert_eq!(text(&mut m), "four", "{case}: in place of the selection");
+        m.put_on_clipboard("\n");
+        m.edit(menu, "Paste");
+        assert_eq!(text(&mut m), "four", "{case}: nothing to paste");
+        assert_eq!(m.model(main, |m| m.rows().len()), n, "{case}: no mail is touched");
+    }
+}
+
+fn pastes(m: &mut Mail, h: AnyWindowHandle) -> bool {
+    h.downcast::<MainView>().unwrap().update(&mut m.r.cx, |v, _, cx| app::paste_here(v, cx)).unwrap()
+}
+
+#[test]
+fn mnu_02_paste_in_each_field_of_a_mail_window() {
+    for (field, keys, part) in FIELDS {
+        for menu in [false, true] {
+            let mut m = Mail::idle();
+            let (main, _) = m.listed();
+            m.into_field(main, keys, part);
+            let was = m.field(main).0;
+            m.put_on_clipboard("four");
+            assert!(m.edit(menu, "Paste"), "{field}, menu {menu}");
+            assert_eq!(m.field(main).0, format!("{was}four"), "{field}, menu {menu}");
+        }
+    }
+    // With no field there is nothing to paste into.
+    let mut m = Mail::idle();
+    let (main, _) = m.listed();
+    m.model(main, |m| m.click_row(0, false));
+    m.r.command(main, "fini.compose.tick", None);
+    assert!(!m.model(main, |m| m.menu_state().editable_focus));
+    m.put_on_clipboard("four");
+    assert!(!pastes(&mut m, main));
+}
+
+/// The keys that delete a word or the line: the list shows what fits the text
+/// that is left, as when that text is typed.
+#[test]
+fn key_25_the_list_follows_the_keys_that_delete() {
+    /// The list opened by `open`, with two labels in every account.
+    fn opened(open: &'static str) -> (Mail, AnyWindowHandle) {
+        let mut m = Mail::idle();
+        let (main, _) = m.listed();
+        let accounts = m.model(main, |m| m.rows().into_iter().map(|r| r.account).collect::<Vec<_>>());
+        let hub = fini_app::inbox::live_hub().expect("live mail");
+        for a in accounts {
+            hub.labels.lock().unwrap().insert(a, ["Invoices".to_string(), "Travel".to_string()].into());
+        }
+        m.stroke(open);
+        (m, main)
+    }
+    fn shown(m: &mut Mail, h: AnyWindowHandle) -> usize {
+        m.model(h, |m| match m.overlay.as_ref().expect("the list is open") {
+            Overlay::Palette(p) => p.results.len(),
+            Overlay::Labels(l) => l.names().len(),
+            Overlay::Shortcuts(_) => panic!("not this one"),
+        })
+    }
+    for (open, key) in [("cmd-k", "cmd-backspace"), ("cmd-k", "alt-backspace"), ("l", "cmd-backspace"), ("l", "alt-backspace")] {
+        let (mut m, main) = opened(open);
+        m.types("i");
+        assert!(shown(&mut m, main) > 0, "{open}: something fits");
+        m.types(" zqzq");
+        assert_eq!(shown(&mut m, main), 0, "{open}: nothing fits");
+        m.stroke(key);
+        let left = m.field(main).0;
+        let now = shown(&mut m, main);
+        m.r.quit();
+        let (mut n, other) = opened(open);
+        for c in left.chars() {
+            n.stroke(if c == ' ' { "space" } else { "i" });
+        }
+        assert_eq!(n.field(other).0, left);
+        assert_eq!(now, shown(&mut n, other), "{open}, {key}: “{left}”");
+        n.r.quit();
+    }
+}
+
+/// The Edit menu stays about Settings' field while a mail window behind it
+/// does something, and when the default mail app changes.
+#[test]
+fn mnu_03_the_edit_menu_is_about_the_window_in_front() {
+    let edit = |m: &mut Mail| -> Vec<String> {
+        let all = ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"];
+        m.menu().into_iter().map(|(t, _, _)| t).filter(|t| all.iter().any(|a| t.starts_with(a)) && !t.starts_with("Copy ") && !t.starts_with("Paste ")).collect()
+    };
+    let mut m = Mail::idle();
+    m.put(Front::SettingsOverMail);
+    let settings = m.active().unwrap();
+    m.stroke("a");
+    m.stroke("b");
+    let was = edit(&mut m);
+    assert!(was.iter().any(|t| t == "Undo") && was.iter().any(|t| t == "Paste"), "{was:?}");
+    let main = m.main;
+    m.r.command(main, "fini.done", None);
+    assert_eq!(m.active(), Some(settings));
+    assert_eq!(edit(&mut m), was, "after a command in the mail window");
+    main.downcast::<MainView>().unwrap().update(&mut m.r.cx, |v, _, cx| app::refresh_menus(cx, &v.model)).unwrap();
+    m.r.cx.run_until_parked();
+    assert_eq!(edit(&mut m), was, "after the default mail app changed");
+    // In front again, the mail window has its own.
+    m.activate(main);
+    m.r.command(main, "fini.compose.tick", None);
+    let now = edit(&mut m);
+    assert!(now.iter().any(|t| t == "Undo Done") && !now.iter().any(|t| t == "Undo"), "{now:?}");
 }

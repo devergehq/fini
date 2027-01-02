@@ -13,7 +13,7 @@ use gpui::Focusable as _;
 use crate::views::probe::Probe;
 use crate::app;
 use crate::keymap::{Keymap, Stroke};
-use crate::state::text::{TextBuffer, TextEdit, TextOp};
+use crate::state::text::{one_line, TextBuffer, TextEdit, TextOp};
 use crate::settings::model::VIEWS;
 use crate::settings::rules::{self, Field, Preview, RuleDraft};
 use crate::settings::schema::{self, Control, Kind, Pane};
@@ -566,8 +566,8 @@ pub struct SettingsView {
     pub editing: Option<(EditTarget, TextBuffer)>,
     /// What the field said when the editing began.
     began: String,
-    /// The menu bar knows that text is selected here.
-    menu_selected: bool,
+    /// What the Edit menu was told of the field here.
+    menu_field: Option<app::FieldState>,
     pub open_popup: Option<String>,
     pub selected_account: Option<String>,
     /// Keyboard pane: the command waiting for its new keys.
@@ -627,7 +627,7 @@ impl SettingsView {
         window.focus(&focus, cx);
         cx.observe_window_activation(window, |v, window, cx| {
             if window.is_window_active() {
-                v.menu_selected = false;
+                v.menu_field = None;
                 cx.notify();
                 app::default_mail_again(cx);
             }
@@ -644,7 +644,7 @@ impl SettingsView {
             query: TextBuffer::default(),
             editing: None,
             began: String::new(),
-            menu_selected: false,
+            menu_field: None,
             open_popup: None,
             selected_account,
             recording: None,
@@ -1145,19 +1145,64 @@ impl SettingsView {
                 TextEdit::Cut => "cut:",
             });
         }
-        let asks = self.question().is_some() || self.recording.is_some();
-        let text = match &mut self.editing {
-            Some((_, b)) => b.edit(e),
-            None if asks => None,
-            None => self.query.edit(e),
-        };
-        if let Some(text) = text {
+        if let Some(text) = self.field().and_then(|b| b.edit(e)) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            if e == TextEdit::Cut && self.editing.is_none() {
-                self.kb = None;
+            if e == TextEdit::Cut {
+                self.field_changed(cx);
             }
         }
         cx.notify();
+    }
+
+    /// The field that typing goes to: the one being edited, else the search
+    /// field. None while a question waits or a shortcut is recorded.
+    fn field(&mut self) -> Option<&mut TextBuffer> {
+        let asks = self.question().is_some() || self.recording.is_some();
+        match &mut self.editing {
+            Some((_, b)) => Some(b),
+            None => (!asks).then_some(&mut self.query),
+        }
+    }
+
+    /// The text of the field changed. A search starts the focus ring over.
+    fn field_changed(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_none() {
+            self.kb = None;
+        }
+        cx.notify();
+    }
+
+    /// Paste text, on one line (D273), or into the signature editor's page.
+    fn field_paste(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(h) = self.page(window, cx) {
+            return h.paste();
+        }
+        let text = cx.read_from_clipboard().and_then(|c| app::plain_text(&c)).map(|t| one_line(&t)).unwrap_or_default();
+        if let Some(b) = self.field().filter(|_| !text.is_empty()) {
+            b.insert(&text);
+            self.field_changed(cx);
+        }
+    }
+
+    /// Undo or Redo of what was typed in the field (D273).
+    fn field_undo(&mut self, undo: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.page(window, cx).is_none() && self.field().is_some_and(|b| if undo { b.undo() } else { b.redo() }) {
+            self.field_changed(cx);
+        }
+    }
+
+    /// What the Edit menu offers for the field. The signature editor's page
+    /// takes Paste and Select All.
+    fn field_state(&mut self, window: &Window, cx: &App) -> app::FieldState {
+        if self.page(window, cx).is_some() {
+            return app::FieldState { editable: true, ..Default::default() };
+        }
+        self.field().map_or_else(Default::default, |b| app::FieldState {
+            editable: true,
+            selected: b.selection().is_some(),
+            undo: b.can_undo(),
+            redo: b.can_redo(),
+        })
     }
 
     /// Typing: into the field being edited, else the search field.
@@ -1191,6 +1236,14 @@ impl SettingsView {
         if let Some(e) = TextEdit::from_stroke(&Stroke::from_gpui(k)) {
             cx.stop_propagation();
             return self.field_edit(e, window, cx);
+        }
+        let m = &k.modifiers;
+        if m.platform && !m.control && !m.alt && (k.key == "z" || k.key == "v" && !m.shift) && self.page(window, cx).is_none() {
+            cx.stop_propagation();
+            return match k.key.as_str() {
+                "v" => self.field_paste(window, cx),
+                _ => self.field_undo(!m.shift, window, cx),
+            };
         }
         if let Some(q) = self.question() {
             if self.question_key(&q, k, ev.is_held, cx) {
@@ -2813,9 +2866,12 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.shared.borrow().theme();
         window.set_window_title(self.pane.title());
-        let selected = self.editing.as_ref().map_or(&self.query, |(_, b)| b).selection().is_some();
-        if window.is_window_active() && selected != std::mem::replace(&mut self.menu_selected, selected) {
-            cx.defer(move |cx| app::text_selected(cx, selected));
+        if window.is_window_active() {
+            let field = self.field_state(window, cx);
+            if self.menu_field.replace(field) != Some(field) {
+                let at = window.window_handle().window_id();
+                cx.defer(move |cx| app::field_in_front(cx, at, field));
+            }
         }
         let banner = Self::store(cx).borrow().banner.clone();
         div()
@@ -2827,8 +2883,15 @@ impl Render for SettingsView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
             .on_action(|a: &app::WindowItem, window, cx| app::window_item(&a.id, window, cx))
             .on_action(cx.listener(|this, a: &app::EditItem, window, cx| {
-                if let Some(e) = TextEdit::from_command(&a.id) {
-                    this.field_edit(e, window, cx);
+                match a.id.as_str() {
+                    "text.paste" => this.field_paste(window, cx),
+                    "fini.undo" => this.field_undo(true, window, cx),
+                    "fini.redo" => this.field_undo(false, window, cx),
+                    id => {
+                        if let Some(e) = TextEdit::from_command(id) {
+                            this.field_edit(e, window, cx);
+                        }
+                    }
                 }
             }))
             .size_full()
