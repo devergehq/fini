@@ -1448,6 +1448,26 @@ fn sec_05_the_reason_for_no_connector_is_kept() {
     assert_eq!(start(&secrets), Err(NoConnector::KeyMissing));
     assert!(secrets.is_empty());
     assert_eq!(start(&Arc::new(MemorySecretStore::without_entitlement())), Err(NoConnector::Keychain));
+    // It says that it has none, and can't be asked again.
+    struct Locks;
+    impl SecretStore for Locks {
+        fn get(&self, _: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError> {
+            Ok(None)
+        }
+        fn put(&self, _: &SecretKey, _: &SecretValue) -> Result<(), SecretStoreError> {
+            panic!("nothing is written")
+        }
+        fn add(&self, _: &SecretKey, _: &SecretValue) -> Result<bool, SecretStoreError> {
+            panic!("nothing is written")
+        }
+        fn delete(&self, _: &SecretKey) -> Result<bool, SecretStoreError> {
+            panic!("nothing is deleted")
+        }
+        fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
+            Err(SecretStoreError::Platform("keychain locked".into()))
+        }
+    }
+    assert_eq!(on(Arc::new(Locks), paths.clone(), &lock).map(drop), Err(NoConnector::Keychain));
     secrets.put(&SecretKey::cache_root(), &key).unwrap();
     assert_eq!(start(&secrets), Ok(()));
 
@@ -1461,6 +1481,31 @@ fn sec_05_the_reason_for_no_connector_is_kept() {
     assert!(!e.without_path().contains(&folder), "{}", e.without_path());
 
     assert_eq!(why_not(), None);
-    not_available(NoConnector::KeyMissing);
+    not_available(&window().0, NoConnector::KeyMissing);
     assert_eq!(why_not(), Some(NoConnector::KeyMissing));
+}
+
+/// What the person reads when the mail on this Mac can't be opened: in the banner
+/// until a click, and under Settings' + as long as it is so (D270).
+#[test]
+fn sec_05_the_banner_says_why_no_account_connects() {
+    use fini_app::accounts::{cannot_add, not_available, NoConnector};
+    for (why, line) in [
+        (NoConnector::KeyMissing, "Fini can't open the mail stored on this Mac, because its key is missing from the Keychain. Quit Fini and open it again."),
+        (NoConnector::Keychain, "Fini can't use the Keychain, so your accounts can't connect. Quit Fini and open it again."),
+        (NoConnector::Store, "Fini can't open the mail stored on this Mac. Quit Fini and open it again."),
+    ] {
+        let (shared, mut w) = window();
+        let said = |w: &WindowModel| w.banners().iter().filter(|b| b.text == line).count();
+        assert_eq!(said(&w), 0);
+        not_available(&shared, why);
+        assert_eq!((said(&w), cannot_add()), (1, line));
+        // Another window has it too, and a click in one takes it from both.
+        let other = WindowModel::new(shared.clone(), WindowKind::Viewer);
+        assert_eq!(said(&other), 1);
+        w.click_banner("another line");
+        assert_eq!(said(&w), 1);
+        w.click_banner(line);
+        assert_eq!((said(&w), said(&other), cannot_add()), (0, 0, line));
+    }
 }

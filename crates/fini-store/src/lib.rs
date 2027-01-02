@@ -57,7 +57,8 @@ pub enum StoreError {
     Secret(SecretStoreError),
     /// The key does not open the database.
     WrongKey,
-    /// There is a `fini.db` and no root key. No new one is made (D262).
+    /// There is a `fini.db` and no root key: the secret store said so twice, in two
+    /// ways (D270). No new one is made (D262).
     KeyMissing,
     /// The Keychain's root key is not 32 bytes.
     BadRootKey,

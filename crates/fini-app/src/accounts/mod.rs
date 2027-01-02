@@ -66,9 +66,10 @@ pub fn connector() -> Option<Rc<Connector>> {
 /// Why this run has no connector. Every start looks again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoConnector {
-    /// The Keychain refuses.
+    /// The Keychain refuses, or its answers don't agree.
     Keychain,
-    /// It has no key for the store that is there (D262).
+    /// It has no key for the store that is there (D262): it said so twice, in two
+    /// ways. Nothing less counts as missing (D270).
     KeyMissing,
     /// The store does not open.
     Store,
@@ -82,24 +83,35 @@ impl NoConnector {
             _ => NoConnector::Store,
         }
     }
+
+    /// What the person reads, in Settings and in the banner (D270).
+    pub fn says(self) -> &'static str {
+        match self {
+            NoConnector::KeyMissing => "Fini can't open the mail stored on this Mac, because its key is missing from the Keychain. Quit Fini and open it again.",
+            NoConnector::Keychain => "Fini can't use the Keychain, so your accounts can't connect. Quit Fini and open it again.",
+            NoConnector::Store => "Fini can't open the mail stored on this Mac. Quit Fini and open it again.",
+        }
+    }
 }
 
 thread_local! {
     static WHY_NOT: std::cell::Cell<Option<NoConnector>> = const { std::cell::Cell::new(None) };
 }
 
-/// Accounts can't connect in this run, and this is why.
-pub fn not_available(why: NoConnector) {
+/// Accounts can't connect in this run, and this is why. The banner says it once:
+/// a click takes it away, and the next start says it again if it is still so.
+pub fn not_available(shared: &SharedRef, why: NoConnector) {
     WHY_NOT.set(Some(why));
+    crate::views::main::model::notice(shared, why.says().into());
 }
 
 pub fn why_not() -> Option<NoConnector> {
     WHY_NOT.get()
 }
 
-/// What Settings' + says without a connector.
+/// What Settings' + says without a connector: why, or that this build has none.
 pub fn cannot_add() -> &'static str {
-    "Accounts cannot be added in this build"
+    why_not().map_or("Accounts cannot be added in this build", NoConnector::says)
 }
 
 /// A Fini screen of the add-account sheet.
@@ -705,7 +717,7 @@ pub fn store_paths() -> fini_store::StorePaths {
 /// The running app's connector: Google's endpoints, the Keychain, the
 /// system browser and the encrypted store opened under `writer.lock`.
 /// An error when the Keychain (an unsigned build without the access group)
-/// or the store is unavailable; Settings then says accounts cannot be added.
+/// or the store is unavailable; [`not_available`] then says so.
 pub fn production(lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
     let secrets = fini_platform::host().secret_store().map_err(|e| {
         tracing::error!(error = %e, "accounts: no Keychain, so none connects");

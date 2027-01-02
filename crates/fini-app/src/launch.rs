@@ -96,7 +96,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
             }
             // Accounts: Google, the Keychain, the browser and the encrypted store
             // under writer.lock; configured accounts reconnect (REQ-PRV-29).
-            if let Ok(c) = crate::accounts::production(&boot.writer_lock).map_err(crate::accounts::not_available) {
+            if let Ok(c) = crate::accounts::production(&boot.writer_lock).map_err(|why| crate::accounts::not_available(&shared, why)) {
                 // The store behind the reader (raw cache), the attachment strip and
                 // sync's per-message hook (cache::from_source), before any window opens.
                 let settings = shared.borrow().settings.clone();

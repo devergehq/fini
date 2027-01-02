@@ -1703,3 +1703,25 @@ fn sec_29_remove_account_names_its_signature(cx: &mut TestAppContext) {
     assert!(!has(&mut vcx, "remove-confirm"));
     assert_eq!(h.shared.borrow().settings, before);
 }
+
+/// + says why no account can be added. Only a run with nothing to connect with
+/// says that it is the build (D270).
+#[gpui::test]
+fn sec_05_adding_an_account_says_why_it_cannot(cx: &mut TestAppContext) {
+    use fini_app::accounts::{not_available, NoConnector};
+    let h = setup(cx, "storage-words", |_| {});
+    let (sh, mut vcx) = open(cx);
+    let mut says = || {
+        pane(&mut vcx, Pane::Accounts);
+        click(&mut vcx, "account-add");
+        click(&mut vcx, "add-tile-gmail");
+        let said = sh.read_with(&vcx, |v, _| v.error.clone()).unwrap();
+        click(&mut vcx, "add-cancel");
+        said
+    };
+    assert_eq!(says().as_deref(), Some("Accounts cannot be added in this build"));
+    for why in [NoConnector::KeyMissing, NoConnector::Keychain, NoConnector::Store] {
+        not_available(&h.shared, why);
+        assert_eq!(says().as_deref(), Some(why.says()));
+    }
+}
