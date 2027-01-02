@@ -279,6 +279,8 @@ pub struct ShortcutOverlay {
 #[derive(Clone, Debug)]
 pub enum Overlay {
     Palette(Box<PaletteState>),
+    /// The Label list (D229). It takes the palette's keys.
+    Labels(Box<crate::inbox::labels::LabelList>),
     Shortcuts(ShortcutOverlay),
 }
 
@@ -831,7 +833,7 @@ impl WindowModel {
     pub fn context(&self) -> String {
         if let Some(o) = &self.overlay {
             return match o {
-                Overlay::Palette(_) => "Palette".into(),
+                Overlay::Palette(_) | Overlay::Labels(_) => "Palette".into(),
                 Overlay::Shortcuts(_) => "Overlay".into(),
             };
         }
@@ -1015,7 +1017,12 @@ impl WindowModel {
                 let b = s.keymap.bindings_for(c).into_iter().filter_map(|b| chain.iter().position(|x| x == &b.context).map(|i| (i, b))).min_by_key(|(i, _)| *i)?.1;
                 // On the Allowed tab Y is a move, not an allow (D171).
                 let mode = || crate::areas::area_ref::<crate::calendar::area::CalendarArea>(self).map(|a| a.mode());
+                let labels = matches!(self.overlay, Some(Overlay::Labels(_)));
                 let label = match *c {
+                    "palette.run" if labels => "Choose the label".to_string(),
+                    "palette.next" if labels => "Next label".into(),
+                    "palette.previous" if labels => "Previous label".into(),
+                    "palette.close" if labels => "Close the list".into(),
                     "fini.screener.allow" if self.view == View::Allowed => "To Inbox".to_string(),
                     "fini.calendar.previous_day" if mode() == Some(crate::calendar::area::Mode::Week) => "Previous week".into(),
                     "fini.calendar.previous_day" if mode() == Some(crate::calendar::area::Mode::Month) => "Previous month".into(),
@@ -1297,6 +1304,9 @@ impl WindowModel {
         if let Some(Overlay::Palette(p)) = &self.overlay {
             return Some(&p.query);
         }
+        if let Some(Overlay::Labels(l)) = &self.overlay {
+            return Some(&l.query);
+        }
         if let Some(Overlay::Shortcuts(o)) = &self.overlay {
             return Some(&o.filter);
         }
@@ -1315,6 +1325,7 @@ impl WindowModel {
     fn text_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
         match &mut self.overlay {
             Some(Overlay::Palette(p)) => return Some(&mut p.query),
+            Some(Overlay::Labels(l)) => return Some(&mut l.query),
             Some(Overlay::Shortcuts(o)) => return Some(&mut o.filter),
             None => {}
         }
@@ -1352,6 +1363,7 @@ impl WindowModel {
         // The highlighted row follows its thread when the list moved (D162).
         self.settle_cursor();
         self.settle_reply();
+        crate::inbox::labels::settle(self);
         let terms = crate::search::area(self, |a, w| a.highlight_terms(&w.view)).unwrap_or_default();
         crate::areas::with_area(self, |r: &mut crate::reader::ReaderArea, _| r.state.borrow_mut().highlight = terms.clone());
         self.highlight = terms;
@@ -1542,6 +1554,11 @@ impl WindowModel {
                 self.rerank();
                 return;
             }
+            Some(Overlay::Labels(l)) => {
+                apply(&mut l.query);
+                l.rank();
+                return;
+            }
             Some(Overlay::Shortcuts(o)) => {
                 apply(&mut o.filter);
                 return;
@@ -1680,6 +1697,9 @@ impl WindowModel {
             "palette.close" | "overlay.close" => self.overlay = None,
             "palette.next" => self.palette_move(1),
             "palette.previous" => self.palette_move(-1),
+            "palette.run" if matches!(self.overlay, Some(Overlay::Labels(_))) => crate::inbox::labels::choose(self, None),
+            // Nothing in the Label list to go to.
+            "palette.go_to" if matches!(self.overlay, Some(Overlay::Labels(_))) => {}
             "palette.run" | "palette.go_to" => self.palette_run(),
             "fini.shortcuts" => {
                 let context = self.context();
@@ -2102,6 +2122,11 @@ impl WindowModel {
             Some(Overlay::Palette(p)) => {
                 let r = if undo { p.query.undo() } else { p.query.redo() };
                 self.rerank();
+                return r;
+            }
+            Some(Overlay::Labels(l)) => {
+                let r = if undo { l.query.undo() } else { l.query.redo() };
+                l.rank();
                 return r;
             }
             Some(Overlay::Shortcuts(o)) => return if undo { o.filter.undo() } else { o.filter.redo() },
@@ -2768,6 +2793,9 @@ impl WindowModel {
     }
 
     fn palette_move(&mut self, d: isize) {
+        if let Some(Overlay::Labels(l)) = &mut self.overlay {
+            l.go(d);
+        }
         if let Some(Overlay::Palette(p)) = &mut self.overlay {
             let n = p.results.len() as isize;
             if n > 0 {

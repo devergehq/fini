@@ -43,7 +43,7 @@ Related: triage semantics in `03-inbox-triage.md` (TRI), compose behaviour in `0
 | `SearchText` | `Global` | yes | the search box has focus |
 | `FindText` | `Global` | yes | the field of the reader's Find bar has focus (SRC REQ-SRC-13) |
 | `TextInput` | `Global` | yes | any other editable field (settings, label picker, dialogs) |
-| `Palette` | `Global` | yes | the command palette is open (its query field has focus) |
+| `Palette` | `Global` | yes | the command palette or the Label list (REQ-TRI-51) is open (its query field has focus) |
 | `Overlay` | `Global` | no | the shortcut overlay is open |
 <!-- contexts:end -->
 

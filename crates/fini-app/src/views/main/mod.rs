@@ -2301,7 +2301,7 @@ impl MainView {
         Some(layer.into_any_element())
     }
 
-    fn overlay(&self, t: &Theme, _cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let o = self.model.overlay.as_ref()?;
         let mono = t.font("font.mono").family;
         // A keycap: mono text on the row-hover fill, stroked (the frames').
@@ -2404,6 +2404,100 @@ impl MainView {
                         .child(hint("⏎", "run"))
                         .child(hint("Esc", "close")),
                 );
+                (sheet, 150.)
+            }
+            Overlay::Labels(l) => {
+                use crate::inbox::labels::On;
+                // The palette's sheet, with a check mark on the labels that
+                // the conversations have and a dash where only some do (D229).
+                let empty = l.query.text.is_empty();
+                let query = if empty { "Label as…".to_string() } else { l.query.text.clone() };
+                let mut list = div().debug_selector(|| "label-rows".into()).flex_none().flex().flex_col().p(px(6.));
+                for (i, name, on) in l.visible() {
+                    let state = match on {
+                        On::All => ", on",
+                        On::Some => ", on some",
+                        On::None => "",
+                    };
+                    let mark = div().debug_selector(move || format!("label-mark-{i}-{on:?}")).size(px(14.)).flex_none().flex().items_center().justify_center();
+                    let mark = match on {
+                        On::All => mark.child(crate::icons::icon("check", 14., h(t, "text.primary"))),
+                        On::Some => mark.child(div().w(px(8.)).h(px(1.5)).bg(h(t, "text.secondary"))),
+                        On::None => mark,
+                    };
+                    list = list.child(
+                        div()
+                            .id(("label-row", i))
+                            .debug_selector(move || format!("label-row-{i}"))
+                            .role(Role::ListBoxOption)
+                            .aria_label(format!("{name}{state}"))
+                            .aria_selected(i == l.cursor)
+                            .h(px(34.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .when(i == l.cursor, |d| d.bg(crate::theme::to_hsla(t.sheet_row_lit())))
+                            .child(mark)
+                            .child(txt(t, name.to_string(), 13.0, 400.0, h(t, "text.primary")).flex_1().min_w_0().truncate())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                crate::inbox::labels::choose(&mut this.model, Some(i));
+                                this.after_change(window, cx);
+                            })),
+                    );
+                }
+                if let Some(line) = l.empty_line() {
+                    list = list.child(div().debug_selector(|| "label-empty".into()).h(px(34.)).flex().items_center().px(px(10.)).child(txt(t, line, 13.0, 400.0, h(t, "text.tertiary"))));
+                }
+                let sheet = div()
+                    .id("overlay")
+                    .debug_selector(|| "label-list".into())
+                    .role(Role::Dialog)
+                    .aria_label("Label as…")
+                    .w(px(600.))
+                    .rounded(px(RADIUS_POPOVER))
+                    .bg(h(t, "bg.raised"))
+                    .border_1()
+                    .border_color(h(t, "border.subtle"))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("label-query")
+                            .debug_selector(|| "label-query".into())
+                            .role(Role::SearchInput)
+                            .aria_label("Label as…")
+                            .h(px(46.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(h(t, "border.subtle"))
+                            .child(crate::icons::icon("layers-2", 15., h(t, "text.secondary")))
+                            .child(txt(t, query, 15.0, 400.0, h(t, if empty { "text.tertiary" } else { "text.primary" })).flex_1())
+                            .when_some(l.header(), |d, hd| d.child(txt(t, hd, 11.0, 400.0, h(t, "text.tertiary")))),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .h(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .px(px(14.))
+                            .border_t_1()
+                            .border_color(h(t, "border.subtle"))
+                            .child(hint("↑↓", "navigate"))
+                            .child(hint("⏎", "choose"))
+                            .child(hint("Esc", "close")),
+                    );
                 (sheet, 150.)
             }
             Overlay::Shortcuts(so) => {

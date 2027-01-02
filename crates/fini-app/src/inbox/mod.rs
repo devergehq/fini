@@ -10,6 +10,7 @@
 //! (REQ-USR-08), and the designed list is drawn from it. Without the integration the
 //! shell's own handling runs unchanged.
 
+pub mod labels;
 pub mod present;
 pub mod when_here;
 
@@ -20,6 +21,7 @@ use crate::state::mailbox::View;
 use crate::state::toast::{Toast, Undoes};
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
+use fini_core::ids::ThreadId;
 use fini_core::label::Label;
 use fini_core::triage::TriageAction;
 use fini_triage::{MessageKey, ThreadKey, Triage};
@@ -131,11 +133,16 @@ pub fn to_inbox(view: &View) -> TriageAction {
     view.there().map_or(TriageAction::MoveToInbox, TriageAction::MoveToInboxFrom)
 }
 
+/// What the Label list runs, with the label's name.
+const LABEL_ON: &str = "fini.label.on";
+const LABEL_OFF: &str = "fini.label.off";
+
 /// The commands that act on conversations.
-const ON_THREADS: [&str; 17] = [
+const ON_THREADS: [&str; 19] = [
     "fini.done", "fini.undone", "fini.star", "fini.mute", "fini.toggle_read", "fini.trash", "fini.spam", "fini.classify.critical",
     "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
     "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
+    LABEL_ON, LABEL_OFF,
 ];
 
 /// Run a triage command against the hub. Returns `None` when the command is
@@ -145,7 +152,12 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         return Some(run_allowed(hub, w, cmd));
     }
     let targets = w.targets();
-    if ON_THREADS.contains(&cmd) && when_here::wait_for(hub, w, cmd, arg, &targets) {
+    run_for(hub, w, cmd, arg, &targets)
+}
+
+/// [`run_triage`] on `targets`.
+fn run_for(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>, targets: &[ThreadId]) -> Option<bool> {
+    if ON_THREADS.contains(&cmd) && when_here::wait_for(hub, w, cmd, arg, targets) {
         return Some(true);
     }
     let t = hub.triage.lock().unwrap();
@@ -182,6 +194,8 @@ fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &
         // queued for Gmail, laid over stale syncs, reverted if refused.
         "fini.trash" => Some(t.act(TriageAction::Trash, keys, now)),
         "fini.spam" => Some(t.act(TriageAction::Spam, keys, now)),
+        LABEL_ON => Some(t.act(TriageAction::AddLabel(arg?.into()), keys, now)),
+        LABEL_OFF => Some(t.act(TriageAction::RemoveLabel(arg?.into()), keys, now)),
         "fini.toggle_read" => {
             let unread = keys.iter().any(|k| t.inbox.is_unread(k));
             Some(t.act(if unread { TriageAction::MarkRead } else { TriageAction::MarkUnread }, keys, now))
@@ -402,6 +416,10 @@ impl Area for InboxArea {
             return true;
         }
         let Some(hub) = live_hub() else { return false };
+        if cmd == "fini.label" {
+            labels::open(w);
+            return true;
+        }
         if cmd == "fini.reauth_account" {
             return reauth(&hub, w, arg);
         }

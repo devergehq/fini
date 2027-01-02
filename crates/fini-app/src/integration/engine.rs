@@ -118,6 +118,8 @@ pub enum Cmd {
     FullResync(AccountId),
     /// Settings › Accounts › Send-as › Refresh: read `users.settings.sendAs` now.
     RefreshSendAs(AccountId),
+    /// The Label list opened: read the account's labels now.
+    RefreshLabels(AccountId),
     /// The reader opened messages whose source is not stored: fetch each once, at
     /// interactive priority, into the raw cache (REQ-PRV-40).
     FetchBodies(Vec<(AccountId, MessageId)>),
@@ -127,7 +129,7 @@ impl Cmd {
     /// The one account it is about.
     fn account(&self) -> Option<&AccountId> {
         match self {
-            Cmd::Reauth(a) | Cmd::PollAccount(a) | Cmd::FullResync(a) | Cmd::RefreshSendAs(a) => Some(a),
+            Cmd::Reauth(a) | Cmd::PollAccount(a) | Cmd::FullResync(a) | Cmd::RefreshSendAs(a) | Cmd::RefreshLabels(a) => Some(a),
             Cmd::PollNow | Cmd::PollInterval(_) | Cmd::FetchBodies(_) => None,
         }
     }
@@ -257,6 +259,9 @@ pub struct Hub {
     pub calendars: Mutex<crate::reader::invite::Calendars>,
     /// Each account's send-as aliases, primary excluded, once fetched (REQ-SRC-22).
     pub aliases: Mutex<BTreeMap<AccountId, Vec<String>>>,
+    /// Each account's own labels by name, as last read from Gmail: neither Gmail's nor
+    /// Fini's. The Label list offers these.
+    pub labels: Mutex<BTreeMap<AccountId, BTreeSet<String>>>,
     /// Every fetched message source, fetched once (REQ-PRV-40).
     pub raw: Arc<SharedRaw>,
     /// Settings › Accounts' order (account position, REQ-PRV-26) and each
@@ -329,6 +334,7 @@ impl Hub {
             providers: Mutex::default(),
             calendars: Mutex::default(),
             aliases: Mutex::default(),
+            labels: Mutex::default(),
             raw: Arc::new(SharedRaw::default()),
             account_order: Mutex::default(),
             bodies_arrived: Mutex::default(),
@@ -532,9 +538,11 @@ pub struct Linked {
     looks: Vec<tokio::sync::oneshot::Sender<()>>,
     /// `sync` is at work. A panic then leaves triage as it was.
     syncing: bool,
-    /// The user asked to sign in again, or for the addresses it sends from.
+    /// The user asked to sign in again, or for the addresses it sends from, or opened
+    /// the Label list.
     sign_in: bool,
     send_as: bool,
+    labels: bool,
     /// A turn of it panicked, and it has not worked for a while since.
     failure: Option<Failure>,
     /// Its last turn that asked the provider took too long: nobody waits for the next.
@@ -893,12 +901,13 @@ impl Integration {
             // It still waits in the outbox, and the rows have its labels.
             _ => Default::default(),
         };
+        publish_labels(&self.hub, &id, &names);
         for e in waiting {
             let (add, remove) = labels_in(&e.queued.op, &names);
             pending.extend(e.queued.op.message_ids.into_iter().map(|m| Pending { seq: e.seq, message: MessageId::new(m), add: add.clone(), remove: remove.clone(), since_accepted: 0 }));
         }
         let told = self.accounts.remove(&id).map(|l| l.told).unwrap_or_default();
-        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, told, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], taken_in: HashSet::new(), looks: vec![], syncing: false, sign_in: false, send_as: false, failure: None, slow: false });
+        self.accounts.insert(id, Linked { sync, provider, store, seen: HashMap::new(), pending, told, connected: false, own, held_new: HashSet::new(), held_arrived: HashSet::new(), owed_records: vec![], late_written: vec![], taken_in: HashSet::new(), looks: vec![], syncing: false, sign_in: false, send_as: false, labels: false, failure: None, slow: false });
         self.hub.bump();
     }
 
@@ -909,6 +918,7 @@ impl Integration {
         self.hub.saved.lock().unwrap().remove(id);
         self.hub.waiting.close(id);
         self.hub.providers.lock().unwrap().remove(id);
+        self.hub.labels.lock().unwrap().remove(id);
         self.hub.removed.lock().unwrap().insert(id.clone());
         self.hub.status.lock().unwrap().remove(id);
         self.hub.triage.lock().unwrap().remove_account(id);
@@ -1096,6 +1106,11 @@ impl Integration {
             Cmd::RefreshSendAs(a) => {
                 if let Some(l) = self.accounts.get_mut(&a) {
                     l.send_as = true;
+                }
+            }
+            Cmd::RefreshLabels(a) => {
+                if let Some(l) = self.accounts.get_mut(&a) {
+                    l.labels = true;
                 }
             }
             Cmd::FetchBodies(list) => {
@@ -1325,6 +1340,12 @@ impl Linked {
         if std::mem::take(&mut self.send_as) {
             let _ = self.sync.refresh_send_as().await;
         }
+        // Offline, the list stays as it was.
+        if std::mem::take(&mut self.labels) && self.sync.refresh_labels().await.is_ok() {
+            if let Ok(names) = self.names() {
+                publish_labels(hub, &self.sync.account, &names);
+            }
+        }
         self.syncing = true;
         let written = std::mem::take(&mut self.late_written);
         self.sync.late_done(&written);
@@ -1453,6 +1474,7 @@ impl Linked {
         };
         // Deleted for good, and only not taken out of the store yet.
         cached.retain(|m| !l.sync.is_gone(&m.provider_message_id));
+        publish_labels(hub, id, &names);
         let mut fresh = vec![];
         let mut changed: Vec<(MessageId, BTreeSet<Label>, BTreeSet<Label>)> = vec![];
         let mut pending: HashMap<&str, Vec<&Pending>> = HashMap::new();
@@ -1849,7 +1871,27 @@ fn change_name(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> &'static str 
         (true, false) if only(remove, Label::Inbox) => "Done",
         _ if add.contains(&Label::Trash) => "Move to Trash",
         _ if add.contains(&Label::Spam) => "Report Spam",
+        _ if add.iter().chain(remove).any(is_own) => "Label",
         _ => "the change",
+    }
+}
+
+/// Whether `l` is one of the person's own labels, not Gmail's or Fini's.
+fn is_own(l: &Label) -> bool {
+    matches!(l, Label::User(_) | Label::Ai(_)) && !fini_core::label::is_fini_name(&l.name())
+}
+
+/// The person's own labels in an account's label ids and names. Gmail's own have their
+/// name as their id.
+fn own_labels(names: &HashMap<String, String>) -> BTreeSet<String> {
+    names.iter().filter(|(id, n)| id != n && is_own(&Label::parse(n))).map(|(_, n)| n.clone()).collect()
+}
+
+/// What the Label list offers for an account. Gmail's own labels are always among its
+/// names: without one they are not known, and the list keeps what it had.
+fn publish_labels(hub: &Hub, account: &AccountId, names: &HashMap<String, String>) {
+    if !names.is_empty() {
+        hub.labels.lock().unwrap().insert(account.clone(), own_labels(names));
     }
 }
 

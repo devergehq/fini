@@ -102,6 +102,8 @@ pub struct Shown {
     calendars: BTreeMap<AccountId, bool>,
     /// Aliases read so far: the card names the one an invite went to.
     aliases: BTreeMap<AccountId, Vec<String>>,
+    /// The account's own labels, for the Label list.
+    labels: BTreeMap<AccountId, BTreeSet<String>>,
 }
 
 impl Shown {
@@ -121,6 +123,7 @@ impl Shown {
             order: hub.account_order.lock().unwrap().clone(),
             calendars: hub.calendars.lock().unwrap().iter().map(|(id, c)| (id.clone(), c.granted())).collect(),
             aliases: hub.aliases.lock().unwrap().iter().filter(|(_, a)| !a.is_empty()).map(|(id, a)| (id.clone(), a.clone())).collect(),
+            labels: hub.labels.lock().unwrap().clone(),
         }
     }
 }
