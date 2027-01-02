@@ -192,7 +192,7 @@ mod tests {
                 format!("TRACE http: POST https://oauth2.googleapis.com/token body=grant_type=authorization_code&code={code}&client_secret={client_secret}"),
                 format!(r#"TRACE http: 200 {{"access_token":"{access}","expires_in":3599,"refresh_token":"{refresh}","scope":"https://mail.google.com/"}}"#),
                 format!("TRACE http: GET https://gmail.googleapis.com/gmail/v1/users/me/history headers={{\"Authorization\": \"Bearer {access}\"}}"),
-                format!("DEBUG sync: account patrick@gmail.com history 1234 -> 1240"),
+                format!("DEBUG sync: account sam.sample@personal.example history 1234 -> 1240"),
                 format!("TRACE http: GET /gmail/v1/users/me/messages Authorization: Bearer {access}"),
                 "WARN http: 401 Unauthorized {\"error\":\"invalid_token\"}".to_string(),
                 format!("TRACE oauth: refreshing with refresh_token={refresh}"),
@@ -204,7 +204,7 @@ mod tests {
             }
         }
         let text = std::fs::read_to_string(&log).unwrap();
-        for v in [access, refresh, client_secret, code, opaque_ms, "patrick@gmail.com"] {
+        for v in [access, refresh, client_secret, code, opaque_ms, "sam.sample@personal.example"] {
             assert!(!text.contains(v), "{v} leaked:\n{text}");
         }
         assert!(text.contains("401 Unauthorized"), "non-secret content kept");

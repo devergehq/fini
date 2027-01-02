@@ -876,10 +876,10 @@ fn rdr_important_chip_follows_finis_class_not_gmails_marker() {
 fn rdr_account_chip_shows_the_account_name_with_the_address_as_tooltip() {
     use fini_app::state::mailbox::ReaderChip;
     let mut mb = important_split();
-    mb.accounts[0].account.email = "patrick.dorival@deverge.com.au".into();
+    mb.accounts[0].account.email = "sam.sample@deverge.example".into();
     mb.accounts[0].name = "Deverge".into();
     let chips = mb.reader_chips(&ThreadId::new("imp"));
-    assert_eq!(chips[0], ReaderChip::Account { name: "Deverge".into(), email: "patrick.dorival@deverge.com.au".into(), color: mb.accounts[0].color });
+    assert_eq!(chips[0], ReaderChip::Account { name: "Deverge".into(), email: "sam.sample@deverge.example".into(), color: mb.accounts[0].color });
     mb.accounts[0].name = "Client".into();
     assert!(matches!(&mb.reader_chips(&ThreadId::new("imp"))[0], ReaderChip::Account { name, .. } if name == "Client"), "a name set in Settings is used");
 }
@@ -1157,13 +1157,13 @@ fn rdr_35_plain_text_still_wraps_at_a_narrow_pane(cx: &mut TestAppContext) {
 // ---- The From Row in a narrow pane: one line each, the Reply-To chip below ---------------------
 
 /// A notification whose From, To and Reply-To are all long, and whose
-/// Reply-To is on another domain (REQ-RDR-24's chip), like Patrick's
+/// Reply-To is on another domain (REQ-RDR-24's chip), like a
 /// GitHub mail in a narrow reading pane.
 fn long_headers() -> Vec<u8> {
     "From: Release Robot <notifications@builds.vendor.example>\r\n\
-To: \"Acme-Corp/customer-portal\" <customer-portal@noreply.builds.vendor.example>\r\n\
-Reply-To: Acme-Corp/customer-portal <customer-portal@noreply.other-domain.example>\r\n\
-Subject: Run failed: Nightly full test suite\r\n\
+To: \"Acme-Corp/community-board\" <community-board@noreply.builds.vendor.example>\r\n\
+Reply-To: Acme-Corp/community-board <community-board@noreply.other-domain.example>\r\n\
+Subject: Run failed: Weekly link checker run\r\n\
 Message-ID: <run-failed@vendor.example>\r\n\
 MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe run failed.\r\n"
         .as_bytes()
@@ -1237,8 +1237,8 @@ fn rdr_from_row_full_addresses_in_its_label(cx: &mut TestAppContext) {
     let (mb, src) = mailbox(&[long_headers()]);
     let mut o = open_scaled(cx, mb, src, "rdr-from-label", false, 1.0, NARROW_WINDOW);
     let tree = a11y_nodes(&mut o).to_string();
-    assert!(tree.contains("notifications@builds.vendor.example") && tree.contains("customer-portal@noreply.builds.vendor.example"), "full From and To in the label: {tree}");
-    assert!(tree.contains("Reply goes to another domain: Acme-Corp/customer-portal <customer-portal@noreply.other-domain.example>"));
+    assert!(tree.contains("notifications@builds.vendor.example") && tree.contains("community-board@noreply.builds.vendor.example"), "full From and To in the label: {tree}");
+    assert!(tree.contains("Reply goes to another domain: Acme-Corp/community-board <community-board@noreply.other-domain.example>"));
 }
 
 /// The window width that gives a ~420 pt reading pane.

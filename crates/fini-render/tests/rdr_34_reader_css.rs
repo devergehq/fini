@@ -228,7 +228,7 @@ fn rdr_34_unstyled_images_fit_the_column() {
 
 #[test]
 fn rdr_34_github_fixture_differs_from_user_agent_defaults() {
-    // The fixture of 26.png: rendered by the pipeline, then without the
+    // The GitHub fixture: rendered by the pipeline, then without the
     // reader stylesheet. They must differ (the stylesheet is applied).
     let mut m = open(GITHUB, false);
     let s = m.sanitized().unwrap().clone();
