@@ -199,6 +199,9 @@ impl std::error::Error for SecretStoreError {}
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError>;
     fn put(&self, key: &SecretKey, value: &SecretValue) -> Result<(), SecretStoreError>;
+    /// Store it only if there is none yet, whatever [`SecretStore::get`]
+    /// said. `Ok(false)` if there is one; it stays as it is.
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> Result<bool, SecretStoreError>;
     /// Delete one item; `Ok(false)` if it did not exist.
     fn delete(&self, key: &SecretKey) -> Result<bool, SecretStoreError>;
     /// Every key held, for wipe and diagnostics. Never returns values.
@@ -223,6 +226,9 @@ impl<T: SecretStore + ?Sized> SecretStore for std::sync::Arc<T> {
     }
     fn put(&self, key: &SecretKey, value: &SecretValue) -> Result<(), SecretStoreError> {
         (**self).put(key, value)
+    }
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> Result<bool, SecretStoreError> {
+        (**self).add(key, value)
     }
     fn delete(&self, key: &SecretKey) -> Result<bool, SecretStoreError> {
         (**self).delete(key)
@@ -269,6 +275,15 @@ impl SecretStore for MemorySecretStore {
         self.items.lock().unwrap().insert(key.clone(), value.clone());
         Ok(())
     }
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> Result<bool, SecretStoreError> {
+        if self.refuse {
+            return Err(SecretStoreError::MissingEntitlement);
+        }
+        let mut items = self.items.lock().unwrap();
+        let new = !items.contains_key(key);
+        items.entry(key.clone()).or_insert_with(|| value.clone());
+        Ok(new)
+    }
     fn delete(&self, key: &SecretKey) -> Result<bool, SecretStoreError> {
         if self.refuse {
             return Err(SecretStoreError::MissingEntitlement);
@@ -306,6 +321,12 @@ mod tests {
         assert_eq!(s.delete_account(&a).unwrap(), 1);
         assert_eq!(s.len(), 2);
         assert_eq!(s.get(&SecretKey::cache_root()).unwrap().unwrap().len(), 32);
+        // `add` never replaces, through an `Arc` too.
+        let s = std::sync::Arc::new(s);
+        assert!(!SecretStore::add(&s, &SecretKey::cache_root(), &"another".into()).unwrap());
+        assert_eq!(s.get(&SecretKey::cache_root()).unwrap().unwrap().expose(), [7u8; 32]);
+        assert!(SecretStore::add(&s, &SecretKey::for_account(SecretKind::GoogleRefreshToken, a), &"r3".into()).unwrap());
+        assert_eq!(s.len(), 3);
         assert_eq!(MemorySecretStore::without_entitlement().put(&SecretKey::cache_root(), &"x".into()), Err(SecretStoreError::MissingEntitlement));
     }
 }

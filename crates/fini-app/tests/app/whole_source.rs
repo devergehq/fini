@@ -830,3 +830,236 @@ fn cmp_08_a_reply_carries_no_files() {
     let (_e, c) = started("fini.reply");
     assert!(c.attachments.is_empty());
 }
+
+// ------------------------------------------ the sender, checked at Send (REQ-SEC-15, D265)
+
+const QUESTION: &str = "This message may not be from client.example: it failed the sender check. Reply anyway?";
+
+/// A reply whose mail came after Reply and failed the sender check, with text typed.
+fn unconfirmed(cmd: &str) -> (Env, WindowModel, ComposerId) {
+    let (env, mut w, id) = late(cmd, &with(FAILED), true, |_, _, _| {});
+    env.type_body(&mut w, "Hello");
+    (env, w, id)
+}
+
+fn question(w: &WindowModel) -> Option<String> {
+    w.dialog.as_ref().map(|d| d.title())
+}
+
+fn sends(env: &Env) -> usize {
+    env.eng.borrow().sends.len()
+}
+
+/// Send `w`'s reply, whose question is answered: it goes out once, without Fini's notes.
+fn goes_out(env: &Env, w: &mut WindowModel) -> Vec<u8> {
+    assert_eq!((question(w), sends(env)), (None, 1), "it is in its hold, and nothing more is asked");
+    env.advance(10_001);
+    w.run("fini.compose.tick");
+    env.pump();
+    let raw = sent_one(env, &env.me);
+    assert!(text_part(&raw).contains("Hello"));
+    assert!(!String::from_utf8_lossy(&raw).to_lowercase().contains("x-fini"), "no note is sent");
+    raw
+}
+
+#[test]
+fn sec_15_send_asks_when_the_sender_was_checked_after_reply() {
+    for cmd in ["fini.reply", "fini.reply_all"] {
+        let (env, mut w, _) = unconfirmed(cmd);
+        assert_eq!(question(&w), None, "nothing is asked while the person types");
+        for _ in 0..2 {
+            w.run("fini.send");
+            assert_eq!((question(&w).as_deref(), sends(&env)), (Some(QUESTION), 0), "{cmd}");
+            w.dialog_cancel();
+            assert!(sends(&env) == 0 && w.compose.as_ref().unwrap().draft.body.text == "Hello" && w.focus == Pane::Compose);
+        }
+        w.run("fini.send");
+        w.dialog_confirm();
+        if cmd == "fini.reply_all" {
+            // Send's own question comes after it: the mail came as Bcc.
+            assert!(sends(&env) == 0 && question(&w).is_none() && w.hint.as_ref().unwrap().contains("Bcc"), "{:?}", w.hint);
+            w.run("fini.send");
+        }
+        let raw = goes_out(&env, &mut w);
+        assert_eq!(emails(&header(&raw, "To").unwrap())[0], "kate@client.example", "the address that was on screen");
+    }
+}
+
+/// Also when it was given up on first, and when the reply was set aside and opened again.
+#[test]
+fn sec_15_send_asks_whenever_the_source_came() {
+    let (env, mut w, _) = waiting("fini.reply");
+    env.type_body(&mut w, "Hello");
+    fail(&env, &mut w);
+    env.sealed.get().unwrap().seal("t1-m1", &with(FAILED));
+    env.eng.borrow_mut().originals_settled(&[key()], &[]);
+    env.pump();
+    w.run("fini.compose.tick");
+    w.run("fini.send");
+    assert_eq!((question(&w).as_deref(), sends(&env)), (Some(QUESTION), 0));
+    let (env, mut w, _) = unconfirmed("fini.reply");
+    w.run("fini.compose.close");
+    assert!(w.compose.is_none());
+    w.run("fini.reply");
+    w.run("fini.send");
+    assert_eq!((question(&w).as_deref(), sends(&env)), (Some(QUESTION), 0));
+}
+
+#[test]
+fn sec_15_send_and_done_waits_for_the_answer() {
+    let (env, mut w, _) = unconfirmed("fini.reply");
+    let t = ThreadId::new("t1");
+    let in_inbox = || env.shared.borrow().mailbox.in_inbox(&t);
+    w.run("fini.send_and_done");
+    assert!(question(&w).is_some() && in_inbox());
+    w.dialog_cancel();
+    assert!(in_inbox() && sends(&env) == 0, "No leaves the conversation where it is");
+    w.run("fini.send_and_done");
+    w.dialog_confirm();
+    assert!(!in_inbox() && sends(&env) == 1);
+    w.run("fini.undo");
+    assert!(in_inbox() && sends(&env) == 0, "one undo takes back the one Done");
+    w.run("fini.send_and_done");
+    assert!(!in_inbox());
+    goes_out(&env, &mut w);
+}
+
+/// The answer is for this reply: taken back, it is not asked about again, also by a Fini
+/// that started since.
+#[test]
+fn sec_15_a_reply_taken_back_is_not_asked_about_again() {
+    let (env, mut w, _) = unconfirmed("fini.reply");
+    w.run("fini.send");
+    w.dialog_confirm();
+    let after = env_with(false);
+    after.eng.borrow_mut().set_store(Box::new(env.store.clone()));
+    let key = after.eng.borrow().sends[0].key.clone();
+    let (id, _) = after.eng.borrow_mut().cancel_hold(&key).unwrap();
+    let c = after.eng.borrow().get(id).unwrap().clone();
+    assert!(c.body.contains("Hello") && c.sender_question().is_none());
+    w.run("fini.undo");
+    assert_eq!(sends(&env), 0);
+    w.run("fini.send");
+    goes_out(&env, &mut w);
+}
+
+/// The kept drafts have it, for the next start.
+#[test]
+fn sec_15_the_question_outlives_a_relaunch() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("drafts.json");
+    let (env, _w, _) = unconfirmed("fini.reply");
+    env.eng.borrow_mut().keep_drafts_in(file.clone());
+    env.eng.borrow_mut().keep_unsaved().unwrap();
+    let after = env_with(false);
+    after.eng.borrow_mut().keep_drafts_in(file);
+    let c = after.eng.borrow().composers.values().next().unwrap().clone();
+    assert_eq!(c.sender_question().as_deref(), Some(QUESTION));
+}
+
+/// The draft in Gmail has it too, also in another account after a change of From. It is
+/// read back when the draft is opened again, and never sent.
+#[test]
+fn sec_15_a_draft_in_gmail_keeps_the_question() {
+    for moved in [false, true] {
+        let (env, mut w, id) = unconfirmed("fini.reply");
+        env.settle(&mut w);
+        if moved {
+            env.eng.borrow_mut().set_from(id, "pat@deverge.example");
+            env.settle(&mut w);
+            env.settle(&mut w);
+        }
+        let account = if moved { &env.dev } else { &env.me };
+        let (draft, raw) = env.drafts(account).remove(0);
+        assert_eq!(header(&raw, compose::whole::SENDER).as_deref(), Some("client.example"), "the domain, and nothing more");
+        w.run("fini.compose.close");
+        env.pump();
+        env.eng.borrow_mut().composers.clear();
+        env.open_draft(&mut w, &draft);
+        if w.compose.is_none() {
+            w = env.compose_window(&mut w);
+        }
+        w.run("fini.send");
+        assert_eq!((question(&w).as_deref(), sends(&env)), (Some(QUESTION), 0), "moved: {moved}");
+        w.dialog_confirm();
+        assert_eq!(sends(&env), 1, "moved: {moved}, {:?}", w.hint);
+        let held = env.eng.borrow().sends[0].rfc822.clone();
+        assert!(!String::from_utf8_lossy(&held).to_lowercase().contains("x-fini"));
+    }
+}
+
+/// Another program changed the open draft and dropped Fini's note: the question stays.
+#[test]
+fn sec_15_a_version_from_another_device_keeps_the_question() {
+    let (env, mut w, id) = unconfirmed("fini.reply");
+    env.settle(&mut w);
+    let (draft, raw) = env.drafts(&env.me).remove(0);
+    let raw = String::from_utf8(raw).unwrap();
+    let phone: String = raw.split_inclusive('\n').filter(|l| !l.starts_with(compose::whole::SENDER)).collect::<String>().replace("Hello", "From the phone");
+    assert!(phone.len() != raw.len() && !phone.contains("X-Fini"));
+    env.rt.block_on(env.me.provider.update_draft(&draft, &DraftContent { rfc822: phone.into_bytes(), thread_id: None })).unwrap();
+    sync_all(&env.eng);
+    env.pump();
+    w.run("fini.compose.tick");
+    assert!(env.eng.borrow().get(id).unwrap().body.contains("From the phone"), "that version is open");
+    w.run("fini.send");
+    assert_eq!((question(&w).as_deref(), sends(&env)), (Some(QUESTION), 0));
+}
+
+/// A note in received mail means nothing.
+#[test]
+fn sec_15_a_note_in_received_mail_asks_nothing() {
+    let (env, mut w, _) = late("fini.reply", &with(&format!("{}: evil.example", compose::whole::SENDER)), true, |_, _, _| {});
+    env.type_body(&mut w, "Hello");
+    w.run("fini.send");
+    goes_out(&env, &mut w);
+}
+
+/// Who was asked at Reply is not asked again, and Forward never asks.
+#[test]
+fn sec_15_send_asks_once_and_never_for_a_forward() {
+    let (env, mut w, _) = late("fini.reply", &with(FAILED), true, |env, _, id| {
+        env.eng.borrow_mut().get_mut(id).unwrap().awaits.as_mut().unwrap().anyway = true;
+    });
+    env.type_body(&mut w, "Hello");
+    w.run("fini.send");
+    goes_out(&env, &mut w);
+    let (env, mut w, _) = late("fini.forward", &with(FAILED), true, |_, _, _| {});
+    env.type_field(&mut w, "accounts@deverge.example");
+    env.type_body(&mut w, "Hello");
+    w.run("fini.send");
+    goes_out(&env, &mut w);
+}
+
+const GOOGLE: &str = "Received: from mx.client.example (mx.client.example [203.0.113.9]) by mx.google.com with ESMTPS id a1; Mon, 7 Dec 2026 22:00:02 +0000\nAuthentication-Results: mx.google.com;";
+
+/// The line its mail shows when its source is here, after Send went out without a question.
+fn line_of_mail_sent_at_once(results: &str, before: impl FnOnce(&Env)) -> Option<fini_core::security::phishing::SenderNotice> {
+    let (env, mut w, _) = late("fini.reply", &with(&format!("{GOOGLE} {results}")), true, |env, _, _| before(env));
+    env.type_body(&mut w, "Hello");
+    w.run("fini.send");
+    goes_out(&env, &mut w);
+    let m = env.shared.borrow().mailbox.messages[&key().1].clone();
+    fini_app::reader::sender::notice(&env.shared, &m)
+}
+
+#[test]
+fn sec_15_send_never_asks_about_mail_of_an_allowed_list() {
+    let line = line_of_mail_sent_at_once("spf=pass; dkim=pass header.d=client.example; dmarc=fail (p=NONE) header.from=client.example\nList-Id: Dev <dev.client.example>", |env| {
+        let mut s = env.shared.borrow_mut();
+        s.mailbox.account_mut(&key().0).unwrap().account.screener_on = true;
+        s.mailbox.allowed.push(fini_triage::AllowedSender { account: key().0, key: fini_rules::SenderKey::ListId("dev.client.example".into()), name: None, lane: None, decided: true });
+    });
+    assert!(matches!(line, Some(fini_core::security::phishing::SenderNotice::ViaList { .. })), "{line:?}");
+}
+
+#[test]
+fn sec_15_send_never_asks_about_mail_that_nothing_confirms() {
+    let line = line_of_mail_sent_at_once("spf=fail; dkim=none; dmarc=none\nFrom: Service <service@paypal.com>", |_| {});
+    assert!(matches!(line, Some(fini_core::security::phishing::SenderNotice::NothingConfirms { .. })), "{line:?}");
+}
+
+#[test]
+fn sec_15_send_never_asks_about_mail_without_a_verdict() {
+    assert_eq!(line_of_mail_sent_at_once("spf=none; dkim=none; dmarc=none", |_| {}), None);
+}

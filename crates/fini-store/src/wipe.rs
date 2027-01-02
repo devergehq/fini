@@ -20,6 +20,7 @@ impl Store {
     pub fn wipe_account(&self, account: &AccountId, secrets: &dyn SecretStore, revoke: Option<RevokeOutcome>) -> Result<WipeReport, StoreError> {
         let email = self.accounts()?.into_iter().find(|a| &a.id == account).map(|a| a.email).unwrap_or_default();
         let secrets_deleted = secrets.delete_account(account)?;
+        self.kept.lock().unwrap().retain(|(a, _), _| a != account);
         let a = account.clone();
         let (rows, audit) = self.writer().call(move |c| {
             let tx = c.transaction()?;

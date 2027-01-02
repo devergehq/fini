@@ -10,6 +10,7 @@ use crate::menus::model::MenuState;
 use crate::menus::{AccountMenuInfo, Dynamic};
 use crate::palette::{self, Entry, EntryKind, Ranked, Usage};
 use crate::settings::Settings;
+use crate::compose::composer::ComposerId;
 use crate::state::compose::{ComposeFocus, Draft};
 use crate::state::layout::{Frame, Layout, Mode, ReaderPosition, WindowKind};
 use crate::state::session::{view_from_key, view_key, SavedWindow};
@@ -20,7 +21,6 @@ use crate::theme::dark_html::OriginalToggles;
 use crate::theme::{Appearance, Density, SystemAccent, Theme, ThemeMode, Zoom};
 use fini_core::class::MailClass;
 use fini_core::ids::{AccountId, MessageId, ThreadId};
-use fini_core::label::Label;
 use fini_core::triage::TriageAction;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -54,6 +54,8 @@ pub struct Shared {
     pub update: crate::update::UpdateState,
     /// The last draft that could not be opened, in Gmail.
     pub not_opened: Option<String>,
+    /// Commands on search results that are not on this Mac yet (D240).
+    pub when_here: crate::inbox::when_here::WhenHere,
 }
 
 impl Shared {
@@ -80,6 +82,7 @@ impl Shared {
             tz_offset_min: 0,
             update: crate::update::UpdateState::default(),
             not_opened: None,
+            when_here: Default::default(),
         }
     }
 
@@ -191,6 +194,8 @@ pub enum Dialog {
     Revoke { account: AccountId, address: String, typed: String },
     /// Reply to a sender the provider could not confirm (REQ-SEC-15).
     ReplyAnyway { question: String, message: MessageId, all: bool, arg: Option<String> },
+    /// The same at Send, when the sender was checked only after Reply (D265).
+    SendAnyway { question: String, composer: ComposerId, done: bool },
 }
 
 impl Dialog {
@@ -202,7 +207,7 @@ impl Dialog {
                 let n = others.len() + if *include_critical { critical.len() } else { 0 };
                 format!("Mark {n} threads done?")
             }
-            Dialog::ReplyAnyway { question, .. } => question.clone(),
+            Dialog::ReplyAnyway { question, .. } | Dialog::SendAnyway { question, .. } => question.clone(),
             Dialog::Revoke { address, .. } => format!("Revoke access and remove {address}? Type the address to confirm."),
         }
     }
@@ -334,6 +339,12 @@ pub struct WindowModel {
     pub dialog: Option<Dialog>,
     /// The message whose Reply was just confirmed (`Dialog::ReplyAnyway`).
     pub reply_anyway: Option<MessageId>,
+    /// The message whose Send was just confirmed (`Dialog::SendAnyway`).
+    pub send_anyway: Option<ComposerId>,
+    /// A reply that opens once its search result is fetched.
+    pub reply_when_here: Option<ReplyWhenHere>,
+    /// This window, for a command that runs later: gone when it closes.
+    pub me: Rc<()>,
     /// The focus ring of the question on screen ([`crate::views::question`]).
     pub ring: crate::views::question::Ring,
     pub toast: Option<Toast>,
@@ -412,6 +423,18 @@ struct HeldRows {
     rows: Option<Rc<Vec<Row>>>,
 }
 
+/// Reply, Reply all or Forward on a search result that is not on this Mac yet
+/// ([`crate::search::reply::reply_when_here`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyWhenHere {
+    pub account: AccountId,
+    pub thread: ThreadId,
+    pub cmd: &'static str,
+    pub arg: Option<String>,
+    /// It was asked for since the key was pressed, also after a failure.
+    pub asked: bool,
+}
+
 /// One account of the filter, as the tag beside the view title shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterToken {
@@ -431,6 +454,25 @@ pub fn account_and_address(name: &str, email: &str) -> String {
 
 /// Ends the sidebar label of an account that must sign in again (10 "States").
 pub const AUTH_MARK: &str = " ⚠ auth";
+
+/// Mailbox › Sync All Accounts.
+pub fn sync_now() {
+    if let Some(h) = crate::integration::runtime::hub() {
+        h.request(crate::integration::engine::Cmd::PollNow);
+    }
+}
+
+/// The mailbox's half of Go Offline and Go Online.
+pub fn flip_online(shared: &SharedRef) {
+    let mut s = shared.borrow_mut();
+    let online = s.mailbox.offline_by_choice;
+    s.mailbox.set_online(online);
+}
+
+pub fn toggle_agents(shared: &SharedRef) {
+    let mut s = shared.borrow_mut();
+    s.mailbox.agents_paused = !s.mailbox.agents_paused;
+}
 
 impl WindowModel {
     pub fn new(shared: SharedRef, kind: WindowKind) -> WindowModel {
@@ -467,6 +509,9 @@ impl WindowModel {
             full_screen: false,
             dialog: None,
             reply_anyway: None,
+            send_anyway: None,
+            reply_when_here: None,
+            me: Rc::default(),
             ring: Default::default(),
             toast: None,
             following: None,
@@ -513,7 +558,8 @@ impl WindowModel {
             view: self.thread.as_ref().map(|t| format!("thread:{t}")).unwrap_or_else(|| view_key(&self.view)),
             selection: self.focused_thread().map(|t| t.to_string()),
             layout: self.layout.clone(),
-            draft_body: draft.map(|d| d.body.text.clone()),
+            // A reply in a mail window comes back from the kept drafts.
+            draft_body: draft.filter(|_| self.kind == WindowKind::Compose).map(|d| d.body.text.clone()),
             draft_cursor: draft.map(|d| d.body.cursor).unwrap_or(0),
             draft_account: draft.map(|d| d.account.to_string()),
             kept: draft.and_then(|d| crate::compose::kept_key(&self.shared, d)),
@@ -655,7 +701,7 @@ impl WindowModel {
         if self.areas.is_empty() {
             return; // inside an area's command: after it
         }
-        if self.shared.borrow().mailbox.thread(&t).is_none() {
+        if self.shared.borrow().mailbox.thread(&t).is_none() && crate::reader::fetched(&self.shared, &t).is_none() {
             return crate::compose::reply_alone(self);
         }
         if self.focused_thread().as_ref() == Some(&t) {
@@ -901,7 +947,7 @@ impl WindowModel {
         }
         let id = self.focused_thread()?;
         let s = self.shared.borrow();
-        let m = s.mailbox.latest(&id)?;
+        let m = s.mailbox.shown_mail(&self.view, &id)?;
         let who = m.from.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| m.from.email.clone());
         Some(format!("{} › {who}", self.view.title()))
     }
@@ -1193,12 +1239,13 @@ impl WindowModel {
             history_forward: !self.forward.is_empty(),
             last_message: true,
             first_message: true,
-            selection_in_inbox: targets.iter().all(|t| mb.in_inbox(t)),
+            // What is in Trash or Spam can be moved to the inbox, whatever else it has.
+            selection_in_inbox: self.view.there().is_none() && targets.iter().all(|t| mb.in_inbox(t) && !mb.is_away(t)),
             screener_sender: targets.iter().any(|t| mb.belongs(&View::Screener, t)),
             agent_draft_selected: false,
             draft_is_reply: self.compose.as_ref().is_some_and(|c| c.draft.reply_to.is_some()),
             draft_has_recipient: self.compose.as_ref().is_some_and(|c| !c.draft.recipients.is_empty()),
-            undo: crate::inbox::newest_undo(self).is_some(),
+            undo: crate::inbox::newest_undo(self).is_some() || s.when_here.newest(self).is_some(),
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
             redo: crate::inbox::redo_title(self).is_some(),
             text_selection: false,
@@ -1353,7 +1400,7 @@ impl WindowModel {
         let Some(r) = self.list().get(i).map(|r| r.thread.clone()) else { return (vec![], vec![]) };
         let s = self.shared.borrow();
         let subject = s.mailbox.thread(&r).map(|t| t.subject.clone()).unwrap_or_default();
-        let snippet = s.mailbox.latest(&r).map(|m| m.snippet.clone()).unwrap_or_default();
+        let snippet = s.mailbox.shown_mail(&self.view, &r).map(|m| m.snippet.clone()).unwrap_or_default();
         (crate::search::local::highlight(&subject, &self.highlight), crate::search::local::highlight(&snippet, &self.highlight))
     }
 
@@ -1624,6 +1671,9 @@ impl WindowModel {
         if cmd != "fini.compose.tick" {
             self.hint = None;
         }
+        if cmd == "fini.undo" && crate::inbox::when_here::take_back(self) {
+            return true;
+        }
         let handled = self.with_areas(|areas, w| areas.iter_mut().any(|a| a.run(w, cmd, arg)));
         if handled {
             return true;
@@ -1685,7 +1735,7 @@ impl WindowModel {
                 }
             }
             "fini.done" => self.triage(TriageAction::Done, targets),
-            "fini.undone" => self.triage(TriageAction::MoveToInbox, targets),
+            "fini.undone" => self.triage(crate::inbox::to_inbox(&self.view), targets),
             "fini.star" => self.triage(TriageAction::ToggleStar, targets),
             "fini.toggle_read" => {
                 let unread = targets.iter().any(|t| self.shared.borrow().mailbox.is_unread(t));
@@ -1919,10 +1969,7 @@ impl WindowModel {
                     None => self.requests.push(Request::Accounts),
                 }
             }
-            "agents.toggle_pause" => {
-                let mut s = self.shared.borrow_mut();
-                s.mailbox.agents_paused = !s.mailbox.agents_paused;
-            }
+            "agents.toggle_pause" => toggle_agents(&self.shared),
             "fini.settings.accounts" => self.requests.push(Request::Accounts),
             "fini.account.add" => self.requests.push(Request::AddAccount),
             "fini.sync_status" => self.requests.push(Request::SyncActivity),
@@ -1969,16 +2016,8 @@ impl WindowModel {
                 }
             }
             // Sync all accounts now (Retry on the offline card, D149).
-            "fini.sync_now" => {
-                if let Some(h) = crate::integration::runtime::hub() {
-                    h.request(crate::integration::engine::Cmd::PollNow);
-                }
-            }
-            "fini.toggle_offline" => {
-                let mut s = self.shared.borrow_mut();
-                let online = s.mailbox.offline_by_choice;
-                s.mailbox.set_online(online);
-            }
+            "fini.sync_now" => sync_now(),
+            "fini.toggle_offline" => flip_online(&self.shared),
             "fini.done_all_in_view" => {
                 let rows = self.rows();
                 let (critical, others): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|r| r.critical_band);
@@ -2052,14 +2091,14 @@ impl WindowModel {
         self.filter.first().cloned().or_else(|| s.mailbox.registry.default_compose_account().map(|a| a.id.clone()))
     }
 
-    /// The message the reader has in focus, or the newest while the reader
-    /// does not show the thread.
+    /// The message the reader has in focus, or the one the thread is shown
+    /// from while the reader does not show it.
     fn focused_message(&self) -> Option<MessageId> {
         let t = self.focused_thread()?;
         if let Some(m) = crate::reader::focused_in(self, &t) {
             return Some(m);
         }
-        self.shared.borrow().mailbox.latest(&t).map(|m| m.id.clone())
+        self.shared.borrow().mailbox.shown_mail(&self.view, &t).map(|m| m.id.clone())
     }
 
     fn text_undo(&mut self, undo: bool) -> bool {
@@ -2097,8 +2136,8 @@ impl WindowModel {
         s.mailbox.provider.save_draft(&d.account, &d.body.text);
         if let Some(t) = &d.reply_to {
             let ids: Vec<MessageId> = s.mailbox.thread(t).map(|t| t.messages.clone()).unwrap_or_default();
-            if let Some(m) = ids.last().and_then(|id| s.mailbox.messages.get_mut(id)) {
-                m.labels.insert(Label::Draft);
+            if let Some(id) = ids.last() {
+                s.mailbox.set_draft_label(id, true);
             }
             s.mailbox.touch();
         }
@@ -2646,6 +2685,11 @@ impl WindowModel {
                 self.reply_anyway = Some(message);
                 self.run_arg(if all { "fini.reply_all" } else { "fini.reply" }, arg.as_deref());
                 self.reply_anyway = None;
+            }
+            Dialog::SendAnyway { composer, done, .. } => {
+                self.send_anyway = Some(composer);
+                self.run_arg(if done { "fini.send_and_done" } else { "fini.send" }, None);
+                self.send_anyway = None;
             }
         }
         true

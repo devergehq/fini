@@ -272,6 +272,31 @@ fn sec_15_two_questions_answer_to_clicks_one_after_the_other(cx: &mut TestAppCon
     o.close();
 }
 
+/// Send's question, in the window: ⌘↩ again does not answer it, Escape goes back to the
+/// text, Enter sends (D265).
+#[gpui::test]
+fn sec_15_sends_question_answers_to_keys(cx: &mut TestAppContext) {
+    let mut o = open(cx, &mail("New", "new@strict.example", PASS, ""), "", false, |_| {});
+    o.key("r");
+    assert!(o.replying());
+    let eng = fini_app::compose::engine(&o.shared);
+    for c in eng.borrow_mut().composers.values_mut() {
+        (c.awaits, c.unconfirmed) = (None, Some("strict.example".into()));
+    }
+    let asks = |o: &mut Open| o.view.read_with(o.vcx, |v, _| matches!(v.model.dialog, Some(Dialog::SendAnyway { .. })));
+    o.key("cmd-enter");
+    assert!(asks(&mut o) && o.drawn("dialog") && o.drawn("ring-dialog-confirm"));
+    o.key("cmd-enter");
+    assert!(asks(&mut o) && eng.borrow().sends.is_empty());
+    o.key("escape");
+    assert!(!asks(&mut o) && o.replying() && eng.borrow().sends.is_empty());
+    o.key("cmd-enter");
+    o.key("enter");
+    assert!(!asks(&mut o) && !o.replying());
+    assert_eq!(eng.borrow().sends.len(), 1);
+    o.close();
+}
+
 #[gpui::test]
 fn sec_15_forward_opens_at_once(cx: &mut TestAppContext) {
     let mut o = open(cx, &mail("New", "new@strict.example", FAIL, ""), "", false, |_| {});

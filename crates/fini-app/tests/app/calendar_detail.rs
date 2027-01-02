@@ -256,6 +256,35 @@ fn win_30_an_answer_that_waited_too_long_is_not_sent(cx: &mut TestAppContext) {
     }
 }
 
+/// An event of Week or Month has no address to answer with, so Google is asked
+/// for it. If the event begins meanwhile, the answer is not sent.
+#[gpui::test]
+fn win_30_an_answer_is_not_sent_when_the_event_begins_during_the_last_look(cx: &mut TestAppContext) {
+    for (left, takes, goes) in [(300, 400, false), (HOUR, 50, true)] {
+        let mut a = invite("A", LATER);
+        a.guests[1].person.address.clear();
+        let (mut w, cal) = started(cx, vec![a]);
+        cut(&mut w, &cal);
+        w.click("cal-ask-0-yes");
+        assert_eq!(waiting(&w), 1, "{left}");
+        cal.agenda.lock().unwrap().get_mut(PRIMARY).unwrap()[0].guests[1].person.address = ME.into();
+        *cal.event_takes.lock().unwrap() = std::time::Duration::from_millis(takes);
+        w.clock(LATER - left);
+        restore(&mut w, &cal);
+        assert!(cal.background.lock().unwrap().iter().any(|c| c == "event primary A"), "{left}: Google was asked");
+        assert_eq!(answers::count(|_| true), 0, "{left}");
+        if goes {
+            assert_eq!((sent(&cal), notices(&w)), (vec![format!("answer A {ME} accepted")], vec![]));
+        } else {
+            assert_eq!((sent(&cal), notices(&w)), (vec![], vec!["“A” started before Fini could send your Yes, so it wasn't sent.".to_string()]));
+        }
+        answers::forget(&client());
+        *fini_app::reader::invite::desk().borrow_mut() = Default::default();
+        fini_app::reader::invite::desk().borrow_mut().set_zone(dc::melbourne());
+        fini_app::integration::hub().unwrap().status.lock().unwrap().clear();
+    }
+}
+
 /// What waits is in the account's store: it goes after a relaunch, and it goes
 /// with the calendar when that is turned off.
 #[gpui::test]
@@ -362,7 +391,7 @@ fn restore_when(w: &mut Win, cal: &OfflineCalendar, when: impl Fn(&OfflineCalend
             return w.settle();
         }
         w.pass();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        work_done();
         w.vcx.executor().advance_clock(std::time::Duration::from_millis(60));
         w.vcx.run_until_parked();
     }
@@ -610,4 +639,119 @@ fn win_29_the_detail_closes_with_its_event_or_its_day(cx: &mut TestAppContext) {
     w.settle();
     assert!(!w.has("cal-detail") && w.has("cal-grid"));
     assert_eq!(w.listed(), ["B"]);
+}
+
+/// A store with `value` under `key` of the account, on a page of its own, which `flip`
+/// damages and repairs.
+pub(crate) struct Damaged {
+    dir: tempfile::TempDir,
+    secrets: fini_core::secret::MemorySecretStore,
+    page: usize,
+}
+
+impl Damaged {
+    pub(crate) fn new(key: &str, value: &[u8]) -> Damaged {
+        let mut d = Damaged { dir: tempfile::tempdir().unwrap(), secrets: fini_core::secret::MemorySecretStore::new(), page: 0 };
+        let s = d.open();
+        s.upsert_account(&fini_core::Account::new(client(), ME, fini_core::ProviderKind::Gmail, fini_core::Ownership::Client)).unwrap();
+        s.put_states(&client(), (0..40).map(|i| (format!("other{i:02}"), Some(vec![b'x'; 900]))).collect()).unwrap();
+        s.put_state(&client(), key, &[value, &[b' '; 3000]].concat()).unwrap();
+        let pages: Vec<usize> = s.read(|c| Ok(c.prepare("SELECT pageno FROM dbstat WHERE name='account_state' AND pagetype='leaf'")?.query_map([], |r| r.get::<_, i64>(0))?.map(|p| p.unwrap() as usize).collect())).unwrap();
+        drop(s);
+        let holds_it = |page: &usize| {
+            d.page = *page;
+            d.flip();
+            let bad = d.open().get_state(&client(), key).is_err();
+            d.flip();
+            bad
+        };
+        d.page = pages.into_iter().find(holds_it).expect("the page of the value");
+        d
+    }
+
+    fn paths(&self) -> fini_store::StorePaths {
+        fini_store::StorePaths { data_dir: self.dir.path().join("data"), cache_dir: self.dir.path().join("cache") }
+    }
+
+    fn open(&self) -> fini_store::Store {
+        fini_store::Store::open(self.paths(), &self.secrets).unwrap()
+    }
+
+    pub(crate) fn flip(&self) {
+        let mut b = std::fs::read(self.paths().db()).unwrap();
+        b[(self.page - 1) * 4096 + 2000] ^= 0xff;
+        std::fs::write(self.paths().db(), b).unwrap();
+    }
+
+    /// Opens it as the app's.
+    pub(crate) fn install(&self) -> Arc<fini_store::Store> {
+        let s = Arc::new(self.open());
+        fini_app::storage::Storage::new(s.clone(), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), self.dir.path().join("dl")).install(None);
+        s
+    }
+}
+
+/// Answers that waited at the last quit and can't be read are not written over by a new
+/// one: when they can be read, all of them wait (D254).
+#[gpui::test]
+fn plt_15_waiting_answers_that_cannot_be_read_are_kept(cx: &mut TestAppContext) {
+    let (mut w, cal) = looped(cx, true, vec![invite("A", LATER), invite("B", LATER + HOUR)]);
+    let first = Damaged::new("none", b"");
+    let store = first.install();
+    w.settle();
+    calendar(&mut w);
+    cut(&mut w, &cal);
+    w.click("cal-ask-0-yes");
+    let asks = store.get_state(&client(), "calendar:waiting").unwrap().expect("an answer waits");
+    let d = Damaged::new("calendar:waiting", &asks);
+    d.flip();
+    let store = d.install();
+    answers::forget(&client());
+    answers::load([client()], 0);
+    assert_eq!(answers::count(|_| true), 0, "not read");
+    // It can be read again, and no one has looked yet: another answer, to another event.
+    d.flip();
+    let mut other: serde_json::Value = serde_json::from_slice(&asks).unwrap();
+    for key in ["event", "uid", "target", "title"] {
+        other[0][key] = "another".into();
+    }
+    let other: answers::Ask = serde_json::from_value(other[0].clone()).unwrap();
+    assert!(answers::hold(other, dc::CALENDAR_NOW).is_ok());
+    answers::load([client()], 29_999);
+    assert_eq!(answers::count(|_| true), 1, "the new one waits; not tried before 30 s");
+    assert_eq!(store.get_state(&client(), "calendar:waiting").unwrap().unwrap()[..asks.len()], asks[..], "as it was");
+    answers::load([client()], 30_000);
+    let n = answers::count(|_| true);
+    let kept = String::from_utf8(store.get_state(&client(), "calendar:waiting").unwrap().unwrap()).unwrap();
+    answers::forget(&client());
+    fini_app::storage::uninstall();
+    assert_eq!((n, kept.matches("\"title\"").count()), (2, 2), "the one from before and the new one: {kept}");
+}
+
+/// What Fini remembers of an invite and can't read is not written over: it is read again
+/// before the next answer is saved, and nothing is saved while it can't be (D254).
+#[test]
+fn plt_15_an_invite_answer_that_cannot_be_read_is_kept() {
+    use fini_app::reader::invite::{Desk, Key};
+    use fini_mime::invite::Answer;
+    for readable in [true, false] {
+        let key = Key { account: client(), uid: "u1".into(), instance: String::new() };
+        let was = br#"{"answer":"maybe","at_ms":5,"start":"s","calendar":"work","told":true,"email":null}"#;
+        let d = Damaged::new("invite:u1|", was);
+        d.flip();
+        let store = d.install();
+        let mut desk = Desk::default();
+        assert_eq!(desk.entry(&key).remembered.answer(), None, "not read");
+        if readable {
+            d.flip();
+        }
+        desk.mailed(&key, Answer::Maybe, "send1".into());
+        if !readable {
+            d.flip();
+        }
+        let now: serde_json::Value = serde_json::from_slice(&store.get_state(&client(), "invite:u1|").unwrap().unwrap()).unwrap();
+        fini_app::storage::uninstall();
+        assert_eq!((&now["answer"], &now["at_ms"], &now["calendar"]), (&"maybe".into(), &5.into(), &"work".into()), "readable {readable}: {now}");
+        assert_eq!(now["email"][0] == "send1", readable, "{now}");
+    }
 }

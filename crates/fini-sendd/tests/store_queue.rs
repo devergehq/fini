@@ -104,3 +104,17 @@ async fn cmp_54_a_scheduled_send_whose_draft_is_gone_stays_and_is_not_retried() 
     let events = Store::open(paths, &*secrets).unwrap().events().unwrap();
     assert!(events.iter().any(|(k, _)| k == "scheduled_draft_gone"), "{events:?}");
 }
+
+/// REQ-SEC-05: the helper makes no key beside the store either (D262).
+#[test]
+fn sec_05_sendd_makes_no_key_beside_a_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StorePaths { data_dir: tmp.path().join("data"), cache_dir: tmp.path().join("cache") };
+    drop(Store::open(paths.clone(), &MemorySecretStore::new()).unwrap());
+    let lock = WriterLock::try_acquire(&paths.data_dir).unwrap().unwrap();
+    let secrets = MemorySecretStore::new();
+    for _ in 0..2 {
+        assert_eq!(StoreQueue::open(paths.clone(), &secrets, &lock).err().unwrap(), "the key of fini.db is missing");
+        assert!(secrets.is_empty());
+    }
+}

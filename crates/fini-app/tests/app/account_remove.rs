@@ -90,7 +90,7 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
         let mut s = shared.borrow_mut();
         let mut flow = AddAccount::new();
         let account = flow.choose(ProviderKind::Gmail, secrets.as_ref(), &s.settings).unwrap();
-        flow.signed_in(rt.block_on(accounts::sign_in(&c, account.clone())), &s.settings);
+        flow.signed_in(rt.block_on(accounts::sign_in(&c, account.clone())), &s.settings, &compose);
         let form = flow.form_mut().unwrap().clone();
         accounts::commit(&form, &c, &mut s.settings, &integ.hub, &compose).unwrap();
         account
@@ -162,7 +162,7 @@ impl Rig<'_> {
     fn untouched(&self) {
         assert!(self.listed() && self.in_settings() && self.token());
         assert!(self.mock.has_grant(MOCK_CLIENT_ID));
-        assert!(!self.store.messages(&self.account).is_empty());
+        assert!(!self.store.messages(&self.account).unwrap().messages.is_empty());
     }
 }
 
@@ -181,7 +181,7 @@ fn mnu_12_revoke_and_remove_revokes_wipes_and_the_account_stays_gone(cx: &mut Te
     let said = r.said();
     assert!(!r.mock.has_grant(MOCK_CLIENT_ID), "revoked at Google");
     assert!(!r.token(), "its Keychain items are deleted");
-    assert!(r.store.messages(&r.account).is_empty(), "its mail is wiped");
+    assert!(r.store.messages(&r.account).unwrap().messages.is_empty(), "its mail is wiped");
     assert!(!r.in_settings());
     assert_eq!(said, format!("Removed {ADDRESS}."));
     accounts::leaving::settle(&r.integ.hub, &r.shared);
@@ -273,7 +273,7 @@ fn sec_29_the_mark_is_written_first_and_goes_last(cx: &mut TestAppContext) {
     let file: serde_json::Value = serde_json::from_str(&r.settings_file()).unwrap();
     assert_eq!(file["accounts"], serde_json::json!([]));
     assert_eq!(file["removing"], serde_json::json!([{ "id": r.account.as_str(), "address": ADDRESS }]));
-    assert!(r.token() && !r.store.messages(&r.account).is_empty(), "nothing deleted yet");
+    assert!(r.token() && !r.store.messages(&r.account).unwrap().messages.is_empty(), "nothing deleted yet");
     assert_eq!(r.said(), format!("Removed {ADDRESS}."));
     accounts::leaving::settle(&r.integ.hub, &r.shared);
     r.vcx.update(|_, cx| sv::poll(cx));
@@ -299,7 +299,7 @@ fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
     let after = Duration::from_secs(1);
     r.vcx.update(|_, cx| accounts::leaving::finish(cx, &shared, &c, &hub, vec![], after));
     std::thread::sleep(after / 2);
-    assert!(r.token() && !r.store.messages(&r.account).is_empty(), "nothing done while the window opens");
+    assert!(r.token() && !r.store.messages(&r.account).unwrap().messages.is_empty(), "nothing done while the window opens");
     for _ in 0..500 {
         if r.integ.hub.wiped.lock().unwrap().contains(&r.account) {
             break;
@@ -311,7 +311,7 @@ fn sec_29_the_start_does_not_wait_for_the_clean_up(cx: &mut TestAppContext) {
     let invite = String::from_utf8(r.store.state_with_prefix(&other, "invite:").unwrap()[0].1.clone()).unwrap();
     fini_app::storage::uninstall();
     assert!(!invite.contains(r.account.as_str()), "that calendar cannot be asked any more: {invite}");
-    assert!(!r.token() && r.store.messages(&r.account).is_empty());
+    assert!(!r.token() && r.store.messages(&r.account).unwrap().messages.is_empty());
     r.vcx.executor().advance_clock(Duration::from_millis(60));
     r.vcx.run_until_parked();
     assert!(r.shared.borrow().mailbox.notices.is_empty(), "and says nothing");
@@ -407,7 +407,7 @@ fn cmp_04_a_synced_copy_of_a_discarded_draft_is_not_marked(cx: &mut TestAppConte
     r.clock.advance(120_000);
     assert!(marked(&mut r, &t));
     assert_eq!(copy(&r), 1, "the copy is the thread's last message");
-    let synced = r.store.messages(&r.account).iter().filter(|m| m.provider_thread_id == t.as_str() && m.mailboxes.iter().any(|l| l == "DRAFT")).count();
+    let synced = r.store.messages(&r.account).unwrap().messages.iter().filter(|m| m.provider_thread_id == t.as_str() && m.mailboxes.iter().any(|l| l == "DRAFT")).count();
     assert_eq!(synced, 1, "Gmail's copy has synced");
     r.run("fini.reply", None);
     r.run("fini.compose.discard", None);
@@ -977,7 +977,7 @@ fn prv_13_mail_moved_to_trash_while_fini_was_away_leaves_the_inbox(cx: &mut Test
 #[gpui::test]
 fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut TestAppContext) {
     let mut r = rig(cx);
-    let ids: Vec<String> = r.store.messages(&r.account).into_iter().map(|m| m.provider_message_id).collect();
+    let ids: Vec<String> = r.store.messages(&r.account).unwrap().messages.into_iter().map(|m| m.provider_message_id).collect();
     r.mock.with(|s| s.unlisted.extend(ids.iter().cloned()));
     r.away_too_long(0);
     assert!(ids.len() > fini_sync::engine::LOOK_UPS_PER_TICK && r.questions() == 1, "still asking");
@@ -991,7 +991,7 @@ fn prv_13_an_account_removed_while_its_mail_is_asked_for_leaves_nothing(cx: &mut
     }
     assert!(r.mock.requests().is_empty(), "{:?}", r.mock.requests());
     assert_eq!(r.questions(), 0);
-    assert!(r.store.messages(&r.account).is_empty());
+    assert!(r.store.messages(&r.account).unwrap().messages.is_empty());
 }
 
 /// Its calendar goes too: the connection, what was read of it, the answers
@@ -1283,6 +1283,30 @@ fn sec_29_open_signature_editors_and_a_removal(cx: &mut TestAppContext) {
     });
     r.vcx.run_until_parked();
     assert_eq!(editor(&mut r), None, "nothing is left to save it to");
+}
+
+/// So does a signature that Settings closed with (D252): its picture is kept
+/// while another account goes, and it goes with its own.
+#[gpui::test]
+fn sec_29_a_signature_settings_closed_with_and_a_removal(cx: &mut TestAppContext) {
+    let (mut r, own, _) = signed(cx);
+    r.vcx.update(|_, cx| sv::open(cx));
+    r.vcx.run_until_parked();
+    let h = r.vcx.update(|_, cx| sv::window(cx)).unwrap();
+    let html = format!("<img src=\"fini-sig:{own}\">");
+    let post = serde_json::json!({"t": "change", "html": html}).to_string();
+    r.vcx.update(|_, cx| h.update(cx, |v, w, cx| {
+        v.open_signature_editor("google-9", SAM, "", w, cx);
+        v.sig_editor.as_ref().unwrap().inbox.borrow_mut().push_back(post);
+        w.remove_window();
+    })).unwrap();
+    r.vcx.run_until_parked();
+    let kept = |r: &mut Rig, removed: Option<&str>| r.vcx.update(|_, cx| sv::editor_pictures(cx, removed));
+    assert_eq!(kept(&mut r, None), [own.clone()]);
+    r.remove(ADDRESS);
+    assert!(r.has_picture(&own), "another account's picture stays");
+    assert_eq!(kept(&mut r, Some("google-9")), [] as [String; 0]);
+    assert_eq!(kept(&mut r, None), [] as [String; 0], "gone with its account");
 }
 
 /// The menu's question names the signature, only when one goes. Enter deletes
@@ -1735,4 +1759,252 @@ fn cmp_05_that_window_leaves_the_keyboard_to_who_was_not_typing(cx: &mut TestApp
     r.synced(&mut ui);
     assert_eq!(r.compose_windows().len(), 1);
     assert_eq!(TestAppContext::update(r.vcx, |cx| cx.active_window()), Some(main));
+}
+
+/// settings.json can't be opened at a start, and later it can (D257, D260): the next look
+/// at the file connects its accounts. So does the settings' own start, if it opens between
+/// the launch's read and that.
+#[gpui::test]
+fn set_04_accounts_connect_as_soon_as_the_settings_open(cx: &mut TestAppContext) {
+    use fini_app::settings::Settings;
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig(cx);
+    let dir = r.dir.path().join("settings");
+    r.shared.borrow().settings.save(&dir).unwrap();
+    let mode = |m| std::fs::set_permissions(Settings::path_in(&dir), std::fs::Permissions::from_mode(m)).unwrap();
+    let compose = fini_app::compose::engine(&r.shared);
+    let connected = || r.shared.borrow().settings.account(r.account.as_str()).is_some() && compose.borrow().backends.contains_key(&r.account);
+    for opens_before_init in [false, true] {
+        mode(0o000);
+        compose.borrow_mut().unregister(&r.account);
+        r.shared.borrow_mut().settings = Settings::load(&dir);
+        if opens_before_init {
+            mode(0o600);
+        }
+        r.vcx.update(|_, cx| sv::init_in(cx, dir.clone(), dir.join("keymap.json")));
+        if !opens_before_init {
+            r.vcx.update(|_, cx| sv::poll(cx));
+            assert!(!connected() && r.shared.borrow().settings.unopened);
+            let shared = r.shared.clone();
+            r.vcx.update(|_, cx| sv::change(cx, &shared, |s| {
+                s.footer = false;
+                Ok(())
+            }).unwrap_err());
+            assert!(r.shared.borrow().settings.unopened, "a change can't be saved, and the file is still not known");
+            mode(0o600);
+            r.vcx.update(|_, cx| sv::poll(cx));
+        }
+        assert!(r.shared.borrow().settings.footer, "what the file says");
+        assert!(connected(), "opens before the settings' start: {opens_before_init}");
+    }
+}
+
+/// Counts how often a sign-in is asked for.
+struct Counting(Arc<dyn SecretStore>, std::sync::atomic::AtomicUsize);
+
+impl SecretStore for Counting {
+    fn get(&self, k: &fini_core::SecretKey) -> Result<Option<fini_core::secret::SecretValue>, fini_core::secret::SecretStoreError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.get(k)
+    }
+    fn put(&self, k: &fini_core::SecretKey, v: &fini_core::secret::SecretValue) -> Result<(), fini_core::secret::SecretStoreError> {
+        self.0.put(k, v)
+    }
+    fn add(&self, k: &fini_core::SecretKey, v: &fini_core::secret::SecretValue) -> Result<bool, fini_core::secret::SecretStoreError> {
+        self.0.add(k, v)
+    }
+    fn delete(&self, k: &fini_core::SecretKey) -> Result<bool, fini_core::secret::SecretStoreError> {
+        self.0.delete(k)
+    }
+    fn keys(&self) -> Result<Vec<fini_core::SecretKey>, fini_core::secret::SecretStoreError> {
+        self.0.keys()
+    }
+}
+
+/// The settings file as it is saved, and the same with the account's entry damaged.
+fn whole_and_damaged(r: &Rig) -> (std::path::PathBuf, String, String) {
+    let path = fini_app::settings::Settings::path_in(&r.dir.path().join("settings"));
+    r.shared.borrow().settings.save(path.parent().unwrap()).unwrap();
+    let whole = std::fs::read_to_string(&path).unwrap();
+    let id = format!("\"id\": \"{}\"", r.account);
+    assert_eq!(whole.matches(&id).count(), 1);
+    (path, whole.clone(), whole.replace(&id, &id[..id.len() - 1]))
+}
+
+/// A start with a damaged file that lost the account, and one while another program was
+/// still writing the file (D257, D261): the account is there as soon as the file is whole,
+/// without a relaunch.
+#[gpui::test]
+fn set_04_an_account_connects_when_the_settings_are_repaired(cx: &mut TestAppContext) {
+    use fini_app::settings::Settings;
+    let mut r = rig(cx);
+    let (path, whole, damaged) = whole_and_damaged(&r);
+    let dir = path.parent().unwrap().to_path_buf();
+    let compose = fini_app::compose::engine(&r.shared);
+    for (at_launch, whole_before_init) in [(damaged.as_str(), false), ("", false), ("", true)] {
+        compose.borrow_mut().unregister(&r.account);
+        r.integ.remove_account(&r.account);
+        std::fs::write(&path, at_launch).unwrap();
+        r.shared.borrow_mut().settings = Settings::load(&dir);
+        assert!(!r.in_settings());
+        if whole_before_init {
+            std::fs::write(&path, &whole).unwrap();
+        }
+        r.vcx.update(|_, cx| sv::init_in(cx, dir.clone(), dir.join("keymap.json")));
+        if !whole_before_init {
+            r.vcx.update(|_, cx| sv::poll(cx));
+            assert!(!r.in_settings() && !compose.borrow().backends.contains_key(&r.account));
+            std::fs::write(&path, &whole).unwrap();
+            r.vcx.update(|_, cx| sv::poll(cx));
+        }
+        assert!(r.in_settings() && compose.borrow().backends.contains_key(&r.account), "{at_launch:.20?}, {whole_before_init}");
+        r.tick();
+        assert!(r.listed() && r.integ.accounts.contains_key(&r.account), "and it syncs");
+    }
+}
+
+/// Without a sign-in an account connects when the file changes, and asks for it (D263). The
+/// Keychain is not asked at each look at the file.
+#[gpui::test]
+fn set_04_an_account_without_a_sign_in_is_not_tried_at_every_poll(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    let asked = Arc::new(Counting(r.secrets.clone(), Default::default()));
+    accounts::install(Connector { secrets: asked.clone(), ..(*accounts::connector().unwrap()).clone() });
+    r.secrets.delete(&fini_sync::google_refresh_token_key(&r.account)).unwrap();
+    compose.borrow_mut().unregister(&r.account);
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let count = || asked.1.swap(0, std::sync::atomic::Ordering::SeqCst);
+    count();
+    (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
+    assert_eq!(count(), 0);
+    std::fs::write(&path, whole.replace("\"footer\": true", "\"footer\": false")).unwrap();
+    (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
+    assert!(!r.shared.borrow().settings.footer, "the edit counts");
+    assert!(count() > 0, "for the change");
+    (0..20).for_each(|_| r.vcx.update(|_, cx| sv::poll(cx)));
+    assert_eq!(count(), 0);
+    assert!(compose.borrow().backends.contains_key(&r.account));
+}
+
+/// An account that is being removed is in an old copy of the file. Its address, added
+/// again, is an account of its own.
+#[gpui::test]
+fn prv_29_adding_an_address_does_not_bring_back_an_account_that_is_being_removed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    r.vcx.update(|_, cx| sv::poll(cx));
+    r.remove(ADDRESS);
+    std::fs::write(&path, &whole).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(r.in_settings());
+    let c = accounts::connector().unwrap();
+    let mut settings = r.shared.borrow().settings.clone();
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, r.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(runtime::runtime().block_on(accounts::sign_in(&c, asked.clone())), &settings, &compose);
+    let form = flow.form_mut().unwrap().clone();
+    assert_eq!(accounts::commit(&form, &c, &mut settings, &r.integ.hub, &compose).unwrap(), asked);
+    assert!(!compose.borrow().backends.contains_key(&r.account));
+}
+
+/// An old copy of the file, saved while an account is being removed or after it, does not
+/// connect it again.
+#[gpui::test]
+fn sec_29_an_outside_edit_does_not_connect_an_account_that_is_being_removed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    // What the rig added is saved first, and not over the edits below.
+    r.vcx.update(|_, cx| sv::poll(cx));
+    // Removed in this run.
+    r.remove(ADDRESS);
+    assert!(!r.in_settings() && !compose.borrow().backends.contains_key(&r.account));
+    std::fs::write(&path, &whole).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(r.in_settings() && !compose.borrow().backends.contains_key(&r.account), "under way");
+    assert_eq!(r.said(), format!("Removed {ADDRESS}."));
+    std::fs::write(&path, whole.replace("\"footer\": true", "\"footer\": false")).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(!compose.borrow().backends.contains_key(&r.account) && !r.token(), "done");
+    assert!(r.store.messages(&r.account).unwrap().messages.is_empty());
+}
+
+/// The same for a removal that an earlier run began and this one finishes.
+#[gpui::test]
+fn sec_29_an_outside_edit_does_not_connect_an_account_whose_removal_is_being_finished(cx: &mut TestAppContext) {
+    let r = rig(cx);
+    let (path, whole, _) = whole_and_damaged(&r);
+    let compose = fini_app::compose::engine(&r.shared);
+    compose.borrow_mut().unregister(&r.account);
+    r.shared.borrow_mut().settings.remove_account(r.account.as_str()).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert_eq!(r.shared.borrow().settings.removing.len(), 1);
+    // What the launch does first with a mark.
+    accounts::leaving::texts(&r.shared, path.parent().unwrap());
+    std::fs::write(&path, &whole).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    assert!(r.in_settings() && r.token() && !compose.borrow().backends.contains_key(&r.account));
+}
+
+/// Beside the connected account another one with the same name, which the file had lost and
+/// has again. Returns what the second is called on its way to the sync side.
+fn second_is_repaired(r: &mut Rig) -> (AccountId, Vec<String>) {
+    let second = AccountId::new("google-second");
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let (path, _, _) = whole_and_damaged(r);
+    let mut both = r.shared.borrow().settings.clone();
+    let name = both.account(r.account.as_str()).unwrap().name.clone();
+    both.add_account(second.as_str(), ProviderKind::Gmail, "sam@example.com", &name, fini_core::Ownership::Mine);
+    r.secrets.put(&fini_sync::google_refresh_token_key(&second), &fini_core::secret::SecretValue::from("1//second")).unwrap();
+    std::fs::write(&path, both.to_json()).unwrap();
+    r.vcx.update(|_, cx| sv::poll(cx));
+    let called = r.integ.hub.adds.lock().unwrap().iter().map(|a| a.info.name.clone()).collect();
+    (second, called)
+}
+
+/// Two accounts of one name show their addresses (D215), also the one that connects while
+/// the other has been connected all along.
+#[gpui::test]
+fn set_07_a_repaired_account_of_the_same_name_shows_its_address(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let (_, called) = second_is_repaired(&mut r);
+    assert_eq!(called, ["sam@example.com"], "the second alone, and by its address");
+}
+
+/// A note about a second copy of a sign-in (D260) that names an account in Settings: that
+/// account's sign-in stays.
+#[gpui::test]
+fn prv_29_connecting_one_account_keeps_the_sign_in_of_another(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let second = AccountId::new("google-second");
+    r.store.upsert_account(&fini_core::Account::new(second.clone(), "sam@example.com", ProviderKind::Gmail, fini_core::Ownership::Mine)).unwrap();
+    SyncStore::save_state(&*r.store, &second, "sign_in.copy", Some(r.account.as_str().as_bytes())).unwrap();
+    assert!(r.token());
+    let (again, called) = second_is_repaired(&mut r);
+    assert_eq!((again, called.len()), (second.clone(), 1), "the second connects");
+    assert!(r.token(), "the sign-in of the account that is connected");
+    assert_eq!(SyncStore::saved_state(&*r.store, &second, "sign_in.copy").unwrap(), None, "the note is done with");
+}
+
+/// The words of a removed account leave the file of windows at once. If it can't be written,
+/// the person is told and the mark stays (D264).
+#[gpui::test]
+fn sec_29_a_removal_clears_the_file_of_windows(cx: &mut TestAppContext) {
+    for blocked in [false, true] {
+        let mut r = rig(cx);
+        let dir = r.dir.path().join("settings");
+        crate::accounts::windows_of(&[&r.account]).save(&dir).unwrap();
+        if blocked {
+            std::fs::create_dir_all(dir.join(".windows.json.tmp/x")).unwrap();
+        }
+        r.remove(ADDRESS);
+        assert_eq!(r.said() == format!("Removed {ADDRESS}."), !blocked);
+        let text = std::fs::read_to_string(fini_app::state::session::Session::path_in(&dir)).unwrap();
+        assert_eq!(text.contains("window-"), blocked);
+        accounts::leaving::settle(&r.integ.hub, &r.shared);
+        assert_eq!(r.shared.borrow().settings.removing.len(), blocked as usize, "the mark");
+    }
 }

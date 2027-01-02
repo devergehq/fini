@@ -162,7 +162,7 @@ pub fn start(cx: &mut App, shared: SharedRef) {
                     Ok(orig) => {
                         tracing::info!(from = %b.display(), to = %orig.display(), "update: leaving App Translocation, relaunching");
                         if std::process::Command::new("/usr/bin/open").arg("-n").arg(&orig).spawn().is_ok() {
-                            cx.quit();
+                            crate::compose::quit::end(cx);
                             return;
                         }
                     }
@@ -202,16 +202,23 @@ pub fn start(cx: &mut App, shared: SharedRef) {
 const CHECKING: &str = "Checking for updates…";
 
 /// "Check for Updates…" (`fini.check_updates`): check now and report in `window`'s toast.
-pub fn check_now(cx: &mut App, window: gpui::WindowHandle<MainView>) {
+pub fn check_now(cx: &mut App, window: gpui::AnyWindowHandle) {
     let state = crate::app::shared(cx).borrow().update.clone();
     let toast = match &state.status {
         Status::Off(why) => why.clone(),
         _ => CHECKING.into(),
     };
-    let _ = window.update(cx, |v, _, cx| {
-        v.model.toast = Some(toast.into());
-        cx.notify();
-    });
+    match window.downcast::<MainView>() {
+        Some(w) => {
+            let _ = w.update(cx, |v, _, cx| {
+                v.model.toast = Some(toast.into());
+                cx.notify();
+            });
+        }
+        // Only mail windows have toasts.
+        None if matches!(state.status, Status::Off(_)) => say(cx, window, &toast),
+        None => {}
+    }
     if !matches!(state.status, Status::Off(_)) {
         cx.spawn(async move |cx| run_check(cx, Some(window)).await).detach();
     }
@@ -219,7 +226,7 @@ pub fn check_now(cx: &mut App, window: gpui::WindowHandle<MainView>) {
 
 /// One check on a background thread; the result goes to the shared state, the banner, and
 /// (for "Check for Updates…") the asking window's toast.
-async fn run_check(cx: &mut AsyncApp, window: Option<gpui::WindowHandle<MainView>>) {
+async fn run_check(cx: &mut AsyncApp, window: Option<gpui::AnyWindowHandle>) {
     let (Some(team), Some(current)) = (fini_platform::identity::team_id(), Version::current()) else { return };
     // One check at a time: a second request reports when the running one finishes.
     let staged = cx.update(|cx| {
@@ -244,16 +251,22 @@ async fn run_check(cx: &mut AsyncApp, window: Option<gpui::WindowHandle<MainView
         // A toast in one window's corner went unnoticed (Patrick's 0.1.2 report). With
         // an update ready, the alert offers to install it now (as Allele does).
         if let Some(w) = window {
-            let _ = w.update(cx, |v, _, _| v.model.toast.take_if(|t| &**t == CHECKING));
+            if let Some(m) = w.downcast::<MainView>() {
+                let _ = m.update(cx, |v, _, _| v.model.toast.take_if(|t| &**t == CHECKING));
+            }
             if ready {
                 offer_install(cx, w);
             } else {
-                let _ = w.update(cx, |_, window, cx| {
-                    let _ = window.prompt(gpui::PromptLevel::Info, &text, None, &["OK"], cx);
-                });
+                say(cx, w, &text);
             }
         }
         cx.refresh_windows();
+    });
+}
+
+fn say(cx: &mut App, window: gpui::AnyWindowHandle, text: &str) {
+    let _ = window.update(cx, |_, window, cx| {
+        let _ = window.prompt(gpui::PromptLevel::Info, text, None, &["OK"], cx);
     });
 }
 
@@ -263,7 +276,8 @@ pub const INSTALL_BUTTONS: [&str; 2] = ["Install and Relaunch", "Later"];
 /// Offer the staged update in `window`: "Install and Relaunch" quits, installs and reopens
 /// Fini; "Later" leaves it to install at quit. When unsaved compose text or unsent mail
 /// blocks installing, say so instead of quitting.
-pub fn offer_install(cx: &mut App, window: gpui::WindowHandle<MainView>) {
+pub fn offer_install(cx: &mut App, window: impl Into<gpui::AnyWindowHandle>) {
+    let window = window.into();
     let Some(version) = crate::app::shared(cx).borrow().update.staged.as_ref().map(|s| s.version.clone()) else { return };
     let answer = window.update(cx, |_, w, cx| {
         w.prompt(
@@ -285,7 +299,7 @@ pub fn offer_install(cx: &mut App, window: gpui::WindowHandle<MainView>) {
                 InstallDecision::Install => {
                     shared.borrow_mut().update.relaunch = true;
                     tracing::info!(%version, "update: install and relaunch chosen; quitting");
-                    if !crate::compose::quit::quit(cx) {
+                    if !crate::compose::quit::ask(cx) {
                         shared.borrow_mut().update.relaunch = false;
                     }
                 }
@@ -297,7 +311,10 @@ pub fn offer_install(cx: &mut App, window: gpui::WindowHandle<MainView>) {
                     if let (true, Ok(answer)) = (show_outbox, answer) {
                         cx.spawn(async move |cx| {
                             if answer.await == Ok(0) {
-                                let _ = window.update(cx, |v, w, cx| v.run("fini.go_to.outbox", None, w, cx));
+                                cx.update(|cx| match window.downcast::<MainView>() {
+                                    Some(h) => show_outbox_in(cx, h),
+                                    None => crate::app::in_main(cx, "it shows the Outbox", |h, cx| show_outbox_in(cx, h)),
+                                });
                             }
                         })
                         .detach();
@@ -307,6 +324,10 @@ pub fn offer_install(cx: &mut App, window: gpui::WindowHandle<MainView>) {
         });
     })
     .detach();
+}
+
+fn show_outbox_in(cx: &mut App, h: gpui::WindowHandle<MainView>) {
+    let _ = h.update(cx, |v, w, cx| v.run("fini.go_to.outbox", None, w, cx));
 }
 
 /// The buttons of the alert when unsent mail keeps an update from installing.

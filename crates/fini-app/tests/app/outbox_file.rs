@@ -14,7 +14,7 @@ use fini_send::mock::StaticTokens;
 use fini_send::GmailSendProvider;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

@@ -185,3 +185,13 @@ fn rdr_25_saved_eml_sha256_matches_decoded_raw() {
     assert_eq!(Sha256::digest(std::fs::read(&out).unwrap()), Sha256::digest(&decoded));
     let _ = std::fs::remove_file(out);
 }
+
+/// A message in Trash or Spam is collapsed, also unread, and not in focus (D249).
+#[test]
+fn rdr_01_what_does_not_count_stays_collapsed() {
+    use CardState::{Collapsed, Expanded};
+    let l = fini_render::thread::layout_of(&[false, false, true], &[true, true, false]);
+    assert_eq!((l.cards, l.focus), (vec![Collapsed, Expanded, Collapsed], 1));
+    let l = fini_render::thread::layout_of(&[true, true, false], &[false, true, true]);
+    assert_eq!((l.cards, l.focus), (vec![Collapsed, Expanded, Expanded], 1));
+}

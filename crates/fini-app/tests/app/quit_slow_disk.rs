@@ -83,10 +83,12 @@ fn cmp_29_a_quit_waits_for_a_file_without_a_message_taken_back() {
             let said = m.r.cx.pending_prompt();
             assert_eq!(said, Some((REFUSED.to_string(), TAKEN_BACK.to_string())), "{case}");
             m.r.cx.simulate_prompt_answer("OK");
+            m.r.cx.run_until_parked();
             assert!(!m.ended(), "{case}: Fini stays open");
             assert!(in_file(&m.w), "{case}: the disk has not answered");
             assert!(!m.quits() && m.r.cx.has_pending_prompt(), "{case}: every quit");
             m.r.cx.simulate_prompt_answer("OK");
+            m.r.cx.run_until_parked();
 
             gate.shut(false);
             m.r.disk();
@@ -270,4 +272,43 @@ fn cmp_38_send_now_and_quit_asks_again_while_the_file_cannot_be_changed() {
     assert_eq!((m.went_out(), m.ended()), (1, true));
     m.r.quit();
     assert_eq!(m.w.next_start().len(), 0);
+}
+
+/// The Dock's Quit, and another app's, after a message was taken back: macOS
+/// is told no, and the alert is there once. With no mail window open the same
+/// words are in the banner of the window that comes, once.
+#[test]
+fn cmp_29_the_docks_quit_waits_for_a_file_without_a_message_taken_back() {
+    for open in [true, false] {
+        let (mut m, gate) = Mail::hangs(false);
+        m.take_back("undo");
+        if !open {
+            for h in m.r.cx.windows() {
+                h.update(&mut m.r.cx, |_, w, _| w.remove_window()).unwrap();
+            }
+            m.r.cx.run_until_parked();
+        }
+        let t = Instant::now();
+        assert!(!m.r.cx.update(compose::quit::may_end), "open {open}");
+        assert!(t.elapsed() < Duration::from_millis(2_500) + SLACK, "open {open}: {:?}", t.elapsed());
+        m.r.cx.run_until_parked();
+        let line = format!("{REFUSED}. {TAKEN_BACK}");
+        if open {
+            assert!(!m.r.cx.update(compose::quit::may_end), "a second time");
+            m.r.cx.run_until_parked();
+            assert_eq!(m.r.cx.pending_prompt(), Some((REFUSED.to_string(), TAKEN_BACK.to_string())));
+            m.r.cx.simulate_prompt_answer("OK");
+            m.r.cx.run_until_parked();
+            assert!(!m.r.cx.has_pending_prompt(), "one alert");
+        } else {
+            let said = m.r.shared.borrow().mailbox.notices.iter().filter(|n| **n == line).count();
+            assert_eq!((said, m.r.windows(WindowKind::Viewer).len()), (1, 1));
+        }
+        assert!(!m.ended(), "open {open}");
+        gate.shut(false);
+        m.r.disk();
+        assert!(m.r.cx.update(compose::quit::may_end), "open {open}: Fini may end");
+        m.r.quit();
+        assert_eq!(m.w.next_start().len(), 0, "open {open}");
+    }
 }

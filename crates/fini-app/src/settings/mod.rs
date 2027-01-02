@@ -19,6 +19,7 @@ pub mod accounts;
 pub mod apply;
 pub mod keys;
 pub mod model;
+mod rescue;
 pub mod rules;
 pub mod schema;
 pub mod store;
@@ -74,6 +75,9 @@ pub struct Settings {
     pub removing: Vec<Leaving>,
     /// Top-level keys this version does not know; preserved, ignored.
     pub extra: Extra,
+    /// Not in the file: there is one, and it can't be opened (D257). Until it can, an
+    /// account that is not here is not gone: nothing of it is sent, changed or cleaned up.
+    pub unopened: bool,
 }
 
 impl Default for Settings {
@@ -100,6 +104,7 @@ impl Default for Settings {
             advanced: Advanced::default(),
             removing: vec![],
             extra: Extra::new(),
+            unopened: false,
         }
     }
 }
@@ -113,9 +118,33 @@ impl Settings {
         dir.join("settings.json")
     }
 
-    /// Settings from `dir`, or the defaults when the file is missing or invalid.
+    /// Settings from `dir`: of a damaged file what can be read (D257), and the defaults
+    /// for the rest, or for all of it when the file is missing or can't be opened.
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(Self::path_in(dir)).ok().and_then(|s| Settings::parse(&s).ok()).unwrap_or_default()
+        let bytes = match std::fs::read(Self::path_in(dir)) {
+            Ok(b) => b,
+            Err(e) => return Settings { unopened: e.kind() != std::io::ErrorKind::NotFound, ..Settings::default() },
+        };
+        Self::parse_bytes(&bytes).unwrap_or_else(|| rescue::settings(&bytes))
+    }
+
+    fn parse_bytes(b: &[u8]) -> Option<Settings> {
+        std::str::from_utf8(b).ok().and_then(|s| Settings::parse(s).ok())
+    }
+
+    /// Before the file in `dir` is written over: one that can't be read as a whole gets a
+    /// second name first. An error, and nothing is written: it can't be opened, and may
+    /// well be whole, or it can't be set aside.
+    fn keep_damaged(path: &Path) -> std::io::Result<()> {
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(b) if b.is_empty() || Self::parse_bytes(&b).is_some() => Ok(()),
+            Ok(_) => {
+                tracing::warn!("settings: the file could not be read as a whole; it is set aside");
+                crate::compose::kept::link_aside(path)
+            }
+        }
     }
 
     pub fn parse(src: &str) -> Result<Settings, serde_json::Error> {
@@ -162,12 +191,20 @@ impl Settings {
         serde_json::to_string_pretty(self).expect("settings serialise")
     }
 
-    /// Write `settings.json` atomically (a reader never sees half a file).
+    /// Write `settings.json` atomically (a reader never sees half a file, and nor does the
+    /// next start after a power cut). A damaged file there is set aside first (D257).
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        Self::keep_damaged(&Self::path_in(dir))?;
+        self.replace(dir)
+    }
+
+    /// [`Settings::save`] over a file that is known to be whole.
+    fn replace(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        let path = Self::path_in(dir);
         let tmp = dir.join(".settings.json.tmp");
-        std::fs::write(&tmp, self.to_json())?;
-        std::fs::rename(tmp, Self::path_in(dir))
+        crate::compose::kept::write_private(&tmp, self.to_json().as_bytes())?;
+        std::fs::rename(tmp, path)
     }
 
     /// The settings as their JSON tree.
@@ -200,7 +237,7 @@ impl Settings {
             cur = obj.entry(part.to_string()).or_insert_with(|| Value::Object(Default::default()));
         }
         let next: Settings = serde_json::from_value(tree).map_err(|e| format!("{key}: {e}"))?;
-        *self = next.normalised();
+        *self = Settings { unopened: self.unopened, ..next.normalised() };
         Ok(())
     }
 
@@ -258,6 +295,12 @@ impl Settings {
             Some(_) => false,
         }
     }
+}
+
+/// The text of a file. In place of a broken byte it has a character that no JSON string
+/// may hold, so that the line counts as damaged.
+fn text_of(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).replace('\u{fffd}', "\0"))
 }
 
 // ---------------------------------------------------------------- the file's shape
@@ -453,6 +496,7 @@ impl<'de> Deserialize<'de> for Settings {
             advanced: f.advanced,
             removing: f.removing,
             extra: f.extra,
+            unopened: false,
         };
         Ok(s)
     }

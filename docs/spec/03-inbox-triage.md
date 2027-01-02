@@ -66,8 +66,9 @@ Key bindings are owned by `09-keyboard-commands.md` (D29), which is the single s
 | Command | Gmail effect | Reversal |
 |---|---|---|
 | Done | `threads.modify` remove `INBOX` | add `INBOX` |
-| Star | toggle `STARRED` on the latest message | toggle back |
-| Mark read / unread | toggle `UNREAD` (mark read removes it from every message of the thread; mark unread adds it to the latest message) | toggle back |
+| Move to Inbox | `messages.untrash` for what is in Trash; add `INBOX`, remove `SPAM` (which messages: D248) | restore labels |
+| Star | toggle `STARRED` on the latest message that is not a draft (D241) | toggle back |
+| Mark read / unread | toggle `UNREAD` (mark read removes it from every message of the thread; mark unread adds it to the latest message that is not a draft, D241) | toggle back |
 | Snooze… | add `Fini/Snoozed`, remove `INBOX`; due time stored (see REQ-TRI-21) | remove `Fini/Snoozed`, add `INBOX` |
 | Mute thread | add `Fini/Muted`, remove `INBOX` | remove `Fini/Muted`, add `INBOX` |
 | Reclassify… (then choose class 1–4) | replace `Fini/<class>` | restore previous class label |
@@ -142,7 +143,7 @@ The Screener's list has three tabs: New senders (the waiting mail, counted in se
 
 **Which accounts are screened (D35).** The Screener is on by default for accounts whose Ownership is Mine (personal Gmail and any account Patrick owns for himself), and off by default for Workspaces Patrick administers and for client Workspaces; the user can turn it on for any account in Settings (`inbox.screener_scope`, `12-settings.md`). On an account with the Screener off, mail from a first-time sender is classified as usual and goes straight to its class's view. D35 reconciles D53 (Screener default scope) with D2: D53's narrower default stands, and D2's "every account" is superseded.
 
-A **first-time sender** is an address (or, for mailing lists, a List-Id) that is not on the account's screened-in list, has no prior Screener decision, and is not matched by a user rule.
+A **first-time sender** is an address (or, for mailing lists, a List-Id) that is not on the account's screened-in list, has no prior Screener decision, and is not matched by a user rule. What the account sent, also to the user themselves, has none: it is never screened (D243).
 
 - **Seeding.** On first connection, Fini seeds the screened-in list from the last 24 months of the account's mail, using:
   1. every recipient of the account's Sent mail;
@@ -266,7 +267,7 @@ VISION marks snooze "(later)" and lists only the Important/Other split for triag
   Acceptance: Starring a Notifications thread adds `STARRED` in Gmail and moves the thread to Important; unstarring returns it to Notifications.
 - **REQ-TRI-23** Mute thread removes the thread from the inbox and keeps any new message in that thread out of the inbox at sync, unless the new message is classed Critical.
   Acceptance: After muting a thread, a new reply to it arrives with `INBOX` removed by Fini at the next sync and does not appear in any inbox view; a critical-class reply does appear in the Critical band.
-- **REQ-TRI-24** Every triage action (done, star, read or unread, snooze, mute, reclassify, screen in or out, bulk actions) applies in the UI optimistically, is queued to the provider, retries on transient failure, and reverts with a visible error if the provider rejects it.
+- **REQ-TRI-24** Every triage action (done, star, read or unread, snooze, mute, reclassify, screen in or out, bulk actions) applies in the UI optimistically, is queued to the provider, retries on transient failure, and reverts with a visible error if the provider rejects it. A change is saved on this Mac right after the press and is kept by a quit (decisions.md D242). A class the user gave a thread is undone with its labels when the provider refuses it: the class the user gave before counts again, or else the one the mail is sorted into. What the user decided about a sender stays (decisions.md D256).
   Acceptance: With the network disconnected, running Done on five threads removes them at once and shows "5 changes waiting"; on reconnect the queue drains and Gmail reflects all five. A forced 403 reverts the affected row and shows an error banner, also when the change waited over a relaunch: the row then shows what Gmail has and the changes that still wait (D216).
 - **REQ-TRI-25** Undo (and `Cmd-Z` outside text fields) reverses the most recent action on the one undo stack (triage actions, a send still in its undo-send hold, a discarded draft; CMP REQ-CMP-29, REQ-CMP-39), including bulk actions, and the undo stack holds at least the last 50 actions for the session across all accounts.
   Acceptance: After done, star and reclassify on three different accounts, running Undo three times restores all three to their prior state in Fini and in Gmail; a toast shows what each undo reversed.

@@ -41,23 +41,26 @@ use std::time::{Duration, Instant};
 struct World {
     integ: Integration,
     mocks: BTreeMap<String, Arc<MockGmail>>,
+    stores: BTreeMap<String, Arc<MemorySyncStore>>,
+    posted: integration::RecordingNotifier,
 }
 
 impl World {
     fn new(ids: &[&str]) -> World {
         let rt = integration::runtime::runtime();
-        let mut integ = Integration::new(Triage::with_defaults());
-        let mut mocks = BTreeMap::new();
+        let posted = integration::RecordingNotifier::default();
+        let mut integ = Integration::new(Triage::with_defaults()).with_notifier(Box::new(posted.clone()));
+        let (mut mocks, mut stores) = (BTreeMap::new(), BTreeMap::new());
         for id in ids {
             let mock = rt.block_on(MockGmail::start_empty());
             let (provider, auth, _secrets) = google_account_on_mock(&mock, *id, &format!("pat@{id}.example"));
             let mut a = Account::new(AccountId::new(*id), format!("pat@{id}.example"), ProviderKind::Gmail, Ownership::Mine);
             a.display_name = id.to_uppercase();
             a.screener_on = false;
-            integ.add_account(AccountInfo::new(a, &id.to_uppercase(), "account.1"), provider, Arc::new(MemorySyncStore::new()), auth, ManualClock::new(0));
+            integ.add_account(AccountInfo::new(a, &id.to_uppercase(), "account.1"), provider, stores.entry(id.to_string()).or_insert_with(|| Arc::new(MemorySyncStore::new())).clone(), auth, ManualClock::new(0));
             mocks.insert(id.to_string(), mock);
         }
-        World { integ, mocks }
+        World { integ, mocks, stores, posted }
     }
 
     fn mock(&self, id: &str) -> &MockGmail {
@@ -138,7 +141,13 @@ fn type_query(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext, q: &st
         v.model.search.clear();
         v.model.search.insert(q);
     });
+    press_enter(vcx);
+}
+
+/// Return, pressed and let go: Fini ignores a second one while it is held.
+fn press_enter(vcx: &mut VisualTestContext) {
     vcx.simulate_keystrokes("enter");
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
 }
 
 /// Let the runtime answer: drive the UI executor until `f` holds.
@@ -499,6 +508,412 @@ fn src_02_src_11_live_provider_only_result_draws_its_row_and_opens_into_the_read
     }
 }
 
+/// One old message on the server that never synced, as the only result.
+fn one_old_result(w: &World) {
+    an_old_result(w, "");
+}
+
+/// Two old results, however often the search runs.
+fn two_old_results(w: &World) {
+    let list = serde_json::json!({"threads": [{"id": "one", "snippet": "ledger", "historyId": "1"}, {"id": "two", "snippet": "ledger", "historyId": "1"}], "resultSizeEstimate": 2});
+    for (id, date) in [("one", 3_000), ("two", 2_000)] {
+        w.mock("a").script(Some("GET"), &format!("/threads/{id}"), 200, &thread_body(&(id.into(), date, format!("ledger {id}"))), None, 1000);
+    }
+    // Last: its path is part of theirs.
+    w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1000);
+}
+
+/// The same with more headers on top, as Gmail adds its results.
+fn an_old_result(w: &World, above: &str) {
+    let raw = "From: Olive Archive <olive@archive.example>\r\nTo: pat@a.example, Kim <kim@archive.example>\r\nReply-To: Desk <desk@archive.example>\r\nSubject: Quarterly figures 2019\r\nMessage-ID: <old-m@archive.example>\r\nDate: Mon, 4 Mar 2019 09:00:00 +0000\r\nMIME-Version: 1.0\r\nReferences: <older@archive.example>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe 2019 ledger closes at 41,200.\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=ledger.pdf\r\n\r\n%PDF-1.4\r\n--b--\r\n";
+    w.mock("a").with(|s| {
+        s.insert_message(fini_sync::test_support::MockMessage {
+            id: "old-m".into(),
+            thread_id: "old".into(),
+            labels: BTreeSet::new(),
+            raw: format!("{above}{raw}").into_bytes(),
+            internal_date: 1_551_690_000_000,
+            snippet: "The 2019 ledger closes".into(),
+        })
+    });
+    let list = serde_json::json!({"threads": [{"id": "old", "snippet": "The 2019 ledger closes", "historyId": "1"}], "resultSizeEstimate": 1});
+    w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1);
+    let headers = serde_json::json!([
+        {"name": "Subject", "value": "Quarterly figures 2019"},
+        {"name": "From", "value": "Olive Archive <olive@archive.example>"},
+        {"name": "To", "value": "pat@a.example, Kim <kim@archive.example>"},
+        {"name": "Message-ID", "value": "<old-m@archive.example>"}
+    ]);
+    let thread = serde_json::json!({"id": "old", "messages": [{"id": "old-m", "threadId": "old", "snippet": "The 2019 ledger closes", "internalDate": "1551690000000", "payload": {"headers": headers}}]});
+    w.mock("a").script(Some("GET"), "/threads/old", 200, &thread.to_string(), None, 5);
+}
+
+/// Reply, Reply all and Forward work on a result that never synced, as on any
+/// other mail: under its own conversation, to the people it names.
+#[gpui::test]
+fn src_11_reply_reply_all_and_forward_work_on_a_result_that_never_synced(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the provider's row", |v| v.model.rows().len() == 1);
+    vcx.simulate_keystrokes("enter");
+    wait(&view, vcx, "the reader's card", |_| fini_app::reader::states().iter().any(|s| s.borrow().cards.len() == 1));
+    view.read_with(vcx, |v, _| assert!(v.model.shared.borrow().mailbox.thread(&ThreadId::new("old")).is_none(), "not synced"));
+    for (key, subject) in [("r", "Re: Quarterly figures 2019"), ("a", "Re: Quarterly figures 2019"), ("f", "Fwd: Quarterly figures 2019")] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| {
+            let m = &v.model;
+            let host = m.compose.as_ref().unwrap_or_else(|| panic!("{key} opens a composer"));
+            assert_eq!(host.draft.reply_to, Some(ThreadId::new("old")), "{key}: its own conversation");
+            assert_eq!(fini_app::compose::subject(m).as_deref(), Some(subject), "{key}");
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        view.read_with(vcx, |v, _| assert!(v.model.compose.is_none(), "{key}: closed again"));
+    }
+}
+
+/// The hub's backend whose result comes when the test says so, or fails.
+struct Held {
+    inner: HubBackend,
+    /// 0: on its way. 1: it comes. 2: it fails.
+    gate: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Backend for Held {
+    fn accounts(&self) -> Vec<(SearchAccount, Arc<dyn SearchSource>)> {
+        self.inner.accounts()
+    }
+    fn local(&self) -> Arc<dyn LocalData> {
+        self.inner.local()
+    }
+    fn fetch_thread(&self, a: &AccountId, t: &ThreadId) -> Option<futures::future::BoxFuture<'static, Result<live::Fetched, fini_provider::ProviderError>>> {
+        let (fut, gate) = (self.inner.fetch_thread(a, t)?, self.gate.clone());
+        Some(Box::pin(async move {
+            loop {
+                match gate.load(Ordering::SeqCst) {
+                    0 => tokio::time::sleep(Duration::from_millis(5)).await,
+                    1 => return fut.await,
+                    _ => return Err(fini_provider::ProviderError::Offline("no network".into())),
+                }
+            }
+        }))
+    }
+}
+
+/// The old result selected in a search, still on its way.
+fn held<'a>(cx: &'a mut TestAppContext, w: &World) -> (gpui::Entity<MainView>, &'a mut VisualTestContext, Arc<std::sync::atomic::AtomicUsize>) {
+    let gate = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (view, vcx) = open(cx, Rc::new(Held { inner: w.backend(), gate: gate.clone() }));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the rows", |v| !v.model.rows().is_empty());
+    (view, vcx, gate)
+}
+
+fn toast(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(vcx, |v, _| v.model.toast.as_ref().map(|t| t.parts().0.to_string()))
+}
+
+fn replying(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> bool {
+    view.read_with(vcx, |v, _| v.model.compose.is_some())
+}
+
+fn composers(view: &gpui::Entity<MainView>, vcx: &mut VisualTestContext) -> usize {
+    view.read_with(vcx, |v, _| fini_app::compose::engine(&v.model.shared).borrow().composers.len())
+}
+
+/// The message given to Gmail names the people, the mail and the account of
+/// the result, and none of the person's own addresses; a forward has its file.
+#[gpui::test]
+fn src_11_an_answer_to_a_result_that_never_synced_is_built_from_its_source(cx: &mut TestAppContext) {
+    answers_are_built(cx, false);
+}
+
+/// The same when the store can keep and give no source.
+#[gpui::test]
+fn src_11_an_answer_to_a_result_needs_no_stored_source(cx: &mut TestAppContext) {
+    answers_are_built(cx, true);
+}
+
+fn answers_are_built(cx: &mut TestAppContext, blocked: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = fini_app::storage::Storage::new(store(dir.path()), Arc::new(fini_app::attachments::desktop::RecordingDesktop::default()), dir.path().join("dl"));
+    storage.install(None);
+    if blocked {
+        std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+        std::fs::write(dir.path().join("cache/raw"), b"").unwrap();
+        assert!(storage.raw.put("old-m", b"x").is_err() && storage.raw.get("old-m").is_err());
+    }
+    let w = World::new(&["a", "b"]);
+    one_old_result(&w);
+    serve(w.mock("b"), &[vec![]]);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the provider's row", |v| v.model.rows().len() == 1);
+    wait(&view, vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&ThreadId::new("old")));
+    let source = |a: &str| fini_app::reader::fetched_source(&AccountId::new(a), &MessageId::new("old-m"));
+    assert!(source("a").is_some() && source("b").is_none(), "only for the account it came from");
+    let _ = fini_app::reader::take_wanted_bodies();
+    let asked = |w: &World| w.mock("a").requests().iter().filter(|r| r.path.ends_with("/messages/old-m") && r.query.contains("format=raw")).count();
+    assert_eq!(asked(&w), 1);
+    let mut wrong = vec![];
+    for (key, to, cc) in [("r", vec!["desk@archive.example"], false), ("a", vec!["desk@archive.example"], true), ("f", vec![], false)] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        let shared = view.read_with(vcx, |v, _| v.model.shared.clone());
+        let eng = fini_app::compose::engine(&shared);
+        // The reader lets go of it before compose has read it.
+        let kept = std::mem::take(&mut fini_app::reader::shared().borrow_mut().remote.raw);
+        assert!(!kept.is_empty());
+        for _ in 0..3 {
+            view.update(vcx, |v, _| v.model.run("fini.compose.tick"));
+            integration::runtime::runtime().block_on(fini_app::compose::pump(&eng));
+            fini_app::compose::fill_arrived(&shared, &eng);
+        }
+        fini_app::reader::shared().borrow_mut().remote.raw = kept;
+        let c = eng.borrow().composers.values().last().cloned().unwrap_or_else(|| panic!("{key} opens a composer"));
+        if c.awaits.is_some() {
+            wrong.push(format!("{key}: still waits for its source"));
+        }
+        let built = String::from_utf8(fini_app::compose::mime::build(&c, 0).unwrap()).unwrap();
+        let head = built.split("\r\n\r\n").next().unwrap().replace("\r\n ", " ").replace("\r\n\t", " ");
+        let field = |n: &str| head.lines().find_map(|l| l.strip_prefix(&format!("{n}: "))).unwrap_or_default().to_string();
+        let mut check = |what: &str, ok: bool| {
+            if !ok {
+                wrong.push(format!("{key}: {what} in\n{head}"));
+            }
+        };
+        check("From", field("From").contains("pat@a.example"));
+        check("To", to.iter().all(|t| field("To").contains(t)) && !field("To").contains("olive@"));
+        check("Kim", (field("To") + &field("Cc")).contains("kim@archive.example") == cc);
+        check("not to the person", !(field("To") + &field("Cc")).contains("pat@"));
+        check("the text", built.contains("The 2019 ledger closes at 41,200."));
+        if key == "f" {
+            check("the file", built.contains("ledger.pdf"));
+        } else {
+            check("In-Reply-To", field("In-Reply-To").contains("old-m@archive.example"));
+            check("References", field("References").contains("older@archive.example") && field("References").contains("old-m@archive.example"));
+            check("the conversation", c.thread == Some(ThreadId::new("old")));
+        }
+        check("the account", c.account == AccountId::new("a"));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+    }
+    assert_eq!((fini_app::reader::take_wanted_bodies(), asked(&w)), (vec![], 1), "its source is not asked for again");
+    assert!(blocked || storage.raw.get("old-m").unwrap().is_none(), "nothing is left on this Mac by it");
+    fini_app::storage::uninstall();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The old result's conversation also has a draft of the person's, newer than
+/// the mail; or it has only that.
+fn with_a_draft(w: &World, only: bool) {
+    let headers = |from: &str, id: &str| serde_json::json!([
+        {"name": "Subject", "value": "Quarterly figures 2019"}, {"name": "From", "value": from}, {"name": "To", "value": "pat@a.example"}, {"name": "Message-ID", "value": id}
+    ]);
+    let mail = serde_json::json!({"id": "old-m", "threadId": "old", "snippet": "The 2019 ledger closes", "internalDate": "1551690000000", "payload": {"headers": headers("Olive Archive <olive@archive.example>", "<old-m@archive.example>")}});
+    let draft = serde_json::json!({"id": "old-d", "threadId": "old", "labelIds": ["DRAFT"], "snippet": "ledger, half written", "internalDate": "1551790000000", "payload": {"headers": headers("pat@a.example", "<old-d@a.example>")}});
+    let messages = if only { vec![draft] } else { vec![mail, draft] };
+    w.mock("a").script(Some("GET"), "/threads/old", 200, &serde_json::json!({"id": "old", "messages": messages}).to_string(), None, 20);
+    one_old_result(w);
+}
+
+/// A draft in the conversation is not what is answered, however new it is.
+#[gpui::test]
+fn src_11_the_mail_of_a_result_is_answered_and_not_a_draft(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    with_a_draft(&w, false);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.get(&ThreadId::new("old")).is_some_and(|m| m.len() == 2));
+    for (key, to) in [("r", "olive@archive.example"), ("a", "olive@archive.example"), ("f", "")] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        let shared = view.read_with(vcx, |v, _| v.model.shared.clone());
+        let eng = fini_app::compose::engine(&shared);
+        let c = eng.borrow().composers.values().last().cloned().unwrap_or_else(|| panic!("{key} opens a composer"));
+        assert_eq!(c.awaits.as_ref().map(|a| a.message.clone()), Some(MessageId::new("old-m")), "{key}");
+        assert!(c.to.contains(to) && !c.to.contains("pat@") && !c.cc.contains("pat@"), "{key}: to {:?}, cc {:?}", c.to, c.cc);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+    }
+}
+
+/// Nothing but a draft: there is no mail to answer, and Fini says so.
+#[gpui::test]
+fn src_11_a_result_with_only_a_draft_opens_no_reply(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    with_a_draft(&w, true);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&ThreadId::new("old")));
+    let asks = asks_for(&w, "old");
+    for key in ["r", "a", "f"] {
+        view.update(vcx, |v, _| {
+            v.model.toast = None;
+            v.model.shared.borrow_mut().mailbox.notices.clear();
+        });
+        vcx.simulate_keystrokes(key);
+        ticks(vcx, 3);
+        view.read_with(vcx, |v, _| {
+            let said = v.model.toast.iter().map(|t| t.parts().0.to_string()).chain(v.model.shared.borrow().mailbox.notices.iter().cloned()).collect::<Vec<_>>();
+            assert_eq!(said, ["The original message could not be loaded."], "{key}");
+            assert!(v.model.reply_when_here.is_none(), "{key}: it is over");
+        });
+        assert_eq!((composers(&view, vcx), asks_for(&w, "old")), (0, asks), "{key}");
+    }
+}
+
+/// Of a conversation that never synced, the newest message is answered.
+#[test]
+fn src_11_the_newest_message_of_a_result_is_answered() {
+    let shared: SharedRef = Rc::new(RefCell::new(Shared::new(Builder::default().account("a", "A", "pat@a.example").build(), Keymap::defaults(Platform::Mac, Preset::Fini))));
+    let t = ThreadId::new("newest");
+    let list = [("n1", 1_000), ("n3", 3_000), ("n2", 2_000)].map(|(id, date)| stored("a", id, "newest", "s", date, &[]));
+    fini_app::reader::remote_arrived(t.clone(), list.to_vec(), vec![]);
+    assert_eq!(fini_app::reader::fetched(&shared, &t).map(|m| m.id), Some(MessageId::new("n3")));
+    shared.borrow_mut().mailbox.accounts.clear();
+    assert_eq!(fini_app::reader::fetched(&shared, &t), None, "its account is gone");
+}
+
+/// Pressed before the result is here: Fini says that it is downloading, and
+/// opens one reply when it has come, however often the key was pressed.
+#[gpui::test]
+fn src_11_a_reply_pressed_early_opens_once_the_result_is_here(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    assert_eq!((toast(&view, vcx).as_deref(), replying(&view, vcx)), (Some("Downloading…"), false));
+    vcx.simulate_keystrokes("r");
+    ticks(vcx, 3);
+    assert_eq!((toast(&view, vcx).as_deref(), composers(&view, vcx)), (Some("Downloading…"), 0), "nothing opens empty");
+    gate.store(1, Ordering::SeqCst);
+    wait(&view, vcx, "the reply", |v| v.model.compose.is_some());
+    ticks(vcx, 5);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.model.compose.as_ref().unwrap().draft.reply_to, Some(ThreadId::new("old")));
+        assert_eq!(fini_app::compose::subject(&v.model).as_deref(), Some("Re: Quarterly figures 2019"));
+    });
+    assert_eq!((composers(&view, vcx), toast(&view, vcx)), (1, None));
+}
+
+/// Sync brings only a draft of the conversation meanwhile: the reply still
+/// waits for the mail.
+#[gpui::test]
+fn src_11_a_draft_that_syncs_meanwhile_is_not_the_result(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    vcx.simulate_keystrokes("r");
+    ticks(vcx, 1);
+    view.update(vcx, |v, _| {
+        let mut mb = Builder::default().account("a", "A", "pat@a.example").thread("a", "old", "pat@a.example", "Quarterly figures 2019", fini_core::class::MailClass::Important, &[]).build();
+        for m in mb.messages.values_mut() {
+            m.labels = [Label::Draft].into_iter().collect();
+        }
+        v.model.shared.borrow_mut().mailbox = mb;
+    });
+    ticks(vcx, 3);
+    assert_eq!((toast(&view, vcx).as_deref(), composers(&view, vcx)), (Some("Downloading…"), 0));
+    gate.store(1, Ordering::SeqCst);
+    wait(&view, vcx, "the reply", |v| v.model.compose.is_some());
+    let eng = view.read_with(vcx, |v, _| fini_app::compose::engine(&v.model.shared));
+    assert_eq!(eng.borrow().composers.values().next().and_then(|c| c.awaits.as_ref().map(|a| a.message.clone())), Some(MessageId::new("old-m")));
+}
+
+/// The person went on, or the account is gone: no reply opens, and the line goes.
+#[gpui::test]
+fn src_11_a_reply_pressed_early_is_dropped_when_the_person_goes_on(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    two_old_results(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    let ways: [(&str, fn(&gpui::Entity<MainView>, &mut VisualTestContext)); 3] = [
+        ("another result", |_, vcx| vcx.simulate_keystrokes("j")),
+        ("the search closed", |_, vcx| vcx.simulate_keystrokes("escape")),
+        ("the account removed", |view, vcx| view.update(vcx, |v, _| {
+            let mut s = v.model.shared.borrow_mut();
+            s.mailbox.accounts.retain(|a| a.id().as_str() != "a");
+            s.mailbox.touch();
+        })),
+    ];
+    for (how, go) in ways {
+        if !view.read_with(vcx, |v, _| matches!(v.model.view, View::Search(_))) {
+            type_query(&view, vcx, "ledger");
+            wait(&view, vcx, "the rows again", |v| v.model.rows().len() == 2);
+        }
+        view.update(vcx, |v, _| v.model.put_cursor(0));
+        vcx.simulate_keystrokes("r");
+        ticks(vcx, 2);
+        assert_eq!(toast(&view, vcx).as_deref(), Some("Downloading…"), "{how}: asked");
+        go(&view, vcx);
+        ticks(vcx, 2);
+        assert_eq!((toast(&view, vcx), replying(&view, vcx)), (None, false), "{how}");
+    }
+    gate.store(1, Ordering::SeqCst);
+    ticks(vcx, 10);
+    assert_eq!((composers(&view, vcx), toast(&view, vcx)), (0, None), "nothing opens later");
+}
+
+/// Offline: the line says so and nothing hangs; pressing again asks again.
+#[gpui::test]
+fn src_11_a_result_that_can_not_be_had_opens_no_reply(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    one_old_result(&w);
+    let (view, vcx, gate) = held(cx, &w);
+    let said = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| {
+            let shown = v.model.toast.iter().map(|t| t.parts().0.to_string()).chain(v.model.shared.borrow().mailbox.notices.iter().cloned()).collect::<Vec<_>>();
+            shown.iter().any(|t| t == "The original message could not be loaded.")
+        })
+    };
+    vcx.simulate_keystrokes("r");
+    gate.store(2, Ordering::SeqCst);
+    ticks(vcx, 5);
+    assert!(said(vcx) && !replying(&view, vcx));
+    assert_ne!(toast(&view, vcx).as_deref(), Some("Downloading…"));
+    gate.store(1, Ordering::SeqCst);
+    vcx.simulate_keystrokes("r");
+    wait(&view, vcx, "the reply", |v| v.model.compose.is_some());
+    assert_eq!(composers(&view, vcx), 1);
+}
+
+/// A sender that could not be confirmed is asked about, as for other mail,
+/// also when the result came after the key; Forward never asks.
+#[gpui::test]
+fn src_11_sec_15_an_unconfirmed_sender_of_a_result_is_asked_about(cx: &mut TestAppContext) {
+    let w = World::new(&["a"]);
+    an_old_result(&w, "Received: from mx.archive.example (mx.archive.example [203.0.113.9]) by mx.google.com with ESMTPS id a1; Mon, 4 Mar 2019 09:00:02 +0000\r\nAuthentication-Results: mx.google.com; spf=fail smtp.mailfrom=x; dkim=none; dmarc=fail (p=NONE) header.from=archive.example\r\n");
+    let (view, vcx, gate) = held(cx, &w);
+    vcx.simulate_keystrokes("r");
+    ticks(vcx, 1);
+    gate.store(1, Ordering::SeqCst);
+    let asks = |v: &MainView| matches!(v.model.dialog, Some(fini_app::views::main::model::Dialog::ReplyAnyway { .. }));
+    wait(&view, vcx, "the question", |v| asks(v));
+    assert!(!replying(&view, vcx), "it asks first");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!replying(&view, vcx) && !view.read_with(vcx, |v, _| asks(v)));
+    for key in ["r", "a"] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        assert!(view.read_with(vcx, |v, _| asks(v)) && !replying(&view, vcx), "{key} asks, now that it is here");
+        vcx.simulate_keystrokes("escape");
+    }
+    vcx.simulate_keystrokes("f");
+    vcx.run_until_parked();
+    assert!(replying(&view, vcx), "Forward opens");
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_keystrokes("r");
+    vcx.run_until_parked();
+    press_enter(vcx);
+    vcx.run_until_parked();
+    view.read_with(vcx, |v, _| assert_eq!(v.model.compose.as_ref().and_then(|c| c.draft.reply_to.clone()), Some(ThreadId::new("old"))));
+}
+
 /// A command acts on the result that is selected, also where the server found
 /// mail that a look at this Mac's subjects and senders doesn't.
 #[gpui::test]
@@ -703,4 +1118,973 @@ fn d177_live_result_tabs_filter_the_list(cx: &mut TestAppContext) {
     assert_eq!(eyebrow(&view, vcx).as_deref(), Some("NO ATTACHMENTS"));
     click(vcx, "empty-action-0");
     assert_eq!(shown(&view, vcx).len(), 3, "back to every result");
+}
+
+// ---- commands on a result that never synced (D240) --------------------------
+
+/// Three results of one search, unread mail in the inbox at Gmail: "here" is
+/// synced; "one" and "two" are not, and no sync brings them.
+struct Commands<'a> {
+    w: World,
+    view: gpui::Entity<MainView>,
+    vcx: &'a mut VisualTestContext,
+    /// A pass's time.
+    at: i64,
+}
+
+fn message(id: &str, thread: &str, date: i64, labels: &[&str]) -> fini_sync::test_support::MockMessage {
+    let raw = format!("From: Sender <s@example.com>\r\nTo: pat@a.example\r\nSubject: ledger {thread}\r\nMessage-ID: <{id}@example.com>\r\nDate: Mon, 4 Mar 2019 09:00:00 +0000\r\n\r\nledger\r\n");
+    fini_sync::test_support::MockMessage { id: id.into(), thread_id: thread.into(), labels: labels.iter().map(|l| l.to_string()).collect(), raw: raw.into_bytes(), internal_date: date, snippet: "ledger".into() }
+}
+
+const RESULTS: [(&str, i64); 3] = [("here", 5_000), ("one", 3_000), ("two", 2_000)];
+
+/// Gmail's answer for a conversation, with its messages as they are there now.
+fn serve_thread(w: &World, id: &str) {
+    let of: Vec<_> = w.mock("a").with(|s| s.messages.values().filter(|m| m.thread_id == id).cloned().collect::<Vec<_>>());
+    let messages: Vec<_> = of.iter().map(|m| {
+        let mut b: serde_json::Value = serde_json::from_str(&thread_body(&(id.into(), m.internal_date, format!("ledger {id}")))).unwrap();
+        b["messages"][0]["id"] = serde_json::json!(m.id);
+        b["messages"][0]["labelIds"] = serde_json::json!(m.labels);
+        b["messages"][0].clone()
+    }).collect();
+    let body = serde_json::json!({"id": id, "messages": messages}).to_string();
+    w.mock("a").script(Some("GET"), &format!("/threads/{id}"), 200, &body, None, 1000);
+}
+
+/// `change`: what else is so at Gmail before anything is asked for.
+fn commands_with(cx: &mut TestAppContext, change: impl FnOnce(&mut World)) -> Commands<'_> {
+    // "b" has nothing: with "a" removed, the integration still runs.
+    let mut w = World::new(&["a", "b"]);
+    integration::runtime::install(w.integ.hub.clone());
+    w.mock("a").with(|s| s.messages.insert("here-m".into(), message("here-m", "here", 5_000, &["INBOX", "UNREAD"])));
+    for i in 0..5 {
+        integration::runtime::runtime().block_on(w.integ.tick(i));
+    }
+    for (id, date) in &RESULTS[1..] {
+        w.mock("a").with(|s| {
+            // Not in the history, and in no list.
+            s.messages.insert(format!("{id}-m"), message(&format!("{id}-m"), id, *date, &["INBOX", "UNREAD"]));
+            s.unlisted.insert(format!("{id}-m"));
+        });
+    }
+    change(&mut w);
+    RESULTS.iter().for_each(|(id, _)| serve_thread(&w, id));
+    let listed = RESULTS.map(|(id, _)| serde_json::json!({"id": id, "snippet": "ledger", "historyId": "1"})).to_vec();
+    let list = serde_json::json!({"threads": listed, "resultSizeEstimate": 3});
+    w.mock("a").script(Some("GET"), "users/me/threads", 200, &list.to_string(), None, 1000);
+    let (view, vcx) = open(cx, Rc::new(w.backend()));
+    let shared = view.read_with(vcx, |v, _| v.model.shared.clone());
+    // In Settings, as every account is: what waits in the Outbox for one that isn't asks (D260).
+    shared.borrow_mut().settings.add_account("a", fini_core::ProviderKind::Gmail, "pat@a.example", "A", fini_core::Ownership::Mine);
+    integration::mirror::mirror_shared(&w.integ.hub, &shared);
+    w.posted.0.lock().unwrap().clear();
+    type_query(&view, vcx, "ledger");
+    wait(&view, vcx, "the three rows", |v| v.model.rows().len() == 3);
+    assert_eq!(shown(&view, vcx), ["here", "one", "two"]);
+    let mut c = Commands { w, view, vcx, at: 10 };
+    assert_eq!(RESULTS.map(|(id, _)| c.known(id)), [true, false, false], "what is synced");
+    c.at += 1;
+    c
+}
+
+fn commands(cx: &mut TestAppContext) -> Commands<'_> {
+    commands_with(cx, |_| {})
+}
+
+impl Drop for Commands<'_> {
+    fn drop(&mut self) {
+        integration::runtime::uninstall();
+    }
+}
+
+impl Commands<'_> {
+    fn on(&mut self, at: usize) {
+        self.view.update(self.vcx, |v, _| v.model.put_cursor(at));
+    }
+
+    fn select(&mut self, ids: &[&str]) {
+        self.view.update(self.vcx, |v, _| v.model.selection = ids.iter().copied().map(ThreadId::new).collect());
+    }
+
+    fn keys(&mut self, k: &str) {
+        self.vcx.simulate_keystrokes(k);
+    }
+
+    fn known(&self, id: &str) -> bool {
+        integration::engine::key_for(&self.w.integ.hub.triage.lock().unwrap(), &ThreadId::new(id)).is_some()
+    }
+
+    fn pass(&mut self) {
+        self.at += 1;
+        integration::runtime::runtime().block_on(self.w.integ.tick(self.at));
+    }
+
+    /// The window alone, without the sync loop.
+    fn window(&mut self) {
+        ticks(self.vcx, 1);
+    }
+
+    fn until(&mut self, what: &str, f: impl Fn(&mut Self) -> bool) {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !f(self) {
+            assert!(Instant::now() < until, "timed out waiting for {what}: {:?}", self.said());
+            self.window();
+            self.pass();
+        }
+    }
+
+    /// Nothing waits any more, and Gmail has all that was done.
+    fn settle(&mut self) {
+        self.until("the commands", |c| c.view.read_with(c.vcx, |v, _| v.model.shared.borrow().when_here.is_empty()));
+        self.w.integ.hub.request(integration::Cmd::PollNow);
+        (0..3).for_each(|_| self.pass());
+    }
+
+    fn said(&mut self) -> Vec<String> {
+        self.view.read_with(self.vcx, |v, _| {
+            let m = &v.model;
+            m.toast.iter().map(|t| t.parts().0.to_string()).chain(m.shared.borrow().mailbox.notices.iter().cloned()).collect()
+        })
+    }
+
+    fn at_gmail(&self, label: &str) -> [bool; 3] {
+        RESULTS.map(|(id, _)| self.w.mock("a").labels_of(&format!("{id}-m")).contains(label))
+    }
+
+    fn selected(&mut self) -> usize {
+        self.view.read_with(self.vcx, |v, _| v.model.selection.len())
+    }
+
+    fn fail(&self, id: &str, status: u16) {
+        self.w.mock("a").with(|s| s.clear_scripts());
+        self.w.mock("a").script(Some("GET"), &format!("/threads/{id}"), status, "{}", None, 1000);
+        RESULTS.iter().filter(|(x, _)| *x != id).for_each(|(x, _)| serve_thread(&self.w, x));
+    }
+}
+
+const NOT_LOADED: &str = "The original message could not be loaded.";
+
+#[gpui::test]
+fn src_11_done_on_a_result_that_never_synced_reaches_gmail(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    assert_eq!(c.said(), ["Downloading…"]);
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, false, true]);
+    assert!(c.said().len() == 1 && c.said()[0].contains("Done"), "{:?}", c.said());
+    // A later sync and a full resync leave it so.
+    c.w.integ.hub.request(integration::Cmd::FullResync(AccountId::new("a")));
+    (0..6).for_each(|_| c.pass());
+    assert_eq!(c.at_gmail("INBOX"), [true, false, true]);
+    let in_inbox = |c: &Commands| c.w.integ.hub.triage.lock().unwrap().inbox.message(&fini_triage::MessageKey { account: AccountId::new("a"), message: MessageId::new("one-m") }).unwrap().in_inbox();
+    assert!(!in_inbox(&c));
+    // It is ordinary mail now: U brings it back.
+    c.keys("u");
+    c.settle();
+    assert!(in_inbox(&c));
+    assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+#[gpui::test]
+fn src_11_every_triage_key_reaches_gmail_for_a_result_that_never_synced(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("s");
+    c.settle();
+    assert_eq!(c.at_gmail("STARRED"), [false, true, false]);
+    // Two keys at once run in their order: starred, and not again.
+    c.on(2);
+    c.keys("s");
+    c.keys("s");
+    c.settle();
+    assert_eq!(c.at_gmail("STARRED"), [false, true, false]);
+    let two = c.w.mock("a").requests().iter().filter(|r| r.path.ends_with("/batchModify") && r.body.contains("two-m") && r.body.contains("STARRED")).count();
+    assert!(two != 1, "both or neither were sent");
+}
+
+#[gpui::test]
+fn src_11_trash_spam_read_and_mute_work_on_a_result_that_never_synced(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    let run = |c: &mut Commands, at, cmd: &str| {
+        c.on(at);
+        c.view.update_in(c.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+    };
+    run(&mut c, 1, "fini.trash");
+    run(&mut c, 2, "fini.toggle_read");
+    c.settle();
+    // "here" was read when the results opened on it.
+    assert_eq!((c.at_gmail("TRASH"), c.at_gmail("UNREAD")), ([false, true, false], [false, true, false]));
+}
+
+#[gpui::test]
+fn src_11_a_sender_command_works_on_a_result_that_never_synced(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.screener.block", None, win, cx));
+    c.settle();
+    let hub = c.w.integ.hub.clone();
+    let t = hub.triage.lock().unwrap();
+    let k = fini_triage::MessageKey { account: AccountId::new("a"), message: MessageId::new("one-m") };
+    let sender = t.inbox.meta(&k).unwrap().sender_key.clone();
+    assert_eq!(sender, fini_rules::SenderKey::Address("s@example.com".into()));
+    assert!(t.inbox.message(&k).unwrap().labels.contains(&Label::ScreenedOut));
+}
+
+#[gpui::test]
+fn src_11_done_on_a_mixed_selection_is_one_command(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.select(&["here", "one", "two"]);
+    let changes = |c: &Commands| c.w.integ.hub.triage.lock().unwrap().queue.pending_batches();
+    let before = changes(&c);
+    c.keys("e");
+    assert_eq!((c.said(), c.at_gmail("INBOX")), (vec!["Downloading…".into()], [true; 3]));
+    assert_eq!(changes(&c), before, "none before all are here");
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [false; 3]);
+    assert!(c.said().len() == 1 && c.said()[0].contains('3'), "{:?}", c.said());
+    assert_eq!(c.selected(), 0);
+    c.keys("u");
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true; 3], "one undo");
+}
+
+#[gpui::test]
+fn src_11_a_selection_with_one_that_can_not_be_had_changes_nothing(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(0);
+    c.fail("two", 500);
+    c.select(&["here", "one", "two"]);
+    c.keys("e");
+    c.settle();
+    assert_eq!((c.at_gmail("INBOX"), c.said(), c.selected()), ([true; 3], vec![NOT_LOADED.into()], 3));
+    // Pressing again asks again.
+    c.w.mock("a").with(|s| s.clear_scripts());
+    RESULTS.iter().for_each(|(id, _)| serve_thread(&c.w, id));
+    c.keys("e");
+    c.settle();
+    assert_eq!((c.at_gmail("INBOX"), c.selected()), ([false; 3], 0));
+}
+
+#[gpui::test]
+fn src_11_a_conversation_gmail_no_longer_has_is_left_out(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(0);
+    c.fail("two", 404);
+    c.select(&["one", "two"]);
+    c.keys("e");
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, false, true]);
+    assert!(!c.said().iter().any(|s| s == NOT_LOADED), "{:?}", c.said());
+    // Nothing else is left.
+    c.on(2);
+    c.keys("e");
+    c.settle();
+    assert_eq!(c.said().last().map(String::as_str), Some(NOT_LOADED));
+}
+
+#[gpui::test]
+fn src_11_undo_takes_back_the_command_that_waits(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(0);
+    c.keys("s");
+    c.on(1);
+    c.keys("e");
+    c.keys("u");
+    assert!(c.said().is_empty(), "{:?}", c.said());
+    c.settle();
+    (0..5).for_each(|_| c.window());
+    c.settle();
+    assert_eq!((c.at_gmail("INBOX"), c.at_gmail("STARRED")), ([true; 3], [true, false, false]), "only what waited");
+    // What was done since goes first.
+    c.on(2);
+    c.keys("e");
+    c.on(0);
+    c.keys("s");
+    c.keys("u");
+    c.settle();
+    assert_eq!((c.at_gmail("INBOX"), c.at_gmail("STARRED")), ([true, true, false], [true, false, false]));
+}
+
+/// A later command on a conversation that is here waits for the one before it.
+#[gpui::test]
+fn src_11_commands_on_one_conversation_run_in_the_order_pressed(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(0);
+    c.select(&["here", "two"]);
+    c.keys("e");
+    c.select(&["here"]);
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.undone", None, win, cx));
+    (0..3).for_each(|_| c.window());
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, true, false], "Done, then back in the inbox");
+}
+
+/// Old mail that a command takes in never waits in the Screener.
+#[gpui::test]
+fn src_11_a_result_is_taken_in_as_old_mail(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| w.integ.hub.triage.lock().unwrap().inbox.account_mut(&AccountId::new("a")).unwrap().account.screener_on = true);
+    c.w.mock("a").with(|s| {
+        let m = s.messages.get_mut("one-m").unwrap();
+        m.raw = String::from_utf8(m.raw.clone()).unwrap().replace("s@example.com", "new@example.org").into_bytes();
+    });
+    c.on(1);
+    c.keys("s");
+    c.settle();
+    let hub = c.w.integ.hub.clone();
+    let t = hub.triage.lock().unwrap();
+    let m = t.inbox.message(&fini_triage::MessageKey { account: AccountId::new("a"), message: MessageId::new("one-m") }).unwrap();
+    assert!(m.is_starred() && m.in_inbox() && !m.labels.contains(&Label::Screener), "{:?}", m.labels);
+}
+
+#[gpui::test]
+fn src_11_a_command_that_waits_runs_when_the_person_goes_on(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    c.keys("j");
+    c.keys("e");
+    c.view.update(c.vcx, |v, _| v.model.go(View::Inbox));
+    c.select(&["here"]);
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, false, false]);
+    assert_eq!(c.selected(), 1, "what is selected now stays");
+}
+
+#[gpui::test]
+fn src_11_a_failure_is_said_where_the_person_is_now(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(0);
+    c.fail("one", 500);
+    c.on(1);
+    c.keys("e");
+    c.view.update(c.vcx, |v, _| v.model.go(View::Inbox));
+    c.settle();
+    assert_eq!(c.said(), [NOT_LOADED]);
+}
+
+#[gpui::test]
+fn src_11_a_removed_account_ends_what_waits(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    let a = AccountId::new("a");
+    c.w.integ.remove_account(&a);
+    let shared = c.view.read_with(c.vcx, |v, _| v.model.shared.clone());
+    integration::mirror::mirror_shared(&c.w.integ.hub, &shared);
+    shared.borrow_mut().mailbox.accounts.retain(|x| *x.id() != a);
+    (0..5).for_each(|_| c.window());
+    assert!(shared.borrow().when_here.is_empty());
+    assert!(!c.said().iter().any(|s| s == NOT_LOADED || s == "Downloading…"), "{:?}", c.said());
+    assert!(c.w.integ.hub.taking.lock().unwrap().is_empty());
+    assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+/// Taken in and not yet marked Done, it shows and counts nowhere, however many
+/// passes sync makes; nothing announces it.
+#[gpui::test]
+fn src_11_a_result_that_is_taken_in_shows_nowhere_before_its_command(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    let count = |c: &Commands| format!("{:?}", integration::engine::badge_inputs(&c.w.integ.hub.triage.lock().unwrap()).1);
+    let unread = count(&c);
+    let stored = |c: &Commands| fini_sync::SyncStore::message(&*c.w.stores["a"], &AccountId::new("a"), "one-m").unwrap().is_some();
+    let until = Instant::now() + Duration::from_secs(15);
+    // The window stands still: sync alone.
+    while !stored(&c) {
+        assert!(Instant::now() < until, "the row never came");
+        c.pass();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..5 {
+        c.pass();
+        assert!(!c.known("one"), "not before the command");
+        assert_eq!(count(&c), unread);
+    }
+    c.settle();
+    assert!(c.known("one"));
+    assert_eq!(c.at_gmail("INBOX"), [true, false, true]);
+    assert!(c.w.posted.0.lock().unwrap().is_empty(), "nothing is announced");
+}
+
+/// The command was taken back: its mail loads as any other.
+#[gpui::test]
+fn src_11_mail_of_a_command_taken_back_loads_as_any_other(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    let until = Instant::now() + Duration::from_secs(15);
+    while c.w.integ.hub.taking.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until);
+        c.pass();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    c.keys("u");
+    c.until("the mail", |c| c.known("one"));
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+    assert!(c.w.integ.hub.taking.lock().unwrap().is_empty());
+}
+
+/// Mail that came a moment ago comes in as new mail, and is announced.
+#[gpui::test]
+fn src_11_a_result_that_just_came_is_new_mail(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| {
+        w.mock("a").with(|s| {
+            s.unlisted.clear();
+            s.insert_message(message("one-m", "one", 3_000, &["INBOX", "UNREAD"]));
+        })
+    });
+    c.on(1);
+    let pressed = Instant::now();
+    c.keys("s");
+    c.settle();
+    assert!(pressed.elapsed() < Duration::from_secs(4), "it goes on when the poll is over");
+    assert_eq!(c.at_gmail("STARRED"), [false, true, false]);
+    assert_eq!(c.w.posted.0.lock().unwrap().iter().filter(|n| n.thread.thread == ThreadId::new("one")).count(), 1);
+}
+
+/// A draft in the conversation is neither starred nor what its class is from.
+#[gpui::test]
+fn src_11_a_draft_in_a_result_is_not_its_mail(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| {
+        w.mock("a").with(|s| {
+            s.messages.insert("draft-m".into(), message("draft-m", "one", 4_000, &["DRAFT"]));
+            s.unlisted.insert("draft-m".into());
+        })
+    });
+    c.on(1);
+    c.keys("s");
+    c.settle();
+    assert_eq!(c.at_gmail("STARRED"), [false, true, false]);
+    assert!(!c.w.mock("a").labels_of("draft-m").contains("STARRED"));
+    let hub = c.w.integ.hub.clone();
+    let t = hub.triage.lock().unwrap();
+    let k = fini_triage::ThreadKey { account: AccountId::new("a"), thread: ThreadId::new("one") };
+    assert_eq!(t.inbox.sender_mail(&k).map(|m| m.id.clone()), Some(MessageId::new("one-m")));
+}
+
+/// What is in Trash or Spam is not taken in, as at a first sync.
+#[gpui::test]
+fn src_11_what_is_in_trash_or_spam_is_left_out_of_a_result(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| {
+        w.mock("a").with(|s| {
+            s.messages.get_mut("one-m").unwrap().labels.remove("INBOX");
+            for (id, date, label) in [("trash-m", 4_000, "TRASH"), ("spam-m", 4_500, "SPAM")] {
+                s.messages.insert(id.into(), message(id, "one", date, &[label]));
+                s.unlisted.insert(id.into());
+            }
+        })
+    });
+    c.on(1);
+    c.keys("s");
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.undone", None, win, cx));
+    c.settle();
+    let of = |c: &Commands, id: &str| c.w.mock("a").labels_of(id);
+    assert!(["STARRED", "INBOX"].iter().all(|l| of(&c, "one-m").contains(*l)), "{:?}", of(&c, "one-m"));
+    for id in ["trash-m", "spam-m"] {
+        assert!(!["STARRED", "INBOX"].iter().any(|l| of(&c, id).contains(*l)), "{id}: {:?}", of(&c, id));
+    }
+    let k = fini_triage::ThreadKey { account: AccountId::new("a"), thread: ThreadId::new("one") };
+    let ids: Vec<MessageId> = c.w.integ.hub.triage.lock().unwrap().inbox.thread_messages(&k).iter().map(|m| m.id.clone()).collect();
+    assert_eq!(ids, [MessageId::new("one-m")]);
+}
+
+/// A conversation that is wholly in the Trash is taken in as it is.
+#[gpui::test]
+fn src_11_commands_work_on_a_result_in_the_trash(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| w.mock("a").with(|s| s.messages.get_mut("one-m").unwrap().labels = ["TRASH".to_string()].into_iter().collect()));
+    c.on(1);
+    c.keys("s");
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.undone", None, win, cx));
+    c.settle();
+    assert!(c.known("one"));
+    let now = c.w.mock("a").labels_of("one-m");
+    assert!(["STARRED", "INBOX"].iter().all(|l| now.contains(*l)) && !now.contains("TRASH"), "{now:?}");
+    assert!(!c.said().iter().any(|s| s == NOT_LOADED), "{:?}", c.said());
+}
+
+/// With no window open a command waits, and runs in the next one.
+#[gpui::test]
+fn src_11_a_command_waits_for_the_next_window(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    let shared = c.view.read_with(c.vcx, |v, _| v.model.shared.clone());
+    c.vcx.update(|w, _| w.remove_window());
+    (0..5).for_each(|_| {
+        c.window();
+        c.pass();
+    });
+    assert!(!shared.borrow().when_here.is_empty() && !c.known("one"));
+    let s = shared.clone();
+    let next = c.vcx.cx.add_window(move |window, cx| MainView::new(WindowModel::new(s, WindowKind::Viewer), None, window, cx));
+    c.view = next.root(&mut c.vcx.cx).unwrap();
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, false, true]);
+}
+
+/// Labels changed elsewhere while the conversation was on its way are asked for.
+#[gpui::test]
+fn src_11_a_label_changed_elsewhere_meanwhile_arrives(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    // Gmail's answer for the conversation is from before this, and no history says it.
+    c.w.mock("a").with(|s| s.messages.get_mut("one-m").unwrap().labels.remove("UNREAD"));
+    c.keys("s");
+    c.settle();
+    c.until("the label", |c| !c.w.integ.hub.triage.lock().unwrap().inbox.message(&fini_triage::MessageKey { account: AccountId::new("a"), message: MessageId::new("one-m") }).unwrap().is_unread());
+    assert_eq!(c.at_gmail("STARRED"), [false, true, false]);
+}
+
+/// The change and its row are in the store before the outbox has it (D242).
+#[gpui::test]
+fn src_11_a_change_to_a_result_is_kept_by_a_quit(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    c.keys("e");
+    let waits = |c: &mut Commands| c.view.read_with(c.vcx, |v, _| !v.model.shared.borrow().when_here.is_empty());
+    let until = Instant::now() + Duration::from_secs(15);
+    while c.w.integ.hub.taking.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until);
+        c.pass();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The window alone: no pass hands it over.
+    while waits(&mut c) {
+        assert!(Instant::now() < until);
+        c.window();
+    }
+    assert!(c.w.integ.hub.finish_waiting(Instant::now() + Duration::from_secs(5)));
+    let (store, a) = (c.w.stores["a"].clone(), AccountId::new("a"));
+    assert!(fini_sync::SyncStore::message(&*store, &a, "one-m").unwrap().is_some());
+    let list = fini_sync::SyncStore::saved_state(&*store, &a, "triage.waiting").unwrap().expect("a list");
+    assert!(String::from_utf8(list).unwrap().contains("one-m"));
+}
+
+#[gpui::test]
+fn src_11_a_local_only_account_gets_no_fini_label_from_a_result(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| w.integ.hub.triage.lock().unwrap().inbox.account_mut(&AccountId::new("a")).unwrap().account.state_storage = fini_core::StateStorage::LocalOnly);
+    c.w.mock("a").clear_requests();
+    c.on(1);
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.classify.marketing", None, win, cx));
+    c.on(2);
+    c.keys("e");
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, true, false]);
+    assert!(!c.w.mock("a").requests().iter().any(|r| r.body.contains("Fini/")));
+    assert!(c.w.mock("a").labels_of("one-m").iter().all(|l| ["INBOX", "UNREAD"].contains(&l.as_str())));
+}
+
+/// A reply to "one" is written and sent with Send and Done.
+fn send_and_done(c: &mut Commands) -> fini_app::compose::EngineRef {
+    c.on(1);
+    let t = ThreadId::new("one");
+    wait(&c.view, c.vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&t));
+    c.keys("r");
+    wait(&c.view, c.vcx, "the reply", |v| v.model.compose.is_some());
+    let shared = c.view.read_with(c.vcx, |v, _| v.model.shared.clone());
+    let eng = fini_app::compose::engine(&shared);
+    // The reply waits for the source of what it answers.
+    for _ in 0..3 {
+        c.view.update(c.vcx, |v, _| v.model.run("fini.compose.tick"));
+        integration::runtime::runtime().block_on(fini_app::compose::pump(&eng));
+        fini_app::compose::fill_arrived(&shared, &eng);
+    }
+    c.vcx.simulate_input("Thanks");
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.send_and_done", None, win, cx));
+    c.vcx.run_until_parked();
+    assert_eq!(eng.borrow().sends.len(), 1, "in its hold at once: {:?}", c.said());
+    eng
+}
+
+#[gpui::test]
+fn src_11_send_and_done_on_a_result_that_never_synced_does_both(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    let eng = send_and_done(&mut c);
+    let at_once = c.said();
+    assert!(at_once.len() == 1 && at_once[0] != "Downloading…", "the countdown: {at_once:?}");
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true, false, true]);
+    assert_eq!(eng.borrow().sends[0].done_thread.as_deref(), Some("one"));
+    assert!(!c.said().iter().any(|s| s.contains("Done")), "the countdown stays: {:?}", c.said());
+    // One undo takes both back.
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.undo", None, win, cx));
+    c.settle();
+    assert!(eng.borrow().sends.is_empty());
+    assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+#[gpui::test]
+fn src_11_undo_send_before_the_conversation_is_here_takes_the_done_too(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    let eng = send_and_done(&mut c);
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.undo_send", None, win, cx));
+    assert!(eng.borrow().sends.is_empty());
+    c.settle();
+    (0..5).for_each(|_| c.window());
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+/// Taken out of the Outbox by hand before its conversation is here: no Done.
+fn taken_out(cx: &mut TestAppContext, choice: &str) {
+    let mut c = commands(cx);
+    let eng = send_and_done(&mut c);
+    let key = eng.borrow().sends[0].key.clone();
+    eng.borrow_mut().outbox_action(&key, choice);
+    assert!(eng.borrow().sends.is_empty());
+    c.settle();
+    (0..5).for_each(|_| c.window());
+    c.settle();
+    assert_eq!(c.at_gmail("INBOX"), [true; 3], "{choice}");
+}
+
+#[gpui::test]
+fn src_11_a_message_edited_from_the_outbox_has_no_done(cx: &mut TestAppContext) {
+    taken_out(cx, "edit");
+}
+
+#[gpui::test]
+fn src_11_a_message_discarded_from_the_outbox_has_no_done(cx: &mut TestAppContext) {
+    taken_out(cx, "discard");
+}
+
+#[gpui::test]
+fn src_11_send_and_done_sends_when_the_conversation_can_not_be_had(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    let t = ThreadId::new("one");
+    wait(&c.view, c.vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&t));
+    c.fail("one", 500);
+    let eng = send_and_done(&mut c);
+    c.settle();
+    assert!(!c.said().iter().any(|s| s == NOT_LOADED || s.contains("Done")), "{:?}", c.said());
+    assert_eq!(eng.borrow().sends.len(), 1, "the message goes its way");
+    assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+// ---- Move to Inbox out of Trash and Spam (D248) --------------------------
+
+/// A synced conversation of two, "old-m" and "new-m", with these labels at Gmail
+/// by now, and a window on `view`.
+fn moved_elsewhere<'a>(cx: &'a mut TestAppContext, old: &[&str], new: &[&str], view: View) -> Commands<'a> {
+    let mut w = World::new(&["a"]);
+    integration::runtime::install(w.integ.hub.clone());
+    w.mock("a").with(|s| {
+        for (id, date) in [("old-m", 1_000), ("new-m", 5_000)] {
+            s.messages.insert(id.into(), message(id, "conv", date, &["INBOX"]));
+        }
+    });
+    let rt = integration::runtime::runtime();
+    (0..5).for_each(|i| rt.block_on(w.integ.tick(i)));
+    w.mock("a").with(|s| {
+        for (id, labels) in [("old-m", old), ("new-m", new)] {
+            let add: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            let remove: Vec<String> = Some("INBOX").filter(|l| !labels.contains(l)).map(Into::into).into_iter().collect();
+            s.modify(id, &add, &remove);
+        }
+    });
+    w.integ.hub.request(integration::Cmd::PollNow);
+    (5..9).for_each(|i| rt.block_on(w.integ.tick(i)));
+    let (v, vcx) = open(cx, Rc::new(w.backend()));
+    let shared = v.read_with(vcx, |v, _| v.model.shared.clone());
+    integration::mirror::mirror_shared(&w.integ.hub, &shared);
+    let mut c = Commands { w, view: v, vcx, at: 20 };
+    c.view.update(c.vcx, |v, _| v.model.go(view));
+    c.on(0);
+    c
+}
+
+/// What `cmd` makes of the two, and then its undo. The labels Fini sorts by are left out.
+fn moved_back(c: &mut Commands) -> [Vec<String>; 2] {
+    let at_gmail = |c: &Commands| ["old-m", "new-m"].map(|id| c.w.mock("a").labels_of(id).into_iter().filter(|l| ["INBOX", "SPAM", "TRASH"].contains(&l.as_str())).collect::<Vec<_>>());
+    let send = |c: &mut Commands, cmd: &str| {
+        c.view.update_in(c.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+        c.w.integ.hub.request(integration::Cmd::PollNow);
+        (0..4).for_each(|_| c.pass());
+    };
+    let before = at_gmail(c);
+    send(c, "fini.undone");
+    let after = at_gmail(c);
+    send(c, "fini.undo");
+    assert_eq!(at_gmail(c), before, "undone");
+    after
+}
+
+fn folder(name: &str) -> View {
+    View::Folder { account: AccountId::new("a"), folder: name.into() }
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_takes_a_conversation_out_of_the_trash(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &["TRASH"], &["TRASH", "SPAM"], View::AllMail);
+    assert_eq!(moved_back(&mut c), [["INBOX"], ["INBOX"]]);
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_leaves_a_deleted_message_of_a_conversation_there(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &[], &["TRASH"], View::AllMail);
+    assert_eq!(moved_back(&mut c), [["INBOX"], ["TRASH"]]);
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_in_the_trash_brings_back_what_is_there(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &["INBOX"], &["TRASH"], folder("Trash"));
+    assert!(!c.view.read_with(c.vcx, |v, _| v.model.menu_state().selection_in_inbox), "the menu item is on");
+    assert_eq!(moved_back(&mut c), [["INBOX"], ["INBOX"]]);
+}
+
+#[gpui::test]
+fn tri_24_move_to_inbox_in_spam_brings_back_what_is_there(cx: &mut TestAppContext) {
+    let mut c = moved_elsewhere(cx, &["TRASH"], &["SPAM"], folder("Spam"));
+    assert_eq!(moved_back(&mut c), [["TRASH"], ["INBOX"]]);
+}
+
+/// Move to Trash and then `back`, both waiting on this Mac: sent in one go, in order.
+fn out_of_the_trash_at_once(cx: &mut TestAppContext, back: &str) {
+    let mut c = moved_elsewhere(cx, &["INBOX"], &["INBOX"], View::AllMail);
+    c.w.mock("a").clear_requests();
+    for cmd in ["fini.trash", back] {
+        c.on(0);
+        c.view.update_in(c.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+    }
+    let sent = |c: &Commands, verb: &str| c.w.mock("a").requests().iter().filter(|r| r.method == "POST" && r.path.ends_with(verb)).count();
+    let all = |c: &Commands| ["/trash", "/untrash"].map(|v| sent(c, v));
+    assert_eq!(all(&c), [0, 0], "both wait");
+    c.w.integ.hub.request(integration::Cmd::PollNow);
+    c.until("both to be sent", |c| all(c) == [2, 2]);
+    for _ in 0..3 {
+        c.w.integ.hub.request(integration::Cmd::PollNow);
+        c.pass();
+    }
+    assert_eq!(all(&c), [2, 2], "each once");
+    for id in ["old-m", "new-m"] {
+        let now = c.w.mock("a").labels_of(id);
+        assert!(now.contains("INBOX") && !now.contains("TRASH"), "{id}: {now:?}");
+    }
+}
+
+#[gpui::test]
+fn tri_24_trash_then_move_to_inbox_sent_at_once_ends_in_the_inbox(cx: &mut TestAppContext) {
+    out_of_the_trash_at_once(cx, "fini.undone");
+}
+
+#[gpui::test]
+fn tri_24_trash_then_undo_sent_at_once_ends_in_the_inbox(cx: &mut TestAppContext) {
+    out_of_the_trash_at_once(cx, "fini.undo");
+}
+
+// ---- What is in Trash or Spam doesn't count (D249) -----------------------
+
+/// A conversation of "old-m" from Old and the newer, unread "new-m" from New, with
+/// these labels at Gmail by now. The window is on `view`, its only row chosen.
+fn two_people<'a>(cx: &'a mut TestAppContext, old: &[&str], new: &[&str], view: View) -> Commands<'a> {
+    let mail = |id: &str, name: &str, date: i64, labels: &[&str]| {
+        let mut m = message(id, "conv", date, labels);
+        m.raw = format!("From: {name} <{}@example.com>\r\nTo: pat@a.example\r\nSubject: From {name}\r\nMessage-ID: <{id}@example.com>\r\nDate: Mon, 4 Mar 2019 09:00:00 +0000\r\n\r\ntext\r\n", name.to_lowercase()).into_bytes();
+        m.snippet = format!("text of {id}");
+        m
+    };
+    let mut w = World::new(&["a"]);
+    integration::runtime::install(w.integ.hub.clone());
+    w.mock("a").with(|s| {
+        s.messages.insert("old-m".into(), mail("old-m", "Old", 1_000, &["INBOX"]));
+        s.messages.insert("new-m".into(), mail("new-m", "New", 5_000, &["INBOX", "UNREAD"]));
+    });
+    let rt = integration::runtime::runtime();
+    (0..5).for_each(|i| rt.block_on(w.integ.tick(i)));
+    w.mock("a").with(|s| {
+        for (id, labels) in [("old-m", old), ("new-m", new)] {
+            let add: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            let remove: Vec<String> = ["INBOX", "UNREAD"].into_iter().filter(|l| !labels.contains(l)).map(Into::into).collect();
+            s.modify(id, &add, &remove);
+        }
+    });
+    w.integ.hub.request(integration::Cmd::PollNow);
+    (5..9).for_each(|i| rt.block_on(w.integ.tick(i)));
+    let (v, vcx) = open(cx, Rc::new(w.backend()));
+    let shared = v.read_with(vcx, |v, _| v.model.shared.clone());
+    integration::mirror::mirror_shared(&w.integ.hub, &shared);
+    let mut c = Commands { w, view: v, vcx, at: 20 };
+    c.view.update(c.vcx, |v, _| v.model.go(view));
+    assert_eq!(c.view.read_with(c.vcx, |v, _| v.model.rows().len()), 1, "listed");
+    c.on(0);
+    c
+}
+
+impl Commands<'_> {
+    /// `cmd`, and what the two have at Gmail then; Fini's own labels are left out.
+    fn sent(&mut self, cmd: &str) -> [Vec<String>; 2] {
+        self.view.update_in(self.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+        self.w.integ.hub.request(integration::Cmd::PollNow);
+        (0..4).for_each(|_| self.pass());
+        self.two()
+    }
+
+    fn two(&self) -> [Vec<String>; 2] {
+        let known = ["INBOX", "SPAM", "STARRED", "TRASH", "UNREAD"];
+        ["old-m", "new-m"].map(|id| self.w.mock("a").labels_of(id).into_iter().filter(|l| known.contains(&l.as_str())).collect())
+    }
+
+    /// The name on the row, and whether it is unread.
+    fn row(&self) -> (String, bool) {
+        self.view.read_with(self.vcx, |v, _| match fini_app::inbox::present::lines(&v.model).pop() {
+            Some(fini_app::inbox::present::Line::Row(r)) => (r.sender, r.unread),
+            l => panic!("{l:?}"),
+        })
+    }
+
+    /// The message in focus in the reader, and which are open.
+    fn reader(&mut self) -> (String, Vec<bool>) {
+        (0..3).for_each(|_| self.window());
+        let states = fini_app::reader::states();
+        let s = states.iter().find(|s| !s.borrow().cards.is_empty()).expect("the reader shows it").borrow();
+        (s.cards[s.focus].id.to_string(), s.cards.iter().map(|k| k.state == fini_render::thread::CardState::Expanded).collect())
+    }
+
+    fn badge(&self) -> usize {
+        let t = self.w.integ.hub.triage.lock().unwrap();
+        t.inbox.sidebar_counts(&fini_triage::AccountFilter::All).accounts.iter().map(|(_, n)| *n as usize).sum()
+    }
+
+    /// Whom each of Reply, Reply all and Forward is about: the source's sender.
+    fn answers(&mut self) -> Vec<String> {
+        let shared = self.view.read_with(self.vcx, |v, _| v.model.shared.clone());
+        ["fini.reply", "fini.reply_all", "fini.forward"].map(|cmd| {
+            self.view.update_in(self.vcx, |v, win, cx| v.run(cmd, None, win, cx));
+            self.window();
+            let eng = fini_app::compose::engine(&shared);
+            let said = eng.borrow().composers.values().map(|k| format!("{:?}{:?} {}", k.to, k.cc, k.subject)).collect::<String>();
+            self.keys("escape");
+            self.window();
+            eng.borrow_mut().composers.clear();
+            eng.borrow_mut().parked.clear();
+            ["old", "new"].into_iter().filter(|a| said.to_lowercase().contains(a)).collect::<Vec<_>>().join("+")
+        }).to_vec()
+    }
+}
+
+#[gpui::test]
+fn tri_24_a_deleted_message_is_not_what_a_conversation_shows(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["TRASH", "UNREAD"], View::AllMail);
+    assert_eq!(c.row(), ("Old".into(), false));
+    assert_eq!(c.badge(), 0);
+    assert_eq!(c.view.read_with(c.vcx, |v, _| v.model.shared.borrow().mailbox.unread_in(&View::AllMail, &[])), 0);
+    c.view.update(c.vcx, |v, _| assert!(v.model.open_thread(&ThreadId::new("conv")), "as a notification does"));
+    assert_eq!(c.reader(), ("old-m".into(), vec![true, false]));
+    c.sent("fini.next_message");
+    assert_eq!(c.reader().0, "new-m", "it can still be reached");
+}
+
+#[gpui::test]
+fn tri_24_in_the_trash_a_conversation_shows_what_is_there(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["TRASH"], folder("Trash"));
+    assert_eq!(c.row().0, "New");
+    let copied = c.view.update(c.vcx, |v, _| fini_app::views::main::copy::senders(&mut v.model, &[ThreadId::new("conv")]));
+    assert_eq!(copied, ["new@example.com"]);
+    c.view.update(c.vcx, |v, _| v.model.focus = fini_app::views::main::model::Pane::Reader);
+    assert_eq!(c.reader(), ("new-m".into(), vec![false, true]));
+}
+
+#[gpui::test]
+fn tri_24_an_answer_is_to_the_mail_that_counts(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["SPAM"], View::AllMail);
+    assert_eq!(c.answers(), ["old"; 3]);
+}
+
+#[gpui::test]
+fn tri_24_an_answer_in_spam_is_to_the_mail_there(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["SPAM"], folder("Spam"));
+    assert_eq!(c.answers(), ["new"; 3]);
+}
+
+/// Whom Block and then Allow decide about, in `view`.
+fn decided(cx: &mut TestAppContext, view: View, who: &str) {
+    let mut c = two_people(cx, &["INBOX"], &["SPAM"], view);
+    for (cmd, blocked) in [("fini.screener.block", true), ("fini.screener.allow", false)] {
+        c.on(0);
+        c.sent(cmd);
+        let t = c.w.integ.hub.triage.lock().unwrap();
+        let of = |a: &str| t.screener.account(&AccountId::new("a")).and_then(|s| s.decision(&fini_rules::SenderKey::Address(a.into())));
+        let other = if who == "old@example.com" { "new@example.com" } else { "old@example.com" };
+        assert_eq!(of(who).map(|d| d == fini_triage::screener::Decision::Out), Some(blocked), "{cmd}");
+        assert_eq!(of(other), None, "{cmd}: not the other");
+    }
+}
+
+#[gpui::test]
+fn tri_24_a_decision_is_about_the_sender_that_counts(cx: &mut TestAppContext) {
+    decided(cx, View::AllMail, "old@example.com");
+}
+
+#[gpui::test]
+fn tri_24_a_decision_in_spam_is_about_the_sender_there(cx: &mut TestAppContext) {
+    decided(cx, folder("Spam"), "new@example.com");
+}
+
+#[gpui::test]
+fn tri_24_done_takes_inbox_off_a_deleted_message_too(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["INBOX", "TRASH"], View::AllMail);
+    let before = c.two();
+    assert_eq!(c.sent("fini.done"), [vec![], vec!["TRASH".to_string()]]);
+    assert_eq!(c.sent("fini.undo"), before);
+}
+
+#[gpui::test]
+fn tri_24_star_and_unread_go_on_what_counts_and_come_off_all(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX"], &["STARRED", "TRASH", "UNREAD"], View::AllMail);
+    c.reader();
+    assert_eq!(c.sent("fini.toggle_read"), [vec!["INBOX", "UNREAD"], vec!["STARRED", "TRASH", "UNREAD"]]);
+    assert!(c.row().1);
+    assert_eq!(c.sent("fini.toggle_read"), [vec!["INBOX"], vec!["STARRED", "TRASH"]], "read, all of it");
+    assert_eq!(c.sent("fini.undo"), [vec!["INBOX", "UNREAD"], vec!["STARRED", "TRASH", "UNREAD"]]);
+    assert_eq!(c.sent("fini.star"), [vec!["INBOX", "UNREAD"], vec!["TRASH", "UNREAD"]], "unstarred");
+    assert_eq!(c.sent("fini.star"), [vec!["INBOX", "STARRED", "UNREAD"], vec!["TRASH", "UNREAD"]]);
+}
+
+/// The row, and what Reply takes, of a result that isn't on this Mac.
+#[gpui::test]
+fn src_11_a_deleted_message_is_not_what_a_result_shows(cx: &mut TestAppContext) {
+    let mut c = commands_with(cx, |w| {
+        w.mock("a").with(|s| {
+            s.messages.insert("one-t".into(), message("one-t", "one", 9_000, &["TRASH"]));
+            s.unlisted.insert("one-t".into());
+        });
+    });
+    // `commands_with` has seen it in its place by the older message's date.
+    c.on(1);
+    let shared = c.view.read_with(c.vcx, |v, _| v.model.shared.clone());
+    c.until("the conversation", |_| fini_app::reader::fetched(&shared, &ThreadId::new("one")).is_some());
+    assert_eq!(fini_app::reader::fetched(&shared, &ThreadId::new("one")).unwrap().id, MessageId::new("one-m"));
+}
+
+/// Both labels on the whole conversation: listed in the inbox, and Move to Inbox takes it out of Trash.
+#[gpui::test]
+fn tri_24_a_deleted_conversation_with_inbox_is_listed_and_can_be_taken_out(cx: &mut TestAppContext) {
+    let mut c = two_people(cx, &["INBOX", "TRASH"], &["INBOX", "TRASH"], View::AllMail);
+    let list = |c: &Commands| c.view.read_with(c.vcx, |v, _| {
+        let s = v.model.shared.borrow();
+        [View::Inbox, View::Other].iter().any(|l| s.mailbox.belongs(l, &ThreadId::new("conv")))
+    });
+    let off = |c: &Commands| c.view.read_with(c.vcx, |v, _| v.model.menu_state().selection_in_inbox);
+    assert!(list(&c) && !off(&c), "listed, and the menu item is on");
+    assert_eq!(c.sent("fini.undone"), [["INBOX"], ["INBOX"]]);
+    assert!(list(&c) && off(&c));
+}
+
+/// A deleted message with INBOX keeps a conversation neither in the inbox nor on the badge.
+#[gpui::test]
+fn tri_24_a_deleted_message_keeps_nothing_in_the_inbox(cx: &mut TestAppContext) {
+    let c = two_people(cx, &["UNREAD"], &["INBOX", "TRASH", "UNREAD"], View::AllMail);
+    c.view.read_with(c.vcx, |v, _| {
+        let s = v.model.shared.borrow();
+        let id = ThreadId::new("conv");
+        assert!(!s.mailbox.in_inbox(&id) && s.mailbox.class(&id).is_none());
+        assert!(![View::Inbox, View::Other, View::Screener].iter().any(|l| s.mailbox.belongs(l, &id)));
+    });
+    assert_eq!(c.badge(), 0);
 }

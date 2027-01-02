@@ -50,6 +50,15 @@ impl Message {
     pub fn in_inbox(&self) -> bool {
         self.labels.contains(&Label::Inbox)
     }
+    /// The account sent it: its provider says so, not the From line, which
+    /// anyone can write. What was decided about a sender is not for it (D243).
+    pub fn is_sent(&self) -> bool {
+        self.labels.contains(&Label::Sent)
+    }
+    /// It is in Trash or Spam.
+    pub fn is_away(&self) -> bool {
+        self.labels.contains(&Label::Trash) || self.labels.contains(&Label::Spam)
+    }
     pub fn is_starred(&self) -> bool {
         self.labels.contains(&Label::Starred)
     }
@@ -72,6 +81,45 @@ impl Message {
             history_id: None,
         }
     }
+}
+
+/// The messages of a conversation that count: those not in Trash or Spam
+/// (`away`), or all of them if all are there (decisions.md D248).
+pub fn that_count<T>(mut mail: Vec<T>, away: impl Fn(&T) -> bool) -> Vec<T> {
+    if !mail.iter().all(&away) {
+        mail.retain(|m| !away(m));
+    }
+    mail
+}
+
+/// Which messages of a conversation count (decisions.md D249): as
+/// [`that_count`]. In the view of Trash or Spam (`there`) those with its label.
+pub struct Counts {
+    all_away: bool,
+    there: Option<Label>,
+}
+
+impl Counts {
+    pub fn of<'a>(mail: impl IntoIterator<Item = &'a Message>, there: Option<Label>) -> Counts {
+        let (mut all_away, mut any_there) = (true, false);
+        for m in mail {
+            all_away &= m.is_away();
+            any_there |= there.as_ref().is_some_and(|l| m.labels.contains(l));
+        }
+        Counts { all_away, there: there.filter(|_| any_there) }
+    }
+
+    pub fn has(&self, m: &Message) -> bool {
+        self.there.as_ref().map_or(self.all_away || !m.is_away(), |l| m.labels.contains(l))
+    }
+}
+
+/// The message of a conversation, its drafts left out, whose sender a command
+/// about a sender means (decisions.md D243): the newest the account did not
+/// send, one from an address of the user (`own`) only if there is no other.
+/// `None` when the user wrote all of it.
+pub fn sender_mail<'a>(mail: impl IntoIterator<Item = &'a Message>, own: impl Fn(&str) -> bool) -> Option<&'a Message> {
+    mail.into_iter().filter(|m| !m.is_sent()).max_by_key(|m| (!own(m.from.email.trim()), m.date_ms))
 }
 
 /// A thread: the unit every view lists (03).

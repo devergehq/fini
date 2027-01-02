@@ -263,6 +263,8 @@ impl ComposeEngine {
         c.saving = old.saving;
         // That version began with the same words.
         c.warnings.extend(old.warnings.into_iter().filter(|w| w == super::back::WORDS_ONLY));
+        // It answers the same mail, and another program drops Fini's note.
+        c.unconfirmed = c.unconfirmed.or(old.unconfirmed);
         if let Some(d) = c.draft_id.clone() {
             self.wanted(&c.account, &d);
         }

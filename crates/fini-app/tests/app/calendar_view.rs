@@ -48,6 +48,30 @@ pub(super) fn window(cx: &mut TestAppContext, shared: SharedRef, scene: &'static
     Win { vcx, shared, view, ui: None }
 }
 
+/// Wait until the calendar's reads, its answers and its days are done beside the
+/// window, however busy the Mac is. The next pass of the loop takes them.
+pub(crate) fn work_done() {
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    while fini_app::integration::runtime::calendar_at_work() {
+        assert!(std::time::Instant::now() < limit, "the calendar's work beside the window was not done after 5 s");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Work that panics is not waited for, and work that is out is.
+#[test]
+fn win_27_calendar_work_that_panics_is_over() {
+    use fini_app::integration::runtime::{calendar_at_work, spawn_calendar};
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    spawn_calendar(async move {
+        let _ = wait.await;
+        panic!("on purpose");
+    });
+    assert!(calendar_at_work());
+    go.send(()).unwrap();
+    work_done();
+}
+
 impl Win {
     pub(super) fn at(&mut self, sel: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.vcx.debug_bounds(Box::leak(sel.to_string().into_boxed_str()))
@@ -80,7 +104,7 @@ impl Win {
         if self.ui.is_some() {
             for _ in 0..10 {
                 self.pass();
-                std::thread::sleep(Duration::from_millis(5));
+                work_done();
                 self.vcx.executor().advance_clock(Duration::from_millis(60));
                 self.vcx.run_until_parked();
             }

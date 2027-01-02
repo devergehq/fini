@@ -11,6 +11,7 @@
 //! shell's own handling runs unchanged.
 
 pub mod present;
+pub mod when_here;
 
 use crate::areas::Area;
 use crate::integration::engine::{key_for, Cmd, Hub};
@@ -19,9 +20,10 @@ use crate::state::mailbox::View;
 use crate::state::toast::{Toast, Undoes};
 use crate::views::main::model::WindowModel;
 use fini_core::class::MailClass;
+use fini_core::label::Label;
 use fini_core::triage::TriageAction;
 use fini_triage::{MessageKey, ThreadKey, Triage};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 #[derive(Default)]
 pub struct InboxArea {}
@@ -61,8 +63,8 @@ fn now_ms(w: &WindowModel) -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn sender_of(t: &Triage, k: &ThreadKey) -> Option<fini_rules::SenderKey> {
-    let m = t.inbox.latest_message(k)?;
+fn sender_of(t: &Triage, k: &ThreadKey, there: Option<&Label>) -> Option<fini_rules::SenderKey> {
+    let m = t.inbox.sender_mail_in(k, there)?;
     t.inbox.meta(&MessageKey { account: k.account.clone(), message: m.id.clone() }).map(|x| x.sender_key.clone())
 }
 
@@ -103,6 +105,9 @@ pub fn triage_is_newest(w: &WindowModel) -> bool {
 
 /// The Edit menu's Undo title: what `U` undoes (REQ-MNU-06).
 pub fn undo_title(w: &WindowModel) -> String {
+    if w.shared.borrow().when_here.newest(w).is_some() {
+        return crate::state::mailbox::undo_title_of(None);
+    }
     if triage_is_newest(w) {
         if let Some(hub) = live_hub() {
             return crate::state::mailbox::undo_title_of(hub.triage.lock().unwrap().peek_undo());
@@ -120,21 +125,40 @@ pub fn redo_title(w: &WindowModel) -> Option<String> {
     }
 }
 
+/// Move to Inbox as pressed in `view`: Trash and Spam bring back what is
+/// there (decisions.md D248).
+pub fn to_inbox(view: &View) -> TriageAction {
+    view.there().map_or(TriageAction::MoveToInbox, TriageAction::MoveToInboxFrom)
+}
+
+/// The commands that act on conversations.
+const ON_THREADS: [&str; 17] = [
+    "fini.done", "fini.undone", "fini.star", "fini.mute", "fini.toggle_read", "fini.trash", "fini.spam", "fini.classify.critical",
+    "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
+    "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
+];
+
 /// Run a triage command against the hub. Returns `None` when the command is
 /// not one of the triage loop's.
 pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) -> Option<bool> {
     if w.view == View::Allowed && cmd.starts_with("fini.screener.") {
         return Some(run_allowed(hub, w, cmd));
     }
-    let now = now_ms(w);
     let targets = w.targets();
-    let mut t = hub.triage.lock().unwrap();
+    if ON_THREADS.contains(&cmd) && when_here::wait_for(hub, w, cmd, arg, &targets) {
+        return Some(true);
+    }
+    let t = hub.triage.lock().unwrap();
     let keys: Vec<ThreadKey> = targets.iter().filter_map(|id| key_for(&t, id)).collect();
-    const ON_THREADS: [&str; 17] = [
-        "fini.done", "fini.undone", "fini.star", "fini.mute", "fini.toggle_read", "fini.trash", "fini.spam", "fini.classify.critical",
-        "fini.classify.important", "fini.classify.notification", "fini.classify.marketing", "fini.classify.sender",
-        "fini.screener.allow", "fini.screener.block", "fini.screener.allow_notifications", "fini.screener.allow_marketing", "fini.screener.unblock",
-    ];
+    let view = w.view.clone();
+    run_on(hub, w, t, &keys, cmd, arg, &view, false)
+}
+
+/// [`run_triage`] on `keys`, as pressed in `view`. `later`: the person may be
+/// elsewhere by now, and what they selected there stays.
+#[allow(clippy::too_many_arguments)]
+fn run_on(hub: &Hub, w: &mut WindowModel, mut t: MutexGuard<'_, Triage>, keys: &[ThreadKey], cmd: &str, arg: Option<&str>, view: &View, later: bool) -> Option<bool> {
+    let now = now_ms(w);
     const TAKE_AWAY: [&str; 5] = ["fini.done", "fini.mute", "fini.trash", "fini.spam", "fini.screener.block"];
     if ON_THREADS.contains(&cmd) && keys.is_empty() {
         return Some(true);
@@ -149,22 +173,22 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // E follows Settings › Inbox › Done does (REQ-SET-09).
         "fini.done" => {
             let action = w.shared.borrow().settings.done_action();
-            Some(t.act(action, &keys, now))
+            Some(t.act(action, keys, now))
         }
-        "fini.undone" => Some(t.act(TriageAction::MoveToInbox, &keys, now)),
-        "fini.star" => Some(t.act(TriageAction::ToggleStar, &keys, now)),
-        "fini.mute" => Some(t.act(TriageAction::Mute, &keys, now)),
+        "fini.undone" => Some(t.act(to_inbox(view), keys, now)),
+        "fini.star" => Some(t.act(TriageAction::ToggleStar, keys, now)),
+        "fini.mute" => Some(t.act(TriageAction::Mute, keys, now)),
         // Delete and Report spam go through triage like every other change:
         // queued for Gmail, laid over stale syncs, reverted if refused.
-        "fini.trash" => Some(t.act(TriageAction::Trash, &keys, now)),
-        "fini.spam" => Some(t.act(TriageAction::Spam, &keys, now)),
+        "fini.trash" => Some(t.act(TriageAction::Trash, keys, now)),
+        "fini.spam" => Some(t.act(TriageAction::Spam, keys, now)),
         "fini.toggle_read" => {
             let unread = keys.iter().any(|k| t.inbox.is_unread(k));
-            Some(t.act(if unread { TriageAction::MarkRead } else { TriageAction::MarkUnread }, &keys, now))
+            Some(t.act(if unread { TriageAction::MarkRead } else { TriageAction::MarkUnread }, keys, now))
         }
         c if class_of_cmd(c).is_some() => {
             let class = class_of_cmd(c).unwrap();
-            Some(t.act(TriageAction::Reclassify(class), &keys, now))
+            Some(t.act(TriageAction::Reclassify(class), keys, now))
         }
         // "Always for this sender": this thread's class becomes the sender's
         // or List-Id's default (stage 3, REQ-TRI-15).
@@ -178,11 +202,14 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
         // On a blocked thread, Allow is Unblock: it replaces the
         // block with the lane and brings the sender's blocked mail back (D171).
         "fini.screener.allow" | "fini.screener.block" | "fini.screener.allow_notifications" | "fini.screener.allow_marketing" | "fini.screener.unblock" => {
-            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k)?))).collect();
-            if senders.is_empty() {
+            // In Trash and Spam the sender on the row, too (D249).
+            let there = view.there();
+            let senders: Vec<_> = keys.iter().filter_map(|k| Some((k.account.clone(), sender_of(&t, k, there.as_ref())?))).collect();
+            let block = cmd == "fini.screener.block";
+            if keys.is_empty() || block && senders.is_empty() {
                 return Some(true);
             }
-            if cmd != "fini.screener.block" {
+            if !block {
                 // The lane: P and M pick Notifications and Marketing (D138).
                 let lane = match cmd {
                     "fini.screener.allow_notifications" => Some(MailClass::Notification),
@@ -190,7 +217,11 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
                     _ => None,
                 };
                 let class = lane.or_else(|| arg.and_then(|a| MailClass::ALL.into_iter().find(|c| c.short_name().eq_ignore_ascii_case(a)))).unwrap_or(MailClass::Important);
-                Some(t.screen_in_threads(&keys, class, now))
+                Some(match &there {
+                    Some(l) => t.screen_in_threads_there(keys, l, class, now),
+                    None if *view == View::ScreenedOut => t.unblock_threads(keys, class, now),
+                    None => t.screen_in_threads(keys, class, now),
+                })
             } else {
                 Some(t.screen_out_all(&senders, now))
             }
@@ -209,10 +240,10 @@ pub fn run_triage(hub: &Hub, w: &mut WindowModel, cmd: &str, arg: Option<&str>) 
     let Some(toast) = toast else { return Some(true) };
     w.toast = Some(toast);
     after_change(hub, w);
-    if !history {
+    if !history && !later {
         w.selection.clear();
     }
-    if taken {
+    if taken && (!later || w.focused_thread().is_some_and(|t| keys.iter().any(|k| k.thread == t))) {
         w.thread_taken();
     }
     Some(true)
@@ -340,6 +371,7 @@ pub fn mark_read_quietly(hub: &Hub, w: &WindowModel, thread: &fini_core::ids::Th
         }
     }
     drop(t);
+    hub.keep_waiting();
     hub.update_badge();
     true
 }

@@ -114,11 +114,32 @@ struct FakeGmail {
     raw_fails: Mutex<BTreeSet<String>>,
     /// When changes were asked for.
     asked: AtomicUsize,
+    /// While set, a question for changes gets no answer.
+    silent: AtomicBool,
+    /// The questions for changes without an answer yet, and the most there ever were.
+    open: AtomicUsize,
+    most_open: AtomicUsize,
     /// While not empty, a batch of several operations is refused as a whole, and each
     /// operation sent alone gets the next of these.
     answers: Mutex<VecDeque<Answer>>,
     /// Done once, while Gmail is at work on the next operations.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// One question that is open, until this is dropped.
+struct Open<'a>(&'a AtomicUsize);
+
+impl<'a> Open<'a> {
+    fn new(now: &'a AtomicUsize, most: &AtomicUsize) -> Self {
+        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        Open(now)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +272,10 @@ impl Provider for FakeGmail {
         };
         Ok(ids.iter().filter_map(row).collect())
     }
+    async fn look_up(&self, id: &str) -> ProviderResult<Option<MessageMeta>> {
+        self.check()?;
+        Ok(self.s.lock().unwrap().messages.get(id).map(|m| self.meta(id, m)))
+    }
     async fn get_raw(&self, id: &str) -> ProviderResult<Vec<u8>> {
         self.check()?;
         self.raw_order.lock().unwrap().push(id.to_string());
@@ -283,6 +308,10 @@ impl Provider for FakeGmail {
     }
     async fn changes_since(&self, c: &SyncCursor) -> ProviderResult<ChangeSet> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        let _open = Open::new(&self.open, &self.most_open);
+        while self.silent.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         assert!(!self.panics.load(Ordering::SeqCst), "{SECRET}");
         self.check()?;
         let from: u64 = c.0.parse().unwrap_or(0);
@@ -389,6 +418,8 @@ struct FakeAuth {
     flows: AtomicUsize,
     /// Set to have the next sign-in be for another account.
     other: Mutex<Option<String>>,
+    /// While set, the sign-in page stays open.
+    page: AtomicBool,
 }
 
 #[async_trait]
@@ -404,6 +435,9 @@ impl AccountAuth for FakeAuth {
     }
     async fn reauthenticate(&self) -> Result<(), ReauthError> {
         self.flows.fetch_add(1, Ordering::SeqCst);
+        while self.page.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         if let Some(why) = self.other.lock().unwrap().take() {
             return Err(ReauthError::OtherAccount(why));
         }
@@ -478,6 +512,9 @@ fn account(id: &str, short: &str) -> AccountInfo {
     AccountInfo::new(a, short, "account.1")
 }
 
+/// A pass is over when every account's turn is, however busy the Mac.
+const WHOLE: Duration = Duration::from_secs(120);
+
 impl World {
     fn new(accounts: &[(&str, &str)]) -> World {
         World::with(accounts, |_| {})
@@ -486,14 +523,14 @@ impl World {
     fn with(accounts: &[(&str, &str)], tweak: impl Fn(&mut AccountInfo)) -> World {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let notes = RecordingNotifier::default();
-        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone()));
+        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone())).with_patience(WHOLE);
         let clock = ManualClock::new(T0);
         let raw = Arc::new(fini_sync::MemoryRawCache::new());
         integ.hub.raw.install(raw.clone());
         let mut accts = vec![];
         for (id, short) in accounts {
             let gmail = Arc::new(FakeGmail::default());
-            let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
+            let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default(), page: AtomicBool::new(false) });
             let mut info = account(id, short);
             tweak(&mut info);
             let store = Arc::new(MemorySyncStore::new());
@@ -507,7 +544,7 @@ impl World {
     /// forgotten) over the same stores, raw cache and Gmail accounts.
     fn relaunch(&mut self) {
         let notes = RecordingNotifier::default();
-        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone()));
+        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(notes.clone())).with_patience(WHOLE);
         integ.hub.raw.install(self.raw.clone());
         for a in &self.accts {
             integ.add_account(a.info.clone(), a.gmail.clone(), a.store.clone(), a.auth.clone(), self.clock.clone());
@@ -566,7 +603,7 @@ impl World {
         use fini_sync::SyncStore as _;
         for _ in 0..100 {
             self.tick();
-            if self.accts.iter().all(|a| a.store.full_sync(&a.id).is_none() && a.store.cursor(&a.id).is_some()) {
+            if self.accts.iter().all(|a| a.store.full_sync(&a.id).unwrap().is_none() && a.store.cursor(&a.id).unwrap().is_some()) {
                 return;
             }
         }
@@ -866,7 +903,7 @@ fn usr_03_critical_among_300_is_in_the_top_band_and_survives_restart(cx: &mut Te
     // Restart: a new integration over the same Gmail account.
     let gmail = world.accts[0].gmail.clone();
     let mut again = World::new(&[]);
-    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
+    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default(), page: AtomicBool::new(false) });
     again.integ.add_account(account("dev", "DEV"), gmail.clone(), Arc::new(MemorySyncStore::new()), auth, again.clock.clone());
     again.tick();
     let mut w = viewer(&again.hub());
@@ -1359,47 +1396,114 @@ fn integration_new_mail_posts_notifications_per_class_policy() {
 
 // ───────────────────── REQ-SET-21, REQ-TRI-42 (app wiring) ─────────────────────
 
-/// Settings › General › Check for new mail reaches every account's sync and
-/// rules while the window is hidden (focused, the 30 s focus poll is sooner),
-/// is re-applied when it changes, carries over to an
-/// account added later, and Manually stops scheduled polls (REQ-SET-21).
-#[test]
-fn set_21_app_applies_settings_poll_interval_to_every_account_focused_or_not() {
-    let _shared = timing_shared();
-    use fini_app::integration::engine::MANUAL_POLL_MS;
-    use fini_app::integration::runtime::apply_settings;
-    use fini_app::settings::Settings;
-    let mut w = World::new(&[("dev", "DEV"), ("me", "ME")]);
-    let mut s = Settings::default();
-    s.set("general.sync_interval_secs", serde_json::json!(120)).unwrap();
-    apply_settings(&w.hub(), &s);
-    w.tick();
-    assert_eq!(w.integ.poll_interval_ms(), Some(120_000));
-    for (id, l) in w.integ.accounts.iter_mut() {
-        // Focused, the 30 s focus poll is sooner (REQ-PRV-12); hidden or
-        // closed, the chosen interval rules.
-        assert_eq!(l.sync.poll_interval_ms(), 30_000, "{id:?} focused");
-        l.sync.set_focused(false);
-        assert_eq!(l.sync.poll_interval_ms(), 120_000, "{id:?} hidden: the chosen interval");
+/// One pass a second, as the app's loop makes them, for `secs`; when each account was
+/// asked for new mail.
+fn asked_at(w: &mut World, account: &str, secs: u64) -> Vec<u64> {
+    let mut at = vec![];
+    for s in 1..=secs {
+        let before = w.gmail(account).asked.load(Ordering::SeqCst);
+        w.clock.advance(1_000);
+        let now = w.clock_ms();
+        w.rt.block_on(w.integ.tick(now));
+        if w.gmail(account).asked.load(Ordering::SeqCst) > before {
+            at.push(s);
+        }
     }
-    // A change is re-applied.
-    s.set("general.sync_interval_secs", serde_json::json!(300)).unwrap();
-    apply_settings(&w.hub(), &s);
-    w.tick();
-    assert!(w.integ.accounts.values().all(|l| l.sync.poll_interval_ms() == 300_000), "hidden accounts");
-    // An account added afterwards syncs at the same interval.
+    at
+}
+
+fn choose(w: &World, secs: u32) {
+    let mut s = fini_app::settings::Settings::default();
+    s.set("general.sync_interval_secs", serde_json::json!(secs)).unwrap();
+    integration::runtime::apply_settings(&w.hub(), &s);
+}
+
+/// "Check for new mail": the app asks at the interval that was chosen, for every account,
+/// also one added later. Manually asks only on Refresh (REQ-SET-21, D247).
+#[test]
+fn set_21_the_app_asks_for_new_mail_at_the_chosen_interval() {
+    let _shared = timing_shared();
+    for secs in [30u32, 60, 120, 300] {
+        let mut w = World::new(&[("dev", "DEV"), ("me", "ME")]);
+        choose(&w, secs);
+        assert!(!asked_at(&mut w, "dev", 40).is_empty(), "{secs}: the first question after the start");
+        let of = |w: &mut World, a| {
+            let at = asked_at(w, a, 3 * secs as u64 + 5);
+            at.windows(2).map(|p| p[1] - p[0]).collect::<Vec<_>>()
+        };
+        for a in ["dev", "me"] {
+            let gaps = of(&mut w, a);
+            assert!(gaps.len() >= 2 && gaps.iter().all(|g| *g == secs as u64), "{a} at {secs} s: {gaps:?}");
+        }
+    }
+    // Manually, with an account that is connected after the choice.
+    let mut w = World::new(&[("dev", "DEV")]);
+    choose(&w, 0);
+    asked_at(&mut w, "dev", 40);
     let gmail = Arc::new(FakeGmail::default());
-    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default() });
-    w.integ.add_account(account("new", "NEW"), gmail, Arc::new(MemorySyncStore::new()), auth, w.clock.clone());
-    let n = w.integ.accounts.get_mut(&AccountId::new("new")).unwrap();
-    n.sync.set_focused(false);
-    assert_eq!(n.sync.poll_interval_ms(), 300_000);
-    // Manually: no scheduled poll.
-    s.set("general.sync_interval_secs", serde_json::json!(0)).unwrap();
-    apply_settings(&w.hub(), &s);
-    w.tick();
-    assert_eq!(w.integ.poll_interval_ms(), None);
-    assert!(w.integ.accounts.values().all(|l| l.sync.poll_interval_ms() == MANUAL_POLL_MS));
+    let auth = Arc::new(FakeAuth { gmail: gmail.clone(), flows: AtomicUsize::new(0), other: Mutex::default(), page: AtomicBool::new(false) });
+    let (info, store) = (account("new", "NEW"), Arc::new(MemorySyncStore::new()));
+    w.integ.add_account(info.clone(), gmail.clone(), store.clone(), auth.clone(), w.clock.clone());
+    w.accts.push(Acct { id: AccountId::new("new"), gmail, auth, store, info });
+    w.deliver("new", "first", MailClass::Important);
+    asked_at(&mut w, "new", 40);
+    assert!(row_ids(&viewer(&w.hub())).contains(&"th-first".to_string()), "it loads without a Refresh");
+    w.deliver("new", "later", MailClass::Important);
+    assert_eq!(asked_at(&mut w, "new", 1_000), [0u64; 0]);
+    w.hub().request(integration::Cmd::PollNow);
+    assert_eq!(asked_at(&mut w, "new", 100), [1], "Refresh");
+    assert!(row_ids(&viewer(&w.hub())).contains(&"th-later".to_string()));
+    w.hub().request(integration::Cmd::PollAccount(AccountId::new("dev")));
+    assert_eq!(asked_at(&mut w, "dev", 100), [1], "one account");
+    integration::runtime::uninstall();
+}
+
+/// Under Manually a Done and Fini's own class still reach Gmail within 30 s, no new mail is
+/// asked for with them, and a stale answer to the next Refresh does not undo the Done.
+#[test]
+fn set_21_changes_reach_gmail_manually_too() {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("dev", "DEV")]);
+    choose(&w, 0);
+    w.deliver("dev", "a", MailClass::Important);
+    asked_at(&mut w, "dev", 70);
+    assert!(w.gmail("dev").label_names("a").iter().any(|n| n.starts_with("Fini/")), "sorted: {:?}", w.gmail("dev").label_names("a"));
+    let hub = w.hub();
+    let mut v = viewer(&hub);
+    put_cursor_on(&mut v, "th-a");
+    assert!(v.run("fini.trash"));
+    let mut took = 0;
+    while ops_adding(w.gmail("dev"), "a", "TRASH") == 0 {
+        assert_eq!(asked_at(&mut w, "dev", 1), [0u64; 0], "sending asks for no mail");
+        took += 1;
+        assert!(took <= 31, "the change waits");
+    }
+    println!("Manually: the change reached Gmail after {took} s");
+    asked_at(&mut w, "dev", 200);
+    stale_echo(w.gmail("dev"), "a", "TRASH");
+    hub.request(integration::Cmd::PollNow);
+    asked_at(&mut w, "dev", 1);
+    assert!(!row_ids(&viewer(&hub)).contains(&"th-a".to_string()), "a stale answer does not bring it back");
+    integration::runtime::uninstall();
+}
+
+/// A snooze that has ended goes to Gmail within 30 s, without a Refresh.
+#[test]
+fn set_21_the_end_of_a_snooze_reaches_gmail_manually_too() {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("dev", "DEV")]);
+    choose(&w, 0);
+    w.deliver("dev", "a", MailClass::Important);
+    asked_at(&mut w, "dev", 70);
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: "th-a".into() };
+    let now = w.clock_ms();
+    w.hub().triage.lock().unwrap().act(TriageAction::Snooze { until_ms: now + 100_000 }, std::slice::from_ref(&k), now);
+    assert_eq!(asked_at(&mut w, "dev", 99), [0u64; 0]);
+    assert!(!w.gmail("dev").label_names("a").contains("INBOX"), "snoozed in Gmail");
+    assert_eq!(w.hub().triage.lock().unwrap().wake_snoozed(now + 100_000).len(), 1);
+    assert_eq!(asked_at(&mut w, "dev", 31), [0u64; 0]);
+    assert!(w.gmail("dev").label_names("a").contains("INBOX"), "back in Gmail");
+    integration::runtime::uninstall();
 }
 
 /// A Critical fixture arriving at sync posts one platform notification with
@@ -2152,7 +2256,7 @@ fn rdr_29_opened_message_stays_read_through_a_stale_sync_and_is_sent_once(cx: &m
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.remove.iter().any(|l| l == "UNREAD")).count()
+        store.outbox(&AccountId::new("dev")).unwrap().iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.remove.iter().any(|l| l == "UNREAD")).count()
     };
     assert_eq!(queued, 1, "exactly one modify queued for the opened message");
     world.tick();
@@ -2381,7 +2485,7 @@ fn tri_trash_reaches_gmail_and_a_stale_sync_does_not_resurrect_it() {
     let queued = {
         use fini_sync::SyncStore;
         let store = &world.accts[0].store;
-        store.outbox(&AccountId::new("dev")).iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.add.iter().any(|l| l == "TRASH")).count()
+        store.outbox(&AccountId::new("dev")).unwrap().iter().filter(|e| e.queued.op.message_ids.iter().any(|m| m == "a") && e.queued.op.add.iter().any(|l| l == "TRASH")).count()
     };
     assert_eq!(queued, 1, "one trash queued for Gmail");
     world.tick();
@@ -3153,7 +3257,7 @@ fn tri_47_block_allow_and_always_for_this_sender_survive_a_relaunch() {
 /// The labels the saved row of message `id` holds, as they are written there.
 fn saved_row(world: &World, id: &str) -> Vec<String> {
     use fini_sync::SyncStore;
-    world.accts[0].store.message(&AccountId::new("me"), id).unwrap().mailboxes.iter().map(|l| l.to_string()).collect()
+    world.accts[0].store.message(&AccountId::new("me"), id).unwrap().unwrap().mailboxes.iter().map(|l| l.to_string()).collect()
 }
 
 /// More syncs than a change made here is laid over what Gmail reports.
@@ -3328,14 +3432,14 @@ fn tri_48_rows_hold_the_labels_id_once_gmail_gave_one() {
     world.tick();
     let me = AccountId::new("me");
     let name = "Fini/Screened Out".to_string();
-    let id = world.accts[0].store.label_names(&me).into_iter().find(|(_, n)| *n == name).unwrap().0;
+    let id = world.accts[0].store.label_names(&me).unwrap().into_iter().find(|(_, n)| *n == name).unwrap().0;
     let has = |world: &World| (saved_row(world, "b1").contains(&id), saved_row(world, "b1").contains(&name));
     assert_eq!(has(&world), (true, false));
 
     let store = world.accts[0].store.clone();
     let mark = "rows/names-checked";
     let by_name = || {
-        let mut row = store.message(&me, "b1").unwrap();
+        let mut row = store.message(&me, "b1").unwrap().unwrap();
         row.mailboxes.remove(&id);
         row.mailboxes.insert(name.clone()).unwrap();
         store.put_message(&me, row);
@@ -3377,14 +3481,14 @@ fn tri_48_a_block_label_taken_off_elsewhere_leaves_blocked_here() {
         let me = AccountId::new("me");
         let out = "Fini/Screened Out".to_string();
         let store = world.accts[0].store.clone();
-        let name_of = |l: &String| store.label_names(&me).get(l).cloned().unwrap_or_else(|| l.clone());
+        let name_of = |l: &String| store.label_names(&me).unwrap().get(l).cloned().unwrap_or_else(|| l.clone());
         for (id, class) in [("n1", "Fini/Notification"), ("i1", "Fini/Important")] {
             assert_eq!(listed_in(&world.hub(), &format!("th-{id}")), vec![View::ScreenedOut]);
             let classes: Vec<_> = saved_row(&world, id).iter().map(name_of).filter(|n| ["Fini/Critical", "Fini/Important", "Fini/Notification", "Fini/Marketing"].contains(&n.as_str())).collect();
             assert_eq!(classes, [class], "{id}");
             if by_name {
-                let lid = store.label_names(&me).into_iter().find(|(_, n)| *n == out).unwrap().0;
-                let mut row = store.message(&me, id).unwrap();
+                let lid = store.label_names(&me).unwrap().into_iter().find(|(_, n)| *n == out).unwrap().0;
+                let mut row = store.message(&me, id).unwrap().unwrap();
                 assert!(row.mailboxes.remove(&lid));
                 row.mailboxes.insert(out.clone()).unwrap();
                 store.put_message(&me, row);
@@ -3613,10 +3717,12 @@ fn tri_47_an_action_saves_only_the_local_only_labels_it_changed() {
     w.go(View::Notifications);
     put_cursor_on(&mut w, "th-l1");
     w.run("fini.mute");
+    assert!(hub.finish_waiting(std::time::Instant::now() + std::time::Duration::from_secs(10)));
     let after = all_saved(&world);
     let changed: Vec<&String> = after.iter().filter(|(k, v)| before.get(*k) != Some(v)).map(|(k, _)| k).collect();
-    assert_eq!(changed, ["triage.labels:l1"], "one message's record, and no decision");
-    assert_eq!(after.len(), before.len());
+    // The list is what waits for Gmail: the mail leaves the inbox there (D242).
+    assert_eq!(changed, ["triage.labels:l1", "triage.waiting"], "one message's record, and no decision");
+    assert_eq!(after.len(), before.len() + 1);
     integration::runtime::uninstall();
 }
 
@@ -5500,7 +5606,7 @@ fn a_store_without_its_mail_removes_nothing_from_the_window() {
     let mut w = viewer(&hub);
     w.go(View::Important);
     let id = AccountId::new("dev");
-    for m in world.accts[0].store.messages(&id) {
+    for m in world.accts[0].store.messages(&id).unwrap().messages {
         world.accts[0].store.remove_message(&id, &m.provider_message_id);
     }
     world.tick();
@@ -5614,6 +5720,67 @@ fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
     }
     world.tick();
     assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
+}
+
+/// A notification goes when the message it shows goes to Trash or Spam, here or
+/// elsewhere, and stays for any other; Undo posts nothing (D249).
+#[test]
+fn tri_42_a_notification_goes_with_the_message_it_shows() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("me", "ME")]);
+    world.tick();
+    for id in ["a", "b", "c", "d"] {
+        world.deliver("me", id, MailClass::Important);
+    }
+    world.tick();
+    let shown = |w: &World| w.notes.0.lock().unwrap().iter().map(|n| n.message.to_string()).collect::<BTreeSet<_>>();
+    let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(shown(&world), ids(&["a", "b", "c", "d"]));
+    world.elsewhere("a", &["TRASH"], &["INBOX"]);
+    world.elsewhere("b", &["SPAM"], &["INBOX"]);
+    world.elsewhere("c", &[], &["INBOX", "UNREAD"]);
+    world.tick();
+    assert_eq!(shown(&world), ids(&["c", "d"]), "not one that is Done or read");
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    put_cursor_on(&mut w, "th-d");
+    assert!(w.run("fini.trash"));
+    world.tick();
+    assert_eq!(shown(&world), ids(&["c"]));
+    assert!(w.run("fini.undo"));
+    world.tick();
+    assert_eq!(shown(&world), ids(&["c"]));
+    integration::runtime::uninstall();
+}
+
+/// Two messages come in one turn. The other one goes to Trash while the first is
+/// announced: it is not announced any more (D245).
+#[test]
+fn tri_42_mail_put_in_trash_during_its_turn_is_not_announced() {
+    use fini_app::integration::engine::Notifier;
+    use fini_triage::{NotificationRequest, ThreadKey};
+    #[derive(Clone, Default)]
+    struct Trashing(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<String>>>);
+    impl Notifier for Trashing {
+        fn post(&mut self, n: &NotificationRequest) {
+            self.1.lock().unwrap().push(n.message.to_string());
+            let other = if n.message.as_str() == "a" { "b" } else { "a" };
+            let k = ThreadKey { account: n.thread.account.clone(), thread: fini_core::ids::ThreadId::new(format!("th-{other}")) };
+            let hub = self.0.lock().unwrap().clone().unwrap();
+            hub.triage.try_lock().expect("free while a notification is posted").act(TriageAction::Trash, &[k], 0);
+        }
+        fn withdraw(&mut self, _: &ThreadKey) {}
+    }
+    let _shared = timing_shared();
+    let mut world = World::connected();
+    let seen = Trashing::default();
+    world.integ = std::mem::replace(&mut world.integ, Integration::new(Triage::with_defaults())).with_notifier(Box::new(seen.clone()));
+    *seen.0.lock().unwrap() = Some(world.hub());
+    world.deliver("dev", "a", MailClass::Important);
+    world.deliver("dev", "b", MailClass::Important);
+    world.tick();
+    assert!(world.listed("a") && world.listed("b"));
+    assert_eq!(seen.1.lock().unwrap().len(), 1, "{:?}", seen.1);
 }
 
 // ───────────────────────── where an account's labels are kept, changed in Settings (REQ-TRI-47, D207) ─────────────────────────
@@ -6736,7 +6903,7 @@ fn tri_24_a_refusal_is_said_once_while_the_outbox_cannot_be_saved() {
         let mut world = World::quiet(&["a", "b"]);
         world.refuse("STARRED");
         world.act("a", TriageAction::ToggleStar);
-        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).len();
+        let saved = |w: &World| w.accts[0].store.outbox(&AccountId::new("me")).unwrap().len();
         // The answer is saved; what comes after is not.
         world.accts[0].store.fail_outbox_saves(Some(1), panics);
         for pass in 0..5 {
@@ -6788,7 +6955,7 @@ fn tri_24_answers_that_cannot_be_saved_are_asked_for_again() {
         for _ in 0..12 {
             world.tick();
         }
-        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).len()), (2, 0), "panics {panics}: each said once");
+        assert_eq!((world.said().len(), world.accts[0].store.outbox(&AccountId::new("me")).unwrap().len()), (2, 0), "panics {panics}: each said once");
         for id in ["a", "b"] {
             assert_eq!((world.has(id, Label::Starred), world.has(id, Label::Inbox)), (OFF, OFF), "panics {panics}: {id}");
         }
@@ -6887,6 +7054,196 @@ fn tri_24_the_notice_of_a_refused_class_says_what_is_true() {
     world.act("a", TriageAction::Reclassify(MailClass::Marketing));
     world.tick();
     assert_eq!(world.said(), ["Couldn't apply the change to 1 thread: the server refused it (403)"]);
+    integration::runtime::uninstall();
+}
+
+impl World {
+    /// The class the user gave the thread of `id`, and the one it shows in.
+    fn class(&self, id: &str) -> (Option<MailClass>, Option<MailClass>) {
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+        (t.inbox.thread(&k).and_then(|t| t.class_override), t.inbox.thread_class(&k))
+    }
+    /// What Gmail says to the changes that wait, oldest first. A refused one is asked for
+    /// again by itself, also when it was the only one.
+    fn answers(&self, a: &[Answer]) {
+        let asked = if a == [Answer::No] { 2 } else { 1 };
+        *self.gmail("me").answers.lock().unwrap() = a.repeat(asked).into();
+    }
+}
+
+const fn given(c: MailClass) -> (Option<MailClass>, Option<MailClass>) {
+    (Some(c), Some(c))
+}
+const SORTED: (Option<MailClass>, Option<MailClass>) = (None, Some(MailClass::Important));
+
+/// A class Gmail refuses is the thread's no longer: it shows where its labels say, also when
+/// Fini was closed before the answer, and after the next launch.
+#[test]
+fn tri_24_a_refused_class_is_undone_in_the_window() {
+    let _shared = timing_shared();
+    for closed in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        assert_eq!(world.class("a"), given(MailClass::Marketing), "set-up: shown at once");
+        world.answers(&[Answer::No]);
+        if closed {
+            world.hub().save_triage();
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!(world.said().len(), 1, "set-up: refused, closed {closed}");
+        assert_eq!(world.class("a"), SORTED, "closed {closed}");
+        world.relaunch();
+        world.tick();
+        assert_eq!(world.class("a"), SORTED, "closed {closed}, after the next launch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// The disk is full when the undone class is to be saved. Fini closes then, or goes on: the
+/// class is undone all the same, and the refusal is said once in each run.
+#[test]
+fn tri_24_a_refused_class_is_undone_though_it_could_not_be_saved() {
+    let _shared = timing_shared();
+    for closed in [true, false] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        world.hub().save_triage();
+        world.answers(&[Answer::No]);
+        world.accts[0].store.fail_state_writes(Some("triage.state"));
+        world.tick();
+        assert_eq!((world.said().len(), world.class("a")), (1, SORTED), "set-up: refused, closed {closed}");
+        world.accts[0].store.fail_state_writes(None);
+        if closed {
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!((world.said().len(), world.class("a")), (1, SORTED), "closed {closed}");
+        world.relaunch();
+        world.tick();
+        assert_eq!((world.said().len(), world.class("a")), (0, SORTED), "closed {closed}, after the next launch");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Of several classes the user gave a thread, the newest that Gmail did not refuse counts,
+/// whatever it says to the others, and with a relaunch in between.
+#[test]
+fn tri_24_the_newest_class_gmail_did_not_refuse_counts() {
+    use Answer::{No, Yes};
+    let _shared = timing_shared();
+    let classes = [MailClass::Marketing, MailClass::Critical, MailClass::Notification];
+    for closed in [false, true] {
+        for n in 0..8u8 {
+            let got: Vec<Answer> = (0..3).map(|i| if n & (1 << i) == 0 { No } else { Yes }).collect();
+            let mut world = World::quiet(&["a"]);
+            for c in classes {
+                world.act("a", TriageAction::Reclassify(c));
+            }
+            world.answers(&got);
+            if closed {
+                world.hub().save_triage();
+                world.relaunch();
+            }
+            world.tick();
+            let newest = (0..3).rev().find(|i| n & (1 << i) != 0);
+            let want = newest.map_or(SORTED, |i| given(classes[i]));
+            assert_eq!(world.class("a"), want, "{n:03b}, closed {closed}");
+            world.relaunch();
+            world.tick();
+            assert_eq!(world.class("a"), want, "{n:03b}, closed {closed}, after the next launch");
+        }
+    }
+    integration::runtime::uninstall();
+}
+
+/// A class chosen while Gmail refuses an older one stays; refused as well, it goes too.
+#[test]
+fn tri_24_a_class_chosen_after_the_refused_one_was_sent_stays() {
+    let _shared = timing_shared();
+    for last in [Answer::Yes, Answer::No] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        world.answers(&[Answer::No]);
+        // Chosen while Gmail answers, and not in the outbox yet.
+        let hub = world.hub();
+        *world.gmail("me").meanwhile.lock().unwrap() = Some(Box::new(move || act(&hub, "a", TriageAction::Reclassify(MailClass::Critical))));
+        world.tick();
+        assert_eq!(world.class("a"), given(MailClass::Critical));
+        world.answers(&[last]);
+        world.tick();
+        world.tick();
+        let want = if last == Answer::Yes { given(MailClass::Critical) } else { SORTED };
+        assert_eq!(world.class("a"), want);
+    }
+    integration::runtime::uninstall();
+}
+
+/// A class the user gave before, and Gmail took, comes back as the user's.
+#[test]
+fn tri_24_a_refused_class_gives_way_to_the_users_earlier_one() {
+    let _shared = timing_shared();
+    for closed in [false, true] {
+        let mut world = World::quiet(&["a"]);
+        world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+        world.tick();
+        world.tick();
+        assert_eq!((world.waits(), world.class("a")), (0, given(MailClass::Marketing)), "set-up: taken");
+        world.act("a", TriageAction::Reclassify(MailClass::Critical));
+        world.answers(&[Answer::No]);
+        if closed {
+            world.hub().save_triage();
+            world.relaunch();
+        }
+        world.tick();
+        assert_eq!(world.class("a"), given(MailClass::Marketing), "closed {closed}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// An undo Gmail refuses leaves the class that was to be undone.
+#[test]
+fn tri_24_a_refused_undo_leaves_the_users_class() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+    world.tick();
+    world.hub().triage.lock().unwrap().undo(0);
+    world.integ.flush(world.clock_ms());
+    assert_eq!(world.class("a"), SORTED, "set-up: undone at once");
+    world.answers(&[Answer::No]);
+    world.tick();
+    assert_eq!(world.class("a"), given(MailClass::Marketing));
+    integration::runtime::uninstall();
+}
+
+/// The class of a new message in the thread is Fini's own change: refused, it leaves the
+/// user's class for the thread alone. So does any other change.
+#[test]
+fn tri_24_another_refused_change_leaves_the_users_class() {
+    let _shared = timing_shared();
+    let mut world = World::quiet(&["a"]);
+    world.act("a", TriageAction::Reclassify(MailClass::Marketing));
+    world.tick();
+    world.tick();
+    world.act("a", TriageAction::ToggleStar);
+    world.answers(&[Answer::No]);
+    world.tick();
+    assert_eq!((world.said().len(), world.class("a")), (1, given(MailClass::Marketing)), "a star");
+    {
+        let hub = world.hub();
+        let mut t = hub.triage.lock().unwrap();
+        let d = LabelDelta { message: fini_core::ids::MessageId::new("a"), add: BTreeSet::from([Label::Class(MailClass::Marketing)]), remove: BTreeSet::new() };
+        let thread = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new("th-a") };
+        let of = [(d.message.clone(), thread)].into_iter().collect();
+        t.queue.enqueue(fini_triage::queue::CLASSIFY, vec![(AccountId::new("me"), d.clone())], vec![(AccountId::new("me"), d)], of);
+    }
+    world.integ.flush(world.clock_ms());
+    world.answers(&[Answer::No]);
+    world.tick();
+    assert_eq!((world.said().len(), world.class("a")), (2, given(MailClass::Marketing)), "Fini's own sorting");
     integration::runtime::uninstall();
 }
 
@@ -7092,7 +7449,7 @@ fn prv_41_old_mail_without_a_class_asks_for_no_source() {
     let mut w = two_accounts(|_| {});
     let dev = AccountId::new("dev");
     for n in 0..80 {
-        let mut row = w.accts[0].store.message(&dev, "d0").unwrap();
+        let mut row = w.accts[0].store.message(&dev, "d0").unwrap().unwrap();
         row.provider_message_id = format!("arch{n}");
         row.provider_thread_id = format!("th-arch{n}");
         row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["CATEGORY_UPDATES".to_string()]).unwrap();
@@ -7107,7 +7464,7 @@ fn prv_41_old_mail_without_a_class_asks_for_no_source() {
     }
     // Inbox mail whose class was taken off: "d0" has its source here, "d1" has not.
     for id in ["d0", "d1"] {
-        let mut row = w.accts[0].store.message(&dev, id).unwrap();
+        let mut row = w.accts[0].store.message(&dev, id).unwrap().unwrap();
         row.mailboxes = Memberships::from_ids(MailboxShape::Label, ["INBOX".to_string()]).unwrap();
         w.accts[0].store.put_message(&dev, row);
         w.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().labels = ["INBOX".to_string()].into();
@@ -7212,5 +7569,817 @@ fn prv_42_a_late_source_fini_cannot_read_leaves_the_class() {
         let asked = w.sources_asked("bad");
         w.again();
         assert_eq!((w.class_in_fini("bad"), w.sources_asked("bad")), (class, asked), "{step}: after a relaunch");
+    }
+}
+
+// ---- An account that takes long (D245) -----------------------------------
+
+/// What a pass waits for one account here.
+const SHORT: Duration = Duration::from_millis(300);
+
+/// `dev` comes before `me` in a pass. Both are loaded, then a pass waits [`SHORT`].
+fn patient_world(accounts: &[(&str, &str)]) -> World {
+    let mut w = World::new(accounts);
+    for (id, _) in accounts {
+        w.deliver(id, &format!("{id}-0"), MailClass::Important);
+    }
+    w.tick_until_synced();
+    w.integ = std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults())).with_patience(SHORT);
+    w
+}
+
+fn dev_and_me() -> World {
+    patient_world(&[("dev", "DEV"), ("me", "ME")])
+}
+
+impl World {
+    fn silent(&self, account: &str, on: bool) {
+        self.gmail(account).silent.store(on, Ordering::SeqCst);
+    }
+
+    /// The account is not at a turn.
+    fn is_back(&self, account: &str) -> bool {
+        self.integ.accounts.contains_key(&AccountId::new(account))
+    }
+
+    fn listed(&self, id: &str) -> bool {
+        self.hub().triage.lock().unwrap().inbox.messages().any(|(k, _)| k.message.as_str() == id)
+    }
+
+    /// Turns that wait go on for a while, between two passes.
+    fn meanwhile(&self) {
+        self.rt.block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
+    }
+
+    /// Star the first message of the account, or take the star away.
+    fn star(&self, account: &str) {
+        let k = fini_triage::ThreadKey { account: AccountId::new(account), thread: fini_core::ids::ThreadId::new(format!("th-{account}-0")) };
+        let now = self.clock_ms();
+        self.hub().triage.lock().unwrap().act(TriageAction::ToggleStar, &[k], now);
+    }
+
+    /// A pass in which the account's server answers after a moment, well within the time
+    /// a pass waits. Whether the pass waited for it.
+    fn waits_for(&mut self, account: &str) -> bool {
+        let gmail = self.accts.iter().find(|a| a.id.as_str() == account).unwrap().gmail.clone();
+        gmail.silent.store(true, Ordering::SeqCst);
+        let asked = gmail.asked.load(Ordering::SeqCst);
+        let answer = std::thread::spawn(move || {
+            while gmail.asked.load(Ordering::SeqCst) == asked {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            gmail.silent.store(false, Ordering::SeqCst);
+        });
+        self.tick();
+        let waited = self.is_back(account);
+        answer.join().unwrap();
+        waited
+    }
+
+    fn timed_tick(&mut self) -> Duration {
+        let t0 = Instant::now();
+        self.tick();
+        t0.elapsed()
+    }
+}
+
+/// The server of one account does not answer: the other one's changes and new mail go
+/// on, in that pass and in the next ones.
+#[test]
+fn prv_12_a_silent_server_holds_up_no_other_account() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.deliver("me", "n1", MailClass::Important);
+    w.star("me");
+    let took = w.timed_tick();
+    assert!(took >= SHORT && took < SHORT * 10, "{took:?}");
+    assert!(!w.is_back("dev"), "still at its turn");
+    assert!(w.listed("n1") && w.gmail("me").label_names("me-0").contains("STARRED"));
+    w.deliver("me", "n2", MailClass::Important);
+    // First in the queue is a change that has to wait.
+    w.star("dev");
+    w.star("me");
+    let took = w.timed_tick();
+    assert!(took < SHORT, "nobody waits for an account that is away: {took:?}");
+    assert!(w.listed("n2") && !w.gmail("me").label_names("me-0").contains("STARRED"));
+    assert!(!w.is_back("dev"));
+}
+
+/// Changes to mail of the account that is away wait: none is refused or counted as a
+/// failed try, and they go in their order.
+#[test]
+fn prv_12_changes_wait_for_an_account_that_is_away() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    w.gmail("dev").accepted.lock().unwrap().clear();
+    for _ in 0..3 {
+        w.star("dev");
+        w.tick();
+    }
+    {
+        let hub = w.hub();
+        let t = hub.triage.lock().unwrap();
+        assert!(t.banners.is_empty(), "{:?}", t.banners);
+        assert_eq!(t.queue.waiting_changes(), 3);
+        assert!(t.inbox.messages().any(|(k, m)| k.message.as_str() == "dev-0" && m.labels.contains(&Label::Starred)), "shown as the user left it");
+    }
+    assert!(w.gmail("dev").accepted.lock().unwrap().is_empty());
+    w.silent("dev", false);
+    w.meanwhile();
+    // A failed try would keep the first change back for a second or more: the time stands.
+    let now = w.clock_ms();
+    w.rt.block_on(w.integ.tick(now));
+    assert_eq!(w.hub().triage.lock().unwrap().queue.waiting_changes(), 0, "handed over at once");
+    w.tick();
+    let stars: Vec<bool> = w.gmail("dev").accepted.lock().unwrap().iter().filter_map(|op| {
+        let on = op.add.iter().any(|l| l == "STARRED");
+        (on || op.remove.iter().any(|l| l == "STARRED")).then_some(on)
+    }).collect();
+    assert_eq!(stars, [true, false, true]);
+}
+
+/// An account that is removed at its turn goes when the turn ends, and what was to
+/// happen then happens. Connected again meanwhile, it is added after that.
+#[test]
+fn prv_12_removing_and_connecting_again_wait_for_the_turn() {
+    let mut w = dev_and_me();
+    let hub = w.hub();
+    let dev = AccountId::new("dev");
+    w.silent("dev", true);
+    w.tick();
+    hub.disconnect(dev.clone());
+    w.tick();
+    assert!(!hub.removed.lock().unwrap().contains(&dev), "its store is in use");
+    let wiped = Arc::new(AtomicBool::new(false));
+    let f = wiped.clone();
+    hub.when_let_go(&dev, move || f.store(true, Ordering::SeqCst));
+    let a = &w.accts[0];
+    let store = Arc::new(MemorySyncStore::new());
+    hub.connect(integration::engine::NewAccount { info: a.info.clone(), provider: a.gmail.clone(), store: store.clone(), auth: a.auth.clone(), clock: w.clock.clone() });
+    w.tick();
+    assert!(!wiped.load(Ordering::SeqCst) && !w.is_back("dev"), "no second sync beside the first");
+    w.silent("dev", false);
+    w.meanwhile();
+    w.tick();
+    assert!(wiped.load(Ordering::SeqCst) && hub.removed.lock().unwrap().contains(&dev), "gone");
+    assert!(!w.is_back("dev") && !w.listed("dev-0"));
+    w.tick();
+    assert!(w.is_back("dev") && !hub.removed.lock().unwrap().contains(&dev), "connected again");
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert!(w.listed("dev-0"));
+    assert!(fini_sync::SyncStore::message(&*store, &dev, "dev-0").unwrap().is_some(), "in its new store");
+    assert_eq!(w.gmail("dev").most_open.load(Ordering::SeqCst), 1);
+}
+
+/// A panic at the end of a long turn gives the account back, and it waits like any
+/// other account that panicked.
+#[test]
+fn prv_12_a_long_turn_that_panics_gives_the_account_back() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    w.gmail("dev").panics.store(true, Ordering::SeqCst);
+    w.silent("dev", false);
+    w.meanwhile();
+    let now = w.clock_ms();
+    w.rt.block_on(w.integ.tick(now));
+    assert!(w.is_back("dev"));
+    assert!(matches!(w.state("dev"), SyncState::Stopped { .. }), "{:?}", w.state("dev"));
+    let asked = w.gmail("dev").asked.load(Ordering::SeqCst);
+    w.rt.block_on(w.integ.tick(now + 500));
+    assert_eq!(w.gmail("dev").asked.load(Ordering::SeqCst), asked, "it waits first");
+    w.gmail("dev").panics.store(false, Ordering::SeqCst);
+    w.deliver("dev", "later", MailClass::Important);
+    w.tick();
+    w.tick();
+    assert!(w.listed("later"));
+    assert_eq!(w.state("dev"), SyncState::Ok);
+}
+
+/// Refresh asks the others at once, and the account that is away once it is back.
+/// Who waits for its poll is told when that poll is over, not before.
+#[test]
+fn prv_12_requests_for_an_account_that_is_away_run_when_it_is_back() {
+    use integration::engine::Cmd;
+    let mut w = dev_and_me();
+    let hub = w.hub();
+    let asked = |w: &World, a: &str| w.gmail(a).asked.load(Ordering::SeqCst);
+    for all in [true, false] {
+        // Nothing is asked by itself.
+        w.integ.set_poll_interval_ms(None);
+        w.silent("dev", true);
+        hub.request(Cmd::PollAccount(AccountId::new("dev")));
+        w.tick();
+        assert!(!w.is_back("dev"), "all {all}");
+        let (tell, mut told) = tokio::sync::oneshot::channel();
+        let (dev, me) = (asked(&w, "dev"), asked(&w, "me"));
+        if all {
+            hub.request(Cmd::PollNow);
+        } else {
+            hub.looks.lock().unwrap().push((AccountId::new("dev"), tell));
+            hub.request(Cmd::PollAccount(AccountId::new("dev")));
+        }
+        w.tick();
+        assert_eq!(asked(&w, "me"), me + all as usize, "all {all}");
+        assert_eq!(asked(&w, "dev"), dev, "all {all}: one turn at a time");
+        w.silent("dev", false);
+        w.meanwhile();
+        if !all {
+            assert!(told.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty), "not this turn's end");
+        }
+        w.tick();
+        w.meanwhile();
+        w.tick();
+        assert_eq!(asked(&w, "dev"), dev + 1, "all {all}: once more, when it is back");
+        if !all {
+            assert_eq!(told.try_recv(), Ok(()));
+        }
+    }
+    assert_eq!(w.gmail("dev").most_open.load(Ordering::SeqCst), 1);
+}
+
+/// The interval chosen while an account is away counts for it as well.
+#[test]
+fn prv_12_an_account_that_was_away_has_the_interval_chosen_meanwhile() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    w.integ.set_poll_interval_ms(None);
+    w.silent("dev", false);
+    w.meanwhile();
+    for _ in 0..3 {
+        w.tick();
+        w.meanwhile();
+    }
+    let asked = w.gmail("dev").asked.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        w.tick();
+        w.meanwhile();
+    }
+    assert_eq!(w.gmail("dev").asked.load(Ordering::SeqCst), asked, "Manually");
+}
+
+/// With the sync side goes every turn that still waits.
+#[test]
+fn prv_12_no_turn_outlives_the_sync_side() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    assert_eq!(w.gmail("dev").open.load(Ordering::SeqCst), 1);
+    w.integ = Integration::new(Triage::with_defaults());
+    w.meanwhile();
+    assert_eq!(w.gmail("dev").open.load(Ordering::SeqCst), 0);
+}
+
+/// Several accounts whose servers do not answer cost the others one wait each, not one
+/// in every round. Turns without a question in between change nothing about that; a
+/// quick answer does.
+#[test]
+fn prv_12_slow_accounts_do_not_add_up_in_every_round() {
+    let slow = ["a", "b", "c", "d"];
+    let mut w = patient_world(&[("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("me", "ME")]);
+    let hush = |w: &World, on| slow.iter().for_each(|a| w.silent(a, on));
+    hush(&w, true);
+    let first = w.timed_tick();
+    assert!(first >= SHORT * 4, "{first:?}");
+    for round in 0..3 {
+        hush(&w, false);
+        w.meanwhile();
+        let now = w.clock_ms();
+        for _ in 0..3 {
+            // Nothing is due.
+            w.rt.block_on(w.integ.tick(now));
+            w.meanwhile();
+        }
+        hush(&w, true);
+        w.deliver("me", &format!("n{round}"), MailClass::Important);
+        let took = w.timed_tick();
+        w.meanwhile();
+        assert!(took < SHORT, "round {round}: {took:?}");
+        assert!(w.listed(&format!("n{round}")), "round {round}");
+        assert!(slow.iter().all(|a| w.gmail(a).open.load(Ordering::SeqCst) == 1), "round {round}: each was asked");
+        // Long again: a silence shorter than a pass waits is a quick answer.
+        w.rt.block_on(async { tokio::time::sleep(SHORT).await });
+    }
+    hush(&w, false);
+    for _ in 0..3 {
+        w.meanwhile();
+        w.tick();
+    }
+    w.meanwhile();
+    w.tick();
+    assert!(slow.iter().all(|a| w.is_back(a)));
+    assert!(w.waits_for("a"), "in order again: waited for as before");
+}
+
+/// The sign-in page of one account may stay open as long as the person likes. The time
+/// it was open does not make the account a slow one.
+#[test]
+fn prv_12_an_open_sign_in_page_holds_up_no_other_account() {
+    let mut w = dev_and_me();
+    let auth = w.accts[0].auth.clone();
+    auth.page.store(true, Ordering::SeqCst);
+    w.hub().request(integration::engine::Cmd::Reauth(AccountId::new("dev")));
+    w.deliver("me", "n1", MailClass::Important);
+    w.tick();
+    assert!(!w.is_back("dev") && w.listed("n1"));
+    assert!(w.hub().reauth_log.lock().unwrap().is_empty());
+    auth.page.store(false, Ordering::SeqCst);
+    w.meanwhile();
+    assert_eq!(w.hub().reauth_log.lock().unwrap().len(), 1);
+    assert!(w.waits_for("dev"), "not a slow account");
+    assert_eq!(auth.flows.load(Ordering::SeqCst), 1, "one page");
+}
+
+/// Its notifications stay until its turn is over, when Fini knows what was deleted; what
+/// is deleted in Fini takes its notification along at once.
+#[test]
+fn prv_12_notifications_of_an_account_that_is_away_go_after_its_turn() {
+    let mut w = dev_and_me();
+    for id in ["n1", "n2"] {
+        w.deliver("me", id, MailClass::Important);
+    }
+    w.tick();
+    let shown = |w: &World| w.notes.0.lock().unwrap().iter().map(|n| n.message.to_string()).filter(|m| m.starts_with('n')).collect::<BTreeSet<_>>();
+    let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(shown(&w), ids(&["n1", "n2"]));
+    w.elsewhere("n1", &["TRASH"], &["INBOX"]);
+    w.silent("me", true);
+    w.tick();
+    assert!(!w.is_back("me"));
+    assert_eq!(shown(&w), ids(&["n1", "n2"]));
+    let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new("th-n2") };
+    w.hub().triage.lock().unwrap().act(TriageAction::Trash, &[k], w.clock_ms());
+    w.tick();
+    assert!(!w.is_back("me"));
+    assert_eq!(shown(&w), ids(&["n1"]));
+    w.silent("me", false);
+    w.meanwhile();
+    w.tick();
+    assert_eq!(shown(&w), ids(&[]));
+}
+
+/// The source of an opened message does not come: the pass goes on.
+#[test]
+fn prv_12_an_opened_message_without_an_answer_holds_up_no_account() {
+    let mut w = dev_and_me();
+    w.integ.hub.raw.install(Arc::new(fini_sync::MemoryRawCache::new()));
+    *w.gmail("dev").raw_only.lock().unwrap() = Some("none".into());
+    w.hub().request(integration::engine::Cmd::FetchBodies(vec![(AccountId::new("dev"), MessageId::new("dev-0"))]));
+    w.deliver("me", "n1", MailClass::Important);
+    let took = w.timed_tick();
+    assert!(took >= SHORT && took < SHORT * 10 && w.listed("n1"), "{took:?}");
+    assert!(w.hub().bodies_arrived.lock().unwrap().is_empty());
+    *w.gmail("dev").raw_only.lock().unwrap() = None;
+    w.meanwhile();
+    assert_eq!(w.hub().bodies_arrived.lock().unwrap().len(), 1);
+}
+
+// ---- A store with a damaged page (D250) -----------------------------------
+
+/// One account over a real store, on a disk of its own.
+struct OnDisk {
+    w: World,
+    paths: fini_store::StorePaths,
+    secrets: fini_core::secret::MemorySecretStore,
+    store: Option<Arc<fini_store::Store>>,
+    _dir: tempfile::TempDir,
+}
+
+impl OnDisk {
+    fn new(tweak: impl Fn(&mut AccountInfo)) -> OnDisk {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fini_store::StorePaths { data_dir: dir.path().join("data"), cache_dir: dir.path().join("cache") };
+        let mut d = OnDisk { w: World::with(&[("dev", "DEV")], tweak), paths, secrets: Default::default(), store: None, _dir: dir };
+        d.launch();
+        d
+    }
+
+    fn launch(&mut self) {
+        self.quit();
+        let store = Arc::new(fini_store::Store::open(self.paths.clone(), &self.secrets).unwrap());
+        let mut integ = Integration::new(Triage::with_defaults()).with_dns(Box::new(google_dns())).with_notifier(Box::new(self.w.notes.clone())).with_patience(WHOLE);
+        integ.hub.raw.install(self.w.raw.clone());
+        let a = &self.w.accts[0];
+        integ.add_account(a.info.clone(), a.gmail.clone(), store.clone(), a.auth.clone(), self.w.clock.clone());
+        self.w.integ = integ;
+        self.store = Some(store);
+    }
+
+    fn quit(&mut self) {
+        self.w.integ = Integration::new(Triage::with_defaults());
+        // A write on a thread of its own may still hold the store: the file is whole, and
+        // another launch may open it, when no one does.
+        let Some(store) = self.store.take() else { return };
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while Arc::strong_count(&store) > 1 {
+            assert!(std::time::Instant::now() < until, "someone still holds the store");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn store(&self) -> &fini_store::Store {
+        self.store.as_ref().unwrap()
+    }
+
+    /// A page in the middle of the rows of the mail.
+    fn page(&self) -> u64 {
+        let leaves: Vec<i64> = self.store().read(|c| {
+            let last: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            Ok((1..=last).filter(|p| c.query_row("SELECT 1 FROM dbstat WHERE pageno=?1 AND name='account_state' AND pagetype='leaf'", [p], |r| r.get::<_, i64>(0)).is_ok()).collect())
+        }).unwrap();
+        leaves[leaves.len() / 2] as u64
+    }
+
+    /// Damage the page, or put it right again.
+    fn flip(&self, page: u64) {
+        let mut b = std::fs::read(self.paths.db()).unwrap();
+        b[(page as usize - 1) * 4096 + 2000] ^= 0xff;
+        std::fs::write(self.paths.db(), b).unwrap();
+    }
+
+    /// Every message Fini has, with its labels.
+    fn mail(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let hub = self.w.hub();
+        let t = hub.triage.lock().unwrap();
+        t.inbox.messages().map(|(k, m)| (k.message.to_string(), m.labels.iter().map(Label::name).collect())).collect()
+    }
+
+    fn saved(&self) -> Vec<(String, Vec<u8>)> {
+        self.store().state_with_prefix(&AccountId::new("dev"), "triage.").unwrap()
+    }
+}
+
+/// Mail on a damaged page is missing, and no more than that: nothing takes it for deleted.
+/// When it can be read again it comes as the known mail it is, in the same run and after a
+/// relaunch, for an account whose classes are at Gmail and for one whose are on this Mac.
+#[test]
+fn plt_15_mail_on_a_damaged_page_comes_back_as_known_mail() {
+    let _shared = timing_shared();
+    for local in [false, true] {
+        let mut d = OnDisk::new(|a| if local { a.account.state_storage = fini_core::account::StateStorage::LocalOnly });
+        for i in 0..60 {
+            let class = [MailClass::Important, MailClass::Notification, MailClass::Marketing][i % 3];
+            d.w.deliver("dev", &format!("m{i:02}"), class);
+        }
+        for _ in 0..12 {
+            d.w.tick();
+        }
+        for i in (0..60).step_by(2) {
+            let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new(format!("th-m{i:02}")) };
+            d.w.hub().triage.lock().unwrap().act(TriageAction::MarkRead, &[k], 0);
+        }
+        d.w.tick();
+        d.w.tick();
+        let (all, saved, told) = (d.mail(), d.saved(), d.w.notes.0.lock().unwrap().len());
+        assert_eq!(all.len(), 60);
+        assert_eq!(all.values().filter(|l| l.contains("UNREAD")).count(), 30);
+        let page = d.page();
+        for relaunch in [false, true] {
+            d.quit();
+            d.flip(page);
+            d.launch();
+            for _ in 0..3 {
+                d.w.tick();
+            }
+            let some = d.mail();
+            let old = some.keys().filter(|id| all.contains_key(*id)).count();
+            assert!((45..60).contains(&old), "{old} of 60");
+            assert!(some.iter().filter(|(id, _)| *id != "new1").all(|(id, labels)| all[id] == *labels), "the others are as they were");
+            d.w.deliver("dev", if relaunch { "new2" } else { "new1" }, MailClass::Important);
+            d.w.tick();
+            assert_eq!(d.mail().len(), some.len() + 1, "new mail is listed");
+            assert!(d.w.gmail("dev").s.lock().unwrap().messages.len() >= 61);
+            if relaunch {
+                d.quit();
+                d.flip(page);
+                d.launch();
+            } else {
+                d.flip(page);
+                d.store().look_again();
+            }
+            d.w.tick();
+            d.w.tick();
+            let back = d.mail();
+            assert!(all.iter().all(|(id, labels)| back.get(id) == Some(labels)), "local {local}, relaunch {relaunch}");
+        }
+        let news: Vec<String> = d.w.notes.0.lock().unwrap().iter().skip(told).map(|n| n.message.to_string()).collect();
+        assert_eq!(news, ["new1", "new2"], "nothing known is announced");
+        let now = d.saved();
+        assert!(saved.iter().filter(|(k, _)| k.starts_with("triage.labels:")).all(|old| now.contains(old)), "what is saved of it stays");
+    }
+}
+
+/// Which reads fail (`MemorySyncStore::fail_reads`).
+type Fails = Option<fini_sync::store::ReadFails>;
+
+fn these_fail(keys: &[&str]) -> Fails {
+    let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    Some(Arc::new(move |k: &str| keys.iter().any(|x| x == k)))
+}
+
+impl World {
+    /// Six messages, loaded.
+    fn with_mail(local: bool) -> World {
+        let mut w = World::with(&[("me", "ME")], |a| if local { a.account.state_storage = fini_core::account::StateStorage::LocalOnly });
+        for (id, class) in [("a", MailClass::Important), ("b", MailClass::Notification), ("c", MailClass::Marketing), ("d", MailClass::Important), ("e", MailClass::Critical), ("f", MailClass::Important)] {
+            w.deliver("me", id, class);
+        }
+        w.tick_until_synced();
+        w.round();
+        w.round();
+        w
+    }
+
+    fn fails(&self, f: Fails) {
+        self.accts[0].store.fail_reads(f);
+    }
+
+    fn does(&mut self, id: &str, action: TriageAction) {
+        let k = fini_triage::ThreadKey { account: AccountId::new("me"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+        let now = self.clock_ms();
+        self.hub().triage.lock().unwrap().act(action, &[k], now);
+        self.hub().save_triage();
+    }
+
+    /// A poll, and a tick between two polls: that is when sync asks for single messages.
+    fn round(&mut self) {
+        self.tick();
+        self.clock.advance(1_000);
+        let now = self.clock_ms();
+        self.rt.block_on(self.integ.tick(now));
+    }
+
+    /// As the app quits: what waits is saved first.
+    fn quits(&mut self) {
+        assert!(self.hub().finish_waiting(std::time::Instant::now() + Duration::from_secs(5)));
+        self.relaunch();
+    }
+
+    /// Starred on another device.
+    fn starred_elsewhere(&self, id: &str) {
+        let mut s = self.gmail("me").s.lock().unwrap();
+        s.messages.get_mut(id).unwrap().labels.insert("STARRED".into());
+        s.hid += 1;
+        let h = s.hid;
+        s.history.push((h, Change::LabelsAdded { provider_message_id: id.into(), mailbox_ids: vec!["STARRED".into()] }));
+    }
+
+    /// Each message in the window, with its labels there and at Gmail.
+    fn everything(&self) -> BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> {
+        let hub = self.hub();
+        let t = hub.triage.lock().unwrap();
+        let of = |m: &fini_core::Message| m.labels.iter().map(Label::name).collect();
+        t.inbox.messages().map(|(k, m)| (k.message.to_string(), (of(m), self.gmail("me").label_names(k.message.as_str())))).collect()
+    }
+
+    fn announced(&self) -> Vec<String> {
+        self.notes.0.lock().unwrap().iter().map(|n| n.message.to_string()).collect()
+    }
+}
+
+/// Changes of the user's, changes elsewhere, new mail and a deletion, with a quit while
+/// one change still waits. What all of it comes to.
+fn a_day(local: bool, fails: Fails) -> (BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, Vec<String>) {
+    let mut w = World::with_mail(local);
+    let told = w.announced().len();
+    w.fails(fails);
+    w.does("a", TriageAction::ToggleStar);
+    w.starred_elsewhere("b");
+    w.gmail("me").erase("f");
+    w.deliver("me", "new", MailClass::Important);
+    (0..3).for_each(|_| w.round());
+    w.does("c", TriageAction::Done);
+    let mut news = w.announced().split_off(told);
+    w.quits();
+    (0..5).for_each(|_| w.round());
+    w.fails(None);
+    (0..3).for_each(|_| w.round());
+    news.extend(w.announced());
+    (w.everything(), news)
+}
+
+/// Whichever read fails once, before or after a relaunch, the day ends the same.
+#[test]
+fn plt_15_a_read_that_fails_once_changes_nothing_in_the_window() {
+    let _shared = timing_shared();
+    for local in [false, true] {
+        let want = a_day(local, None);
+        assert_eq!(want.0.len(), 6, "f is gone and there is a new one");
+        assert!(want.0["a"].1.contains("STARRED") && want.0["b"].0.contains("STARRED") && !want.0["c"].1.contains("INBOX"));
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        a_day(local, Some(Arc::new(move |k| !k.starts_with("write/") && c.fetch_add(1, Ordering::SeqCst) == usize::MAX)));
+        let reads = count.load(Ordering::SeqCst);
+        assert!(reads > 100, "{reads}");
+        let one = |n: usize| {
+            let (c, key) = (AtomicUsize::new(0), Arc::new(Mutex::new(String::new())));
+            let k2 = key.clone();
+            let got = a_day(local, Some(Arc::new(move |k| {
+                let hit = !k.starts_with("write/") && c.fetch_add(1, Ordering::SeqCst) == n;
+                if hit {
+                    *k2.lock().unwrap() = k.into();
+                }
+                hit
+            })));
+            assert_eq!(got, want, "local {local}: read {n} of {reads}, {}", key.lock().unwrap());
+        };
+        std::thread::scope(|s| (0..4).for_each(|t| drop(s.spawn(move || (t..reads).step_by(4).for_each(one)))));
+    }
+}
+
+/// Without the label names nothing is loaded: mail would come without its class, and mail
+/// in the Screener or snoozed would look as if it were not. They are asked for, and then it
+/// is loaded, though they still can't be read. While the list can't be read, the account
+/// says that Fini couldn't sync it.
+#[test]
+fn plt_15_mail_waits_for_the_label_names() {
+    for key in ["labels", "messages"] {
+        let mut w = World::with_mail(false);
+        let want = w.everything();
+        w.fails(these_fail(&[key]));
+        w.gmail("me").offline.store(key == "labels", Ordering::SeqCst);
+        w.quits();
+        (0..4).for_each(|_| w.round());
+        assert!(w.everything().is_empty(), "{key}");
+        assert!(w.announced().is_empty());
+        match w.state("me") {
+            SyncState::Stopped { address } => assert!(key == "messages" && address.contains('@'), "{address}"),
+            s => assert!(key == "labels" && s == SyncState::Offline, "{key}: {s:?}"),
+        }
+        if key == "labels" {
+            w.gmail("me").offline.store(false, Ordering::SeqCst);
+            (0..3).for_each(|_| w.round());
+            assert_eq!(w.everything(), want, "asked for");
+            assert_eq!(w.state("me"), SyncState::Ok);
+        }
+        w.fails(None);
+        (0..3).for_each(|_| w.round());
+        assert_eq!(w.everything(), want, "{key}");
+        assert!(w.announced().is_empty(), "{key}: known mail");
+    }
+}
+
+/// While the outbox can't be read the account says that Fini couldn't sync it, from the
+/// second round on and without a break, until a round works.
+#[test]
+fn plt_15_an_account_that_cannot_be_read_says_so() {
+    for quit in [false, true] {
+        let mut w = World::with_mail(false);
+        w.fails(these_fail(&["outbox"]));
+        if quit {
+            w.quits();
+        }
+        w.round();
+        assert!(!matches!(w.state("me"), SyncState::Stopped { .. }), "one bad moment");
+        w.round();
+        for _ in 0..4 {
+            let SyncState::Stopped { address } = w.state("me") else { panic!("quit {quit}: {:?}", w.state("me")) };
+            assert!(address.contains('@'), "{address}");
+            w.round();
+        }
+        assert_eq!(w.everything().len(), 6, "its mail is there");
+        w.fails(None);
+        w.round();
+        w.round();
+        assert_eq!(w.state("me"), SyncState::Ok, "quit {quit}");
+    }
+}
+
+/// An account that goes back to labels at Gmail: what was decided here is handed over,
+/// also for a message that can't be read or is not understood.
+#[test]
+fn plt_15_a_saved_label_of_unreadable_mail_is_handed_over() {
+    let _shared = timing_shared();
+    for (key, quit) in [("msg/l1", false), ("msg/l1", true), ("old/l1", true)] {
+        let mut world = screened_world(|_| {});
+        for id in ["l1", "l2"] {
+            arrive(&mut world, id, &format!("{id}@x.example"));
+        }
+        world.own(Ownership::Client);
+        world.tick();
+        for id in ["l1", "l2"] {
+            decide(&world.hub(), &format!("th-{id}"), &["fini.screener.allow"]);
+        }
+        world.tick();
+        assert_ne!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+        world.fails(these_fail(&[key, "write/l1"]));
+        world.own(Ownership::Mine);
+        (0..4).for_each(|_| world.tick());
+        for id in ["l1", "l2"] {
+            assert_eq!(world.fini_at_gmail(id), ["Fini/Important"], "{key}, quit {quit}: {id}");
+        }
+        if quit {
+            world.quits();
+            world.tick();
+        }
+        world.fails(None);
+        (0..6).for_each(|_| world.round());
+        assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"], "{key}, quit {quit}");
+        assert_eq!(world.lists("l1"), IMPORTANT, "{key}, quit {quit}");
+        assert!(world.label_rows().is_empty(), "{key}, quit {quit}: nothing is owed");
+    }
+    integration::runtime::uninstall();
+}
+
+/// Labels saved on this Mac that the outbox does not take stay here until it does.
+#[test]
+fn plt_16_a_saved_label_waits_until_the_outbox_takes_it() {
+    let _shared = timing_shared();
+    let mut world = screened_world(|_| {});
+    arrive(&mut world, "l1", "l1@x.example");
+    world.own(Ownership::Client);
+    world.tick();
+    decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+    world.tick();
+    assert_eq!(world.label_rows(), ["l1"]);
+    world.accts[0].store.fail_pushes(true);
+    world.own(Ownership::Mine);
+    (0..3).for_each(|_| world.tick());
+    assert_eq!(world.label_rows(), ["l1"], "still saved here");
+    world.accts[0].store.fail_pushes(false);
+    (0..3).for_each(|_| world.tick());
+    assert_eq!(world.fini_at_gmail("l1"), ["Fini/Important"]);
+    assert!(world.label_rows().is_empty());
+    integration::runtime::uninstall();
+}
+
+/// An account made Local only while a decision on a message waits, and the message can't be
+/// read, or its row is not understood: the decision is kept on this Mac.
+#[test]
+fn plt_15_a_waiting_label_of_unreadable_mail_is_kept_once_local_only() {
+    let _shared = timing_shared();
+    for (key, damaged) in [("msg/l1", true), ("old/l1", false)] {
+        let mut world = screened_world(|_| {});
+        arrive(&mut world, "l1", "l1@x.example");
+        let asked = world.fini_asked();
+        world.gmail("me").offline.store(true, Ordering::SeqCst);
+        decide(&world.hub(), "th-l1", &["fini.screener.allow"]);
+        world.tick();
+        assert!(world.integ.outbox_len(&AccountId::new("me")) > 0, "it waits");
+        // A row that is not understood can be replaced, by what Gmail says of it.
+        let keys = if damaged { vec![key, "write/l1"] } else { vec![key] };
+        world.fails(these_fail(&keys));
+        world.own_and_die(Ownership::Client);
+        world.tick();
+        assert_eq!(world.integ.outbox_len(&AccountId::new("me")), 0, "{key}: taken out of the outbox");
+        world.gmail("me").offline.store(false, Ordering::SeqCst);
+        (0..3).for_each(|_| world.round());
+        world.fails(None);
+        for launch in 1..3 {
+            world.quits();
+            (0..3).for_each(|_| world.round());
+            assert_eq!(world.lists("l1"), IMPORTANT, "{key}, launch {launch}: the decision holds");
+        }
+        assert_eq!(world.fini_asked(), asked, "{key}: no Fini label is sent");
+    }
+    integration::runtime::uninstall();
+}
+
+/// A change to a message that can't be read is sent all the same, once, also over a quit.
+#[test]
+fn plt_15_a_waiting_change_to_mail_that_cannot_be_read_is_sent() {
+    for quit in [false, true] {
+        let mut w = World::with_mail(false);
+        w.fails(these_fail(&["msg/c", "write/c"]));
+        w.does("c", TriageAction::Done);
+        if quit {
+            w.quits();
+        }
+        (0..5).for_each(|_| w.tick());
+        assert!(!w.gmail("me").label_names("c").contains("INBOX"), "quit {quit}");
+        let sent = w.gmail("me").accepted.lock().unwrap().iter().filter(|op| op.message_ids.contains(&"c".to_string()) && op.remove.contains(&"INBOX".to_string())).count();
+        assert_eq!(sent, 1, "quit {quit}");
+        w.fails(None);
+        (0..6).for_each(|_| w.round());
+        assert!(!w.everything()["c"].0.contains("INBOX"), "quit {quit}");
+    }
+}
+
+/// Mail deleted in Gmail that can't be deleted here leaves the window, and is not back after
+/// a relaunch, whether or not it can be read by then.
+#[test]
+fn plt_15_deleted_mail_that_stays_in_the_store_is_not_shown() {
+    for readable in [false, true] {
+        let mut w = World::with_mail(false);
+        w.fails(these_fail(&["msg/c", "write/c"]));
+        w.gmail("me").erase("c");
+        w.round();
+        w.round();
+        assert!(!w.everything().contains_key("c"));
+        if readable {
+            w.fails(these_fail(&["write/c"]));
+        }
+        w.quits();
+        (0..3).for_each(|_| w.round());
+        assert_eq!(w.everything().len(), 5, "readable {readable}: {:?}", w.everything().keys());
+        w.fails(None);
+        (0..4).for_each(|_| w.round());
+        use fini_sync::SyncStore as _;
+        assert!(!w.accts[0].store.held(&AccountId::new("me"), "c").unwrap(), "deleted when it can be");
     }
 }

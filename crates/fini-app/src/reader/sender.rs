@@ -168,14 +168,25 @@ pub fn notice(shared: &SharedRef, m: &Message) -> Option<SenderNotice> {
     known(shared).notice(&m.account_id, &facts_here(m)?)
 }
 
-/// Reply to `m`, whose headers these are, would open without a question
-/// (REQ-SEC-15).
-pub fn confirmed(shared_ref: &SharedRef, m: &Message, headers: &[RawHeader]) -> bool {
+/// What a source says of its sender when it comes after Reply (REQ-SEC-15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Late {
+    /// Reply would have opened without a question.
+    Fine,
+    /// It failed the sender check: the domain it claims to be from.
+    Unconfirmed(String),
+    /// It can't be worked out.
+    Unknown,
+}
+
+/// The sender of `m`, whose headers these are.
+pub fn late(shared_ref: &SharedRef, m: &Message, headers: &[RawHeader]) -> Late {
     let boundary = shared().borrow().boundary.clone();
-    // One whose headers can't be worked out is not confirmed.
-    let Ok(facts) = crate::integration::guard::caught_now(|| facts(m, headers, &boundary)) else { return false };
-    let notice = facts.and_then(|f| known(shared_ref).notice(&m.account_id, &f));
-    fini_core::security::phishing::reply_question(notice.as_ref()).is_none()
+    let Ok(facts) = crate::integration::guard::caught_now(|| facts(m, headers, &boundary)) else { return Late::Unknown };
+    match facts.and_then(|f| known(shared_ref).notice(&m.account_id, &f)) {
+        Some(SenderNotice::Unconfirmed { domain }) => Late::Unconfirmed(domain),
+        _ => Late::Fine,
+    }
 }
 
 /// Waiting in the Screener (REQ-ATT-38).

@@ -223,12 +223,20 @@ pub struct SettingsGlobal {
     pub opening: bool,
     pub keymap_path: PathBuf,
     pub preview: PreviewSource,
+    /// Signatures with text that is not saved and whose editor is not open, in
+    /// memory only (D258).
+    unsaved: Vec<sig_editor::Unsaved>,
 }
 
 impl Global for SettingsGlobal {}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// The folder of `settings.json`, and of the other files of this Fini.
+pub fn dir(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<SettingsGlobal>().map(|g| g.store.borrow().dir().to_path_buf())
 }
 
 /// Change the settings model with a function, then save it.
@@ -253,21 +261,36 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
     let shared = app::shared(cx);
     // Signature images live beside settings.json (D175).
     crate::compose::engine(&shared).borrow_mut().set_signature_images(crate::compose::sig_images::SigImages::new(crate::compose::sig_images::dir_for(&dir)));
-    let store = {
+    let (store, changed) = {
         let mut s = shared.borrow_mut();
         let (st, loaded) = SettingsStore::open(&dir);
-        if Settings::path_in(&dir).exists() {
+        // The launch may have read it, and now it can't be opened: what was read counts.
+        let changed = Settings::path_in(&dir).exists() && !loaded.unopened && s.settings != loaded;
+        if changed {
             s.settings = loaded;
         }
-        st
+        (st, changed)
     };
+    if changed {
+        connect_accounts(&shared);
+    }
     let preview: PreviewSource = Rc::new(|_| (Pipeline::shipped(), vec![], now_ms()));
-    cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview });
+    cx.set_global(SettingsGlobal { store: Rc::new(RefCell::new(store)), window: None, opening: false, keymap_path, preview, unsaved: vec![] });
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(Duration::from_millis(POLL_MS)).await;
         let _ = cx.update(poll);
     })
     .detach();
+}
+
+/// settings.json says something else than before: connect the accounts that the launch
+/// did not find in it. Once for each change, so one without a sign-in is not tried again
+/// and again.
+fn connect_accounts(shared: &SharedRef) {
+    if let (Some(c), Some(hub)) = (crate::accounts::connector(), crate::integration::runtime::hub()) {
+        let settings = shared.borrow().settings.clone();
+        crate::accounts::reconnect_all(&c, &settings, &hub, &crate::compose::engine(shared));
+    }
 }
 
 /// One poll: sync the model and the file, then redraw every window if anything changed.
@@ -278,8 +301,12 @@ pub fn poll(cx: &mut App) {
     let shared = app::shared(cx);
     let store = cx.global::<SettingsGlobal>().store.clone();
     keep_signature_images(cx, &shared, &store);
+    app::menus_follow(cx);
     let banner_before = store.borrow().banner.clone();
     let out = store.borrow_mut().sync(&mut shared.borrow_mut().settings, now_ms());
+    if out.reloaded {
+        connect_accounts(&shared);
+    }
     if out.reloaded || out.wrote || store.borrow().banner != banner_before {
         cx.refresh_windows();
     }
@@ -315,17 +342,44 @@ fn keep_signature_images(cx: &mut App, shared: &SharedRef, store: &Rc<RefCell<Se
     }
 }
 
-/// The stored pictures of an open signature editor. The editor of `removed`,
-/// an account that is no longer here, closes instead.
+/// The stored pictures of an open signature editor, and of the texts that wait
+/// for theirs. What `removed`, an account that is no longer here, has of them
+/// goes instead.
 pub fn editor_pictures(cx: &mut App, removed: Option<&str>) -> Vec<String> {
-    let Some(h) = cx.try_global::<SettingsGlobal>().and_then(|g| g.window) else { return vec![] };
-    h.update(cx, |v, window, cx| {
+    if !cx.has_global::<SettingsGlobal>() {
+        return vec![];
+    }
+    let g = cx.global_mut::<SettingsGlobal>();
+    g.unsaved.retain(|u| Some(u.account.as_str()) != removed);
+    let waiting: Vec<String> = g.unsaved.iter().flat_map(|u| u.pictures()).collect();
+    let Some(h) = g.window else { return waiting };
+    let open = h.update(cx, |v, window, cx| {
         if v.sig_editor.as_ref().is_some_and(|e| Some(e.account.as_str()) == removed) {
             v.cancel_signature(window, cx);
         }
         v.sig_editor.as_ref().map(|e| e.pictures()).unwrap_or_default()
-    })
-    .unwrap_or_default()
+    });
+    waiting.into_iter().chain(open.unwrap_or_default()).collect()
+}
+
+/// An editor goes: its text stays until it is saved or cancelled, or Fini ends.
+fn keep_unsaved(cx: &mut App, ed: sig_editor::SigEditor, open: bool) {
+    let Some(u) = ed.unsaved(open) else { return };
+    if cx.has_global::<SettingsGlobal>() {
+        cx.global_mut::<SettingsGlobal>().unsaved.push(u);
+    }
+}
+
+/// The text that waits for this signature. Not when `html`, the stored one, is
+/// another than the editing began with: then it is gone.
+fn take_unsaved(cx: &mut App, account: &str, address: &str, html: &str) -> Option<sig_editor::Unsaved> {
+    let all = &mut cx.global_mut::<SettingsGlobal>().unsaved;
+    let u = all.remove(all.iter().position(|u| u.is_of(account, address))?);
+    let same = u.began_as(html);
+    if !same {
+        tracing::info!("settings: the signature being edited is another by now; the typed text is gone");
+    }
+    same.then_some(u)
 }
 
 /// Use a different preview source (the app's store and pipeline; tests' fixtures).
@@ -343,12 +397,12 @@ pub fn open(cx: &mut App) {
     }
     if let Some(h) = cx.global::<SettingsGlobal>().window {
         if h.update(cx, |v, window, cx| {
-            window.activate_window();
             window.focus(&v.focus, cx);
             cx.notify();
         })
         .is_ok()
         {
+            app::bring_forward(cx, h, "Settings");
             return;
         }
     }
@@ -362,7 +416,13 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     cx.global_mut::<SettingsGlobal>().opening = true;
-    let task = cx.open_window(opts, |window, cx| cx.new(|cx| SettingsView::new(window, cx)));
+    let task = cx.open_window(opts, |window, cx| {
+        cx.new(|cx| {
+            let mut v = SettingsView::new(window, cx);
+            v.edit_signature_again(window, cx);
+            v
+        })
+    });
     cx.spawn(async move |cx| {
         let h = task.await.ok();
         cx.update(|cx| {
@@ -388,11 +448,11 @@ pub fn open_accounts(cx: &mut App) {
     if let Some(h) = window(cx) {
         let shown = h.update(cx, |v, window, cx| {
             v.select_pane(Pane::Accounts, window, cx);
-            window.activate_window();
             window.focus(&v.focus, cx);
             cx.notify();
         });
         if shown.is_ok() {
+            app::bring_forward(cx, h, "Settings");
             return;
         }
     }
@@ -764,9 +824,21 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Open the signature editor on one From address (D175). Its page
-    /// posts to an inbox; each post wakes this view to handle it.
+    /// Open the signature editor on one From address (D175), with the text that
+    /// was typed there and not saved. The one that was open keeps its own (D258).
     pub fn open_signature_editor(&mut self, account: &str, address: &str, html: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ed) = self.sig_editor.take() {
+            keep_unsaved(cx, ed, false);
+        }
+        let typed = take_unsaved(cx, account, address, html);
+        self.show_signature_editor(account, address, html, typed, window, cx);
+        if let Some(nv) = self.sig_editor.as_ref().and_then(|e| e.native.as_ref()) {
+            window.focus(&nv.focus_handle(cx), cx);
+        }
+    }
+
+    /// The editor's page posts to an inbox; each post wakes this view to handle it.
+    fn show_signature_editor(&mut self, account: &str, address: &str, html: &str, typed: Option<sig_editor::Unsaved>, window: &mut Window, cx: &mut Context<Self>) {
         use futures::StreamExt;
         let t = self.shared.borrow().theme();
         let dir = crate::compose::sig_images::dir_for(Self::store(cx).borrow().dir());
@@ -780,7 +852,6 @@ impl SettingsView {
             match unsafe { gpui::NativeView::new(ptr, window, cx) } {
                 Ok(nv) => {
                     nv.set_background(t.hsla("bg.raised"), cx);
-                    window.focus(&nv.focus_handle(cx), cx);
                     ed.native = Some(nv);
                 }
                 Err(e) => tracing::warn!(error = %e, "signature editor: no native view"),
@@ -794,9 +865,34 @@ impl SettingsView {
             }
         })
         .detach();
+        if let Some(u) = typed {
+            ed.again(u);
+        }
         self.editing = None;
         self.sig_editor = Some(ed);
         cx.notify();
+    }
+
+    /// The signature that was being edited when Settings closed, in the editor
+    /// again. Not when the stored one is another by now, or its address gone.
+    fn edit_signature_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_release(|v, cx| {
+            if let Some(ed) = v.sig_editor.take() {
+                keep_unsaved(cx, ed, true);
+            }
+        })
+        .detach();
+        let Some(u) = cx.global_mut::<SettingsGlobal>().unsaved.iter_mut().find(|u| u.open) else { return };
+        u.open = false;
+        let (account, address) = (u.account.clone(), u.address.clone());
+        let stored = self.settings().signature_table().into_iter().find(|(a, _, x, _)| *a == account && x.eq_ignore_ascii_case(&address)).map(|t| t.3);
+        let Some(html) = stored else {
+            cx.global_mut::<SettingsGlobal>().unsaved.retain(|u| !u.is_of(&account, &address));
+            return;
+        };
+        if let Some(u) = take_unsaved(cx, &account, &address, &html) {
+            self.show_signature_editor(&account, &address, &html, Some(u), window, cx);
+        }
     }
 
     /// Handle what the editor's page posted (tests call this after
@@ -811,6 +907,7 @@ impl SettingsView {
 
     /// *Upload from file…*: the open panel, then the image into the page.
     fn pick_signature_image(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(of) = self.sig_editor.as_ref().map(|e| e.inbox.clone()) else { return };
         if let Some(p) = sig_editor::image_picker() {
             let path = p();
             if let Some(ed) = self.sig_editor.as_mut() {
@@ -822,7 +919,8 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let path = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|v| v.into_iter().next());
             let _ = this.update(cx, |v, cx| {
-                if let Some(ed) = v.sig_editor.as_mut() {
+                // Another signature may be open by now: the picture is not for it.
+                if let Some(ed) = v.sig_editor.as_mut().filter(|e| Rc::ptr_eq(&e.inbox, &of)) {
                     ed.picked(&id, path);
                 }
                 cx.notify();
@@ -992,6 +1090,8 @@ impl SettingsView {
             }
         }
         if self.recording.is_some() {
+            // The menu bar does not get the key too (D251).
+            cx.stop_propagation();
             if k.key == "escape" {
                 self.recording = None;
                 cx.notify();
@@ -2286,7 +2386,7 @@ impl SettingsView {
     /// A picker tile: Google signs in (after the client step the first time).
     pub fn choose_tile(&mut self, kind: fini_core::ProviderKind, cx: &mut Context<Self>) {
         let Some(c) = crate::accounts::connector() else {
-            self.error = Some("Accounts cannot be added in this build".into());
+            self.error = Some(crate::accounts::cannot_add().into());
             return cx.notify();
         };
         let settings = self.shared.borrow().settings.clone();
@@ -2331,8 +2431,9 @@ impl SettingsView {
         let Some(c) = crate::accounts::connector() else { return };
         Self::on_io(cx, crate::accounts::sign_in(&c, account), |v, r, _| {
             let settings = v.shared.borrow().settings.clone();
+            let compose = crate::compose::engine(&v.shared);
             if let Some(a) = v.adding.as_mut() {
-                a.signed_in(r, &settings);
+                a.signed_in(r, &settings, &compose);
             }
         });
     }
@@ -2346,15 +2447,17 @@ impl SettingsView {
             return cx.notify();
         };
         let compose = crate::compose::engine(&self.shared);
-        let mut ok = false;
+        let mut added = None;
         self.edit(cx, |s| {
-            crate::accounts::commit(&form, &c, s, &hub, &compose)?;
-            ok = true;
+            added = Some(crate::accounts::commit(&form, &c, s, &hub, &compose)?);
             Ok(())
         });
-        if ok {
+        if let Some(id) = added {
             self.adding = None;
-            self.selected_account = Some(form.account.as_str().to_string());
+            self.selected_account = Some(id.to_string());
+            // The Google client may be new: those that had none connect too.
+            let settings = self.shared.borrow().settings.clone();
+            crate::accounts::reconnect_all(&c, &settings, &hub, &compose);
         }
         cx.notify();
     }
@@ -2625,6 +2728,7 @@ impl Render for SettingsView {
             .aria_label("Settings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
+            .on_action(|a: &app::WindowItem, window, cx| app::window_item(&a.id, window, cx))
             .size_full()
             .flex()
             .flex_col()

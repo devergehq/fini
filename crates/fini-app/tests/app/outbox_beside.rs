@@ -796,6 +796,28 @@ fn cmp_29_a_message_taken_back_is_out_of_the_file_at_once() {
     }
 }
 
+/// Settings loses the account of a message that the file does not have yet, and
+/// the account comes back before the disk answers: the person is asked (D260).
+#[test]
+fn cmp_40_an_account_that_goes_and_comes_back_during_the_write_asks() {
+    let r = rig();
+    let key = r.send(r.written("plan"));
+    let write = r.started();
+    let me = AccountId::new("me");
+    let backend = r.env.eng.borrow().backends[&me].clone();
+    r.env.eng.borrow_mut().unregister(&me);
+    r.tick();
+    assert_eq!(r.env.eng.borrow().sends[0].state, SendState::Overdue);
+    r.env.eng.borrow_mut().register(me, backend);
+    r.ends(write);
+    r.env.advance(60_000);
+    r.go();
+    assert_eq!((r.sent(), r.env.eng.borrow().overdue_asked().is_some()), (0, true));
+    r.env.eng.borrow_mut().outbox_action(&key, "send_now");
+    r.go();
+    assert_eq!((r.sent(), r.in_outbox("plan")), (1, false));
+}
+
 /// The same for one that waits after a try that failed: the file still says
 /// that it is on its way, and a start would try it again.
 #[test]

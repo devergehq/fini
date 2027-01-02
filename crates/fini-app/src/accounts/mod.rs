@@ -63,6 +63,45 @@ pub fn connector() -> Option<Rc<Connector>> {
     CONNECTOR.with(|x| x.borrow().clone())
 }
 
+/// Why this run has no connector. Every start looks again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoConnector {
+    /// The Keychain refuses.
+    Keychain,
+    /// It has no key for the store that is there (D262).
+    KeyMissing,
+    /// The store does not open.
+    Store,
+}
+
+impl NoConnector {
+    fn of(e: &fini_store::StoreError) -> NoConnector {
+        match e {
+            fini_store::StoreError::Secret(_) => NoConnector::Keychain,
+            fini_store::StoreError::KeyMissing => NoConnector::KeyMissing,
+            _ => NoConnector::Store,
+        }
+    }
+}
+
+thread_local! {
+    static WHY_NOT: std::cell::Cell<Option<NoConnector>> = const { std::cell::Cell::new(None) };
+}
+
+/// Accounts can't connect in this run, and this is why.
+pub fn not_available(why: NoConnector) {
+    WHY_NOT.set(Some(why));
+}
+
+pub fn why_not() -> Option<NoConnector> {
+    WHY_NOT.get()
+}
+
+/// What Settings' + says without a connector.
+pub fn cannot_add() -> &'static str {
+    "Accounts cannot be added in this build"
+}
+
 /// A Fini screen of the add-account sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
@@ -76,7 +115,11 @@ pub enum Screen {
 /// The one screen after consent (REQ-PRV-29).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfirmForm {
+    /// Where the sign-in is.
     pub account: AccountId,
+    /// The account in Settings that it is for (D263): the form starts with what
+    /// that one is called, and Confirm goes to no other.
+    pub into: Option<AccountId>,
     pub address: String,
     pub name: String,
     /// 1..=8, the Settings swatches.
@@ -110,6 +153,8 @@ pub struct SignedIn {
     pub account: AccountId,
     pub address: String,
     pub display_name: String,
+    /// What the store has at this address.
+    pub stored: Vec<fini_core::Account>,
 }
 
 /// The add-account sheet's state.
@@ -201,16 +246,23 @@ impl AddAccount {
     }
 
     /// The consent callback returned (or the sign-in failed).
-    pub fn signed_in(&mut self, r: Result<SignedIn, String>, settings: &Settings) {
+    pub fn signed_in(&mut self, r: Result<SignedIn, String>, settings: &Settings, compose: &EngineRef) {
         match r {
             Ok(s) => {
                 self.consent_returned = true;
+                // One that is in Settings keeps what it is called there (D263).
+                if let Some(a) = in_settings(settings, &s.address, compose, None).and_then(|id| settings.account(id.as_str())) {
+                    let form = ConfirmForm { account: s.account, into: Some(a.account_id()), address: a.address.clone(), name: a.name.clone(), colour: a.color, ownership: a.ownership() };
+                    return self.go(Step::Confirm(form));
+                }
                 // The account's name is its label ("Deverge"), not the sender's
                 // name: the sidebar and the reader's chip show it (D158).
                 let name = crate::settings::accounts::default_name(&s.address);
+                // As it was, for an account that comes back. The person confirms it.
+                let ownership = lost(&s.stored, settings).map_or(Ownership::Mine, |a| a.ownership);
                 let used: Vec<u8> = settings.accounts.iter().map(|a| a.color).collect();
                 let colour = (1..=8).find(|c| !used.contains(c)).unwrap_or(1);
-                self.go(Step::Confirm(ConfirmForm { account: s.account, address: s.address, name, colour, ownership: Ownership::Mine }));
+                self.go(Step::Confirm(ConfirmForm { account: s.account, into: None, address: s.address, name, colour, ownership }));
             }
             Err(e) => self.go(Step::Failed(e)),
         }
@@ -276,12 +328,14 @@ fn spec(c: &Connector, account: &AccountId, address: &str, calendar_granted: boo
 /// runtime; hand the result to [`AddAccount::signed_in`].
 pub fn sign_in(c: &Connector, account: AccountId) -> impl std::future::Future<Output = Result<SignedIn, String>> + Send + 'static {
     let parts = spec(c, &account, "", false).and_then(|s| google_account_parts(s).map_err(|e| e.to_string()));
+    let store = c.wipe.clone();
     async move {
         let parts = parts?;
         parts.auth.reauthenticate().await.map_err(|e| format!("Sign-in did not finish: {e:?}"))?;
         let aliases = parts.provider.list_send_as().await.map_err(|e| format!("Could not read the account's address: {e:?}"))?;
         let primary = aliases.iter().find(|a| a.is_primary).or(aliases.first()).ok_or("The account has no address")?;
-        Ok(SignedIn { account, address: primary.email.clone(), display_name: primary.display_name.clone().unwrap_or_default() })
+        let stored = store.and_then(|s| s.accounts_at(&primary.email, ProviderKind::Gmail).ok()).unwrap_or_default();
+        Ok(SignedIn { account, address: primary.email.clone(), display_name: primary.display_name.clone().unwrap_or_default(), stored })
     }
 }
 
@@ -307,16 +361,118 @@ fn now_ms() -> i64 {
 
 /// Confirm: write the account into Settings, hand it to the integration
 /// (which starts syncing it) and register it with compose. The sheet closes.
-pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &Hub, compose: &EngineRef) -> Result<(), String> {
+/// Returns the id it has: that of the account in Settings with this address
+/// (D263), or its old one, if the address was here before (D260).
+pub fn commit(form: &ConfirmForm, c: &Connector, settings: &mut Settings, hub: &Hub, compose: &EngineRef) -> Result<AccountId, String> {
+    if settings.unopened {
+        // It may be there already, or on its way out.
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
+    }
+    let form = &ConfirmForm { account: as_before(form, c, settings, hub, compose)?, ..form.clone() };
     let id = form.account.as_str().to_string();
-    if settings.account(&id).is_none() {
-        settings.add_account(&id, ProviderKind::Gmail, &form.address, &form.name, form.ownership);
+    match settings.account_mut(&id) {
+        None => {
+            settings.add_account(&id, ProviderKind::Gmail, &form.address, &form.name, form.ownership);
+        }
+        Some(a) => {
+            a.name = form.name.clone();
+            if a.ownership() != form.ownership {
+                settings.set_ownership(&id, form.ownership)?;
+            }
+        }
     }
     settings.set_account_colour(&id, form.colour)?;
     let calendar = settings.account(&id).is_some_and(|a| a.calendar_access);
     let parts = google_account_parts(spec(c, &form.account, &form.address, calendar)?).map_err(|e| e.to_string())?;
     let send = Arc::new(fini_send::GmailSendProvider::with_base_url(parts.tokens.api_base(), Arc::new(SendTokens(parts.tokens.clone()))));
-    connect(&form.account, settings, hub, compose, Linked { provider: parts.provider, auth: parts.auth, store: c.store.clone(), clock: c.clock.clone(), send, calendar: Some(parts.calendar) })
+    connect(&form.account, settings, hub, compose, Linked { provider: parts.provider, auth: parts.auth, store: c.store.clone(), clock: c.clock.clone(), send, calendar: Some(parts.calendar) })?;
+    remember_address(c, settings, &form.account);
+    if let Err(e) = delete_copy(c, settings, &form.account, &form.account) {
+        tracing::warn!(account = %form.account.as_str(), error = %e, "accounts: a second copy of its sign-in is still in the Keychain");
+    }
+    Ok(form.account.clone())
+}
+
+/// Of the accounts that the store has at an address, the one Settings lost
+/// (D257). Never one that is being removed.
+fn lost<'a>(at: &'a [fini_core::Account], settings: &Settings) -> Option<&'a fini_core::Account> {
+    at.iter().find(|a| settings.account(a.id.as_str()).is_none() && !settings.removing.iter().any(|r| r.id == a.id.as_str()))
+}
+
+/// The accounts that Settings has at an address.
+fn at_address<'a>(settings: &'a Settings, address: &'a str) -> impl Iterator<Item = &'a crate::settings::model::AccountSettings> {
+    settings.accounts.iter().filter(move |a| a.kind() == ProviderKind::Gmail && !a.address.is_empty() && a.address.eq_ignore_ascii_case(address))
+}
+
+/// The one of them that a new sign-in is for: the one chosen before, else rather
+/// one that is not connected. Never one that was removed in this run and is in an
+/// old copy of the file.
+fn in_settings(settings: &Settings, address: &str, compose: &EngineRef, chosen: Option<&AccountId>) -> Option<AccountId> {
+    let e = compose.borrow();
+    let at: Vec<_> = at_address(settings, address).map(|a| a.account_id()).filter(|a| e.may_connect(a) || e.backends.contains_key(a)).collect();
+    at.iter().find(|a| chosen == Some(*a)).or_else(|| at.iter().find(|a| e.may_connect(a))).or(at.first()).cloned()
+}
+
+/// Connected, with a sign-in that sync has nothing against.
+fn signed_in_and_well(c: &Connector, hub: &Hub, compose: &EngineRef, account: &AccountId) -> bool {
+    compose.borrow().backends.contains_key(account)
+        && matches!(c.secrets.get(&fini_sync::google_refresh_token_key(account)), Ok(Some(_)))
+        && hub.status.lock().unwrap().get(account).is_none_or(|s| s.state.allows_network())
+}
+
+/// The id for an account that is being added. One that is in Settings, or that
+/// Settings lost, has its old id, and the new sign-in goes there. If that can't
+/// be saved nothing is added, and the sign-in stays where it is for the next try.
+/// A sign-in of its own that works stays: the new one covers mail alone, and that
+/// one may cover the calendar too.
+fn as_before(form: &ConfirmForm, c: &Connector, settings: &Settings, hub: &Hub, compose: &EngineRef) -> Result<AccountId, String> {
+    let new = &form.account;
+    if settings.account(new.as_str()).is_some() {
+        return Ok(new.clone());
+    }
+    let old = match (in_settings(settings, &form.address, compose, form.into.as_ref()), &c.wipe) {
+        (Some(here), _) => Some(here),
+        (None, Some(store)) => {
+            let at = store.accounts_at(&form.address, ProviderKind::Gmail).map_err(|e| e.to_string())?;
+            lost(&at, settings).map(|a| a.id.clone())
+        }
+        (None, None) => None,
+    };
+    let Some(old) = &old.filter(|old| old != new) else { return Ok(new.clone()) };
+    let works = signed_in_and_well(c, hub, compose, old);
+    let (from, to) = (fini_sync::google_refresh_token_key(new), fini_sync::google_refresh_token_key(old));
+    if let Some(token) = c.secrets.get(&from).map_err(|e| e.to_string())? {
+        // Noted first, so that the copy goes at the next start if it can't now.
+        delete_copy(c, settings, old, new)?;
+        c.store.save_state(old, SIGN_IN_COPY, Some(new.as_str().as_bytes()))?;
+        if !works {
+            c.secrets.put(&to, &token).map_err(|e| e.to_string())?;
+        }
+    }
+    tracing::info!(account = %old.as_str(), works, "accounts: added again, it is the one that was here");
+    Ok(old.clone())
+}
+
+/// The id under which a second copy of an account's sign-in may still be.
+const SIGN_IN_COPY: &str = "sign_in.copy";
+
+/// Delete that copy, if there is one. Not the one at `new`, which is the
+/// sign-in itself until it is moved.
+fn delete_copy(c: &Connector, settings: &Settings, account: &AccountId, new: &AccountId) -> Result<(), String> {
+    let Some(id) = c.store.saved_state(account, SIGN_IN_COPY)?.and_then(|b| String::from_utf8(b).ok()).filter(|id| id != new.as_str()) else { return Ok(()) };
+    if settings.account(&id).is_none() {
+        c.secrets.delete(&fini_sync::google_refresh_token_key(&AccountId::new(id))).map_err(|e| e.to_string())?;
+    }
+    c.store.save_state(account, SIGN_IN_COPY, None)
+}
+
+/// The store has each account's address beside its id.
+fn remember_address(c: &Connector, settings: &Settings, account: &AccountId) {
+    let (Some(store), Some(a)) = (&c.wipe, settings.core_account(account.as_str())) else { return };
+    let kept = store.accounts().and_then(|all| if all.contains(&a) { Ok(()) } else { store.upsert_account(&a) });
+    if let Err(e) = kept {
+        tracing::warn!(account = %account.as_str(), error = %e, "accounts: its address is not in the store");
+    }
 }
 
 /// What an account syncs and sends through: Google's (`commit`) or the
@@ -380,7 +536,21 @@ pub fn remove_within(
     compose: &EngineRef,
     wait: std::time::Duration,
 ) -> impl std::future::Future<Output = Removal> + Send + 'static {
-    let texts = compose.borrow_mut().remove_account(account);
+    remove_rest(account, address, c, hub, compose, wait, true)
+}
+
+/// `windows`: the file of windows has nothing of the account any more.
+fn remove_rest(
+    account: &AccountId,
+    address: &str,
+    c: &Connector,
+    hub: &Arc<Hub>,
+    compose: &EngineRef,
+    wait: std::time::Duration,
+    windows: bool,
+) -> impl std::future::Future<Output = Removal> + Send + 'static {
+    let mut texts = compose.borrow_mut().remove_account(account);
+    texts.written &= windows;
     hub.disconnect(account.clone());
     hub.calendars.lock().unwrap().remove(account);
     crate::reader::invite::forget(account, &hub.others(account));
@@ -403,6 +573,9 @@ pub fn remove_within(
             let _ = c.secrets.delete_account(&account);
             return Ok(None);
         };
+        if let Err(e) = store.forget_address(&account) {
+            tracing::warn!(account = %account.as_str(), error = %e, "account removal: its address is still in the store");
+        }
         if !hub.let_go(&account, wait).await {
             // Sync is held up, on the network perhaps. The removal goes on,
             // and what that pass still writes goes when it ends.
@@ -477,7 +650,8 @@ pub fn remove_everywhere(cx: &mut gpui::App, shared: &SharedRef, account: &Accou
         shared.borrow_mut().settings = before;
         return Err(format!("The account was not removed: {e}"));
     }
-    let wipe = remove(account, &address, &c, &hub, &compose);
+    let windows = crate::views::settings::dir(cx).is_none_or(|d| leaving::forget_windows(&d, account));
+    let wipe = remove_rest(account, &address, &c, &hub, &compose, LET_GO, windows);
     shared.borrow_mut().mailbox.undo.remove_texts_of(account);
     // The windows of its drafts close now, not when something next waits, and
     // so does the editor of its signature. After that its pictures can go.
@@ -530,13 +704,25 @@ pub fn store_paths() -> fini_store::StorePaths {
 
 /// The running app's connector: Google's endpoints, the Keychain, the
 /// system browser and the encrypted store opened under `writer.lock`.
-/// `None` when the Keychain or the store is unavailable (an unsigned build
-/// without the access group); Settings then says accounts cannot be added.
-pub fn production(lock: &fini_platform::lock::WriterLock) -> Option<Connector> {
-    let secrets = fini_platform::host().secret_store().ok()?;
-    let paths = store_paths();
-    let store = Arc::new(fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).ok()?);
-    Some(Connector {
+/// An error when the Keychain (an unsigned build without the access group)
+/// or the store is unavailable; Settings then says accounts cannot be added.
+pub fn production(lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
+    let secrets = fini_platform::host().secret_store().map_err(|e| {
+        tracing::error!(error = %e, "accounts: no Keychain, so none connects");
+        NoConnector::Keychain
+    })?;
+    on(secrets, store_paths(), lock)
+}
+
+/// [`production`], on this Keychain and in these folders.
+pub fn on(secrets: Arc<dyn SecretStore>, paths: fini_store::StorePaths, lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
+    let store = fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).map_err(|e| {
+        let why = NoConnector::of(&e);
+        tracing::error!(?why, error = %e.without_path(), "accounts: the store does not open, so none connects");
+        why
+    })?;
+    let store = Arc::new(store);
+    Ok(Connector {
         origin: GoogleOrigin::Google,
         secrets,
         opener: Arc::new(DesktopOpener(Arc::new(crate::attachments::desktop::MacDesktop))),
@@ -546,16 +732,19 @@ pub fn production(lock: &fini_platform::lock::WriterLock) -> Option<Connector> {
     })
 }
 
-/// At launch: every Google account in Settings whose refresh token is in the
-/// Keychain goes back to sync and compose, as if just confirmed.
+/// At launch, and when settings.json has changed: every Google account in
+/// Settings goes back to sync and compose, as if just confirmed. One without a
+/// sign-in in the Keychain then asks for it (REQ-PRV-10, D263). Not one that is
+/// connected already, or that was removed in this run, and none while the
+/// Keychain refuses.
 pub fn reconnect_all(c: &Connector, settings: &Settings, hub: &Hub, compose: &EngineRef) -> usize {
     let mut n = 0;
     for a in settings.accounts.iter().filter(|a| a.kind() == ProviderKind::Gmail) {
         let account = AccountId::new(a.id.as_str());
-        if !matches!(c.secrets.get(&fini_sync::google_refresh_token_key(&account)), Ok(Some(_))) {
+        if !compose.borrow().may_connect(&account) || c.secrets.get(&fini_sync::google_refresh_token_key(&account)).is_err() {
             continue;
         }
-        let form = ConfirmForm { account, address: a.address.clone(), name: a.name.clone(), colour: a.color, ownership: a.ownership() };
+        let form = ConfirmForm { account, into: None, address: a.address.clone(), name: a.name.clone(), colour: a.color, ownership: a.ownership() };
         let mut s = settings.clone();
         if commit(&form, c, &mut s, hub, compose).is_ok() {
             n += 1;

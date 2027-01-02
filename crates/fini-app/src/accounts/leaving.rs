@@ -53,12 +53,25 @@ pub fn texts(shared: &SharedRef, dir: &Path) -> Vec<AccountId> {
             return marks.into_iter().map(|(id, _)| id).collect();
         }
     }
-    let left = marks.into_iter().filter(|(id, _)| !compose.borrow_mut().finish_removal(id).written).map(|(id, _)| id).collect();
+    let gone = |id: &AccountId| {
+        let windows = forget_windows(dir, id);
+        compose.borrow_mut().finish_removal(id).written && windows
+    };
+    let left = marks.into_iter().map(|(id, _)| id).filter(|id| !gone(id)).collect();
     let line = unconfirmed(&shared.borrow().settings);
     if let Some(l) = line {
         notice(shared, l);
     }
     left
+}
+
+/// Its drafts leave the file of windows (D264). Whether nothing of them is left there.
+pub(super) fn forget_windows(dir: &Path, account: &AccountId) -> bool {
+    let r = crate::state::session::Session::forget(dir, account);
+    if let Err(e) = &r {
+        tracing::warn!(kind = ?e.kind(), "account removal: the file of windows could not be written");
+    }
+    r.is_ok()
 }
 
 /// The rest of it, in the background: the Keychain, the store and the cache.

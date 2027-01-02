@@ -1,6 +1,6 @@
 use super::*;
 use fini_core::account::{Account, Ownership, ProviderKind};
-use fini_core::secret::{AccessToken, MemorySecretStore, SecretKey, SecretKind, SecretValue};
+use fini_core::secret::{AccessToken, MemorySecretStore, SecretKey, SecretKind, SecretStoreError, SecretValue};
 use fini_core::triage::TriageAction;
 use fini_core::wipe::RevokeOutcome;
 use std::path::Path;
@@ -120,6 +120,123 @@ fn sec_05_store_is_sqlcipher_and_key_never_on_disk() {
     assert_eq!(s2.message(&"acct-p".into(), &"m1".into()).unwrap().unwrap().subject, SUBJECT);
 }
 
+/// A `SecretStore` that says for the first `n` times that it has no such item.
+struct SaysNone {
+    real: Arc<MemorySecretStore>,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl SaysNone {
+    fn times(n: usize, real: &Arc<MemorySecretStore>) -> SaysNone {
+        SaysNone { real: real.clone(), left: n.into() }
+    }
+}
+
+impl SecretStore for SaysNone {
+    fn get(&self, key: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.left.load(SeqCst) > 0 {
+            self.left.fetch_sub(1, SeqCst);
+            return Ok(None);
+        }
+        self.real.get(key)
+    }
+    fn put(&self, key: &SecretKey, value: &SecretValue) -> Result<(), SecretStoreError> {
+        self.real.put(key, value)
+    }
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> Result<bool, SecretStoreError> {
+        self.real.add(key, value)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<bool, SecretStoreError> {
+        self.real.delete(key)
+    }
+    fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
+        self.real.keys()
+    }
+}
+
+fn root_key(e: &Env) -> Option<Vec<u8>> {
+    e.secrets.get(&SecretKey::cache_root()).unwrap().map(|k| k.expose().to_vec())
+}
+
+fn refused(r: Result<Store, StoreError>) -> String {
+    r.err().expect("the store must not open").to_string()
+}
+
+const NO_KEY: &str = "the key of fini.db is missing";
+
+/// REQ-SEC-05: beside a store no key is made. Each start looks for the store's
+/// own again, and opens it once it is there.
+#[test]
+fn sec_05_no_new_key_beside_a_store() {
+    let (e, s) = seeded();
+    drop(s);
+    let key = root_key(&e).unwrap();
+    let file = std::fs::read(e.paths.db()).unwrap();
+    e.secrets.delete(&SecretKey::cache_root()).unwrap();
+    for start in 1..=3 {
+        assert_eq!(refused(Store::open(e.paths.clone(), &*e.secrets)), NO_KEY, "start {start}");
+        assert!(e.secrets.is_empty(), "start {start}");
+        assert_eq!(std::fs::read(e.paths.db()).unwrap(), file, "start {start}");
+    }
+    e.secrets.put(&SecretKey::cache_root(), &SecretValue::new(key)).unwrap();
+    let s = Store::open(e.paths.clone(), &*e.secrets).unwrap();
+    assert_eq!(s.message(&"acct-p".into(), &"m1".into()).unwrap().unwrap().subject, SUBJECT);
+}
+
+/// REQ-SEC-05: a key that is there is never replaced, also when the secret
+/// store said that there is none: beside a store, and without one.
+#[test]
+fn sec_05_a_key_is_never_replaced() {
+    let (e, s) = seeded();
+    drop(s);
+    let key = root_key(&e);
+    let secrets = SaysNone::times(1, &e.secrets);
+    assert_eq!(refused(Store::open(e.paths.clone(), &secrets)), NO_KEY);
+    assert_eq!(root_key(&e), key);
+    drop(Store::open(e.paths.clone(), &secrets).unwrap());
+
+    std::fs::remove_dir_all(&e.paths.data_dir).unwrap();
+    // It is found at the second look: the new store gets it.
+    drop(Store::open(e.paths.clone(), &SaysNone::times(1, &e.secrets)).unwrap());
+    assert_eq!(root_key(&e), key);
+    drop(Store::open(e.paths.clone(), &*e.secrets).unwrap());
+    std::fs::remove_dir_all(&e.paths.data_dir).unwrap();
+    // It is not: no store is made with a key that nobody keeps.
+    assert_eq!(refused(Store::open(e.paths.clone(), &SaysNone::times(2, &e.secrets))), NO_KEY);
+    assert_eq!(root_key(&e), key);
+    assert!(!e.paths.db().exists());
+}
+
+/// REQ-SEC-05: an empty `fini.db` holds nothing that an older key sealed.
+#[test]
+fn sec_05_an_empty_file_is_no_store() {
+    let e = env();
+    std::fs::create_dir_all(&e.paths.data_dir).unwrap();
+    std::fs::write(e.paths.db(), b"").unwrap();
+    drop(Store::open(e.paths.clone(), &*e.secrets).unwrap());
+    assert!(root_key(&e).is_some());
+}
+
+/// A store whose first page can't be read says the same as one under another
+/// key. Either way the key stays, and so does the file.
+#[test]
+fn sec_05_a_store_that_does_not_open_keeps_its_key_and_file() {
+    for (what, at) in [("salt", 3), ("first page", 700)] {
+        let (e, s) = seeded();
+        drop(s);
+        let key = root_key(&e);
+        let mut file = std::fs::read(e.paths.db()).unwrap();
+        file[at] ^= 0xff;
+        std::fs::write(e.paths.db(), &file).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(Store::open(e.paths.clone(), &*e.secrets), Err(StoreError::WrongKey)), "{what}");
+        }
+        assert_eq!(root_key(&e), key, "{what}");
+        assert_eq!(std::fs::read(e.paths.db()).unwrap(), file, "{what}");
+    }
+}
+
 // ---------------------------------------------------------------- PLT-15
 
 /// REQ-PLT-15: WAL through the keyed connection, one writer across
@@ -148,7 +265,7 @@ fn plt_15_wal_writer_lock_sealed_blobs_and_migration() {
     let s = Store::try_open(e.paths.clone(), &*e.secrets).unwrap().expect("lock released");
     drop(s);
     // Migration: a v1 file opened by a build with a v2 migration keeps its data.
-    let keys = StoreKeys::load_or_create(&*e.secrets).unwrap();
+    let keys = StoreKeys::load_or_create(&*e.secrets, &e.paths.db()).unwrap();
     let mut c = schema::open_keyed(&e.paths.db(), &keys).unwrap();
     let mut v2: Vec<&str> = schema::MIGRATIONS.to_vec();
     v2.push("ALTER TABLE messages ADD COLUMN importance INTEGER NOT NULL DEFAULT 0;");

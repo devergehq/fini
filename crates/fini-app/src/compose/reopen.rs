@@ -8,6 +8,7 @@ use super::original::{field_text, Attachment};
 use super::quote::{cid_refs, Kept, Quote};
 use super::signature::html_to_text;
 use fini_core::guard::caught_now;
+use fini_core::security::phishing::ascii_domain;
 use fini_mime::message::InlinePart;
 use fini_render::form::{quote_start, Form};
 
@@ -25,6 +26,8 @@ pub struct Parts {
     message_id: Option<String>,
     /// What it says of an original it lacks ([`super::whole::HEADER`]).
     pub(super) original: Option<String>,
+    /// The domain Send asks about ([`super::whole::SENDER`]).
+    unconfirmed: Option<String>,
     text: String,
     /// The HTML before the quoted mail, and the quoted mail.
     html: Option<(String, String)>,
@@ -59,6 +62,7 @@ fn parts(raw: &[u8]) -> Parts {
         references: first("References").map(|v| v.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
         message_id: first("Message-ID"),
         original: first(super::whole::HEADER),
+        unconfirmed: first(super::whole::SENDER).map(|v| ascii_domain(&v)).filter(|v| !v.is_empty()),
         text: p.text_bodies.iter().map(|t| t.text.replace("\r\n", "\n").replace('\r', "\n")).collect::<Vec<_>>().join("\n"),
         subject: p.subject.unwrap_or_default(),
         html,
@@ -73,6 +77,7 @@ pub fn fill(c: &mut Composer, p: Parts) -> bool {
     (c.show_cc, c.show_bcc) = (!c.cc.is_empty(), !c.bcc.is_empty());
     c.in_reply_to = p.in_reply_to;
     c.references = p.references;
+    c.unconfirmed = p.unconfirmed;
     if let Some(id) = p.message_id {
         c.message_id = id;
     }

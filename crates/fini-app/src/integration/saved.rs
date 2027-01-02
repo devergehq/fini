@@ -6,9 +6,11 @@
 //! right after it loses nothing.
 
 use super::engine::Hub;
+use super::waiting::{to_bytes, TAKEN_KEY, WAITING_KEY};
 use fini_core::ids::{AccountId, MessageId};
 use fini_sync::SyncStore;
 use fini_triage::state::{AccountState, Unsaved};
+use fini_triage::queue::Kept;
 use fini_triage::Triage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,8 +43,11 @@ impl SavedState {
     /// Restore the account's saved state. What cannot be used is moved to a
     /// copy, never dropped, and Fini goes on without it.
     fn restore(&mut self, account: &AccountId, hub: &Hub) {
-        let read = self.store.saved_state(account, STATE_KEY).and_then(|s| Ok((s, self.store.saved_states(account, LABELS_PREFIX)?)));
-        let (state, rows) = match read {
+        let read = (|| {
+            let of = |key| self.store.saved_state(account, key);
+            Ok::<_, String>((of(STATE_KEY)?, self.store.saved_states(account, LABELS_PREFIX)?, of(WAITING_KEY)?, of(TAKEN_KEY)?))
+        })();
+        let (state, rows, waiting, taken) = match read {
             Ok(r) => r,
             Err(why) => return self.failed(account, "read", &why),
         };
@@ -60,6 +65,23 @@ impl SavedState {
                 Ok(names) => labels.push((MessageId::new(&key[LABELS_PREFIX.len()..]), names)),
                 Err(e) => unreadable.push((key, b, e.to_string())),
             }
+        }
+        // A list without the number of the last change taken could hand one over
+        // again long after, so then neither is used.
+        let list = waiting.as_deref().map_or(Ok(vec![]), serde_json::from_slice::<Vec<Kept>>).map_err(|e| e.to_string());
+        let number = taken.as_deref().map_or(Ok(0), serde_json::from_slice::<u64>).map_err(|e| e.to_string());
+        let taken_now = *number.as_ref().unwrap_or(&0);
+        let bad = list.as_ref().err().or(number.as_ref().err()).cloned();
+        let (mut waiting_now, mut stored) = (list.unwrap_or_default(), waiting);
+        if let Some(why) = bad {
+            waiting_now.clear();
+            unreadable.extend(stored.take().map(|b| (WAITING_KEY.to_string(), b, why.clone())));
+            unreadable.extend(taken.filter(|_| number.is_err()).map(|b| (TAKEN_KEY.to_string(), b, why)));
+        }
+        // Mail that is gone has nothing to change. What can't be read has: the provider
+        // needs the ids and the labels only.
+        for k in &mut waiting_now {
+            k.ids.retain(|m| self.store.held(account, m.as_str()) != Ok(false));
         }
         if !unreadable.is_empty() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -80,6 +102,15 @@ impl SavedState {
             t.restore_account(account, s);
         }
         t.restore_records(account, labels);
+        // An account connected again still has its changes in the queue.
+        if !hub.waiting.is_open(account) {
+            if to_bytes(&waiting_now).is_some() {
+                tracing::info!(account = %account.as_str(), changes = waiting_now.iter().filter(|k| k.number > taken_now).count(), "triage: changes from before the last quit put back");
+            }
+            t.show_kept(account, waiting_now.iter().filter(|k| k.number > taken_now));
+            t.queue.put_back(account, waiting_now, taken_now);
+        }
+        hub.waiting.open(account, self.store.clone(), stored);
         (self.read, self.failing) = (true, false);
     }
 
@@ -125,6 +156,8 @@ impl Hub {
                 }
             }
         }
+        drop(saved);
+        self.keep_waiting();
     }
 }
 

@@ -926,7 +926,7 @@ fn mnu_08_unshipped_commands_absent() {
 #[test]
 fn plt_05_row_label_reads_sender_subject_account_class_unread() {
     let mb = fixture::demo();
-    let l = fini_app::views::main::a11y::row_label(&mb, &ThreadId::new("t-github"));
+    let l = fini_app::views::main::a11y::row_label(&mb, &ThreadId::new("t-github"), mb.latest(&ThreadId::new("t-github")));
     assert_eq!(l, "GitHub, Review requested #812, DEV, Important, unread");
 }
 

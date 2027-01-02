@@ -1,6 +1,8 @@
 //! Window state restoration (REQ-WIN-05, REQ-WIN-20): every open viewer,
 //! thread and compose window with its frame, view, selection, layout and
-//! draft content, saved in the support directory.
+//! draft content, saved in the support directory. The words of a draft are in
+//! the file while Fini is closed: once its windows are open only those that no
+//! other file has (D264).
 
 use super::layout::{Frame, Layout, WindowKind};
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,8 @@ pub struct SavedWindow {
     pub view: String,
     pub selection: Option<String>,
     pub layout: Layout,
-    /// Compose windows: the draft body and cursor.
+    /// Compose windows: the draft body and cursor. The kept drafts have the
+    /// whole draft; the body is for when they can't be read.
     pub draft_body: Option<String>,
     pub draft_cursor: usize,
     pub draft_account: Option<String>,
@@ -40,10 +43,41 @@ impl Session {
         std::fs::read_to_string(Self::path_in(dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
+    /// Written beside the file, readable by this user only, then renamed over it.
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(Self::path_in(dir), serde_json::to_string_pretty(self).expect("session serialise"))
+        let text = serde_json::to_string_pretty(self).expect("session serialise");
+        crate::compose::kept::write_private(&unfinished(dir), text.as_bytes())?;
+        std::fs::rename(unfinished(dir), Self::path_in(dir))
     }
+
+    /// Take the drafts of a removed account out of the file, and their
+    /// windows (REQ-SEC-29).
+    pub fn forget(dir: &Path, account: &AccountId) -> std::io::Result<()> {
+        let _ = std::fs::remove_file(unfinished(dir));
+        let text = match std::fs::read(Self::path_in(dir)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            r => r?,
+        };
+        let Ok(mut s) = serde_json::from_slice::<Session>(&text) else {
+            // It opens no window, and may have the account's words.
+            return std::fs::remove_file(Self::path_in(dir));
+        };
+        let its = |w: &SavedWindow| w.draft_account.as_deref() == Some(account.as_str());
+        if !s.windows.iter().any(its) {
+            return Ok(());
+        }
+        s.windows.retain(|w| w.kind != WindowKind::Compose || !its(w));
+        for w in s.windows.iter_mut().filter(|w| its(w)) {
+            (w.draft_body, w.draft_cursor, w.draft_account, w.kept) = (None, 0, None, None);
+        }
+        s.save(dir)
+    }
+}
+
+/// What a write that was cut off leaves beside the file.
+fn unfinished(dir: &Path) -> std::path::PathBuf {
+    dir.join(".windows.json.tmp")
 }
 
 /// There while a launch opens its first conversation: a start that finds it
@@ -56,6 +90,7 @@ fn opening_note(dir: &Path) -> std::path::PathBuf {
 /// selected: the last start ended while it opened its first conversation, and
 /// would again. Notes that this one is opening its own.
 pub fn at_launch(dir: &Path) -> (Session, bool) {
+    let _ = std::fs::remove_file(unfinished(dir));
     let mut s = Session::load(dir);
     let note = opening_note(dir);
     if std::fs::remove_file(&note).is_ok() {

@@ -229,7 +229,7 @@ pub(super) fn bare(id: &str) -> String {
 }
 
 /// Written as a new file that only this user can read.
-pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let _ = std::fs::remove_file(path);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -294,7 +294,7 @@ pub(super) fn aside(path: &Path) -> PathBuf {
 
 /// Give a damaged file a second name. It keeps its first one until a new
 /// file is renamed over it, so a crash in between loses nothing.
-pub(super) fn link_aside(path: &Path) -> io::Result<()> {
+pub(crate) fn link_aside(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
     let this = id(path)?;

@@ -54,7 +54,7 @@ impl Rig<'_> {
     /// Let the I/O runtime finish what was asked and the UI take it.
     fn settle(&mut self) {
         for _ in 0..12 {
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
             self.pass();
@@ -372,7 +372,7 @@ fn prv_31_an_idle_card_sees_the_permission_given_elsewhere(cx: &mut TestAppConte
     r.idle();
     assert!(r.calls().is_empty() && r.drawn("invite-0-button-2"), "Yes, Maybe and No");
     let cal = r.cal.clone();
-    fini_app::integration::runtime::spawn(async move { fini_provider::calendar::CalendarApi::request_access(&*cal).await });
+    fini_app::integration::runtime::spawn_calendar(async move { let _ = fini_provider::calendar::CalendarApi::request_access(&*cal).await; });
     r.idle();
     assert_eq!(r.calls(), ["consent", "list quarterly"]);
     assert!(!r.drawn("invite-0-button-2"), "Change answer alone");

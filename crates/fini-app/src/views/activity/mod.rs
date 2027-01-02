@@ -10,7 +10,7 @@
 //! Logic (the status words, the copy text, following the feed) is plain functions so
 //! tests check it without a window; the view only draws and routes keys and clicks.
 
-use crate::app::{self, RunCommand};
+use crate::app::{self, WindowItem};
 use crate::theme::{Theme, RADIUS_INPUT, SPACING};
 use crate::views::main::model::SharedRef;
 use accesskit::Role;
@@ -89,11 +89,11 @@ pub fn open(cx: &mut App, origin: Option<AnyWindowHandle>) {
     }
     if let Some(h) = cx.global::<ActivityGlobal>().window {
         let shown = h.update(cx, |v, window, cx| {
-            window.activate_window();
             window.focus(&v.focus, cx);
             cx.notify();
         });
         if shown.is_ok() {
+            app::bring_forward(cx, h, "Sync Activity");
             return;
         }
     }
@@ -317,26 +317,12 @@ impl SyncActivityView {
         let k = &ev.keystroke;
         let m = &k.modifiers;
         if m.platform && !m.alt && !m.control && !m.shift {
-            match k.key.as_str() {
-                "w" => return window.remove_window(),
-                "c" => return self.copy(cx),
-                _ => {}
+            if k.key == "c" {
+                return self.copy(cx);
             }
         }
         if k.key == "escape" {
             window.remove_window();
-        }
-    }
-
-    fn run(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match id {
-            "window.close" => window.remove_window(),
-            "window.minimize" => window.minimize_window(),
-            "app.quit" => cx.defer(|cx| {
-                crate::compose::quit::quit(cx);
-            }),
-            // Everything else belongs to a mail window.
-            _ => {}
         }
     }
 }
@@ -483,7 +469,7 @@ impl Render for SyncActivityView {
             .aria_label(TITLE)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
-            .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, window, cx)))
+            .on_action(|a: &WindowItem, window, cx| app::window_item(&a.id, window, cx))
             .size_full()
             .flex()
             .flex_col()

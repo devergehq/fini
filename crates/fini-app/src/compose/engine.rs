@@ -19,7 +19,7 @@ use fini_platform::mailto::Mailto;
 use fini_provider::model::{Draft as ProviderDraft, DraftContent, SendAsAlias};
 use fini_provider::{Provider, ProviderError};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -257,6 +257,8 @@ pub struct ComposeEngine {
     /// Keys of the latest sends the provider confirmed, oldest first: only
     /// these may be called sent. At most [`CONFIRMED_KEPT`].
     confirmed: VecDeque<String>,
+    /// Sends whose conversation is marked Done once it is on this Mac (D240).
+    pub done_later: BTreeSet<String>,
     /// Discarded drafts, kept while their undo entry lives (05 D4).
     pub(super) discarded: HashMap<String, Composer>,
     pub known_drafts: Vec<KnownDraft>,
@@ -427,6 +429,7 @@ impl ComposeEngine {
             store,
             held: HashMap::new(),
             confirmed: VecDeque::new(),
+            done_later: BTreeSet::new(),
             discarded: HashMap::new(),
             known_drafts: vec![],
             lists: 0,
@@ -581,6 +584,12 @@ impl ComposeEngine {
 
     fn label_of(&self, account: &AccountId) -> String {
         self.identities.account(account).map(|a| fini_core::account::brief_name(&a.name)).filter(|l| !l.is_empty()).unwrap_or_else(|| "an account".into())
+    }
+
+    /// Neither connected nor removed in this run. A removal that an earlier run began
+    /// and this one finishes counts too.
+    pub fn may_connect(&self, account: &AccountId) -> bool {
+        !self.backends.contains_key(account) && !self.left.contains(account)
     }
 
     /// Compose stops reaching the account's provider.
@@ -1351,10 +1360,20 @@ impl ComposeEngine {
         Some((key, release))
     }
 
+    /// The Done of Send and Done ran after the message went into its hold:
+    /// Undo Send takes it back too. Whether the message is still held.
+    pub fn done_ran(&mut self, key: &str, thread: &ThreadId) -> bool {
+        let Some(s) = self.sends.iter_mut().find(|s| s.key == key && s.state == SendState::Held) else { return false };
+        s.done_thread = Some(thread.to_string());
+        self.persist();
+        true
+    }
+
     /// Cancel a held send (REQ-CMP-29): the composer comes back unchanged.
     pub fn cancel_hold(&mut self, key: &str) -> Option<(ComposerId, Option<ThreadId>)> {
         let pos = self.sends.iter().position(|s| s.key == key && s.state == SendState::Held)?;
         let s = self.sends.remove(pos);
+        self.done_later.remove(key);
         let c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
         let id = c.id;
         self.closed.remove(&id);
@@ -1419,12 +1438,23 @@ impl ComposeEngine {
         let mut out = vec![];
         let mut changed = false;
         for i in 0..self.sends.len() {
-            if !all && self.stays_held(&self.sends[i]) {
-                continue;
-            }
+            let stays = !all && self.stays_held(&self.sends[i]);
             let s = &mut self.sends[i];
             // The clock was set back: the wait starts again, and is never longer.
             s.unsure_since_ms = s.unsure_since_ms.map(|t| t.min(now));
+            // Settings no longer has its account. If that comes back (D260), the message
+            // may be old by then: the person is asked, also after a relaunch.
+            if matches!(s.state, SendState::Held | SendState::Queued { .. }) && self.removed.contains(&AccountId::new(s.account.clone())) {
+                if s.state == SendState::Held {
+                    out.push(s.key.clone());
+                }
+                s.state = SendState::Overdue;
+                changed = true;
+                continue;
+            }
+            if stays {
+                continue;
+            }
             if !all && s.state == SendState::Held && now - s.release_at_ms > OVERDUE_MS {
                 tracing::warn!(account = %s.account, key = %s.key, late_ms = now - s.release_at_ms, "send: overdue");
                 s.state = SendState::Overdue;
@@ -1574,6 +1604,7 @@ impl ComposeEngine {
             "edit" => {
                 let homeless = self.cannot_go(&self.sends[pos]);
                 let s = self.sends.remove(pos);
+                self.done_later.remove(key);
                 tracing::info!(account = %s.account, key = %s.key, "send: back to compose");
                 let mut c = self.held.remove(key).unwrap_or_else(|| self.taken_back(&s).0);
                 let id = c.id;
@@ -1598,6 +1629,7 @@ impl ComposeEngine {
             }
             _ => {
                 let s = self.sends.remove(pos);
+                self.done_later.remove(key);
                 tracing::info!(account = %s.account, key = %s.key, "send: discarded");
                 self.held.remove(key);
                 if s.unsure_since_ms.is_some() {
@@ -2419,5 +2451,6 @@ pub fn signature_error_kind(e: &ProviderError) -> String {
         ProviderError::Http { status: 403, .. } => "permission refused (HTTP 403)".into(),
         ProviderError::Http { status, .. } => format!("HTTP {status}"),
         ProviderError::CursorExpired | ProviderError::Protocol(_) => "unreadable response".into(),
+        ProviderError::Unreadable(_) => "not read on this Mac".into(),
     }
 }

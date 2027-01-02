@@ -17,11 +17,18 @@ pub struct ThreadLayout {
 
 /// `unread[i]` is the unread state of the i-th message, oldest first.
 pub fn layout(unread: &[bool]) -> ThreadLayout {
+    layout_of(unread, &vec![true; unread.len()])
+}
+
+/// [`layout`], where a message that does not count (`counts[i]` is false: it is
+/// in Trash or Spam, decisions.md D249) is collapsed and never focused.
+pub fn layout_of(unread: &[bool], counts: &[bool]) -> ThreadLayout {
+    let unread: Vec<bool> = unread.iter().zip(counts).map(|(u, c)| *u && *c).collect();
     let n = unread.len();
     if n == 0 {
         return ThreadLayout { cards: vec![], focus: 0 };
     }
-    let newest = n - 1;
+    let newest = counts.iter().rposition(|c| *c).unwrap_or(n - 1);
     let cards = unread
         .iter()
         .enumerate()

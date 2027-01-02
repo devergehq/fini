@@ -157,7 +157,7 @@ fn arrived(n: usize) -> Arrived {
         thread: ThreadId::new("t-invite"),
         raw: INVITES[n].raw(),
         quiet: false,
-        mail: Some(fini_triage::NotificationRequest { thread: key, account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
+        mail: Some(fini_triage::NotificationRequest { thread: key, message: "m-invite".into(), account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
     }
 }
 
@@ -364,7 +364,7 @@ impl Rig {
         let hub = fini_app::integration::hub().unwrap();
         for _ in 0..8 {
             cx.update(|cx| self.calendar.tick(&hub, &self.shared, now, cx));
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             cx.executor().advance_clock(Duration::from_millis(60));
             cx.run_until_parked();
         }
@@ -515,6 +515,23 @@ fn set_28_with_no_window_the_permission_is_asked_in_a_new_one(cx: &mut TestAppCo
     r.tick(cx, clock("09:00"));
     assert_eq!(r.failures(), ["Fini needs your permission to use this calendar, so your Yes wasn't sent. Answer in the message to give it."]);
     assert!(!sheet_open());
+}
+
+/// A main window is open, maybe in the Dock: it comes with the question.
+#[gpui::test]
+fn set_28_an_open_window_is_fetched_for_the_permission(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, false);
+    let w = r.window(cx);
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let (ring, _on) = crate::reopen::log_ring(dir.path());
+    r.answer(cx, "yes");
+    r.tick(cx, clock("09:00"));
+    assert_eq!(cx.update(fini_app::app::viewer_windows).len(), 1);
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(w.into()));
+    assert!(sheet_open());
+    let lines = crate::reopen::window_lines(&ring);
+    assert!(lines.iter().any(|l| l.contains("brought forward") && l.contains("calendar permission to ask for")), "{lines:#?}");
 }
 
 /// The invite's mail banner or message was clicked too, with no window open.
@@ -693,7 +710,7 @@ impl Idle<'_> {
         let mut drew = false;
         for _ in 0..8 {
             drew = TestAppContext::update(self.vcx, |cx| self.ui.pass(cx, 660));
-            std::thread::sleep(Duration::from_millis(5));
+            crate::calendar_view::work_done();
             self.vcx.executor().advance_clock(Duration::from_millis(60));
             self.vcx.run_until_parked();
         }
@@ -774,9 +791,9 @@ fn set_28_a_permission_google_dropped_shows_and_kept_reminders_still_come(cx: &m
     assert_eq!(notices(&r).len(), 1, "said once");
     // Given again, then removed by the user: that stops them at once.
     let access = |on: bool| r.shared.borrow_mut().settings.account_mut("client").unwrap().calendar_access = on;
-    fini_app::integration::runtime::spawn({
+    fini_app::integration::runtime::spawn_calendar({
         let cal = r.cal.clone();
-        async move { cal.request_access().await }
+        async move { let _ = cal.request_access().await; }
     });
     access(true);
     i.pass();
@@ -980,7 +997,7 @@ fn set_28_a_read_that_ends_after_the_calendar_went_off_is_not_stored(cx: &mut Te
     let hub = fini_app::integration::hub().unwrap();
     // One pass sends the read; its result waits for the next pass.
     cx.update(|cx| r.calendar.tick(&hub, &r.shared, clock("10:10"), cx));
-    std::thread::sleep(Duration::from_millis(100));
+    crate::calendar_view::work_done();
     assert_eq!(reads(&r), 1);
     r.shared.borrow_mut().settings.calendar.accounts.insert("client".into(), false);
     r.tick(cx, clock("10:15"));
@@ -1290,6 +1307,82 @@ fn win_28_one_calendar_in_trouble_does_not_stop_the_others(cx: &mut TestAppConte
     r.cal.calendars.lock().unwrap().remove(0);
     r.tick(cx, clock("11:01"));
     assert_eq!(kept("client", "calendar:"), ["calendar:events|later|primary", "calendar:events|near|primary", "calendar:list", "calendar:times"]);
+}
+
+/// How often the calendar and the months were read since the last look. A read asks for
+/// the list of calendars, the events of the next days, or both.
+fn tries(cal: &OfflineCalendar) -> (usize, usize) {
+    let all = std::mem::take(&mut *cal.background.lock().unwrap());
+    let of = |what: &str| all.iter().filter(|c| c.starts_with(what)).count();
+    let events = std::mem::take(&mut *cal.calls.lock().unwrap()).iter().filter(|c| *c == "upcoming").count();
+    (events.max(of("calendars")), of("month"))
+}
+
+/// The mail is there and stays as it was: it is only asked for by Refresh.
+fn quiet_mail() {
+    let hub = fini_app::integration::hub().unwrap();
+    hub.status.lock().unwrap().entry(AccountId::new("client")).or_default().last_ok_ms = Some(1);
+}
+
+/// "Check for new mail" does not hold the calendar back: without a connection it is tried
+/// every 30 s, and it comes back though no mail was asked for (REQ-SET-21, D247).
+#[gpui::test]
+fn set_21_an_offline_calendar_comes_back_without_the_mail(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    quiet_mail();
+    let start = clock("10:00");
+    r.tick(cx, start);
+    assert_eq!(tries(&r.cal).0, 1);
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    let off = start + 6 * 60_000;
+    r.tick(cx, off);
+    assert_eq!(tries(&r.cal).0, 1, "the read that failed");
+    let mut at = vec![];
+    for s in (5..=100).step_by(5) {
+        r.tick(cx, off + s * 1000);
+        at.extend(std::iter::repeat_n(s, tries(&r.cal).0));
+    }
+    assert_eq!(at, [30, 60, 90], "one try every 30 s, no more");
+    *r.cal.failing.lock().unwrap() = None;
+    let mut at = vec![];
+    for s in (105..=240).step_by(5) {
+        r.tick(cx, off + s * 1000);
+        at.extend(std::iter::repeat_n(s, tries(&r.cal).0));
+    }
+    assert_eq!(at, [120], "back, and then as ever");
+    // Google's own errors wait as they did.
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Other("503".into()));
+    let bad = off + 10 * 60_000;
+    r.tick(cx, bad);
+    assert_eq!(tries(&r.cal).0, 1);
+    r.tick(cx, bad + 35_000);
+    r.tick(cx, bad + 70_000);
+    assert_eq!(tries(&r.cal).0, 0);
+}
+
+/// A read that takes long is not asked for a second time.
+#[gpui::test]
+fn set_21_an_offline_calendar_is_read_once_at_a_time(cx: &mut TestAppContext) {
+    let mut r = Rig::new(cx, true);
+    r.shared.borrow_mut().settings = settings();
+    quiet_mail();
+    *r.cal.failing.lock().unwrap() = Some(CalendarError::Offline(String::new()));
+    let off = clock("10:00");
+    r.tick(cx, off);
+    assert_eq!(tries(&r.cal).0, 1);
+    let cal = r.cal.clone();
+    // The fake looks here before it answers, so it gives no answer now.
+    let hangs = cal.failing.lock().unwrap();
+    let hub = fini_app::integration::hub().unwrap();
+    for s in [30, 60, 90, 120] {
+        cx.update(|cx| r.calendar.tick(&hub, &r.shared, off + s * 1000, cx));
+    }
+    drop(hangs);
+    // Every read that was begun has asked by now.
+    crate::calendar_view::work_done();
+    assert_eq!(tries(&cal).0, 1);
+    r.tick(cx, off + 121_000);
 }
 
 /// Launched without a connection: the stored events remind, those of an

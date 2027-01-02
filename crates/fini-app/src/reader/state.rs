@@ -21,7 +21,7 @@ use fini_render::reader::{Body, OpenedBody, ReaderSettings, Services};
 use fini_render::readstate::{MarkRead, ReadTracker};
 use fini_render::remote::{RemoteChoice, RemotePolicy, TrackerList};
 use fini_render::render::{BlitzEngine, HtmlEngine, RENDER_DEADLINE};
-use fini_render::thread::{layout, CardState};
+use fini_render::thread::{layout_of, CardState};
 use gpui::RenderImage;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -151,7 +151,7 @@ pub fn shared() -> Rc<RefCell<ReaderShared>> {
 pub fn raw_in_memory(account: &fini_core::ids::AccountId, id: &MessageId) -> Option<Vec<u8>> {
     let sh = shared();
     let s = sh.try_borrow().ok()?;
-    s.source.raw_for(account, id).or_else(|| s.remote.raw.get(&(account.clone(), id.clone())).cloned())
+    s.source.raw_for(account, id).or_else(|| s.remote.raw.get(&(account.clone(), id.clone())).map(|r| r.to_vec()))
 }
 
 /// One card of the open thread.
@@ -579,6 +579,12 @@ impl ReaderState {
     /// Show `thread` (no-op when it is already shown). Returns the ids of
     /// the messages the read tracker marks read now.
     pub fn show(&mut self, thread: Option<ThreadId>, messages: Vec<fini_core::mail::Message>, dark: bool, now: Instant) -> Vec<String> {
+        self.show_in(thread, messages, None, dark, now)
+    }
+
+    /// [`ReaderState::show`] in the view of Trash or Spam (`there`). What does
+    /// not count is collapsed (decisions.md D249).
+    pub fn show_in(&mut self, thread: Option<ThreadId>, messages: Vec<fini_core::mail::Message>, there: Option<fini_core::label::Label>, dark: bool, now: Instant) -> Vec<String> {
         if self.thread == thread {
             return vec![];
         }
@@ -606,7 +612,8 @@ impl ReaderState {
         // A search result that never synced: the thread the provider sent.
         let messages = if messages.is_empty() { sh.borrow().remote.threads.get(&thread).cloned().unwrap_or_default() } else { messages };
         let unread: Vec<bool> = messages.iter().map(|m| m.is_unread()).collect();
-        let plan = layout(&unread);
+        let counts = fini_core::mail::Counts::of(&messages, there);
+        let plan = layout_of(&unread, &messages.iter().map(|m| counts.has(m)).collect::<Vec<_>>());
         let mut missing = vec![];
         {
             let s = sh.borrow();
@@ -615,7 +622,7 @@ impl ReaderState {
                 let raw = s
                     .source
                     .raw_for(&m.account_id, &m.id)
-                    .or_else(|| s.remote.raw.get(&(m.account_id.clone(), m.id.clone())).cloned())
+                    .or_else(|| s.remote.raw.get(&(m.account_id.clone(), m.id.clone())).map(|r| r.to_vec()))
                     .unwrap_or_else(|| {
                         // Not stored yet (backfilled mail keeps metadata only): show the
                         // snippet and ask for the source (REQ-PRV-40).

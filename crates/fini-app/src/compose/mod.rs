@@ -40,6 +40,7 @@ pub mod whole;
 pub use engine::{install_human, job_futures, pump, Backend, ComposeEngine, EngineRef, JobFuture};
 
 use crate::areas::{Area, Slot};
+use crate::reader::sender::Late;
 use crate::state::compose::{ComposeFocus, Draft as HostDraft, Quote as HostQuote};
 use crate::state::layout::WindowKind;
 use crate::state::mailbox::View;
@@ -164,6 +165,7 @@ pub fn keep_drafts(cx: &mut gpui::App, shared: &SharedRef, path: std::path::Path
     let results = results(cx);
     let (at_quit, r) = (shared.clone(), results.clone());
     cx.on_app_quit(move |cx| {
+        at_quit.borrow().when_here.log_at_quit();
         if let Err(e) = quit::before_quit(cx, &at_quit, &r, quit::WAIT) {
             tracing::error!(kind = ?e.kind(), "quit: a draft was neither saved nor kept");
         }
@@ -187,6 +189,10 @@ fn results(cx: &mut gpui::App) -> Rc<quit::Results> {
 /// The drafts the last quit left on this Mac, each with the name its window
 /// was saved under, ready to be shown.
 pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
+    if shared.borrow().settings.unopened {
+        // Whose they are is not known: they stay in the file for the next start.
+        return vec![];
+    }
     let eng = engine(shared);
     let mut e = eng.borrow_mut();
     let s = shared.borrow();
@@ -199,6 +205,12 @@ pub fn kept_hosts(shared: &SharedRef) -> Vec<(String, HostDraft)> {
             Some((key, d))
         })
         .collect()
+}
+
+/// Whether the file of kept drafts is in use. Not if it can't be read and
+/// can't be set aside either: it stays as it is, for the next start.
+pub fn keeps_drafts(shared: &SharedRef) -> bool {
+    engine(shared).borrow().kept_file.is_some()
 }
 
 /// The name a window's unsaved draft is kept under.
@@ -226,6 +238,9 @@ pub fn use_store(shared: &SharedRef, store: store::JsonFileStore) {
 /// overdue), and the shared undo stack follows. Returns whether holds were
 /// resumed, so a window puts their countdown up.
 pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
+    if shared.borrow().settings.unopened {
+        return false;
+    }
     fill_arrived(shared, eng);
     let (resume, released) = {
         let mut e = eng.borrow_mut();
@@ -259,8 +274,9 @@ pub fn fill_arrived(shared: &SharedRef, eng: &EngineRef) {
     loop {
         let Some((id, o, headers)) = eng.borrow_mut().take_arrived() else { return };
         let m = shared.borrow().mailbox.messages.get(&o.message).filter(|m| m.account_id == o.account).cloned();
-        let confirmed = m.as_ref().is_some_and(|m| crate::reader::sender::confirmed(shared, m, &headers));
-        eng.borrow_mut().fill_original(id, *o, m.as_ref(), confirmed);
+        let m = m.or_else(|| crate::reader::fetched_message(&o.account, &o.message));
+        let sender = m.as_ref().map_or(Late::Unknown, |m| crate::reader::sender::late(shared, m, &headers));
+        eng.borrow_mut().fill_original(id, *o, m.as_ref(), sender);
     }
 }
 
@@ -489,6 +505,27 @@ pub fn from_link(shared: &SharedRef, url: &str, account: &AccountId) -> Option<H
     let d = host_draft(e.get(id)?);
     e.hosts.insert(d.id, id);
     Some(d)
+}
+
+/// A new message with no mail window to show it in: from the default account,
+/// or else from the first. None without an account.
+pub fn new_message(shared: &SharedRef) -> Option<HostDraft> {
+    let account = link_account(shared, true)?;
+    let eng = engine(shared);
+    let mut e = eng.borrow_mut();
+    let id = e.new_message(&account);
+    let d = host_draft(e.get(id)?);
+    e.hosts.insert(d.id, id);
+    Some(d)
+}
+
+/// Mailbox › Go Offline and Go Online.
+pub fn toggle_offline(shared: &SharedRef) {
+    crate::views::main::model::flip_online(shared);
+    let online = !shared.borrow().mailbox.offline_by_choice;
+    let eng = engine(shared);
+    eng.borrow_mut().set_online(online);
+    tick_engine(shared, &eng);
 }
 
 /// The account a link from macOS is written from: the default for new mail
@@ -910,9 +947,7 @@ impl ComposeArea {
         let mut s = w.shared.borrow_mut();
         let ids = s.mailbox.thread(t).map(|t| t.messages.clone()).unwrap_or_default();
         for id in ids {
-            if let Some(m) = s.mailbox.messages.get_mut(&id) {
-                m.labels.remove(&Label::Draft);
-            }
+            s.mailbox.set_draft_label(&id, false);
         }
         s.mailbox.touch();
     }
@@ -927,8 +962,8 @@ impl ComposeArea {
             self.show(w, eng, id, Some(t));
             return true;
         }
-        let msg = w.shared.borrow().mailbox.latest(&t).cloned();
-        let Some(msg) = msg else { return false };
+        let msg = w.shared.borrow().mailbox.newest_mail_in(&t, w.view.there()).cloned();
+        let Some(msg) = msg.or_else(|| crate::reader::fetched(&w.shared, &t)) else { return crate::search::reply::ask_first(w, kind, arg) };
         // A sender the provider could not confirm: ask first (REQ-SEC-15).
         let confirmed = w.reply_anyway.take();
         if confirmed.as_ref().is_some_and(|id| *id != msg.id) {
@@ -1061,6 +1096,22 @@ impl ComposeArea {
         if w.focus != Pane::Compose {
             return false;
         }
+        // The mail it answers failed the sender check after Reply: ask first,
+        // once for this reply (REQ-SEC-15, D265).
+        let confirmed = w.send_anyway.take();
+        if confirmed.is_some_and(|c| c != id) {
+            return true; // another message is in focus by now: nothing was asked about it
+        }
+        if confirmed.is_some() {
+            if let Some(c) = eng.borrow_mut().get_mut(id) {
+                c.unconfirmed = None;
+            }
+        }
+        let question = eng.borrow().get(id).and_then(|c| c.sender_question());
+        if let Some(question) = question {
+            w.dialog = Some(Dialog::SendAnyway { question, composer: id, done: and_done });
+            return true;
+        }
         let pre = eng.borrow_mut().preflight(id);
         match pre {
             Err(m) | Ok(Some(m)) => {
@@ -1099,6 +1150,9 @@ impl ComposeArea {
         if done.is_some() && eng.borrow().settings.undo_secs > 0 {
             // The send's toast is about both, and comes once it is saved.
             w.toast = toast;
+        }
+        if let Some(t) = thread.as_ref().filter(|_| and_done && done.is_none()) {
+            crate::inbox::when_here::done_later(w, &account, t, &key);
         }
         Self::clear_marker(w, &thread);
         self.close_host(w);
@@ -1679,29 +1733,10 @@ impl ComposeArea {
                 true
             }
             "fini.toggle_offline" => {
-                Self::shell(w, cmd, arg);
-                let online = !w.shared.borrow().mailbox.offline_by_choice;
-                eng.borrow_mut().set_online(online);
-                tick_engine(&w.shared, &eng);
+                toggle_offline(&w.shared);
                 true
             }
-            "app.quit" => {
-                let asking = eng.borrow().asking();
-                if !asking.is_empty() {
-                    let mut e = eng.borrow_mut();
-                    e.focus_requests.extend(asking);
-                    drop(e);
-                    crate::views::main::model::notice(&w.shared, "Fini did not quit: a draft has a change that is not saved. Choose Edit anyway or Cancel in it first.".into());
-                    return true;
-                }
-                let from = std::time::Instant::now();
-                let mut e = eng.borrow_mut();
-                e.save_again(from + outbox_write::SAVE_WAIT);
-                let asks = e.ask_to_quit();
-                // [`quit::quit`] is next, and has what is left of the time.
-                e.quit_from = (!asks).then_some(from);
-                asks
-            }
+            "app.quit" => quit::asks(&w.shared, &eng),
             "fini.quit.send_now" => {
                 let released = {
                     let mut e = eng.borrow_mut();

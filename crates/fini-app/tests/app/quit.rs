@@ -1986,13 +1986,119 @@ fn cmp_38_a_quit_from_sync_activity_asks() {
     m.r.cx.run_until_parked();
     let win = m.r.cx.windows().into_iter().find(|w| w.downcast::<fini_app::views::activity::SyncActivityView>().is_some()).unwrap();
     let mut c = VisualTestContext::from_window(win, &mut m.r.cx);
-    c.dispatch_action(fini_app::app::RunCommand { id: "app.quit".into(), arg: None });
+    c.dispatch_action(fini_app::app::QuitApp);
     c.run_until_parked();
     m.stays();
 }
 
+/// The file that says which windows were open.
+fn windows_file(w: &World) -> String {
+    std::fs::read_to_string(Session::path_in(w.dir.path())).unwrap()
+}
+
+/// The file of windows has a draft's words while Fini is closed, and not once its draft is
+/// open again: what is sent, discarded or removed then is in no file (D264).
+#[test]
+fn win_20_the_words_leave_the_file_of_windows_once_the_draft_is_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    let file = Session::path_in(w.dir.path());
+    std::fs::write(&file, "{}").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    w.gmail.go_offline();
+    r.quit();
+    assert!(windows_file(&w).contains(TEXT));
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "only this user reads it, whatever the older file was");
+    // Twice: the second start follows one that ended without a quit.
+    for _ in 0..2 {
+        let mut r = w.start(false);
+        assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+        r.with(TEXT);
+        assert!(!windows_file(&w).contains(TEXT));
+        fini_app::integration::runtime::uninstall();
+    }
+}
+
+/// A reply in a mail window comes back from the kept drafts alone.
+#[test]
+fn win_20_a_reply_in_a_mail_window_is_not_in_the_file_of_windows() {
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::Reply);
+    w.gmail.go_offline();
+    r.quit();
+    assert!(!windows_file(&w).contains(TEXT));
+    w.start(false).with(TEXT);
+}
+
+/// Words that only the file of windows has open, and stay in it until the next quit: the
+/// kept drafts can't be read, or an older Fini did not write them.
+#[test]
+fn win_20_words_that_are_nowhere_else_stay_in_the_file_of_windows() {
+    for older in [false, true] {
+        let w = world();
+        let mut r = w.start(true);
+        write(&w, &mut r, What::New);
+        w.gmail.go_offline();
+        r.quit();
+        if older {
+            std::fs::remove_file(w.file()).unwrap();
+            let mut s = Session::load(w.dir.path());
+            s.windows.iter_mut().for_each(|w| w.kept = None);
+            s.save(w.dir.path()).unwrap();
+        } else {
+            std::fs::write(w.file(), "damaged").unwrap();
+        }
+        for start in 1..=2 {
+            let mut r = w.start(false);
+            r.reach();
+            r.with(TEXT);
+            assert!(windows_file(&w).contains(TEXT), "start {start}, older: {older}");
+            fini_app::integration::runtime::uninstall();
+        }
+    }
+}
+
+/// The kept drafts can't be opened for a moment, nor set aside: their window has the words.
+/// At the start after that they can, and the draft opens once, whole.
+#[cfg(target_os = "macos")]
+#[test]
+fn win_20_a_draft_opens_once_when_the_kept_drafts_can_be_read_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world();
+    let mut r = w.start(true);
+    write(&w, &mut r, What::New);
+    w.gmail.go_offline();
+    r.quit();
+    let locked = |yes: bool| {
+        let flag = |f| assert!(std::process::Command::new("/usr/bin/chflags").arg(f).arg(w.file()).status().unwrap().success());
+        flag("nouchg");
+        std::fs::set_permissions(w.file(), std::fs::Permissions::from_mode(if yes { 0 } else { 0o600 })).unwrap();
+        if yes {
+            flag("uchg");
+        }
+    };
+    locked(true);
+    let mut r = w.start(false);
+    r.reach();
+    assert!(r.with(TEXT).to.is_empty(), "the words alone");
+    fini_app::integration::runtime::uninstall();
+    locked(false);
+    let mut r = w.start(false);
+    r.reach();
+    assert_eq!(r.windows(WindowKind::Compose).len(), 1);
+    assert!(!r.with(TEXT).to.is_empty(), "the whole draft");
+    fini_app::integration::runtime::uninstall();
+}
+
 #[path = "draft_reading.rs"]
 mod draft_reading;
+
+#[path = "quit_anywhere.rs"]
+mod quit_anywhere;
 
 #[path = "quit_slow_disk.rs"]
 mod quit_slow_disk;

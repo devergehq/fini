@@ -95,6 +95,21 @@ impl Store {
         self.read(move |c| Ok(c.query_row("SELECT value FROM account_state WHERE account_id=?1 AND key=?2", params![a.as_str(), k], |r| r.get(0)).optional()?))
     }
 
+    /// Keeps a value in memory, until Fini quits, that can't be saved; `None` ends it.
+    pub fn keep_for_run(&self, account: &AccountId, key: &str, value: Option<Vec<u8>>) {
+        let (mut kept, k) = (self.kept.lock().unwrap(), (account.clone(), key.to_owned()));
+        match value {
+            Some(v) => kept.insert(k, v),
+            None => kept.remove(&k),
+        };
+    }
+
+    /// What [`Store::keep_for_run`] keeps.
+    pub fn kept_for_run(&self, account: &AccountId, key: &str) -> Option<Vec<u8>> {
+        let kept = self.kept.lock().unwrap();
+        (!kept.is_empty()).then(|| kept.get(&(account.clone(), key.to_owned())).cloned()).flatten()
+    }
+
     pub fn delete_state(&self, account: &AccountId, key: &str) -> Result<(), StoreError> {
         let (a, k) = (account.clone(), key.to_owned());
         self.writer().call(move |c| {
@@ -121,6 +136,18 @@ impl Store {
         self.writer().call(move |c| {
             c.execute("INSERT INTO outbox (account_id, payload, created_ms) VALUES (?1,?2,?3)", params![a.as_str(), p, now_ms])?;
             Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// [`Store::outbox_push`] that also keeps `value` under `key` in the
+    /// account's state: both, or neither.
+    pub fn outbox_push_with(&self, account: &AccountId, payload: &[u8], now_ms: i64, key: &str, value: &[u8]) -> Result<u64, StoreError> {
+        let (a, p, k, v) = (account.clone(), payload.to_vec(), key.to_owned(), value.to_vec());
+        self.writer().transaction(move |tx| {
+            tx.execute("INSERT INTO outbox (account_id, payload, created_ms) VALUES (?1,?2,?3)", params![a.as_str(), p, now_ms])?;
+            let seq = tx.last_insert_rowid() as u64;
+            tx.execute("INSERT INTO account_state VALUES (?1,?2,?3) ON CONFLICT(account_id,key) DO UPDATE SET value=?3", params![a.as_str(), k, v])?;
+            Ok(seq)
         })
     }
 

@@ -5,7 +5,7 @@
 use crate::model::{AccountInfo, Inbox, MessageKey, MessageMeta, ThreadKey};
 use crate::notify::{NotificationRequest, NotifyPolicy, HIDDEN_TITLE};
 use crate::counts::BadgeSource;
-use crate::queue::{DrainReport, LabelSink, OpQueue};
+use crate::queue::{DrainReport, LabelSink, OpQueue, CLASSIFY};
 use crate::screener::{Decision, ScreenerBook};
 use crate::snooze::{SnoozePreset, Snoozes};
 use crate::view::{AccountFilter, View};
@@ -105,6 +105,15 @@ impl UndoLedger {
 /// The address a message came from, as decisions store it.
 fn address_of(m: &Message) -> SenderKey {
     SenderKey::Address(m.from.email.trim().to_ascii_lowercase())
+}
+
+/// What an Allow does about mail the user sent themselves (D243).
+#[derive(Default)]
+struct Own {
+    /// Their own addresses whose block ends.
+    blocked: Vec<(AccountId, SenderKey)>,
+    /// Threads that only they wrote in, to bring back to the inbox.
+    threads: Vec<ThreadKey>,
 }
 
 /// The senders of one decision, for its toast: the one by name, else how many.
@@ -258,6 +267,9 @@ pub struct Triage {
     /// action clears it.
     redo: Vec<UndoEntry>,
     pub(crate) pending_overrides: Vec<crate::state::ThreadOverride>,
+    /// The classes the user's were given in place of, while the provider may still
+    /// refuse the change (D256).
+    pub(crate) earlier: Vec<crate::state::ThreadOverride>,
     /// Restored Local-only labels by (account, message), until the message loads.
     pub(crate) pending_local: HashMap<(String, String), Vec<String>>,
     /// What is out of date in each account's saved state (D187).
@@ -283,6 +295,11 @@ pub fn provider_delta(d: &LabelDelta, local_only: bool) -> LabelDelta {
     p
 }
 
+/// Whether a change is one of a class.
+pub fn touches_class(add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> bool {
+    add.iter().chain(remove).any(|l| matches!(l, Label::Class(_)))
+}
+
 impl Triage {
     pub fn new(pipeline: Pipeline, keywords: KeywordList, settings: TriageSettings) -> Self {
         let undo = UndoLedger::new(settings.undo_depth);
@@ -300,6 +317,7 @@ impl Triage {
             undo,
             redo: vec![],
             pending_overrides: vec![],
+            earlier: vec![],
             pending_local: HashMap::new(),
             unsaved: BTreeMap::new(),
             owed: BTreeMap::new(),
@@ -357,6 +375,17 @@ impl Triage {
         seeded
     }
 
+    /// A message that was there before this Mac had it, as at a first sync: it is
+    /// neither screened nor announced, and a class it has is kept.
+    pub fn take_in(&mut self, it: MailItem, now_ms: i64) {
+        let classed = fini_core::class::class_of(&it.message.labels).is_some();
+        if classed || self.has_saved_class(&it.message.account_id, &it.message.id) {
+            self.hydrate(it);
+        } else {
+            self.ingest_inner(it, now_ms, true);
+        }
+    }
+
     /// A new message from sync. Classification completes before the
     /// message enters the model (REQ-TRI-08).
     pub fn ingest(&mut self, it: MailItem, now_ms: i64) -> IngestOutcome {
@@ -368,7 +397,7 @@ impl Triage {
         let key = ThreadKey { account: acct.clone(), thread: it.message.thread_id.clone() };
         let (it, d) = self.sorted(it, &key, if existing { Load::Held } else { Load::New });
         // From here on nothing reads what the message says.
-        let notification = if existing || !it.message.in_inbox() {
+        let notification = if existing || !it.message.in_inbox() || it.message.is_away() {
             None
         } else {
             let policy = &self.settings.notify;
@@ -376,6 +405,7 @@ impl Triage {
             let rule_notify = d.classification.actions.contains(&RuleAction::Notify);
             policy.decide_at(minute, &acct, d.classification.class, d.screened, !d.possibly_critical.is_empty(), rule_notify).map(|sound| NotificationRequest {
                 thread: key.clone(),
+                message: it.message.id.clone(),
                 account: self.inbox.account(&acct).map(|a| fini_core::account::brief_name(&a.name)).unwrap_or_else(|| acct.0.clone()),
                 sender: match policy.preview {
                     true => it.message.from.name.clone().unwrap_or_else(|| it.message.from.email.clone()),
@@ -390,7 +420,7 @@ impl Triage {
             let pd = provider_delta(&delta, self.local_only(&acct));
             let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key.clone())].into_iter().collect();
             self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
-            self.queue.enqueue("Classify", vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
+            self.queue.enqueue(CLASSIFY, vec![(acct.clone(), delta.clone())], vec![(acct, pd)], thread_of);
         }
         self.enter(it, &key, d);
         IngestOutcome { key, class, delta, screened, quiet, notification }
@@ -587,7 +617,7 @@ impl Triage {
             let pd = provider_delta(&delta, self.local_only(&acct));
             let thread_of: HashMap<MessageId, ThreadKey> = [(it.message.id.clone(), key)].into_iter().collect();
             self.note_state(&Extras::default(), &[(acct.clone(), delta.clone())]);
-            self.queue.enqueue("Classify", vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
+            self.queue.enqueue(CLASSIFY, vec![(acct.clone(), delta)], vec![(acct, pd)], thread_of);
         }
         let new_sender = c.class == MailClass::Critical && first_time;
         let meta = MessageMeta { sender_key, classification: c, possibly_critical: possibly_critical.unwrap_or_default(), new_sender, unsorted: false };
@@ -680,9 +710,7 @@ impl Triage {
         match &action {
             TriageAction::Reclassify(c) => {
                 for k in keys {
-                    if let Some(t) = self.inbox.thread_mut(k) {
-                        x.overrides.push((k.clone(), t.class_override.replace(*c)));
-                    }
+                    self.give_class(k, Some(*c), &mut x);
                 }
             }
             TriageAction::Snooze { until_ms } => {
@@ -690,7 +718,7 @@ impl Triage {
                     x.snoozes.push((k.clone(), self.snoozes.set(k, Some(*until_ms))));
                 }
             }
-            TriageAction::Unsnooze | TriageAction::MoveToInbox => {
+            TriageAction::Unsnooze | TriageAction::MoveToInbox | TriageAction::MoveToInboxFrom(_) => {
                 for k in keys {
                     x.snoozes.push((k.clone(), self.snoozes.set(k, None)));
                 }
@@ -710,20 +738,28 @@ impl Triage {
         self.toast_for(format!("{what} · {} to undo", self.settings.undo_key), now_ms)
     }
 
+    /// The thread's class is the user's from now on, or Fini's again.
+    fn give_class(&mut self, k: &ThreadKey, class: Option<MailClass>, x: &mut Extras) {
+        let Some(t) = self.inbox.thread_mut(k) else { return };
+        let was = std::mem::replace(&mut t.class_override, class);
+        x.overrides.push((k.clone(), was));
+        self.earlier.extend(was.filter(|w| class != Some(*w)).map(|class| crate::state::ThreadOverride { thread: k.clone(), class }));
+    }
+
     /// Reclassify… → class, optionally "Always for this sender"
     /// (REQ-TRI-15): a stage-1 thread override, and with `always` a
     /// stage-3 sender-memory entry for the sender or List-Id.
     pub fn reclassify(&mut self, k: &ThreadKey, class: MailClass, always: bool, now_ms: i64) -> Toast {
         let mut x = Extras::default();
-        if let Some(sender) = self.latest_sender_key(k).filter(|_| always) {
+        if let Some(sender) = self.latest_sender_key(k, None).filter(|_| always) {
             let prev = self.pipeline.memory.remember(&k.account, sender.clone(), class);
             x.memory.push((k.account.clone(), sender, prev));
         }
         self.act_with(x, TriageAction::Reclassify(class), std::slice::from_ref(k), now_ms)
     }
 
-    fn latest_sender_key(&self, k: &ThreadKey) -> Option<SenderKey> {
-        let latest = self.inbox.latest_message(k)?;
+    fn latest_sender_key(&self, k: &ThreadKey, there: Option<&Label>) -> Option<SenderKey> {
+        let latest = self.inbox.sender_mail_in(k, there)?;
         self.inbox.meta(&MessageKey { account: k.account.clone(), message: latest.id.clone() }).map(|m| m.sender_key.clone())
     }
 
@@ -772,7 +808,8 @@ impl Triage {
             }
             let provider = deltas.iter().map(|(a, d)| (a.clone(), provider_delta(d, self.local_only(a)))).collect();
             self.queue.enqueue("Unsnooze", deltas, provider, thread_of);
-            if let Some(t) = self.inbox.thread_mut(k) {
+            let back = !self.inbox.inbox_messages(k).is_empty();
+            if let Some(t) = self.inbox.thread_mut(k).filter(|_| back) {
                 t.resurfaced_ms = Some(now_ms);
             }
         }
@@ -784,7 +821,7 @@ impl Triage {
         self.inbox
             .view_threads(&View::Screener, &AccountFilter::one(account.clone()))
             .into_iter()
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.inbox_meta(k).iter().any(|(_, meta)| &meta.sender_key == sender))
             .collect()
     }
 
@@ -808,19 +845,19 @@ impl Triage {
     /// The mail in thread `k` that carries `Fini/Screened Out` and that no
     /// decision blocks (any more).
     fn freed_in(&self, k: &ThreadKey) -> Vec<(&Message, &MessageMeta)> {
-        let blocked = |m: &Message, meta: &MessageMeta| matches!(self.screener.decide(&k.account, &[address_of(m), meta.sender_key.clone()]), Some((_, Decision::Out)));
+        let blocked = |m: &Message, meta: &MessageMeta| matches!(self.screener.decide_on(&k.account, m, &[address_of(m), meta.sender_key.clone()]), Some((_, Decision::Out)));
         self.inbox.meta_for_thread(k).into_iter().filter(|(m, meta)| m.labels.contains(&Label::ScreenedOut) && !blocked(m, meta)).collect()
     }
 
     /// Threads in the inbox from `sender` on `account`, Critical left out
     /// (it is never moved or blocked by a sender decision): the Screener's
-    /// waiting mail and the mail already let in.
+    /// waiting mail and the mail already let in. Not for what the user sent (D243).
     pub fn inbox_from(&self, account: &AccountId, sender: &SenderKey) -> Vec<ThreadKey> {
         let mut keys: Vec<ThreadKey> = self
             .inbox
             .thread_keys()
             .filter(|k| &k.account == account && self.inbox.thread_class(k).is_some_and(|c| c != MailClass::Critical))
-            .filter(|k| self.inbox.meta_for_thread(k).iter().any(|(m, meta)| m.in_inbox() && &meta.sender_key == sender))
+            .filter(|k| self.inbox.inbox_meta(k).iter().any(|(m, meta)| !m.is_sent() && &meta.sender_key == sender))
             .cloned()
             .collect();
         keys.sort_by(|a, b| self.inbox.sort_time(b).cmp(&self.inbox.sort_time(a)).then_with(|| a.cmp(b)));
@@ -882,8 +919,56 @@ impl Triage {
     /// Where such a mail came through a mailing list, a block of the address on
     /// it goes too, or that same mail would stay blocked. Only the address on the
     /// chosen mail: others who write to the list stay as the user decided.
+    ///
+    /// A thread that a block took out of the inbox comes back whoever wrote its
+    /// newest mail: the block that did it ends, where its sender has none. For
+    /// the user's own address nothing is stored instead (D243).
     pub fn screen_in_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
-        let of = |k: &ThreadKey| Some((k.account.clone(), self.latest_sender_key(k)?));
+        self.let_in(threads, false, None, class, now_ms)
+    }
+
+    /// [`Triage::screen_in_threads`] for threads chosen in the Blocked tab: also
+    /// one that is in the inbox again is there for its blocked mail.
+    pub fn unblock_threads(&mut self, threads: &[ThreadKey], class: MailClass, now_ms: i64) -> Toast {
+        self.let_in(threads, true, None, class, now_ms)
+    }
+
+    /// [`Triage::screen_in_threads`] in the view of Trash or Spam: for the senders
+    /// of the mail that is there (D249).
+    pub fn screen_in_threads_there(&mut self, threads: &[ThreadKey], there: &Label, class: MailClass, now_ms: i64) -> Toast {
+        self.let_in(threads, false, Some(there), class, now_ms)
+    }
+
+    fn let_in(&mut self, threads: &[ThreadKey], blocked: bool, there: Option<&Label>, class: MailClass, now_ms: i64) -> Toast {
+        let mut own: Vec<(AccountId, SenderKey)> = vec![];
+        let mut other: HashMap<&ThreadKey, SenderKey> = HashMap::new();
+        let mut waiting: Vec<ThreadKey> = vec![];
+        for k in threads {
+            let theirs = self.latest_sender_key(k, there);
+            let is_out = |a: &SenderKey| self.screener.account(&k.account).and_then(|s| s.decision(a)) == Some(Decision::Out);
+            let out = |s: &SenderKey| is_out(s) || self.address_in(k, s).is_some_and(|a| is_out(&a));
+            let taken = blocked || self.inbox.inbox_messages(k).is_empty();
+            if theirs.as_ref().is_some_and(|s| !taken || out(s)) {
+                continue;
+            }
+            let mail = self.inbox.meta_for_thread(k);
+            let took = mail.iter().filter(|(m, _)| m.labels.contains(&Label::ScreenedOut));
+            let by = took.filter_map(|(m, meta)| Some((*m, [address_of(m), meta.sender_key.clone()].into_iter().find(|s| is_out(s))?))).max_by_key(|(m, _)| m.date_ms);
+            match by {
+                Some((m, s)) if m.is_sent() => {
+                    own.push((k.account.clone(), s));
+                    waiting.push(k.clone());
+                }
+                Some((_, s)) => _ = other.insert(k, s),
+                None if theirs.is_none() => waiting.push(k.clone()),
+                None => {}
+            }
+        }
+        let of = |k: &ThreadKey| match other.get(k) {
+            Some(s) => Some((k.account.clone(), s.clone())),
+            None if waiting.contains(k) => None,
+            None => Some((k.account.clone(), self.latest_sender_key(k, there)?)),
+        };
         let senders: Vec<_> = threads.iter().filter_map(of).collect();
         let on_list = |k: &ThreadKey| {
             let (account, sender) = of(k)?;
@@ -891,7 +976,7 @@ impl Triage {
             Some((account, sender, address))
         };
         let addresses: Vec<_> = threads.iter().filter_map(on_list).collect();
-        self.allow(&senders, &addresses, class, now_ms)
+        self.allow(&senders, &addresses, Own { blocked: own, threads: waiting }, class, now_ms)
     }
 
     /// Screen in (REQ-TRI-19): each sender's default class becomes `class`
@@ -902,11 +987,11 @@ impl Triage {
     /// that another decision blocks. One undo step for all; which senders:
     /// [`Triage::to_decide`].
     pub fn screen_in_all(&mut self, senders: &[(AccountId, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
-        self.allow(senders, &[], class, now_ms)
+        self.allow(senders, &[], Own::default(), class, now_ms)
     }
 
     /// `addresses`: per sender, an address whose own block ends with this.
-    fn allow(&mut self, senders: &[(AccountId, SenderKey)], addresses: &[(AccountId, SenderKey, SenderKey)], class: MailClass, now_ms: i64) -> Toast {
+    fn allow(&mut self, senders: &[(AccountId, SenderKey)], addresses: &[(AccountId, SenderKey, SenderKey)], own: Own, class: MailClass, now_ms: i64) -> Toast {
         let senders = self.to_decide(senders);
         let mut x = Extras::default();
         let mut threads: Vec<(ThreadKey, bool)> = vec![];
@@ -948,6 +1033,24 @@ impl Triage {
                 }
             }
         }
+        // The user's own address: its block ends, and nothing is stored instead.
+        let mut lifted: Vec<(AccountId, SenderKey)> = vec![];
+        for s in own.blocked {
+            if !lifted.contains(&s) {
+                x.decisions.push((s.0.clone(), s.1.clone(), self.screener.account_mut(&s.0).set_decision(s.1.clone(), None)));
+                lifted.push(s);
+            }
+        }
+        let back = lifted.iter().flat_map(|(account, s)| self.blocked_from(account, s)).chain(own.threads);
+        let back: Vec<(ThreadKey, bool)> = back.map(|k| (!self.freed_in(&k).is_empty(), k)).map(|(unblock, k)| (k, unblock)).collect();
+        for t in back {
+            if (t.1 || self.inbox.in_screener(&t.0)) && !threads.contains(&t) {
+                self.clear_markers(&t.0, &mut x);
+                threads.push(t);
+            }
+        }
+        unblocked += lifted.len();
+        let senders = [senders, lifted].concat();
         // Screen in (or unblock), then set the class, planned on the result
         // of the first.
         let mut deltas = vec![];
@@ -958,7 +1061,9 @@ impl Triage {
             if *unblock {
                 let freed: Vec<MessageId> = self.freed_in(k).into_iter().map(|(m, _)| m.id.clone()).collect();
                 for m in msgs.iter().filter(|m| freed.contains(&m.id)) {
-                    let d = LabelDelta::effective(m, &[Label::Inbox], &[Label::ScreenedOut, Label::Screener]);
+                    // What is in Trash or Spam by now stays there (D248).
+                    let add: &[Label] = if m.is_away() { &[] } else { &[Label::Inbox] };
+                    let d = LabelDelta::effective(m, add, &[Label::ScreenedOut, Label::Screener]);
                     if !d.is_empty() {
                         planned.push(d);
                     }
@@ -1011,10 +1116,8 @@ impl Triage {
             x.memory.push((account.clone(), sender.clone(), self.pipeline.memory.remember(account, sender.clone(), class)));
         }
         for k in &keys {
-            if let Some(t) = self.inbox.thread_mut(k) {
-                // A thread override would outrank the sender's new lane.
-                x.overrides.push((k.clone(), t.class_override.take()));
-            }
+            // A thread override would outrank the sender's new lane.
+            self.give_class(k, None, &mut x);
         }
         let (deltas, thread_of) = self.plan_threads(&TriageAction::Reclassify(class), &keys);
         self.commit(TriageAction::Reclassify(class), deltas, thread_of, x, "Move sender");
@@ -1078,9 +1181,7 @@ impl Triage {
             let provider = inverse.iter().map(|(a, d)| (a.clone(), provider_delta(d, self.local_only(a)))).collect();
             self.queue.enqueue("Undo", inverse, provider, thread_of);
             for (k, prev) in x.overrides.into_iter().rev() {
-                if let Some(t) = self.inbox.thread_mut(&k) {
-                    t.class_override = prev;
-                }
+                self.give_class(&k, prev, &mut Extras::default());
             }
             for (a, key, prev) in x.memory.into_iter().rev() {
                 match prev {
@@ -1179,6 +1280,11 @@ impl Triage {
                 self.inbox.apply_delta(a, d);
             }
             self.note_state(&Extras::default(), &rej.revert);
+            let ids: BTreeSet<&MessageId> = rej.revert.iter().filter(|(_, d)| touches_class(&d.add, &d.remove)).map(|(_, d)| &d.message).collect();
+            for k in &rej.threads {
+                let now: Vec<_> = self.inbox.thread_messages(k).into_iter().map(|m| (m.id.clone(), m.labels.clone(), ids.contains(&m.id))).collect();
+                self.class_refused(k, &now);
+            }
             self.banners.push(rej.banner());
         }
         r

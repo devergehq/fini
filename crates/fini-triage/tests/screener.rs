@@ -2,6 +2,7 @@
 
 mod common;
 use common::*;
+use fini_core::triage::TriageAction;
 use fini_core::{Address, Label, MailClass, Message};
 use fini_rules::SenderKey;
 use fini_triage::*;
@@ -846,4 +847,102 @@ fn tri_49_an_older_name_counts_again_and_a_list_has_one() {
     assert_eq!(name(&t, &own).as_deref(), Some("Ann Lee"));
     mail(&mut t, 3, "Studio News", &[("List-Id", "Studio <news.studio.example>")]);
     assert_eq!(name(&t, &list).as_deref(), Some("Studio News"));
+}
+
+/// Another account of the user wrote last: the sender is the other person, and
+/// that account's address only where nobody else wrote (D243).
+#[test]
+fn tri_19_a_sender_is_someone_else_before_another_own_account() {
+    let mut t = triage();
+    let mine = t.inbox.accounts.values().map(|a| a.account.email.clone()).find(|e| *e != t.inbox.accounts[&PERSONAL.into()].account.email).unwrap();
+    let mut g = Gmail::default();
+    deliver(&mut t, &mut g, from("ann@studio.example", "th", false, NOW - 3 * MIN), NOW);
+    let mut own = from(&mine, "th", false, NOW - 2 * MIN);
+    own.message.id = "own".into();
+    deliver(&mut t, &mut g, own, NOW);
+    deliver(&mut t, &mut g, from(&mine, "alone", false, NOW - MIN), NOW);
+    let of = |th: &str| t.inbox.sender_mail(&key(PERSONAL, th)).unwrap().from.email.clone();
+    assert_eq!((of("th"), of("alone")), ("ann@studio.example".to_string(), mine));
+}
+
+/// Bob is blocked, and Ann wrote last in his conversation: Unblock there ends
+/// Bob's block and stores nothing for Ann. Allow on Ann's mail in the inbox
+/// leaves him blocked.
+#[test]
+fn tri_48_unblock_ends_the_block_that_took_the_conversation() {
+    let (mut t, mut g, acct) = (triage(), Gmail::default(), PERSONAL.into());
+    let (ann, bob) = (addr("ann@studio.example"), addr("bob@studio.example"));
+    deliver(&mut t, &mut g, from("bob@studio.example", "th", false, NOW - 3 * MIN), NOW);
+    let mut anns = from("ann@studio.example", "th", false, NOW - 2 * MIN);
+    anns.message.id = "anns".into();
+    deliver(&mut t, &mut g, anns, NOW);
+    t.screen_out(&acct, &bob, NOW);
+    let blocked = all_state(&t);
+    let decided = |t: &Triage| (t.screener.decide(&acct, std::slice::from_ref(&ann)).map(|d| d.1), t.screener.decide(&acct, std::slice::from_ref(&bob)).map(|d| d.1));
+    assert_eq!(decided(&t), (None, Some(screener::Decision::Out)));
+
+    t.unblock_threads(&[key(PERSONAL, "th")], MailClass::Important, NOW);
+    assert_eq!(decided(&t), (None, Some(screener::Decision::In { class: MailClass::Important })));
+    assert!(all_state(&t).1.iter().all(|(_, l)| l.contains(&Label::Inbox) && !l.contains(&Label::ScreenedOut)));
+    t.undo(NOW).unwrap();
+    assert_eq!(all_state(&t), blocked);
+
+    let mut next = from("ann@studio.example", "th", false, NOW);
+    next.message.id = "next".into();
+    deliver(&mut t, &mut g, next, NOW);
+    t.screen_in_threads(&[key(PERSONAL, "th")], MailClass::Important, NOW);
+    assert_eq!(decided(&t), (Some(screener::Decision::In { class: MailClass::Important }), Some(screener::Decision::Out)));
+}
+
+/// Unblocking a sender brings back no mail of theirs that is in Trash or Spam (D248).
+#[test]
+fn tri_48_unblock_leaves_deleted_mail_where_it_is() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    for (th, d) in [("k1", NOW - 2 * MIN), ("k2", NOW - MIN)] {
+        deliver(&mut t, &mut g, msg(PERSONAL, th, &format!("{th}-m"), "kate@friend.example", "Dinner on Friday?", d), NOW);
+    }
+    let (sender, acct) = (SenderKey::Address("kate@friend.example".into()), PERSONAL.into());
+    t.screen_out(&acct, &sender, NOW);
+    t.act(TriageAction::Trash, &[key(PERSONAL, "k1")], NOW);
+    drain(&mut t, &mut g, NOW);
+    let before = g.get(PERSONAL, "k1-m");
+    t.screen_in(&acct, &sender, MailClass::Important, NOW);
+    drain(&mut t, &mut g, NOW);
+    let now = g.get(PERSONAL, "k1-m");
+    assert!(now.contains(&Label::Trash) && !now.contains(&Label::Inbox) && !now.contains(&Label::ScreenedOut), "{now:?}");
+    assert!(g.has(PERSONAL, "k2-m", &Label::Inbox), "the other comes back");
+    t.undo(NOW);
+    drain(&mut t, &mut g, NOW);
+    assert_eq!(g.get(PERSONAL, "k1-m"), before);
+}
+
+/// A deleted message puts no conversation in the Screener or in the band, and mail
+/// that arrives in Spam or Trash isn't announced (D249).
+#[test]
+fn tri_24_a_deleted_message_decides_no_list() {
+    let mut t = triage();
+    let mut g = Gmail::default();
+    let k = key(PERSONAL, "k1");
+    for (id, d) in [("a", NOW - 2 * MIN), ("b", NOW - MIN)] {
+        deliver(&mut t, &mut g, msg(PERSONAL, "k1", id, "kate@friend.example", "Dinner on Friday?", d), NOW);
+    }
+    let set = |t: &mut Triage, id: &str, add: &[Label], remove: &[Label]| {
+        t.inbox.apply_delta(&PERSONAL.into(), &fini_core::triage::LabelDelta { message: id.into(), add: add.iter().cloned().collect(), remove: remove.iter().cloned().collect() });
+    };
+    let classes = |c: MailClass| MailClass::ALL.into_iter().filter(|o| *o != c).map(Label::Class).collect::<Vec<_>>();
+    set(&mut t, "a", &[Label::Inbox, Label::Class(MailClass::Important)], &[classes(MailClass::Important), vec![Label::Screener]].concat());
+    set(&mut t, "b", &[Label::Inbox, Label::Trash, Label::Screener, Label::Class(MailClass::Critical)], &classes(MailClass::Critical));
+    assert_eq!(t.inbox.thread_class(&k), Some(MailClass::Important));
+    assert!(!t.inbox.in_screener(&k));
+    assert_eq!(t.inbox.sidebar_counts(&AccountFilter::All).critical, 0);
+    set(&mut t, "a", &[Label::Screener], &[]);
+    assert!(t.inbox.in_screener(&k), "by the message that counts");
+
+    for (id, l) in [("s", Label::Spam), ("d", Label::Trash)] {
+        let mut m = important(DEVERGE, id, NOW);
+        m.message.labels.insert(l);
+        assert!(t.ingest(m, NOW).notification.is_none());
+    }
+    assert!(t.ingest(important(DEVERGE, "n", NOW), NOW).notification.is_some());
 }

@@ -17,6 +17,7 @@
 pub mod attachments;
 pub mod blob;
 pub mod decrypt;
+mod damage;
 mod ids;
 pub mod keys;
 pub mod queue;
@@ -32,11 +33,13 @@ use fini_core::mail::{Address, Message};
 use fini_core::secret::{SecretStore, SecretStoreError};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub use fini_platform::lock::WriterLock;
 
 pub use blob::{BlobCache, BlobKind};
+pub use damage::Rows;
 pub use decrypt::{DecryptDir, HandOff};
 pub use keys::StoreKeys;
 pub use writer::Writer;
@@ -54,6 +57,8 @@ pub enum StoreError {
     Secret(SecretStoreError),
     /// The key does not open the database.
     WrongKey,
+    /// There is a `fini.db` and no root key. No new one is made (D262).
+    KeyMissing,
     /// The Keychain's root key is not 32 bytes.
     BadRootKey,
     /// Another process (the app, or fini-sendd) holds `writer.lock`.
@@ -71,6 +76,7 @@ impl std::fmt::Display for StoreError {
             StoreError::Io(e) => write!(f, "store io: {e}"),
             StoreError::Secret(e) => write!(f, "store key: {e}"),
             StoreError::WrongKey => f.write_str("store key does not open fini.db"),
+            StoreError::KeyMissing => f.write_str("the key of fini.db is missing"),
             StoreError::BadRootKey => f.write_str("cache root key has the wrong length"),
             StoreError::Locked => f.write_str("another Fini process holds the store"),
             StoreError::Crypto => f.write_str("blob failed authentication"),
@@ -81,6 +87,26 @@ impl std::fmt::Display for StoreError {
     }
 }
 impl std::error::Error for StoreError {}
+
+impl StoreError {
+    /// For the log: SQLite's own text can name the folder, and so the person.
+    pub fn without_path(&self) -> String {
+        match self {
+            StoreError::Sql(e) => format!("store: {:?}", e.sqlite_error_code()),
+            StoreError::Io(e) => format!("store io: {:?}", e.kind()),
+            e => e.to_string(),
+        }
+    }
+
+    /// What SQLCipher says of a page it can't read, and what it goes on saying on that
+    /// connection. Another connection may well read it, or at least all the others. Not a
+    /// wrong key, a full disk or a file that can't be opened.
+    pub(crate) fn is_bad_read(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, SystemIoFailure};
+        matches!(self, StoreError::Sql(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase | SystemIoFailure)))
+    }
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
         StoreError::Sql(e)
@@ -124,6 +150,12 @@ pub struct Store {
     keys: StoreKeys,
     writer: Writer,
     readers: Mutex<Vec<Connection>>,
+    /// The accounts whose list has rows that can't be read.
+    damaged: Mutex<std::collections::HashMap<AccountId, damage::Damage>>,
+    /// See [`Store::keep_for_run`].
+    kept: Mutex<std::collections::HashMap<(AccountId, String), Vec<u8>>>,
+    /// The log has a failed read.
+    told: AtomicBool,
     blobs: BlobCache,
     /// `None` when the caller holds the lock and lends it ([`Store::open_under_lock`]).
     _lock: Option<WriterLock>,
@@ -162,12 +194,15 @@ impl Store {
         std::fs::create_dir_all(&paths.data_dir)?;
         blob::set_mode(&paths.data_dir, 0o700)?;
         std::fs::create_dir_all(&paths.cache_dir)?;
-        let keys = StoreKeys::load_or_create(secrets)?;
+        let keys = StoreKeys::load_or_create(secrets, &paths.db())?;
         let mut conn = schema::open_keyed(&paths.db(), &keys)?;
         schema::migrate(&mut conn)?;
         blob::set_mode(&paths.db(), 0o600)?;
         let blobs = BlobCache::new(paths.blobs(), keys.clone())?;
-        Ok(Store { writer: Writer::spawn(conn), readers: Mutex::new(vec![]), blobs, keys, paths, _lock: lock })
+        let (db, k) = (paths.db(), keys.clone());
+        // Not one in place of a file that is gone.
+        let open = move || db.exists().then(|| schema::open_keyed(&db, &k)).unwrap_or_else(|| Err(StoreError::Other("the store is gone".into())));
+        Ok(Store { writer: Writer::spawn(conn, Box::new(open)), readers: Mutex::new(vec![]), damaged: Mutex::default(), kept: Mutex::default(), told: AtomicBool::new(false), blobs, keys, paths, _lock: lock })
     }
 
     /// For fini-sendd: `Ok(None)` when the app holds the lock, so the
@@ -194,9 +229,26 @@ impl Store {
         self.keys.raw_source_key()
     }
 
-    /// Run a read on a pooled read connection.
-    pub fn read<R>(&self, f: impl FnOnce(&Connection) -> Result<R, StoreError>) -> Result<R, StoreError> {
-        let conn = match self.readers.lock().unwrap().pop() {
+    /// Run a read on a pooled read connection. One that failed for want of a page is run
+    /// once more, on a new connection.
+    pub fn read<R>(&self, f: impl Fn(&Connection) -> Result<R, StoreError>) -> Result<R, StoreError> {
+        match self.read_once(&f) {
+            Err(e) if e.is_bad_read() && self.paths.db().exists() => {
+                if !self.told.swap(true, Ordering::SeqCst) {
+                    tracing::error!(error = %e, "store: a read failed and is tried once more; said once per launch");
+                }
+                // The others opened the same file: they may have met the same page.
+                self.readers.lock().unwrap().clear();
+                self.read_once(&f)
+            }
+            r => r,
+        }
+    }
+
+    /// A connection that failed goes on failing, also for what is whole: it is not used again.
+    fn read_once<R>(&self, f: impl FnOnce(&Connection) -> Result<R, StoreError>) -> Result<R, StoreError> {
+        let had = self.readers.lock().unwrap().pop();
+        let conn = match had {
             Some(c) => c,
             None => {
                 let c = schema::open_keyed(&self.paths.db(), &self.keys)?;
@@ -205,7 +257,9 @@ impl Store {
             }
         };
         let r = f(&conn);
-        self.readers.lock().unwrap().push(conn);
+        if !r.as_ref().is_err_and(StoreError::is_bad_read) {
+            self.readers.lock().unwrap().push(conn);
+        }
         r
     }
 
@@ -251,6 +305,28 @@ impl Store {
                 })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// The accounts that are or were at this address, the one with the most mail first.
+    pub fn accounts_at(&self, address: &str, provider: ProviderKind) -> Result<Vec<Account>, StoreError> {
+        let mut at: Vec<Account> = self.accounts()?;
+        at.retain(|a| a.provider == provider && !a.email.is_empty() && a.email.eq_ignore_ascii_case(address));
+        if at.len() > 1 {
+            let count = |a: &Account| self.read(|c| Ok(c.query_row("SELECT count(*) FROM messages WHERE account_id=?1", params![a.id.as_str()], |r| r.get::<_, i64>(0))?));
+            let mut counted = at.into_iter().map(|a| Ok((count(&a)?, a))).collect::<Result<Vec<_>, StoreError>>()?;
+            counted.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            at = counted.into_iter().map(|(_, a)| a).collect();
+        }
+        Ok(at)
+    }
+
+    /// The account is on its way out: nobody gets it back by its address.
+    pub fn forget_address(&self, account: &AccountId) -> Result<(), StoreError> {
+        let a = account.clone();
+        self.writer.call(move |c| {
+            c.execute("UPDATE accounts SET email='' WHERE id=?1", params![a.as_str()])?;
+            Ok(())
         })
     }
 
@@ -310,20 +386,22 @@ impl Store {
     /// always has a row for its sync-time verdict (REQ-SEC-14).
     pub fn upsert_synced_message(&self, m: &Message) -> Result<(), StoreError> {
         let m = m.clone();
+        self.writer.transaction(move |tx| write_synced(tx, &m))
+    }
+
+    /// Add messages the account does not have, each with its bytes under its key,
+    /// unless `on` is off by the time the writer comes to it. All of them or none.
+    /// One that is here already stays as it is.
+    pub fn add_synced_messages(&self, account: &AccountId, batch: Vec<(String, Vec<u8>, Message)>, on: &Arc<AtomicBool>) -> Result<(), StoreError> {
+        let (a, on) = (account.clone(), on.clone());
         self.writer.transaction(move |tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO accounts (id,email,display_name,provider,ownership,state_storage,screener_on)
-                 VALUES (?1,'','','gmail','mine','on_account',0)",
-                params![m.account_id.as_str()],
-            )?;
-            write_message(tx, &m)?;
-            let indexed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM message_fts WHERE rowid=(SELECT rowid FROM messages WHERE account_id=?1 AND id=?2))",
-                params![m.account_id.as_str(), m.id.as_str()],
-                |r| r.get(0),
-            )?;
-            if !indexed {
-                search::index_message(tx, &m, &m.snippet, "")?;
+            if !on.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            for (key, value, m) in &batch {
+                if tx.execute("INSERT OR IGNORE INTO account_state VALUES (?1,?2,?3)", params![a.as_str(), key, value])? > 0 {
+                    write_synced(tx, m)?;
+                }
             }
             Ok(())
         })
@@ -495,6 +573,25 @@ fn dec_addrs(s: &str) -> Vec<Address> {
     } else {
         s.split('\u{1e}').map(dec_addr).collect()
     }
+}
+
+/// A message as sync cached it, see [`Store::upsert_synced_message`].
+fn write_synced(tx: &rusqlite::Transaction<'_>, m: &Message) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO accounts (id,email,display_name,provider,ownership,state_storage,screener_on)
+         VALUES (?1,'','','gmail','mine','on_account',0)",
+        params![m.account_id.as_str()],
+    )?;
+    write_message(tx, m)?;
+    let indexed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_fts WHERE rowid=(SELECT rowid FROM messages WHERE account_id=?1 AND id=?2))",
+        params![m.account_id.as_str(), m.id.as_str()],
+        |r| r.get(0),
+    )?;
+    if !indexed {
+        search::index_message(tx, m, &m.snippet, "")?;
+    }
+    Ok(())
 }
 
 fn write_message(tx: &rusqlite::Transaction<'_>, m: &Message) -> Result<(), StoreError> {

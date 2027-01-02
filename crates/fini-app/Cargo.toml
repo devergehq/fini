@@ -71,6 +71,7 @@ fini-sync = { path = "../fini-sync", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+libc = "0.2"
 # The add-account test's fake browser follows the mock's consent redirect.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 mail-auth = { version = "0.17", default-features = false, features = ["dns-hickory", "rust-crypto"] }

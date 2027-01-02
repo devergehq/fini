@@ -76,7 +76,11 @@ impl SenderMemory {
     /// saved under ([`SenderKey::for_item`]), so that the choice holds for the next
     /// mail like it; else the address's (D217). Whether the mail comes in at all is
     /// the Screener's to say, by another rule (D213).
+    /// Not for mail the user sent (D243).
     pub fn lookup(&self, it: &MailItem) -> Option<(SenderKey, MailClass)> {
+        if it.message.is_sent() {
+            return None;
+        }
         [SenderKey::for_item(it), SenderKey::Address(it.from_email())]
             .into_iter()
             .find_map(|k| self.get(&it.message.account_id, &k).map(|c| (k, c)))

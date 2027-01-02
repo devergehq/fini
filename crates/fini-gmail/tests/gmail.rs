@@ -298,6 +298,28 @@ async fn trash_and_its_undo_use_messages_trash_and_untrash() {
     assert!(!labels.contains("TRASH") && labels.contains("INBOX"), "{labels:?}");
 }
 
+/// Move to Inbox and its undo, of a message in Trash and Spam (D248): out of Trash
+/// first, then the labels; and back the same way.
+#[tokio::test]
+async fn out_of_trash_and_spam_and_back_again() {
+    let mock = MockGmail::start().await;
+    let (p, _) = provider(&mock).await;
+    let id = "18c1a0000000a001";
+    let op = |add: &[&str], remove: &[&str]| LabelOp { message_ids: vec![id.into()], add: add.iter().map(|l| l.to_string()).collect(), remove: remove.iter().map(|l| l.to_string()).collect() };
+    let posts = || -> Vec<String> { mock.requests().iter().filter(|r| r.method == "POST").map(|r| r.path.rsplit('/').next().unwrap().to_string()).collect() };
+    p.apply_label_ops(&[op(&["TRASH", "SPAM"], &["INBOX"])]).await.unwrap();
+    let there = mock.labels_of(id);
+    mock.clear_requests();
+    p.apply_label_ops(&[op(&["INBOX"], &["SPAM", "TRASH"])]).await.unwrap();
+    assert_eq!(posts(), ["untrash", "batchModify"]);
+    let labels = mock.labels_of(id);
+    assert!(labels.contains("INBOX") && !labels.contains("TRASH") && !labels.contains("SPAM"), "{labels:?}");
+    mock.clear_requests();
+    p.apply_label_ops(&[op(&["SPAM", "TRASH"], &["INBOX"])]).await.unwrap();
+    assert_eq!(posts(), ["trash", "batchModify"]);
+    assert_eq!(mock.labels_of(id), there);
+}
+
 /// Other operations around a trash keep their order: a Star queued before the trash
 /// is sent before it, a Done after it after it.
 #[tokio::test]

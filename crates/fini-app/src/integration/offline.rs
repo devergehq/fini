@@ -474,11 +474,13 @@ pub struct OfflineCalendar {
     pub calls: Mutex<Vec<String>>,
     /// Set to make every call fail with it.
     pub failing: Mutex<Option<CalendarError>>,
+    /// How long the look at one event takes.
+    pub event_takes: Mutex<std::time::Duration>,
 }
 
 impl OfflineCalendar {
     pub fn new(granted: bool, events: Vec<CalendarEvent>) -> OfflineCalendar {
-        OfflineCalendar { events: Mutex::new(events), ahead: Mutex::default(), calendars: Mutex::new(vec![CalendarInfo { id: PRIMARY.into(), name: "Client".into(), primary: true, owned: true, shown: true }]), agenda: Mutex::default(), broken: Mutex::default(), background: Mutex::default(), granted: granted.into(), consent: Mutex::new(Consent::Granted), calls: Mutex::default(), failing: Mutex::default() }
+        OfflineCalendar { events: Mutex::new(events), ahead: Mutex::default(), calendars: Mutex::new(vec![CalendarInfo { id: PRIMARY.into(), name: "Client".into(), primary: true, owned: true, shown: true }]), agenda: Mutex::default(), broken: Mutex::default(), background: Mutex::default(), granted: granted.into(), consent: Mutex::new(Consent::Granted), calls: Mutex::default(), failing: Mutex::default(), event_takes: Mutex::default() }
     }
 
     fn call(&self, what: String) -> Result<(), CalendarError> {
@@ -551,6 +553,8 @@ impl CalendarApi for OfflineCalendar {
     }
     async fn event(&self, calendar: &str, id: &str) -> Result<Option<Event>, CalendarError> {
         self.background.lock().unwrap().push(format!("event {calendar} {id}"));
+        let takes = *self.event_takes.lock().unwrap();
+        tokio::time::sleep(takes).await;
         self.answers()?;
         Ok(self.agenda.lock().unwrap().get(calendar).and_then(|all| all.iter().find(|e| e.id == id).cloned()))
     }

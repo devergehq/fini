@@ -8,6 +8,7 @@
 //! - [`mirror`]: the triage model into the shell's `Mailbox`.
 //! - [`runtime`]: the one async executor, [`spawn`], and [`boot`].
 //! - [`saved`]: each account's triage state in its store, across relaunches.
+//! - [`waiting`]: the changes the outbox does not have yet, in the store too.
 //! - [`search`]: live search over the hub's providers ([`search::HubBackend`]).
 
 pub mod engine;
@@ -18,6 +19,8 @@ pub mod offline;
 pub mod runtime;
 pub mod saved;
 pub mod search;
+pub mod take_in;
+pub mod waiting;
 
 pub use engine::{Cmd, Hub, Integration, Notifier, OutboxSink, PlatformNotifier, RecordingNotifier};
 pub use runtime::{boot, claim_human, hub, install, spawn, Boot};

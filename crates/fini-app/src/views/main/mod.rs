@@ -6,7 +6,7 @@ pub mod copy;
 pub mod model;
 mod toast;
 
-use crate::app::{self, RunCommand};
+use crate::app::{self, AppItem, RunCommand, WindowItem};
 use crate::views::probe::Probe;
 use crate::state::mailbox::View;
 use crate::state::layout::{Column, Mode, ReaderPosition, WindowKind, DIVIDER_HIT, READER_BODY_MAX};
@@ -446,6 +446,8 @@ impl Render for MainView {
             .font_family(t.font("font.ui").family)
             .text_color(h(&t, "text.primary"))
             .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, a.arg.as_deref(), window, cx)))
+            .on_action(cx.listener(|this, a: &AppItem, window, cx| this.run(&a.id, None, window, cx)))
+            .on_action(cx.listener(|this, a: &WindowItem, window, cx| this.run(&a.id, None, window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| this.modifiers_changed(e.modifiers, window, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.reply_keys = None))
             .capture_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, _| {
@@ -529,19 +531,7 @@ impl Render for MainView {
         if self.model.layout.footer_visible && kind != WindowKind::Compose {
             root = root.child(self.footer(&t));
         }
-        if let Some(o) = self.overlay(&t, cx) {
-            root = root.child(o);
-        }
-        if let Some(o) = self.area_slot(crate::areas::Slot::Overlay, cx) {
-            root = root.child(o);
-        }
-        if let Some(d) = self.dialog(&t, cx) {
-            root = root.child(d);
-        }
-        self.note_question(cx);
-        if let Some(menu) = self.row_menu(&t, window, cx) {
-            root = root.child(menu);
-        }
+        // Under every question, menu and palette: they are asked about it, or over it.
         if let Some(c) = &self.model.compose {
             if c.placement == Placement::Card {
                 root = root.child(
@@ -555,6 +545,19 @@ impl Render for MainView {
                         .child(div().id("compose-card").debug_selector(|| "compose-card".into()).w(px(720.)).h(px(560.)).rounded(px(RADIUS_CARD)).bg(h(&t, "bg.raised")).child(self.compose_area(&t, cx))),
                 );
             }
+        }
+        if let Some(o) = self.overlay(&t, cx) {
+            root = root.child(o);
+        }
+        if let Some(o) = self.area_slot(crate::areas::Slot::Overlay, cx) {
+            root = root.child(o);
+        }
+        if let Some(d) = self.dialog(&t, cx) {
+            root = root.child(d);
+        }
+        self.note_question(cx);
+        if let Some(menu) = self.row_menu(&t, window, cx) {
+            root = root.child(menu);
         }
         // Drawing opens a conversation in the reader, and a click there changes
         // it without a command: the menus follow once it has. So does the
@@ -1385,7 +1388,7 @@ impl MainView {
         for (k, r) in band.iter().enumerate() {
             let unscreened = mb.awaiting_screen(&r.thread);
             let selected = on == Some(k);
-            let sender = mb.latest(&r.thread).map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default();
+            let sender = mb.shown_mail(&self.model.view, &r.thread).map(|m| m.from.name.clone().unwrap_or_else(|| m.from.email.clone())).unwrap_or_default();
             let subject = mb.thread(&r.thread).map(|t| t.subject.clone()).unwrap_or_default();
             let color = mb.account(&r.account).map(|a| a.color).unwrap_or(0);
             card = card.child(
@@ -1547,7 +1550,7 @@ impl MainView {
         let m = &self.model;
         let s = m.shared.borrow();
         let mb = &s.mailbox;
-        let msg = mb.latest(&r.thread);
+        let msg = mb.shown_mail(&m.view, &r.thread);
         // A provider-only search result (older mail never synced): its row data.
         let remote = hit.filter(|_| mb.thread(&r.thread).is_none());
         let sender = match remote {
@@ -1564,7 +1567,8 @@ impl MainView {
         };
         let date = match remote {
             Some(h) => Some(h.date_ms),
-            None => msg.map(|m| m.date_ms),
+            // The time the list is sorted by: every message counts for it.
+            None => mb.thread_messages(&r.thread).iter().map(|m| m.date_ms).max(),
         };
         let time = date.map(|d| crate::timefmt::list_time(d, s.clock_ms(), s.tz_offset_min)).unwrap_or_default();
         let acc = mb.account(&r.account);
@@ -1584,7 +1588,7 @@ impl MainView {
         let has_draft = mb.thread_messages(&r.thread).iter().any(|m| m.labels.contains(&fini_core::label::Label::Draft));
         let aria = match remote {
             Some(_) => format!("{sender}, {subject}, {snippet}"),
-            None => a11y::row_label(mb, &r.thread),
+            None => a11y::row_label(mb, &r.thread, msg),
         };
         let done_key = s.keymap.bindings_for("fini.done").into_iter().next().map(|b| b.keys.display(s.keymap.platform));
         // The Screener draws "Name <address>", the lane the sender would land
@@ -2054,7 +2058,7 @@ impl MainView {
         if let Some(tid) = m.focused_thread() {
             let s = m.shared.borrow();
             let subject = s.mailbox.thread(&tid).map(|t| t.subject.clone()).unwrap_or_default();
-            let body = s.mailbox.latest(&tid).map(|m| m.snippet.clone()).unwrap_or_default();
+            let body = s.mailbox.shown_mail(&m.view, &tid).map(|m| m.snippet.clone()).unwrap_or_default();
             drop(s);
             let size = m.zoom.reader_body(t);
             col = col
@@ -2524,7 +2528,7 @@ impl MainView {
         }
         let confirm = match d {
             Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. } => "Remove",
-            Dialog::ReplyAnyway { .. } => "Reply Anyway",
+            Dialog::ReplyAnyway { .. } | Dialog::SendAnyway { .. } => "Reply Anyway",
             Dialog::MarkAllDone { .. } => "OK",
         };
         let destructive = matches!(d, Dialog::Revoke { .. } | Dialog::EmptyTrash { .. } | Dialog::EmptySpam { .. });

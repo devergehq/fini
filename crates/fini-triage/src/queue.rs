@@ -35,17 +35,41 @@ pub enum ProviderError {
     RateLimited { retry_after_ms: i64 },
     /// The provider refused the change (403, 404, 400): revert.
     Rejected { status: u16, message: String },
+    /// The account takes no changes for now: its changes wait, and no try is counted.
+    NotNow,
 }
 
 /// Where queued label changes go: one `batchModify`-shaped call.
 pub trait LabelSink {
     fn batch_modify(&mut self, account: &AccountId, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>) -> Result<(), ProviderError>;
+
+    /// The same for a batch of the queue, for a sink that notes its number.
+    fn take(&mut self, b: &Batch) -> Result<(), ProviderError> {
+        self.batch_modify(&b.account, &b.ids, &b.add, &b.remove)
+    }
+}
+
+/// What Fini calls the sorting of mail into classes. The next start works a
+/// class out again, so [`OpQueue::to_keep`] leaves it out.
+pub const CLASSIFY: &str = "Classify";
+
+/// A waiting batch as it is kept on this Mac (D242): its number, message ids
+/// and label names, nothing of the mail itself.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Kept {
+    pub number: u64,
+    pub ids: Vec<MessageId>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
 }
 
 /// One provider call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
     pub op: u64,
+    /// Rises with every batch, across starts too: an account's sink has taken
+    /// every batch up to the last number it took (D242).
+    pub number: u64,
     pub account: AccountId,
     pub ids: Vec<MessageId>,
     pub add: BTreeSet<Label>,
@@ -112,6 +136,9 @@ pub struct DrainReport {
 #[derive(Debug, Default)]
 pub struct OpQueue {
     next_op: u64,
+    last_number: u64,
+    /// Changes when the batches do.
+    rev: u64,
     batches: VecDeque<Batch>,
     ops: BTreeMap<u64, Op>,
 }
@@ -139,6 +166,7 @@ impl OpQueue {
         }
         let op = self.next_op;
         self.next_op += 1;
+        self.rev += 1;
         // Group by (account, add, remove), preserving first-seen order.
         let mut groups: Vec<(BatchKey, Vec<MessageId>)> = vec![];
         for (acct, d) in &provider {
@@ -155,8 +183,10 @@ impl OpQueue {
                 for t in threads {
                     *remaining.entry(t.clone()).or_default() += 1;
                 }
+                self.last_number += 1;
                 self.batches.push_back(Batch {
                     op,
+                    number: self.last_number,
                     account: account.clone(),
                     ids: chunk.to_vec(),
                     add: add.clone(),
@@ -186,6 +216,11 @@ impl OpQueue {
     pub fn waiting_labels(&self, account: &AccountId, message: &MessageId) -> BTreeSet<Label> {
         let of = self.batches.iter().filter(|b| b.account == *account && b.ids.contains(message));
         of.flat_map(|b| b.add.iter().chain(&b.remove)).cloned().collect()
+    }
+
+    /// Whether a change waits for `account`.
+    pub fn waits_for(&self, account: &AccountId) -> bool {
+        self.batches.iter().any(|b| b.account == *account)
     }
 
     /// Thread changes not yet confirmed by the provider ("5 changes
@@ -231,9 +266,10 @@ impl OpQueue {
                 continue;
             }
             r.calls += 1;
-            match sink.batch_modify(&b.account, &b.ids, &b.add, &b.remove) {
+            match sink.take(b) {
                 Ok(()) => {
                     let b = self.batches.remove(at).unwrap();
+                    self.rev += 1;
                     r.applied_batches += 1;
                     self.batch_done(&b);
                 }
@@ -252,8 +288,13 @@ impl OpQueue {
                     r.retried += 1;
                     r.rate_limited += 1;
                 }
+                Err(ProviderError::NotNow) => {
+                    waiting.insert(b.account.clone());
+                    at += 1;
+                }
                 Err(ProviderError::Rejected { status, message }) => {
                     let b = self.batches.remove(at).unwrap();
+                    self.rev += 1;
                     r.rejections.push(self.reject(&b, status, message));
                 }
             }
@@ -280,8 +321,56 @@ impl OpQueue {
             kept.push_back(b);
         }
         self.batches = kept;
+        self.rev += 1;
         empty.iter().for_each(|b| self.batch_done(b));
         touched
+    }
+
+    /// Changes when what waits does.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// What waits for `account` and would be lost with this process, oldest
+    /// first: all but mere sorting into classes.
+    pub fn to_keep(&self, account: &AccountId) -> Vec<Kept> {
+        let sorting = |b: &Batch| b.add.iter().chain(&b.remove).all(|l| matches!(l, Label::Class(_))) && self.ops.get(&b.op).is_some_and(|o| o.label == CLASSIFY);
+        let names = |l: &BTreeSet<Label>| l.iter().map(Label::name).collect();
+        let mine = self.batches.iter().filter(|b| b.account == *account && !sorting(b));
+        mine.map(|b| Kept { number: b.number, ids: b.ids.clone(), add: names(&b.add), remove: names(&b.remove) }).collect()
+    }
+
+    /// Put back what [`OpQueue::to_keep`] gave before the last quit, but what the
+    /// sink took after that: everything up to the number `taken`. It goes before
+    /// what waits for the account already, which gets new numbers.
+    pub fn put_back(&mut self, account: &AccountId, kept: Vec<Kept>, taken: u64) {
+        self.last_number = kept.iter().map(|k| k.number).fold(self.last_number.max(taken), u64::max);
+        for b in self.batches.iter_mut().filter(|b| b.account == *account) {
+            self.last_number += 1;
+            b.number = self.last_number;
+            b.not_before_ms = i64::MIN;
+        }
+        let labels = |names: &[String]| names.iter().map(|n| Label::parse(n)).collect::<BTreeSet<_>>();
+        for k in kept.into_iter().rev().filter(|k| k.number > taken && !k.ids.is_empty()) {
+            let op = self.next_op;
+            self.next_op += 1;
+            let (add, remove) = (labels(&k.add), labels(&k.remove));
+            self.batches.push_front(Batch { op, number: k.number, account: account.clone(), ids: k.ids, add, remove, attempts: 0, not_before_ms: i64::MIN });
+            // The mail is not loaded yet: it comes with the change already made.
+            self.ops.insert(
+                op,
+                Op { label: "a change".into(), local: vec![], thread_of: HashMap::new(), remaining_per_thread: BTreeMap::new(), threads_total: 0, threads_done: 0, failed: false },
+            );
+        }
+        self.rev += 1;
+    }
+
+    /// The account is gone: nothing waits for it any more.
+    pub fn drop_account(&mut self, account: &AccountId) {
+        let (gone, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.batches).into_iter().partition(|b| b.account == *account);
+        self.batches = kept;
+        self.rev += 1;
+        gone.iter().for_each(|b| self.batch_done(b));
     }
 
     /// The time the next batch may be sent, if any is waiting.

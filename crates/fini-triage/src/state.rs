@@ -5,7 +5,7 @@
 //! a Local-only account's `Fini/*` labels one message at a time (D187); this
 //! crate defines both and marks what changed.
 
-use crate::engine::{Load, Sorted, Triage};
+use crate::engine::{touches_class, Load, Sorted, Triage};
 use crate::model::{MessageKey, ThreadKey};
 use crate::screener::{AccountScreener, Decision, ScreenerBook};
 use crate::snooze::Snoozes;
@@ -69,6 +69,9 @@ pub struct AccountState {
     pub memory: Vec<MemoryEntry>,
     #[serde(default)]
     pub overrides: Vec<ThreadOverride>,
+    /// See [`Triage::class_refused`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<ThreadOverride>,
 }
 
 /// What is out of date in an account's saved state.
@@ -129,6 +132,7 @@ impl Triage {
             screener: self.screener.account(account).cloned().unwrap_or_default(),
             memory: self.pipeline.memory.entries().into_iter().filter(|e| e.account == account.0).collect(),
             overrides: self.overrides().into_iter().filter(|o| &o.thread.account == account).collect(),
+            earlier: self.earlier.iter().filter(|o| &o.thread.account == account).cloned().collect(),
         }
     }
 
@@ -194,6 +198,69 @@ impl Triage {
             }
         }
         self.pending_overrides.extend(s.overrides);
+        self.earlier.extend(s.earlier);
+    }
+
+    /// The provider refused to change the class of some of a thread's messages. Each of
+    /// its messages comes with the labels it has without that change, and whether it was
+    /// refused. If the class the user gave the thread is the refused one, it goes: the
+    /// user's newest earlier one that the messages are back in counts again, or else
+    /// Fini's (D256). A newer change of the user's that still waits is left alone.
+    /// Whether it changed.
+    pub fn class_refused(&mut self, key: &ThreadKey, messages: &[(MessageId, BTreeSet<Label>, bool)]) -> bool {
+        let refused = || messages.iter().filter(|m| m.2);
+        let waits = |m: &MessageId| touches_class(&self.queue.waiting_labels(&key.account, m), &BTreeSet::new());
+        if refused().next().is_none() || refused().any(|m| waits(&m.0)) {
+            return false;
+        }
+        // A message can have two: of two changes to its class, Gmail took the second only.
+        let has = |labels: &BTreeSet<Label>, c: MailClass| labels.contains(&Label::Class(c));
+        let back = |c: MailClass| refused().any(|m| has(&m.1, c));
+        let given = self.thread_override(key);
+        // Mail without a class, such as a new message, says nothing of the thread's.
+        let stands = |c: MailClass| back(c) || !MailClass::ALL.into_iter().any(back) && messages.iter().any(|m| has(&m.1, c));
+        if given.is_some_and(stands) {
+            return false;
+        }
+        let to = self.earlier.iter().rev().filter(|o| &o.thread == key).map(|o| o.class).find(|c| back(*c));
+        if to == given {
+            return false;
+        }
+        self.pending_overrides.retain(|o| &o.thread != key);
+        match self.inbox.thread_mut(key) {
+            Some(t) => t.class_override = to,
+            None => self.pending_overrides.extend(to.map(|class| ThreadOverride { thread: key.clone(), class })),
+        }
+        self.mark_unsaved(&key.account);
+        true
+    }
+
+    /// Whether classes the user's replaced are kept for this account.
+    pub fn keeps_earlier(&self, account: &AccountId) -> bool {
+        self.earlier.iter().any(|o| &o.thread.account == account)
+    }
+
+    /// The provider has answered every change it was given for the account: the earlier
+    /// classes go, unless more changes wait here.
+    pub fn all_answered(&mut self, account: &AccountId) {
+        if self.keeps_earlier(account) && !self.queue.waits_for(account) {
+            self.earlier.retain(|o| &o.thread.account != account);
+            self.mark_unsaved(account);
+        }
+    }
+
+    /// Changes from before the last quit that were read after their mail had loaded: the
+    /// mail shows them too.
+    pub fn show_kept<'a>(&mut self, account: &AccountId, kept: impl IntoIterator<Item = &'a crate::queue::Kept>) {
+        for k in kept {
+            for message in &k.ids {
+                let Some(labels) = self.inbox.labels_mut(&MessageKey { account: account.clone(), message: message.clone() }) else { continue };
+                k.remove.iter().for_each(|n| {
+                    labels.remove(&Label::parse(n));
+                });
+                labels.extend(k.add.iter().map(|n| Label::parse(n)));
+            }
+        }
     }
 
     /// Whether a saved class waits for this message to load (Local-only accounts).
@@ -222,12 +289,14 @@ impl Triage {
 
     /// Forget everything decided for an account that is being removed.
     pub(crate) fn forget_account(&mut self, account: &AccountId) {
+        self.queue.drop_account(account);
         self.snoozes.due.retain(|_, (k, _)| &k.account != account);
         self.screener.remove_account(account);
         for e in self.pipeline.memory.entries().into_iter().filter(|e| e.account == account.0) {
             self.pipeline.memory.forget(account, &e.key);
         }
         self.pending_overrides.retain(|o| &o.thread.account != account);
+        self.earlier.retain(|o| &o.thread.account != account);
         self.pending_local.retain(|(a, _), _| a != &account.0);
         self.unsaved.remove(account);
         self.owed.remove(account);
@@ -290,6 +359,11 @@ impl Triage {
             }
             self.unsaved.entry(account.clone()).or_default().labels.insert(message);
         }
+    }
+
+    /// Whether what the user decided on this account still waits to be saved.
+    pub fn decisions_unsaved(&self, account: &AccountId) -> bool {
+        self.unsaved.get(account).is_some_and(|u| u.decisions)
     }
 
     /// Whether `Fini/*` labels of this account still wait to be saved.

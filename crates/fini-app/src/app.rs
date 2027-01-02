@@ -18,7 +18,7 @@ use crate::views::main::model::{Request, SharedRef, WindowModel};
 use crate::views::main::MainView;
 use fini_platform::appevents::{AppEvent, NativeWindow};
 use gpui::{
-    point, px, size, Action, AnyWindowHandle, App, AppContext, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TaskExt, TitlebarOptions, Window,
+    point, px, size, Action, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Global, KeyBinding, Menu, MenuItem, SystemMenuType, TaskExt, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
 use std::time::Instant;
@@ -49,11 +49,58 @@ pub struct HideApp {
     pub others: bool,
 }
 
-fn hide_action(id: &str) -> Option<HideApp> {
+/// Fini › Quit Fini (`app.quit`). An action of its own, as [`HideApp`] is:
+/// one listener for every [`RunCommand`] would offer the other items too in
+/// windows that do nothing with them (D251).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fini, no_json)]
+pub struct QuitApp;
+
+/// A menu or Dock item of [`APP_ITEMS`]: a mail window runs it itself, and
+/// [`app_item`] does where none is in front (D252).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fini, no_json)]
+pub struct AppItem {
+    pub id: String,
+}
+
+/// A menu item of [`WINDOW_ITEMS`]. Every kind of window listens for it.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fini, no_json)]
+pub struct WindowItem {
+    pub id: String,
+}
+
+/// What Fini does without a mail window too: [`app_item`] has an arm for each.
+pub const APP_ITEMS: [&str; 13] = [
+    "fini.compose",
+    "fini.window.new_viewer",
+    "fini.settings",
+    "fini.settings.accounts",
+    "fini.account.add",
+    "fini.make_default_mail_app",
+    "fini.check_updates",
+    "fini.about",
+    "fini.window.sync_activity",
+    "fini.sync_status",
+    "fini.sync_now",
+    "fini.toggle_offline",
+    "agents.toggle_pause",
+];
+
+/// What every kind of window does: [`window_item`] has an arm for each.
+pub const WINDOW_ITEMS: [&str; 4] = ["window.close", "window.minimize", "window.minimize_all", "window.close_all"];
+
+/// The action of a menu item. Its type says where the item can be chosen: the
+/// menu bar greys one that nothing in front of the person listens for.
+fn action_of(id: &str, arg: Option<String>) -> Box<dyn Action> {
     match id {
-        "app.hide" => Some(HideApp { others: false }),
-        "app.hide_others" => Some(HideApp { others: true }),
-        _ => None,
+        "app.hide" => Box::new(HideApp { others: false }),
+        "app.hide_others" => Box::new(HideApp { others: true }),
+        "app.quit" => Box::new(QuitApp),
+        _ if APP_ITEMS.contains(&id) => Box::new(AppItem { id: id.into() }),
+        _ if WINDOW_ITEMS.contains(&id) => Box::new(WindowItem { id: id.into() }),
+        _ => Box::new(RunCommand { id: id.into(), arg }),
     }
 }
 
@@ -68,6 +115,8 @@ pub const TRAFFIC_LIGHT_SIZE: f32 = 14.0;
 pub struct FiniGlobal {
     pub shared: SharedRef,
     pub last_menus: Option<Vec<menus::BuiltMenu>>,
+    /// What `last_menus` was built from, but for the keys.
+    pub menus_of: Option<(menus::model::MenuState, menus::Dynamic)>,
     pub menu_keys: Vec<(String, String)>,
     /// The last viewer window closed, as relaunch would save it: a Dock
     /// click reopens it as it was (D173).
@@ -91,8 +140,18 @@ pub fn init(cx: &mut App, shared: SharedRef) {
     crate::icons::register_fonts(cx);
     // Held, queued and overdue sends are ticked by the app, not by drawing (D168).
     crate::views::compose::start_ticker(cx, &shared);
-    cx.set_global(FiniGlobal { shared, last_menus: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
+    cx.set_global(FiniGlobal { shared, last_menus: None, menus_of: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
     cx.on_action(|a: &HideApp, cx| if a.others { cx.hide_other_apps() } else { cx.hide() });
+    // Not from inside the window that had the key.
+    cx.on_action(|_: &QuitApp, cx| {
+        cx.defer(|cx| {
+            crate::compose::quit::ask(cx);
+        });
+    });
+    cx.on_action(|a: &AppItem, cx| {
+        let id = a.id.clone();
+        cx.defer(move |cx| app_item(cx, &id));
+    });
     cx.intercept_keystrokes(|ev, window, cx| {
         let Some(Some(view)) = window.root::<MainView>() else { return };
         if keys_go_on(&view, &ev.keystroke, cx) || view.update(cx, |v, cx| press(v, &ev.keystroke, window, cx)) {
@@ -377,7 +436,7 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
                 let from = cx.entity().downgrade();
                 cx.defer(move |cx| open_reply(cx, d, me, from, keys));
             }
-            Request::OpenViewer => cx.defer(move |cx| open(cx, |s| WindowModel::new(s, WindowKind::Viewer), Some(me))),
+            Request::OpenViewer => cx.defer(move |cx| new_viewer(cx, Some(me))),
             Request::OpenThread(t) => cx.defer(move |cx| open(cx, move |s| WindowModel::thread_window(s, t), Some(me))),
             Request::Close if view.platform_closing => {}
             Request::Close => {
@@ -425,18 +484,107 @@ pub fn handle_requests(view: &mut MainView, window: &mut Window, cx: &mut gpui::
                 }
             }
             Request::SyncActivity => cx.defer(move |cx| crate::views::activity::open(cx, Some(me))),
-            Request::CheckForUpdates => {
-                if let Some(h) = me.downcast::<MainView>() {
-                    cx.defer(move |cx| crate::update::check_now(cx, h));
-                }
-            }
+            Request::CheckForUpdates => cx.defer(move |cx| crate::update::check_now(cx, me)),
             Request::MakeDefaultMail => cx.defer(crate::platform::default_mail::make),
-            Request::About => {
-                let _ = window.prompt(gpui::PromptLevel::Info, &about_title(), Some(&about_detail()), &["OK"], cx);
-            }
+            Request::About => about(window, cx),
             Request::OAuth(_) | Request::AgentActivity => {}
         }
     }
+}
+
+fn about(window: &mut Window, cx: &mut App) {
+    let _ = window.prompt(gpui::PromptLevel::Info, &about_title(), Some(&about_detail()), &["OK"], cx);
+}
+
+fn new_viewer(cx: &mut App, origin: Option<AnyWindowHandle>) {
+    open(cx, |s| WindowModel::new(s, WindowKind::Viewer), origin);
+}
+
+/// Do one of [`APP_ITEMS`] with no mail window in front: from Settings, from
+/// Sync Activity, from the Dock, or with no window open.
+pub fn app_item(cx: &mut App, id: &str) {
+    let shared = shared(cx);
+    let front = cx.active_window();
+    match id {
+        "fini.compose" => match crate::compose::new_message(&shared) {
+            Some(d) => open_compose(cx, d, front),
+            None => crate::views::settings::open_add_account(cx),
+        },
+        "fini.window.new_viewer" => new_viewer(cx, front),
+        "fini.settings" => crate::views::settings::open(cx),
+        "fini.settings.accounts" => crate::views::settings::open_accounts(cx),
+        "fini.account.add" => crate::views::settings::open_add_account(cx),
+        "fini.make_default_mail_app" => crate::platform::default_mail::make(cx),
+        "fini.check_updates" => in_a_window(cx, "it checks for updates", |h, cx| crate::update::check_now(cx, h)),
+        "fini.about" => in_a_window(cx, "About Fini", |h, cx| {
+            let _ = h.update(cx, |_, window, cx| about(window, cx));
+        }),
+        "fini.window.sync_activity" | "fini.sync_status" => crate::views::activity::open(cx, front),
+        "fini.sync_now" => crate::views::main::model::sync_now(),
+        "fini.toggle_offline" => crate::compose::toggle_offline(&shared),
+        "agents.toggle_pause" => crate::views::main::model::toggle_agents(&shared),
+        _ => tracing::error!(id, "an app item that the app does not do"),
+    }
+    // These open nothing; the others come to the front, also from the Dock.
+    if matches!(id, "fini.sync_now" | "fini.toggle_offline" | "agents.toggle_pause") {
+        cx.refresh_windows();
+    } else {
+        cx.activate(true);
+    }
+    menus_follow(cx);
+}
+
+/// Do one of [`WINDOW_ITEMS`] in a window that is not a mail window.
+pub fn window_item(id: &str, window: &mut Window, cx: &mut App) {
+    match id {
+        "window.close" => window.remove_window(),
+        "window.minimize" => window.minimize_window(),
+        "window.minimize_all" => cx.defer(|cx| minimise_all(cx, |w| w.minimize_window())),
+        "window.close_all" => cx.defer(close_all),
+        _ => tracing::error!(id, "a window item that the window does not do"),
+    }
+}
+
+/// A new compose window with `draft`, in front and with the keyboard.
+pub fn open_compose(cx: &mut App, draft: Draft, origin: Option<AnyWindowHandle>) {
+    let opening = opening(cx, move |s| WindowModel::compose_window(s, draft), origin);
+    cx.spawn(async move |cx| match opening.await {
+        Ok(w) => cx.update(|cx| {
+            let _ = w.update(cx, |_, window, _| window.activate_window());
+            cx.activate(true);
+        }),
+        Err(e) => tracing::warn!(error = %e, "compose: no window"),
+    })
+    .detach();
+}
+
+/// Run `f` with the window in front, or else with the main window, which comes
+/// to the front: the others may all be in the Dock.
+fn in_a_window(cx: &mut App, why: &'static str, f: impl FnOnce(AnyWindowHandle, &mut App) + 'static) {
+    match cx.active_window() {
+        Some(h) => f(h, cx),
+        None => in_main(cx, why, |h, cx| f(h.into(), cx)),
+    }
+}
+
+/// Run `f` with the main window in front, which opens if there is none.
+pub fn in_main(cx: &mut App, why: &'static str, f: impl FnOnce(WindowHandle<MainView>, &mut App) + 'static) {
+    if let Some(h) = viewer_windows(cx).first().copied() {
+        bring_forward(cx, h, why);
+        return f(h, cx);
+    }
+    show_main(cx, why);
+    cx.spawn(async move |cx| {
+        while cx.update(|cx| main_is_opening(cx)) {
+            cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+        }
+        cx.update(|cx| {
+            if let Some(h) = viewer_windows(cx).first().copied() {
+                f(h, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// The clipboard's text alone.
@@ -543,10 +691,8 @@ fn gpui_item(i: &BuiltItem) -> MenuItem {
     let id = i.command.clone().unwrap_or_default();
     let arg = i.arg.clone();
     let title = i.display_title();
-    let item = if let Some(hide) = hide_action(&id).filter(|_| i.enabled) {
-        MenuItem::action(title, hide)
-    } else if i.enabled {
-        MenuItem::action(title, RunCommand { id, arg })
+    let item = if i.enabled {
+        MenuItem::Action { name: title.into(), action: action_of(&id, arg), os_action: None, checked: false, disabled: false }
     } else {
         MenuItem::action(title, DisabledCommand { id, arg }).disabled(true)
     };
@@ -583,27 +729,32 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
     }
     let _ = keymap;
     cx.clear_key_bindings();
-    cx.bind_keys(keys.into_iter().map(|(k, id, arg)| {
-        let k: &'static str = Box::leak(k.into_boxed_str());
-        if let Some(hide) = hide_action(&id) {
-            return KeyBinding::new(k, hide, Some(MENU_ONLY_CONTEXT));
-        }
-        KeyBinding::new(k, RunCommand { id, arg }, Some(MENU_ONLY_CONTEXT))
-    }));
+    let menu_only = gpui::KeyBindingContextPredicate::parse(MENU_ONLY_CONTEXT).ok().map(std::rc::Rc::new);
+    let bindings: Vec<KeyBinding> = keys
+        .into_iter()
+        .filter_map(|(k, id, arg)| {
+            let b = KeyBinding::load(&k, action_of(&id, arg), menu_only.clone(), false, None, cx);
+            b.inspect_err(|e| tracing::warn!(key = k, error = %e, "menu: a key that cannot be shown")).ok()
+        })
+        .collect();
+    cx.bind_keys(bindings);
     cx.global_mut::<FiniGlobal>().menu_keys = sig;
 }
 
 /// Rebuild the menu bar and Dock menu from a window's state, if changed.
 pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     model.shared.borrow_mut().windows_open = cx.windows().len();
-    let state = model.menu_state();
-    let dynamic = model.dynamic();
+    put_menus(cx, model.menu_state(), model.dynamic());
+}
+
+fn put_menus(cx: &mut App, state: menus::model::MenuState, dynamic: menus::Dynamic) {
     let shared = shared(cx);
     let built = {
         let s = shared.borrow();
         menus::build(&state, &dynamic, &s.keymap)
     };
     if cx.global::<FiniGlobal>().last_menus.as_ref() == Some(&built) {
+        cx.global_mut::<FiniGlobal>().menus_of = Some((state, dynamic));
         return;
     }
     {
@@ -614,7 +765,50 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     cx.set_menus(gm);
     let dock: Vec<MenuItem> = menus::dock(&state, &dynamic).iter().map(gpui_item).collect();
     cx.set_dock_menu(dock);
-    cx.global_mut::<FiniGlobal>().last_menus = Some(built);
+    let g = cx.global_mut::<FiniGlobal>();
+    g.last_menus = Some(built);
+    g.menus_of = Some((state, dynamic));
+}
+
+/// Keep what the menus say of the accounts, the windows and the connection right
+/// while no mail window is there to draw it. Whether one of these has changed.
+pub fn menus_follow(cx: &mut App) -> bool {
+    let Some((mut state, mut dynamic)) = cx.try_global::<FiniGlobal>().and_then(|g| g.menus_of.clone()) else { return false };
+    let facts = |s: &menus::model::MenuState, d: &menus::Dynamic| (s.accounts, s.windows_open, s.online, s.default_mailto, d.offline, d.agents_paused);
+    let was = facts(&state, &dynamic);
+    let windows = cx.windows().len();
+    {
+        let shared = shared(cx);
+        let s = shared.borrow();
+        state.accounts = s.mailbox.accounts.len();
+        state.windows_open = windows;
+        state.online = !s.mailbox.unreachable();
+        state.default_mailto = s.is_default_mail();
+        dynamic.offline = s.mailbox.offline_by_choice;
+        dynamic.agents_paused = s.mailbox.agents_paused;
+    }
+    let changed = was != facts(&state, &dynamic);
+    if changed {
+        put_menus(cx, state, dynamic);
+    }
+    changed
+}
+
+/// The shortcuts changed: the menu bar has the new ones at once, whichever
+/// window is in front, and with none open (REQ-MNU-05).
+pub fn use_keymap(cx: &mut App, keymap: Keymap, issues: Vec<crate::keymap::user::KeymapIssue>) {
+    let shared = shared(cx);
+    {
+        let mut s = shared.borrow_mut();
+        s.keymap = keymap;
+        s.keymap_issues = issues;
+    }
+    let g = cx.global_mut::<FiniGlobal>();
+    g.last_menus = None;
+    if let Some((state, dynamic)) = g.menus_of.take() {
+        put_menus(cx, state, dynamic);
+    }
+    cx.refresh_windows();
 }
 
 /// Fini came to the front: the default mail app may have changed meanwhile.
@@ -656,7 +850,8 @@ fn to_frame(b: Bounds<gpui::Pixels>) -> Frame {
 /// The windows of the last quit, or one viewer (REQ-WIN-20). If the last
 /// start ended before its first conversation was drawn, with nothing selected.
 pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
-    let (saved, nothing_open) = crate::state::session::at_launch(dir);
+    let (mut saved, nothing_open) = crate::state::session::at_launch(dir);
+    let on_disk = saved.clone();
     if nothing_open {
         tracing::warn!("the last start ended while opening a conversation: starting with none open");
     } else {
@@ -667,21 +862,34 @@ pub fn open_windows(cx: &mut App, shared: &SharedRef, dir: &std::path::Path) {
     // has no more went on in Gmail: its window would start a second draft.
     let mut kept = crate::compose::kept_hosts(shared);
     let read = crate::compose::engine(shared).borrow().kept_read;
+    let set_aside = crate::compose::keeps_drafts(shared);
     let mut models: Vec<_> = saved
         .windows
-        .iter()
+        .iter_mut()
         .filter_map(|w| {
             let mut m = WindowModel::restore(shared.clone(), w);
             if let Some(key) = w.kept.as_ref().filter(|_| w.kind == WindowKind::Compose) {
+                let words = w.draft_body.take();
                 match kept.iter().position(|(k, _)| k == key) {
                     Some(i) => m.compose.as_mut()?.draft = kept.remove(i).1,
-                    None if read => return None,
-                    None => {}
+                    None if read || words.is_none() => return None,
+                    // Nowhere else: the next start has them from here too. The
+                    // name goes if no kept draft will have it again.
+                    None => (w.draft_body, w.kept) = (words, w.kept.take().filter(|_| !set_aside)),
                 }
+            } else if w.kind != WindowKind::Compose {
+                w.draft_body = None;
             }
             Some((m, "launch, as at the last quit"))
         })
         .collect();
+    // The kept drafts have the words of the others: they go from this file now,
+    // not at the next quit (D264).
+    if saved != on_disk {
+        if let Err(e) = saved.save(dir) {
+            tracing::warn!(kind = ?e.kind(), "windows: drafts' words stay in the file until the next quit");
+        }
+    }
     if models.is_empty() {
         models.push((WindowModel::new(shared.clone(), WindowKind::Viewer), "launch"));
     }
@@ -715,7 +923,9 @@ pub fn save_session(cx: &mut App) {
         }
     }
     let dir = crate::settings::support_dir();
-    let _ = session.save(&dir);
+    if let Err(e) = session.save(&dir) {
+        tracing::warn!(kind = ?e.kind(), "windows: the file could not be written");
+    }
     crate::state::session::opened(&dir);
 }
 
@@ -811,12 +1021,19 @@ pub fn show_main(cx: &mut App, why: &'static str) {
     .detach();
 }
 
-/// Bring an open viewer to the front, out of the Dock if it is minimised.
-pub fn bring_forward(cx: &mut App, h: WindowHandle<MainView>, why: &'static str) {
+/// Bring an open window to the front, out of the Dock if it is minimised.
+pub fn bring_forward(cx: &mut App, h: impl Into<AnyWindowHandle>, why: &'static str) {
+    let h = h.into();
+    let viewer = h.downcast::<MainView>().is_some_and(|m| m.read(cx).is_ok_and(|v| v.model.kind == WindowKind::Viewer));
     let minimised = h.update(cx, |_, window, _| {
         window.activate_window();
         let native = NativeWindow::of(window).filter(|n| n.is_minimised());
-        tracing::info!(window = log_id(window), reason = why, minimised = native.is_some(), "main window: brought forward");
+        let (window, minimised) = (log_id(window), native.is_some());
+        if viewer {
+            tracing::info!(window, reason = why, minimised, "main window: brought forward");
+        } else {
+            tracing::info!(window, reason = why, minimised, "window: brought forward");
+        }
         native
     });
     if let Ok(Some(native)) = minimised {
@@ -824,6 +1041,55 @@ pub fn bring_forward(cx: &mut App, h: WindowHandle<MainView>, why: &'static str)
         cx.spawn(async move |_| native.restore()).detach();
     }
     cx.activate(true);
+}
+
+/// Whether a main window is on its way ([`show_main`]).
+pub fn main_is_opening(cx: &App) -> bool {
+    cx.try_global::<FiniGlobal>().is_some_and(|g| g.reopening)
+}
+
+/// The Dock's Quit, and a quit that another app asks for, ask what ⌘Q asks
+/// (D251). A log out, a restart and a shutdown are not asked about.
+pub fn answer_quits(cx: &mut App) {
+    let cx = cx.to_async();
+    fini_platform::appevents::answer_quits(move || macos_asks(&cx));
+}
+
+/// Once a quit's last saves are done, the process is gone at once (D259): sync's
+/// threads may still be writing to the store, which takes an end at any moment.
+pub fn end_at_once(cx: &mut App) {
+    cx.on_app_quit(|_| {
+        // Registered now, so after every library's own: macOS calls `exit` next.
+        fini_platform::contain::leave_at_exit();
+        async {}
+    })
+    .detach();
+}
+
+/// macOS asks whether Fini may end. Should it do so while GPUI is in the middle
+/// of an update, the answer is no, and Fini quits by itself once that is over.
+pub fn macos_asks(cx: &AsyncApp) -> bool {
+    if is_free(cx) {
+        return cx.update(crate::compose::quit::may_end);
+    }
+    tracing::info!("quit: macOS asks during an update; Fini quits after it");
+    cx.spawn(async move |cx| {
+        while !is_free(cx) {
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+        }
+        cx.update(|cx| {
+            crate::compose::quit::ask(cx);
+        });
+    })
+    .detach();
+    false
+}
+
+/// Whether [`AsyncApp::update`] would work now: inside another update it
+/// panics. An update of a window that does not exist only says what is wrong.
+fn is_free(cx: &AsyncApp) -> bool {
+    let nowhere = WindowHandle::<MainView>::new(gpui::WindowId::from(u64::MAX));
+    cx.clone().update_window(nowhere.into(), |_, _, _| ()).is_err_and(|e| e.to_string() == "window not found")
 }
 
 /// Hear what macOS says about the app's windows and GPUI does not pass on.
@@ -907,16 +1173,7 @@ pub fn watch_keymap(cx: &mut App, mut file: KeymapFile) {
         };
         if file.poll() || preset_changed {
             let (keymap, issues) = (file.keymap.clone(), file.issues.clone());
-            let _ = cx.update(|cx| {
-                let shared = shared(cx);
-                {
-                    let mut s = shared.borrow_mut();
-                    s.keymap = keymap;
-                    s.keymap_issues = issues;
-                }
-                cx.global_mut::<FiniGlobal>().last_menus = None;
-                cx.refresh_windows();
-            });
+            let _ = cx.update(|cx| use_keymap(cx, keymap, issues));
         }
     })
     .detach();
