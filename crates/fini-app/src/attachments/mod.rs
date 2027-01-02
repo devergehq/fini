@@ -144,8 +144,16 @@ impl AttachmentsArea {
         AttachmentsArea { services: crate::storage::installed().and_then(|s| s.services()), ..Default::default() }
     }
 
+    /// The store may have opened after this window did (D271).
+    fn look_for_store(&mut self) {
+        if self.services.is_none() {
+            self.services = crate::storage::installed().and_then(|s| s.services());
+        }
+    }
+
     /// Show a message's attachments (the reader calls this when it opens a message).
     pub fn show(&mut self, records: Vec<AttachmentRecord>, html: String) {
+        self.look_for_store();
         if records.first().map(|r| &r.message) != self.strip.records.first().map(|r| &r.message) {
             self.strip.focused = None;
         }
@@ -158,6 +166,7 @@ impl AttachmentsArea {
     /// Show a message's chips built from its raw source, with their bytes
     /// (REQ-ATT-39). The chips are in the order the reader draws them.
     pub fn show_raw(&mut self, chips: Vec<(AttachmentRecord, Vec<u8>)>, html: String) {
+        self.look_for_store();
         let same = chips.first().map(|(r, _)| &r.message) == self.strip.records.first().map(|r| &r.message);
         if !same {
             self.strip.focused = None;
@@ -223,6 +232,7 @@ impl AttachmentsArea {
             let s = w.shared.borrow();
             s.mailbox.shown_mail(view, &t).map(|m| (m.account_id.clone(), m.id.clone()))
         };
+        self.look_for_store();
         let (Some((account, message)), Some(s)) = (msg, self.services.as_ref()) else { return };
         if self.strip.records.first().is_some_and(|r| r.message == message) {
             return;

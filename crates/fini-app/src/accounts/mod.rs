@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub mod leaving;
+pub mod opening;
 
 /// Where new accounts are connected: the OAuth origin, the secret store, the
 /// browser, the sync store and (for Remove) the store to wipe.
@@ -600,10 +601,12 @@ fn remove_rest(
             });
         }
         let mut rep = wipe(&store, &c, &hub, &account, &address).await?;
-        part_done();
+        if !rep.texts_left {
+            part_done();
+        }
         rep.drafts_deleted = texts.unsent.drafts;
         rep.unsent_deleted = texts.unsent.messages;
-        rep.texts_left = !texts.written;
+        rep.texts_left |= !texts.written;
         Ok(Some(rep))
     }
 }
@@ -630,6 +633,14 @@ async fn wipe(store: &Arc<fini_store::Store>, c: &Connector, hub: &Arc<Hub>, acc
     .await
     .map_err(|e| e.to_string())?;
     (rep.sources_deleted, rep.sources_left) = (deleted, left);
+    // A store that was set aside has its mail too, and no account can be taken out of it
+    // without its key: all of it goes (D271).
+    let paths = store.paths().clone();
+    let aside = tokio::task::spawn_blocking(move || fini_store::swap::delete_set_aside(&paths)).await.map_err(|e| e.to_string())?;
+    if let Err(e) = aside {
+        tracing::warn!(kind = ?e.kind(), "account removal: a store that was set aside could not be deleted");
+        rep.texts_left = true;
+    }
     Ok(rep)
 }
 
@@ -720,21 +731,12 @@ pub fn store_paths() -> fini_store::StorePaths {
     fini_store::StorePaths { data_dir, cache_dir }
 }
 
-/// The running app's connector: Google's endpoints, the Keychain, the
-/// system browser and the encrypted store opened under `writer.lock`.
-/// An error when the Keychain (an unsigned build without the access group)
-/// or the store is unavailable; [`not_available`] then says so.
-pub fn production(lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
-    let secrets = fini_platform::host().secret_store().map_err(|e| {
-        tracing::error!(error = %e, "accounts: no Keychain, so none connects");
-        NoConnector::Keychain
-    })?;
-    on(secrets, store_paths(), lock)
-}
-
-/// [`production`], on this Keychain and in these folders.
+/// A connector on this Keychain and the encrypted store in these folders, opened under
+/// `writer.lock`: Google's endpoints and the system browser. A swap of the store that was cut
+/// off is settled first (D271). The error says why there is none.
 pub fn on(secrets: Arc<dyn SecretStore>, paths: fini_store::StorePaths, lock: &fini_platform::lock::WriterLock) -> Result<Connector, NoConnector> {
-    let store = fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock).map_err(|e| {
+    let settled = fini_store::swap::settle(&paths, secrets.as_ref(), lock, &fini_store::swap::go);
+    let store = settled.and_then(|_| fini_store::Store::open_under_lock(paths, secrets.as_ref(), lock)).map_err(|e| {
         let why = NoConnector::of(&e);
         tracing::error!(?why, error = %e.without_path(), "accounts: the store does not open, so none connects");
         why

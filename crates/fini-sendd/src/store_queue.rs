@@ -24,10 +24,14 @@ pub struct StoreQueue {
 }
 
 impl StoreQueue {
-    /// Open the store while `lock` (held by the caller) is held.
-    pub fn open(paths: StorePaths, secrets: &dyn SecretStore, lock: &WriterLock) -> Result<Self, String> {
-        let store = Store::open_under_lock(paths, secrets, lock).map_err(|e| e.to_string())?;
-        Ok(StoreQueue { store, now_ms: wall_ms })
+    /// Open the store while `lock` (held by the caller) is held. `None`: another store is taking
+    /// its place, and only the app finishes that (D271).
+    pub fn open(paths: StorePaths, secrets: &dyn SecretStore, lock: &WriterLock) -> Result<Option<Self>, String> {
+        match Store::open_under_lock(paths, secrets, lock) {
+            Ok(store) => Ok(Some(StoreQueue { store, now_ms: wall_ms })),
+            Err(fini_store::StoreError::Swapping) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     pub fn store(&self) -> &Store {

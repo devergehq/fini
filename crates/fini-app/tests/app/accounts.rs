@@ -448,7 +448,7 @@ use fini_app::integration::engine::Hub;
 
 const OTHER: &str = "google-9";
 
-fn message(account: &str, words: &str, state: SendState) -> StoredSend {
+pub fn message(account: &str, words: &str, state: SendState) -> StoredSend {
     StoredSend {
         key: format!("{account}-{words}"),
         account: account.into(),
@@ -469,7 +469,7 @@ fn message(account: &str, words: &str, state: SendState) -> StoredSend {
     }
 }
 
-fn waiting() -> SendState {
+pub fn waiting() -> SendState {
     SendState::Queued { error: "offline".into() }
 }
 

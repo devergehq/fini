@@ -1370,6 +1370,33 @@ fn overlay(t: &Theme, eng: &EngineRef, w: &WindowModel, cx: &mut Context<MainVie
             );
         return Some(sheet.into_any_element());
     }
+    if question::draws(w, "start-again-sheet") {
+        use crate::accounts::opening::{TEXT, TITLE};
+        let sheet = div()
+            .id("start-again-sheet")
+            .debug_selector(|| "start-again-sheet".into())
+            .role(Role::AlertDialog)
+            .aria_label(SharedString::from(format!("{TITLE} {}", TEXT.join(" "))))
+            .w(px(420.))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(SPACING[3]))
+            .p(px(SPACING[4]))
+            .rounded(px(RADIUS_POPOVER))
+            .bg(h(t, "bg.raised"))
+            .child(label(t, TITLE, "text.primary", "font.ui").font_weight(gpui::FontWeight::SEMIBOLD))
+            .children(TEXT.map(|l| label(t, l, "text.primary", "font.ui")))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(SPACING[2]))
+                    .child(choice(t, w, "start-again", "Start Again", cx))
+                    .child(choice(t, w, "start-again-not-now", "Not Now", cx)),
+            );
+        return Some(sheet.into_any_element());
+    }
     // Nothing can send it once its account is gone, as in the Outbox.
     let sendable = e.overdue_asked().is_some_and(|s| !e.cannot_go(s));
     if question::draws(w, "draft-gone-sheet") {

@@ -141,6 +141,11 @@ pub fn over(w: &WindowModel) -> Option<Question> {
         let q = Question::new("attachment-confirm", &["attachment-confirm-cancel", "attachment-confirm-open"], Some("attachment-confirm-cancel"), "attachment-confirm-cancel");
         return Some(Question { by_itself: true, ..q });
     }
+    if crate::accounts::opening::asks() {
+        // At a start. Without the store there is no mail to work on; *Not Now* changes nothing.
+        let q = Question::new("start-again-sheet", &["start-again", "start-again-not-now"], Some("start-again-not-now"), "start-again-not-now");
+        return Some(Question { by_itself: true, ..q });
+    }
     if let Some(s) = e.overdue_asked() {
         // After a launch or a wake; it sends or drops a message, so nothing is
         // chosen for the user. Escape leaves it in the Outbox.
@@ -227,6 +232,15 @@ pub fn press(v: &mut MainView, id: &str, window: &mut Window, cx: &mut Context<M
         "overdue-later" => {
             if let Some(key) = &overdue {
                 eng.borrow_mut().put_aside(key);
+            }
+            // Every window asks it.
+            cx.refresh_windows();
+            return v.after_change(window, cx);
+        }
+        "start-again-not-now" | "start-again" => {
+            match id {
+                "start-again" => crate::accounts::opening::start_again(cx, &v.model.shared.clone()),
+                _ => crate::accounts::opening::not_now(),
             }
             // Every window asks it.
             cx.refresh_windows();
