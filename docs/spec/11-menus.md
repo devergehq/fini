@@ -88,8 +88,8 @@ The Edit menu lists only what Fini implements. GPUI has no native text view (14)
 
 | Item | Command | ⌘ shortcut | Key | Enabled when |
 |---|---|---|---|---|
-| Undo *\<action\>* | `fini.undo` (list, reader) / `text.undo` (text fields) | ⌘Z | `U` | the one undo stack is not empty (triage, a send in its hold, a discarded draft), or text undo is available in a text field (D77); the title names the action, for example "Undo Done" |
-| Redo | `fini.redo` / `text.redo` | ⇧⌘Z | | an undone action exists |
+| Undo *\<action\>* | `fini.undo` (list, reader) / `text.undo` (text fields) | ⌘Z | `U` | the one undo stack is not empty (triage, a send in its hold, a discarded draft; only while no text field has the cursor, D274), or text undo is available in a text field (D77); the title names the action, for example "Undo Done", and is "Undo" in a text field |
+| Redo | `fini.redo` / `text.redo` | ⇧⌘Z | | an undone action exists (in a text field: undone typing in that field, D274) |
 | — | | | | |
 | Cut | `system` | ⌘X | | text selection in an editable field |
 | Copy | `system` (text) / `fini.copy_thread` (list, or the text selected in the message being read, REQ-RDR-37) | ⌘C | | text selection, or *selection* (copies subject, sender and link) |

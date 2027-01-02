@@ -483,6 +483,14 @@ pub fn previewing(w: &WindowModel) -> bool {
     e.hosts.get(&host.draft.id).and_then(|id| e.get(*id)).is_some_and(|c| c.preview)
 }
 
+/// The next undo in the body makes the signature one block again.
+pub fn signature_opened(w: &WindowModel) -> bool {
+    let Some(host) = w.compose.as_ref() else { return false };
+    let eng = engine(&w.shared);
+    let e = eng.borrow();
+    e.hosts.get(&host.draft.id).and_then(|id| e.get(*id)).is_some_and(|c| c.sig_undo)
+}
+
 /// The Subject of the window's composer.
 pub fn subject(w: &WindowModel) -> Option<String> {
     let host = w.compose.as_ref()?;

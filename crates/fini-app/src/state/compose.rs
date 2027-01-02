@@ -78,6 +78,11 @@ impl Draft {
         self.focus = ComposeFocus::Body;
     }
 
+    /// The next undo brings a removed quote back.
+    pub fn quote_was_removed(&self) -> bool {
+        self.removed_quote.is_some()
+    }
+
     /// `Cmd-Z` in the body: restore a removed quote first, else undo typing.
     pub fn text_undo(&mut self) -> bool {
         if let Some(q) = self.removed_quote.take() {

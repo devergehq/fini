@@ -771,7 +771,12 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
 /// Rebuild the menu bar and Dock menu from a window's state, if changed.
 pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
     model.shared.borrow_mut().windows_open = cx.windows().len();
-    put_menus(cx, model.menu_state(), model.dynamic());
+    let (state, dynamic) = (model.menu_state(), model.dynamic());
+    let (state, dynamic) = match model.field_undo() {
+        Some((undo, redo)) => FieldState { editable: state.editable_focus, selected: state.text_selection, undo, redo }.in_menus(state, dynamic),
+        None => (state, dynamic),
+    };
+    put_menus(cx, state, dynamic);
 }
 
 fn put_menus(cx: &mut App, state: menus::model::MenuState, dynamic: menus::Dynamic) {
