@@ -15,7 +15,7 @@ use crate::state::compose::{ComposeFocus, Draft};
 use crate::state::layout::{Frame, Layout, Mode, ReaderPosition, WindowKind};
 use crate::state::session::{view_from_key, view_key, SavedWindow};
 use crate::state::mailbox::{Health, Mailbox, Provider, Row, View};
-use crate::state::text::TextBuffer;
+use crate::state::text::{TextBuffer, TextEdit};
 use crate::state::toast::{Toast, Undoes};
 use crate::theme::dark_html::OriginalToggles;
 use crate::theme::{Appearance, Density, SystemAccent, Theme, ThemeMode, Zoom};
@@ -1261,7 +1261,7 @@ impl WindowModel {
             undo: crate::inbox::newest_undo(self).is_some() || s.when_here.newest(self).is_some(),
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
             redo: crate::inbox::redo_title(self).is_some(),
-            text_selection: false,
+            text_selection: (text_ctx || matches!(self.overlay, Some(Overlay::Shortcuts(_)))) && self.text_buffer().is_some_and(|b| b.selection().is_some()),
             editable_focus: text_ctx,
             quoted_lines_selected: false,
         };
@@ -1310,7 +1310,8 @@ impl WindowModel {
         }
     }
 
-    fn text_buffer(&self) -> Option<&TextBuffer> {
+    /// The text of the field that has the cursor.
+    pub fn text_buffer(&self) -> Option<&TextBuffer> {
         if let Some(Overlay::Palette(p)) = &self.overlay {
             return Some(&p.query);
         }
@@ -1349,6 +1350,30 @@ impl WindowModel {
             }),
             _ => None,
         }
+    }
+
+    /// Select All, Copy and Cut while a text field has the cursor: they are the
+    /// field's, also where it has nothing to give. False: no field has it.
+    pub fn field_edit(&mut self, e: TextEdit) -> bool {
+        let ctx = self.context();
+        // The quote block and From are part of a message being written.
+        if !Contexts::get().in_text(&ctx) && !matches!(ctx.as_str(), "QuoteBlock" | "Compose" | "Overlay") {
+            return false;
+        }
+        let asks = self.dialog.is_some() || crate::views::question::asked(self).is_some();
+        if asks || ctx == "QuoteBlock" || self.overlay.is_none() && self.editing_locked() {
+            return true;
+        }
+        let Some(text) = self.text_buffer_mut().and_then(|b| b.edit(e)) else { return true };
+        self.requests.push(Request::Copy(text));
+        if e == TextEdit::Cut {
+            match &mut self.overlay {
+                Some(Overlay::Palette(_)) => self.rerank(),
+                Some(Overlay::Labels(l)) => l.rank(),
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Show or hide the shortcut bar when its setting changed since this window
@@ -1434,6 +1459,11 @@ impl WindowModel {
         if stroke.key == "tab" && !stroke.cmd && !stroke.ctrl && !stroke.alt && self.focus == Pane::Compose && self.compose.is_some() && matches!(ctx.as_str(), "ComposeText" | "Autocomplete" | "Compose") {
             self.run_arg("fini.compose.field", Some(if stroke.shift { "previous" } else { "next" }));
             return true;
+        }
+        if let Some(e) = TextEdit::from_stroke(&stroke) {
+            if !self.chord.is_pending() && self.field_edit(e) {
+                return true;
+            }
         }
         // The macOS text-editing keys belong to the focused field, before
         // any binding (09's Cocoa text keys, D164).
@@ -1593,7 +1623,7 @@ impl WindowModel {
                     match text {
                         Some(t) => c.draft.type_text(t),
                         None => match c.draft.focus {
-                            ComposeFocus::Recipients if recipient => {
+                            ComposeFocus::Recipients if recipient && c.draft.recipients.selection().is_none() => {
                                 // Backspace with nothing typed takes the last token back off.
                                 match crate::compose::addr::drop_last_token(&c.draft.recipients.text) {
                                     Some(rest) => {
@@ -1688,6 +1718,20 @@ impl WindowModel {
         self.ran.push(cmd.to_string());
         if UNSHIPPED.contains(&cmd) {
             return false;
+        }
+        if let Some(e) = TextEdit::from_command(cmd) {
+            if self.field_edit(e) {
+                return true;
+            }
+            // Only a main window shows a list; a conversation's own window has that one to copy.
+            let here = match e {
+                TextEdit::SelectAll => self.kind == WindowKind::Viewer,
+                TextEdit::Copy => self.kind != WindowKind::Compose,
+                TextEdit::Cut => false,
+            };
+            if !here {
+                return false;
+            }
         }
         self.settle_cursor();
         // Compose's tick runs by itself: it is nobody's next command.

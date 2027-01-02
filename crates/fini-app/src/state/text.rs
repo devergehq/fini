@@ -74,6 +74,21 @@ impl TextBuffer {
         true
     }
 
+    /// Do `e`; the text that goes to the clipboard, if any.
+    pub fn edit(&mut self, e: TextEdit) -> Option<String> {
+        if e == TextEdit::SelectAll {
+            self.select(0..self.text.chars().count());
+            return None;
+        }
+        let r = self.selection()?;
+        let s = self.text[self.byte(r.start)..self.byte(r.end)].to_string();
+        if e == TextEdit::Cut {
+            self.snapshot();
+            self.cut_selection();
+        }
+        Some(s)
+    }
+
     pub fn insert(&mut self, s: &str) {
         self.snapshot();
         self.cut_selection();
@@ -290,6 +305,38 @@ impl TextOp {
             "delete" if cmd && !alt && !ctrl => Some(TextOp::Delete(Unit::LineEnd)),
             "d" if ctrl && !cmd && !alt && !shift => Some(TextOp::Delete(Unit::Char(1))),
             "k" if ctrl && !cmd && !alt && !shift => Some(TextOp::Kill),
+            _ => None,
+        }
+    }
+}
+
+/// What the Edit menu and its keys do in a text field (D272).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextEdit {
+    SelectAll,
+    Copy,
+    Cut,
+}
+
+impl TextEdit {
+    pub fn from_stroke(s: &crate::keymap::Stroke) -> Option<TextEdit> {
+        if !s.cmd || s.ctrl || s.alt || s.shift {
+            return None;
+        }
+        match s.key.as_str() {
+            "a" => Some(TextEdit::SelectAll),
+            "c" => Some(TextEdit::Copy),
+            "x" => Some(TextEdit::Cut),
+            _ => None,
+        }
+    }
+
+    /// By the menu item's command.
+    pub fn from_command(id: &str) -> Option<TextEdit> {
+        match id {
+            "fini.select_all" => Some(TextEdit::SelectAll),
+            "fini.copy_thread" => Some(TextEdit::Copy),
+            "text.cut" => Some(TextEdit::Cut),
             _ => None,
         }
     }

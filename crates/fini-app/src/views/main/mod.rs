@@ -6,7 +6,7 @@ pub mod copy;
 pub mod model;
 mod toast;
 
-use crate::app::{self, AppItem, RunCommand, WindowItem};
+use crate::app::{self, AppItem, EditItem, RunCommand, WindowItem};
 use crate::views::probe::Probe;
 use crate::state::mailbox::View;
 use crate::state::layout::{Column, Mode, ReaderPosition, WindowKind, DIVIDER_HIT, READER_BODY_MAX};
@@ -399,6 +399,20 @@ pub fn label_hl(t: &Theme, text: String, ranges: Vec<std::ops::Range<usize>>, to
         .child(gpui::StyledText::new(text).with_highlights(ranges.into_iter().map(|r| (r, style))))
 }
 
+/// A field's text with its selection, as the other fields draw it.
+fn selected_text(t: &Theme, b: &crate::state::text::TextBuffer, piece: impl Fn(String) -> gpui::Div) -> gpui::Div {
+    crate::views::textline::buffer(b, None, 14., "query-caret", t.accent_hsla(AccentRole::Selection).opacity(0.35), piece)
+}
+
+/// What is typed in the query of the palette or the Label list.
+fn query_text(t: &Theme, b: &crate::state::text::TextBuffer) -> gpui::Div {
+    let piece = |s: String| txt(t, s, 15.0, 400.0, h(t, "text.primary"));
+    match b.selection() {
+        None => piece(b.text.clone()),
+        Some(_) => selected_text(t, b, piece),
+    }
+}
+
 /// Text at the design's sizes: line height is the size × 1.21, rounded, as Inter sets it.
 fn txt(t: &Theme, text: impl Into<SharedString>, size: f32, weight: f32, color: Hsla) -> gpui::Div {
     div()
@@ -447,6 +461,7 @@ impl Render for MainView {
             .text_color(h(&t, "text.primary"))
             .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, a.arg.as_deref(), window, cx)))
             .on_action(cx.listener(|this, a: &AppItem, window, cx| this.run(&a.id, None, window, cx)))
+            .on_action(cx.listener(|this, a: &EditItem, window, cx| this.run(&a.id, None, window, cx)))
             .on_action(cx.listener(|this, a: &WindowItem, window, cx| this.run(&a.id, None, window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| this.modifiers_changed(e.modifiers, window, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.reply_keys = None))
@@ -2365,7 +2380,7 @@ impl MainView {
                         .border_b_1()
                         .border_color(h(t, "border.subtle"))
                         .child(crate::icons::icon("command", 15., h(t, "text.secondary")))
-                        .child(txt(t, p.query.text.clone(), 15.0, 400.0, h(t, "text.primary")).flex_1())
+                        .child(query_text(t, &p.query).flex_1())
                         // The captured selection (REQ-KEY-09), quiet at the right.
                         .when_some(p.header(), |d, hd| d.child(div().debug_selector(|| "palette-header".into()).child(txt(t, hd, 11.0, 400.0, h(t, "text.tertiary"))))),
                 );
@@ -2421,7 +2436,6 @@ impl MainView {
                 // The palette's sheet, with a check mark on the labels that
                 // the conversations have and a dash where only some do (D229).
                 let empty = l.query.text.is_empty();
-                let query = if empty { l.title().to_string() } else { l.query.text.clone() };
                 let mut list = div().debug_selector(|| "label-rows".into()).flex_none().flex().flex_col().p(px(6.));
                 for (i, name, on) in l.visible() {
                     let state = match on {
@@ -2490,7 +2504,7 @@ impl MainView {
                             .border_b_1()
                             .border_color(h(t, "border.subtle"))
                             .child(crate::icons::icon("layers-2", 15., h(t, "text.secondary")))
-                            .child(txt(t, query, 15.0, 400.0, h(t, if empty { "text.tertiary" } else { "text.primary" })).flex_1())
+                            .child(if empty { txt(t, l.title().to_string(), 15.0, 400.0, h(t, "text.tertiary")) } else { query_text(t, &l.query) }.flex_1())
                             .when_some(l.header(), |d, hd| d.child(txt(t, hd, 11.0, 400.0, h(t, "text.tertiary")))),
                     )
                     .child(list)
@@ -2518,6 +2532,11 @@ impl MainView {
                 } else {
                     format!("filter “{}” · Esc to close", so.filter.text)
                 };
+                let close = match so.filter.selection() {
+                    None => div().child(close),
+                    Some(_) => selected_text(t, &so.filter, |s| div().child(s)).child("” · Esc to close"),
+                };
+                let close = if so.filter.selection().is_some() { div().flex().child("filter “").child(close) } else { close };
                 let mut cols = div().id("overlay-columns").flex().items_start().gap(px(28.)).overflow_y_scroll().max_h(px(640.));
                 let mut si = 0usize;
                 for (ci, col) in model::overlay_columns(self.model.overlay_sections(), 4).into_iter().enumerate() {
