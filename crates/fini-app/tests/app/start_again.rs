@@ -178,6 +178,8 @@ mod new_mac {
     struct Keychain {
         has: MemorySecretStore,
         locked: AtomicBool,
+        /// Comes right after the next answer to which keys there are.
+        late: std::sync::Mutex<Option<SecretValue>>,
     }
 
     impl Keychain {
@@ -205,7 +207,11 @@ mod new_mac {
         }
         fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
             self.open()?;
-            self.has.keys()
+            let keys = self.has.keys();
+            if let Some(key) = self.late.lock().unwrap().take() {
+                self.has.put(&SecretKey::cache_root(), &key)?;
+            }
+            keys
         }
     }
 
@@ -611,6 +617,25 @@ mod new_mac {
         assert!(fini_app::compose::engine(&m.shared).borrow().backends.contains_key(&m.account));
         assert!(!m.banners().iter().any(|b| b.contains("Quit Fini and open it again")), "{:?}", m.banners());
         assert!(!was.is_empty());
+    }
+
+    /// The key comes back after the press, while the Outbox is being saved: the store that is
+    /// there opens. Its messages ask already, and that stays so.
+    #[gpui::test]
+    fn sec_05_a_key_that_comes_after_the_press(cx: &mut TestAppContext) {
+        let mut m = mac(cx, true);
+        m.send();
+        m.start();
+        *m.keychain.late.lock().unwrap() = Some(SecretValue::new(m.old_key.expose().to_vec()));
+        m.click("start-again");
+        m.settle();
+        assert!(m.keychain.late.lock().unwrap().is_none() && !m.aside());
+        assert_eq!(m.outbox(), [true]);
+        assert!(accounts::connector().is_some() && accounts::why_not().is_none(), "{:?}", accounts::why_not());
+        assert!(fini_app::compose::engine(&m.shared).borrow().backends.contains_key(&m.account));
+        assert!(!m.banners().iter().any(|b| b.contains("Quit Fini and open it again")), "{:?}", m.banners());
+        // No second store, and no key of one.
+        assert_eq!(m.keychain.has.keys().unwrap().iter().filter(|k| k.kind == fini_core::secret::SecretKind::CacheRootKey).count(), 1);
     }
 
     /// A key is there at the press, but the store does not open with it: nothing changes, and

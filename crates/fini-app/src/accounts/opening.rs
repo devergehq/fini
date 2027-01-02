@@ -141,8 +141,10 @@ pub fn start_again(cx: &mut gpui::App, shared: &SharedRef) {
     }
     let r = swap::begin(&place.paths, &*place.secrets, place.lock, swap::Swap::StartAgain, &swap::go);
     let why = match &r {
-        Ok(swap::Settled::Done) => None,
-        Ok(_) => Some(NoConnector::Store),
+        // `Back`: the key came while the Outbox was being saved, and the store that is there
+        // opens. The messages go on asking: a question too many is better than a second send.
+        Ok(swap::Settled::Done | swap::Settled::Back) => None,
+        Ok(swap::Settled::Nothing | swap::Settled::Waits) => Some(NoConnector::Store),
         Err(e @ StoreError::Secret(_)) => Some(NoConnector::of(e)),
         Err(_) => Some(NoConnector::Store),
     };

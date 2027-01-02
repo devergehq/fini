@@ -74,11 +74,22 @@ pub fn go(_: Step, _: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Which swap a note is of, and what only that one needs. In the file its fields stand among
+/// the note's own, and `what` has its name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "kebab-case")]
 enum What {
-    StartAgain,
-    Repair,
+    StartAgain {
+        /// The name of the new store's key.
+        key: String,
+        /// The old store's, by name: they are under its key.
+        caches: Vec<String>,
+    },
+    /// The key and the caches stay.
+    Repair {
+        /// The repaired file's inode: under any name it is the same file.
+        new_file: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,20 +105,26 @@ struct OldFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Note {
     v: u32,
+    #[serde(flatten)]
     what: What,
     /// From here on every start goes back, whatever it finds.
     back: bool,
     aside: String,
     /// In the order they move.
     files: Vec<OldFile>,
-    caches: Vec<String>,
     /// Folders with a store that another version of Fini made or changed in between.
     others: Vec<String>,
-    /// The name of the new store's key. A repair keeps the old one.
-    key: Option<String>,
     new: String,
-    /// A repaired file's inode: under any name it is the same file.
-    new_file: Option<u64>,
+}
+
+impl Note {
+    /// The caches that go aside with the store.
+    fn caches(&self) -> &[String] {
+        match &self.what {
+            What::StartAgain { caches, .. } => caches,
+            What::Repair { .. } => &[],
+        }
+    }
 }
 
 fn stamp(name: &str, p: &Path) -> io::Result<OldFile> {
@@ -273,7 +290,10 @@ impl Work<'_> {
     // ---- what is where ----
 
     fn key(&self, n: &Note) -> Option<SecretKey> {
-        n.key.as_ref().map(|k| SecretKey::cache_root().named(k.as_str()))
+        match &n.what {
+            What::StartAgain { key, .. } => Some(SecretKey::cache_root().named(key.as_str())),
+            What::Repair { .. } => None,
+        }
     }
 
     /// Does the key in this item open `db` with this log? Neither is changed.
@@ -294,7 +314,7 @@ impl Work<'_> {
                 }
             }
         }
-        for c in &n.caches {
+        for c in n.caches() {
             if there(&self.paths.cache_dir.join(&n.aside).join(c))? {
                 return Ok(true);
             }
@@ -308,9 +328,9 @@ impl Work<'_> {
         if !there(&db)? {
             return Ok(false);
         }
-        match self.key(n) {
-            Some(k) => self.opens(&k, &db, &log_of(&db)),
-            None => Ok(n.new_file == Some(stamp(DB_FILE, &db)?.file)),
+        match &n.what {
+            What::StartAgain { key, .. } => self.opens(&SecretKey::cache_root().named(key.as_str()), &db, &log_of(&db)),
+            What::Repair { new_file } => Ok(*new_file == stamp(DB_FILE, &db)?.file),
         }
     }
 
@@ -344,12 +364,12 @@ impl Work<'_> {
         let name = n.others.last().expect("there is one now").clone();
         let to = self.at(&name);
         self.folder(&to)?;
-        if n.what == What::StartAgain {
+        if let What::StartAgain { caches, .. } = &n.what {
             // Its caches too: they are under its own key, and their names don't say so.
             let (aside, to) = (self.paths.cache_dir.join(&n.aside), self.paths.cache_dir.join(&name));
             for c in CACHES {
                 let here = self.paths.cache_dir.join(c);
-                let its_own = there(&aside.join(c))? || !n.caches.iter().any(|o| o == c);
+                let its_own = there(&aside.join(c))? || !caches.iter().any(|o| o == c);
                 if its_own && there(&here)? {
                     self.folder(&to)?;
                     self.rename(&here, &to.join(c))?;
@@ -451,7 +471,7 @@ impl Work<'_> {
                     }
                 }
             }
-            for c in &n.caches {
+            for c in n.caches() {
                 let to = self.paths.cache_dir.join(&n.aside);
                 self.folder(&to)?;
                 if there(&self.paths.cache_dir.join(c))? && !there(&to.join(c))? {
@@ -466,7 +486,7 @@ impl Work<'_> {
             self.rename(&self.at(&n.new), &self.paths.db())?;
             self.sync(&self.paths.data_dir)?;
         }
-        if n.what == What::Repair {
+        if matches!(n.what, What::Repair { .. }) {
             // The Keychain's answer, or its silence, says nothing about the file: an error.
             if !self.whole(&self.paths.db())? {
                 return self.back(n);
@@ -520,7 +540,7 @@ impl Work<'_> {
             }
             if *f != DB_FILE && (used || !self.as_noted(n, DB_FILE)?) {
                 // A log is of one state of its store: beside another it would spoil it.
-                if n.what == What::StartAgain && there(&self.paths.db())? {
+                if matches!(n.what, What::StartAgain { .. }) && there(&self.paths.db())? {
                     // The store has been in use without it. It stays aside.
                     continue;
                 }
@@ -528,7 +548,7 @@ impl Work<'_> {
             }
             self.rename(&aside.join(f), &self.at(f))?;
         }
-        for c in &n.caches {
+        for c in n.caches() {
             let (here, from) = (self.paths.cache_dir.join(c), self.paths.cache_dir.join(&n.aside).join(c));
             if there(&from)? && !there(&here)? {
                 self.rename(&from, &here)?;
@@ -639,9 +659,9 @@ impl Work<'_> {
         }
         let back = n.back
             || match n.what {
-                What::StartAgain => self.old_key_is_back(n)?,
+                What::StartAgain { .. } => self.old_key_is_back(n)?,
                 // The repaired file is gone.
-                What::Repair => !self.named(n)? && !there(&self.at(&n.new))?,
+                What::Repair { .. } => !self.named(n)? && !there(&self.at(&n.new))?,
             };
         if back { self.back(n) } else { self.forward(n) }
     }
@@ -688,7 +708,7 @@ pub fn begin(paths: &StorePaths, secrets: &dyn SecretStore, _held: &WriterLock, 
         return settle(paths, secrets, _held, before);
     }
     let w = Work { paths, secrets, before };
-    let (what, new, key, caches, new_file) = match what {
+    let (what, new) = match what {
         Swap::StartAgain => {
             match StoreKeys::find(secrets, &paths.db()) {
                 Err(StoreError::KeyMissing) => {}
@@ -699,17 +719,16 @@ pub fn begin(paths: &StorePaths, secrets: &dyn SecretStore, _held: &WriterLock, 
             // Never one that another store's key has, or had: that key can come back.
             let mut name = [0u8; 4];
             getrandom::fill(&mut name).map_err(|e| StoreError::Random(e.to_string()))?;
-            let key = Some(keys::hex(&name));
+            let key = keys::hex(&name);
             let new = (1u32..).map(|n| if n == 1 { "fini.new.db".to_string() } else { format!("fini.new-{n}.db") });
             let new = new.map(|n| Ok((there(&w.at(&n))?, n))).find(|r| !matches!(r, Ok((true, _)))).expect("the numbers don't end");
             let caches: Vec<String> = CACHES.iter().filter(|c| paths.cache_dir.join(c).is_dir()).map(|c| c.to_string()).collect();
-            (What::StartAgain, new.map_err(StoreError::Io)?.1, key, caches, None)
+            (What::StartAgain { key, caches }, new.map_err(StoreError::Io)?.1)
         }
         Swap::Repaired { new } => {
             let name = new.file_name().and_then(|n| n.to_str()).filter(|_| new.parent() == Some(&paths.data_dir)).map(str::to_string);
             let name = name.ok_or_else(|| StoreError::Other("the repaired file is not beside the store".into()))?;
-            let file = stamp(&name, &new)?.file;
-            (What::Repair, name, None, vec![], Some(file))
+            (What::Repair { new_file: stamp(&name, &new)?.file }, name)
         }
     };
     let mut files = vec![];
@@ -718,7 +737,7 @@ pub fn begin(paths: &StorePaths, secrets: &dyn SecretStore, _held: &WriterLock, 
             files.push(stamp(f, &w.at(f))?);
         }
     }
-    let mut n = Note { v: VERSION, what, back: false, aside: String::new(), files, caches, others: vec![], key, new, new_file };
+    let mut n = Note { v: VERSION, what, back: false, aside: String::new(), files, others: vec![], new };
     n.aside = w.free(&n)?;
     let r = w.write(&n).map_err(StoreError::Io).and_then(|()| w.forward(&mut n));
     w.end(&n, r)
@@ -941,6 +960,34 @@ mod tests {
                 return;
             }
             check(n, m, was);
+        }
+    }
+
+    /// The note is read as it stands on a disk, for both kinds: this text is its form.
+    #[test]
+    fn sec_05_the_note_of_a_swap_keeps_its_form() {
+        let file = r#"{ "name": "fini.db", "size": 4096, "modified": 1799960000000000001, "file": 77 }"#;
+        let rest = format!(r#""v": 1, "back": true, "aside": "set-aside-2", "files": [{file}], "others": ["set-aside-3"]"#);
+        let of = |what, new: &str| Note {
+            v: 1,
+            what,
+            back: true,
+            aside: "set-aside-2".into(),
+            files: vec![OldFile { name: "fini.db".into(), size: 4096, modified: 1799960000000000001, file: 77 }],
+            others: vec!["set-aside-3".into()],
+            new: new.into(),
+        };
+        let start_again = format!(r#"{{ {rest}, "what": "start-again", "caches": ["raw", "blobs"], "key": "0a1b2c3d", "new": "fini.new.db", "new_file": null }}"#);
+        let repair = format!(r#"{{ {rest}, "what": "repair", "caches": [], "key": null, "new": "fini.repaired.db", "new_file": 18446744073709551615 }}"#);
+        for (text, note) in [
+            (start_again, of(What::StartAgain { key: "0a1b2c3d".into(), caches: vec!["raw".into(), "blobs".into()] }, "fini.new.db")),
+            (repair, of(What::Repair { new_file: u64::MAX }, "fini.repaired.db")),
+        ] {
+            assert_eq!(serde_json::from_str::<Note>(&text).unwrap(), note);
+            // Written again it says the same; only what the other kind has is left out.
+            let (is, mut was): (serde_json::Value, serde_json::Value) = (serde_json::to_value(&note).unwrap(), serde_json::from_str(&text).unwrap());
+            was.as_object_mut().unwrap().retain(|_, v| !v.is_null() && *v != serde_json::json!([]));
+            assert_eq!(is, was);
         }
     }
 
