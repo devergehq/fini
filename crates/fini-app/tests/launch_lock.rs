@@ -152,6 +152,47 @@ fn plt_25_a_start_with_the_lock_free_does_not_wait(cx: &mut TestAppContext) {
     over(cx);
 }
 
+/// What could not be read of settings.json is said from the first window on (D257), and
+/// one that can't be opened is not a first launch.
+fn a_start_says_it(cx: &mut TestAppContext, closed: bool) {
+    use fini_app::settings::unread::{CLOSED, PART};
+    use std::os::unix::fs::PermissionsExt;
+    let mut m = mac();
+    drop(m.first.take());
+    let file = m.path("settings.json");
+    let whole = std::fs::read_to_string(&file).unwrap();
+    if closed {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    } else {
+        std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    }
+    let lock = WriterLock::try_acquire(m.dir.path()).unwrap().unwrap();
+    let (dir, mail) = (m.dir.path().to_path_buf(), MailSource::Offline(fini_app::design_capture::mail("inbox")));
+    let first_launch = cx.update(|cx| {
+        let s = launch::start(cx, Launch { lock, dir: dir.clone(), mail, clock: Some(fini_app::design_capture::CLOCK) });
+        fini_app::views::compose::set_driver(Rc::new(|_| {}));
+        fini_app::app::open_windows(cx, &s.shared, &dir);
+        s.first_launch
+    });
+    cx.run_until_parked();
+    assert!(!first_launch);
+    let said = mail_windows(cx, WindowKind::Viewer)[0].read_with(cx, |v, _| v.model.banners()).unwrap();
+    let said: Vec<String> = said.into_iter().map(|b| b.text).filter(|t| t.contains("settings")).collect();
+    assert_eq!(said, [if closed { CLOSED } else { PART }]);
+    assert_eq!(m.path("settings.unreadable-1.json").exists(), !closed);
+    over(cx);
+}
+
+#[gpui::test]
+fn set_04_a_start_says_that_it_cannot_open_the_settings(cx: &mut TestAppContext) {
+    a_start_says_it(cx, true);
+}
+
+#[gpui::test]
+fn set_04_a_start_says_that_a_part_of_the_settings_is_damaged(cx: &mut TestAppContext) {
+    a_start_says_it(cx, false);
+}
+
 #[gpui::test]
 fn plt_25_a_start_waits_for_the_lock_and_says_so_after_6_s(cx: &mut TestAppContext) {
     let mut m = mac();

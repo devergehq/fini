@@ -18,6 +18,7 @@ use crate::settings::model::VIEWS;
 use crate::settings::rules::{self, Field, Preview, RuleDraft};
 use crate::settings::schema::{self, Control, Kind, Pane};
 use crate::settings::store::{SettingsStore, POLL_MS};
+use crate::settings::unread::Unread;
 use crate::settings::{keys, Settings};
 use crate::theme::{tokens::ACCOUNT_COLORS, AccentRole, Theme, RADIUS_CHIP, RADIUS_INPUT, SPACING};
 use crate::views::main::model::SharedRef;
@@ -266,8 +267,12 @@ pub fn init_in(cx: &mut App, dir: PathBuf, keymap_path: PathBuf) {
         let (st, loaded) = SettingsStore::open(&dir);
         // The launch may have read it, and now it can't be opened: what was read counts.
         let changed = Settings::path_in(&dir).exists() && !loaded.unopened && s.settings != loaded;
+        let opened = s.settings.unopened && !loaded.unopened;
         if changed {
             s.settings = loaded;
+        }
+        if opened {
+            s.unread_settings = Unread::after_read(&dir, &s.settings);
         }
         (st, changed)
     };
@@ -303,9 +308,19 @@ pub fn poll(cx: &mut App) {
     keep_signature_images(cx, &shared, &store);
     app::menus_follow(cx);
     let banner_before = store.borrow().banner.clone();
+    let unopened = shared.borrow().settings.unopened;
     let out = store.borrow_mut().sync(&mut shared.borrow_mut().settings, now_ms());
     if out.reloaded {
         connect_accounts(&shared);
+    }
+    let whole = store.borrow().banner.is_none();
+    {
+        let s = &mut *shared.borrow_mut();
+        if unopened && !s.settings.unopened {
+            s.unread_settings = Unread::after_read(store.borrow().dir(), &s.settings);
+        } else if banner_before.is_some() && whole {
+            s.unread_settings.repaired();
+        }
     }
     if out.reloaded || out.wrote || store.borrow().banner != banner_before {
         cx.refresh_windows();

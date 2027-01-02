@@ -200,6 +200,32 @@ fn plt_10_without_an_account_a_link_opens_add_account_and_is_kept(cx: &mut TestA
     assert_eq!(in_front(cx), Some(WindowKind::Compose));
 }
 
+/// The accounts are in a settings file that can't be opened (D257): neither a link nor
+/// New Message opens Add Account. The mail window comes, and its banner says why.
+#[gpui::test]
+fn set_04_add_account_does_not_open_while_the_settings_cannot_be_opened(cx: &mut TestAppContext) {
+    let mut m = mac(cx, Mailbox::empty(), false);
+    let _hub = app_loop(cx, &m);
+    m.shared.borrow_mut().settings.unopened = true;
+    m.link(cx, &[LINK]);
+    wait(cx, Duration::from_secs(3));
+    let adding = |cx: &mut TestAppContext| cx.update(|cx| sv::window(cx).is_some());
+    assert!(!adding(cx), "a link");
+    assert_eq!(windows(cx, WindowKind::Viewer).len(), 1);
+    let w = windows(cx, WindowKind::Viewer)[0];
+    w.update(cx, |_, w, _| w.remove_window()).unwrap();
+    wait(cx, Duration::from_secs(1));
+    cx.update(|cx| app::app_item(cx, "fini.compose"));
+    wait(cx, Duration::from_secs(1));
+    assert!(!adding(cx), "New Message");
+    let said = windows(cx, WindowKind::Viewer)[0].read_with(cx, |v, _| v.model.banners()).unwrap();
+    assert!(said.iter().any(|b| b.text == fini_app::settings::unread::CLOSED), "{said:?}");
+    // The person may still choose it.
+    cx.update(|cx| app::app_item(cx, "fini.account.add"));
+    wait(cx, Duration::from_secs(1));
+    assert!(adding(cx));
+}
+
 /// Fini does not wake up for a link that has nothing new to look at: with no
 /// account it may wait for days.
 #[gpui::test]

@@ -1089,6 +1089,43 @@ async fn prv_29_a_sign_in_that_is_cut_off_is_not_lost() {
     assert!(token(&old).is_some());
 }
 
+/// Add Account while settings.json can't be opened (D257): the sign-in ends in an error, no
+/// account is added, and the file is what it was.
+#[tokio::test]
+async fn set_04_add_account_writes_nothing_over_settings_that_cannot_be_opened() {
+    use fini_app::settings::store::SettingsStore;
+    use std::os::unix::fs::PermissionsExt;
+    let e = env().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = Settings::path_in(dir.path());
+    let mut saved = Settings::default();
+    saved.add_account("id-a", ProviderKind::Gmail, "kate@client.example", "Kate", fini_core::Ownership::Client);
+    saved.save(dir.path()).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let (mut store, mut settings) = SettingsStore::open(dir.path());
+    assert!(settings.unopened && settings.accounts.is_empty(), "set-up");
+
+    let (shared, _w) = window();
+    let integ = Integration::new(fini_triage::Triage::with_defaults());
+    let compose = fini_app::compose::engine(&shared);
+    fini_sync::set_google_shared_client(e.secrets.as_ref(), MOCK_CLIENT_ID, MOCK_CLIENT_SECRET).unwrap();
+    let mut flow = AddAccount::new();
+    let asked = flow.choose(ProviderKind::Gmail, e.secrets.as_ref(), &settings).unwrap();
+    flow.signed_in(accounts::sign_in(&e.connector, asked).await, &settings, &compose);
+    let form = flow.form_mut().unwrap().clone();
+    accounts::commit(&form, &e.connector, &mut settings, &integ.hub, &compose).unwrap_err();
+    assert!(settings.accounts.is_empty() && compose.borrow().backends.is_empty(), "nothing is added");
+    assert!(store.save(&settings).is_err() && settings.save(dir.path()).is_err());
+    store.sync(&mut settings, 1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no second file");
+    mode(0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    store.sync(&mut settings, 2);
+    assert_eq!(settings.accounts.iter().map(|a| a.address.as_str()).collect::<Vec<_>>(), ["kate@client.example"]);
+}
+
 /// Mine or client starts as it was for an account that comes back, and the person's
 /// answer counts.
 #[tokio::test]

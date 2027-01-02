@@ -491,6 +491,14 @@ impl Render for MainView {
                     this.after_change(window, cx);
                 }))
             });
+            // A file that could not be read: the way to it (REQ-SET-04).
+            let file = crate::settings::unread::notice(&self.model.shared.borrow()).filter(|(line, _)| *line == b.text).map(|(_, file)| file);
+            let show = file.map(|file| {
+                crate::views::reader::button(&t, ("banner-show-in-finder", i), "banner-show-in-finder".into(), "Show in Finder".into()).flex_none().on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    crate::settings::unread::show(&file);
+                }))
+            });
             let tok = if b.critical { "banner.critical" } else { "banner.warning" };
             let (_, bg) = crate::theme::tokens::COMPOSITES.iter().find(|c| c.0 == tok).map(|c| (c.1, c.2)).unwrap_or((&[], "bg.raised"));
             let focused = self.model.focus == Pane::Banner;
@@ -509,6 +517,7 @@ impl Render for MainView {
                     .gap(px(SPACING[2]))
                     .child(label(&t, b.text, if b.critical { "critical.text" } else { "warning.text" }, "font.ui").flex_1().min_w_0())
                     .children(open)
+                    .children(show)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if is_update {
                             if let Some(h) = window.window_handle().downcast::<MainView>() {

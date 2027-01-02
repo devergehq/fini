@@ -54,6 +54,8 @@ pub struct Shared {
     pub update: crate::update::UpdateState,
     /// The last draft that could not be opened, in Gmail.
     pub not_opened: Option<String>,
+    /// What could not be read of `settings.json` (D257).
+    pub unread_settings: crate::settings::unread::Unread,
     /// Commands on search results that are not on this Mac yet (D240).
     pub when_here: crate::inbox::when_here::WhenHere,
 }
@@ -82,6 +84,7 @@ impl Shared {
             tz_offset_min: 0,
             update: crate::update::UpdateState::default(),
             not_opened: None,
+            unread_settings: Default::default(),
             when_here: Default::default(),
         }
     }
@@ -862,6 +865,9 @@ impl WindowModel {
         let mut out = Vec::new();
         for issue in &s.keymap_issues {
             out.push(Banner { account: None, text: issue.banner_text(), critical: false });
+        }
+        if let Some((text, _)) = crate::settings::unread::notice(&s) {
+            out.push(Banner { account: None, text: text.into(), critical: false });
         }
         if let Some(text) = s.update.banner() {
             out.push(Banner { account: None, text, critical: false });
@@ -2537,6 +2543,7 @@ impl WindowModel {
                 e.save_failure_read = true;
             }
         }
+        self.shared.borrow_mut().unread_settings.read(text);
         if self.shared.borrow().mailbox.notices.iter().any(|l| l == text) {
             // With or without an account left: a removal is said here too.
             // The same words twice are one message.
