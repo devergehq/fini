@@ -18,6 +18,14 @@ pub fn line_breaks(s: &str) -> String {
     s.replace("\r\n", "\n").replace(['\r', '\u{2028}', '\u{2029}'], "\n")
 }
 
+/// `s` for a field of one line: line breaks and tabs are one space, and the
+/// other control characters go.
+pub fn one_line(s: &str) -> String {
+    let parts = s.split(|c: char| matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'));
+    let parts: Vec<String> = parts.map(|p| p.chars().filter(|c| !c.is_control()).collect()).collect();
+    parts.into_iter().filter(|p: &String| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 impl TextBuffer {
     pub fn new(text: &str) -> Self {
         TextBuffer { text: text.to_string(), cursor: text.chars().count(), ..Default::default() }
@@ -128,6 +136,10 @@ impl TextBuffer {
 
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     pub fn undo(&mut self) -> bool {

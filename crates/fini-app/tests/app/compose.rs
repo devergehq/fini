@@ -366,6 +366,76 @@ fn cmp_26_a_subject_of_several_lines_is_sent_as_one() {
     }
 }
 
+/// Text of several lines pasted into the header fields, up to the message in
+/// Gmail: each header is its own, and a line in To, Cc or Bcc is a recipient.
+#[test]
+fn cmp_26_lines_pasted_into_the_header_fields_add_no_header() {
+    // A break that is sent, or one that leaves no address: then Send waits.
+    for brk in ["\n", "\r\n", "\r", "\u{85}", "\u{2028}"] {
+        for (field, text) in [
+            ("subject", format!("Plans{brk}X-Extra: yes")),
+            ("to", format!("kate@client.example{brk}lee@client.example")),
+            ("cc", format!("kate@client.example{brk}lee@client.example")),
+            ("bcc", format!("kate@client.example{brk}lee@client.example")),
+            ("to", format!("\"Kate{brk}X-Extra: yes\" <kate@client.example>")),
+            ("to", format!("kate@client.example{brk}X-Extra: yes")),
+        ] {
+            let case = format!("{field}: {text:?}");
+            let env = env();
+            let mut w = env.window();
+            w.run("fini.compose");
+            let mut cw = env.compose_window(&mut w);
+            env.type_body(&mut cw, "Words");
+            if field != "to" {
+                cw.run_arg("fini.compose.field", Some("to"));
+                cw.edit(Some("pat@client.example, "));
+            }
+            cw.run_arg("fini.compose.field", Some(field));
+            cw.edit(Some(&text));
+            cw.run("fini.compose.tick");
+            let id = env.active(&cw);
+            let stands = {
+                let e = env.eng.borrow();
+                let c = e.get(id).unwrap();
+                match field {
+                    "subject" => c.subject.clone(),
+                    "to" => c.to.clone(),
+                    "cc" => c.cc.clone(),
+                    _ => c.bcc.clone(),
+                }
+            };
+            cw.run("fini.send");
+            env.advance(10_001);
+            w.run("fini.compose.tick");
+            env.pump();
+            let sent = env.sent(&env.me);
+            println!("PASTED {case} stands as {stands:?}, sent {}", sent.len());
+            let ends_a_line = brk != "\u{85}";
+            let goes = field == "subject" || text.starts_with('"') || ends_a_line && text.ends_with("lee@client.example");
+            assert_eq!(sent.len(), usize::from(goes), "{case}");
+            let Some(raw) = sent.first() else { continue };
+            let raw = String::from_utf8_lossy(raw).into_owned();
+            let head = raw.split("\r\n\r\n").next().unwrap();
+            println!("HEAD {head:?}");
+            assert!(!head.split(['\r', '\n']).any(|l| l.to_ascii_lowercase().starts_with("x-extra")), "{case}: {head}");
+            let m = mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();
+            if text.ends_with("lee@client.example") {
+                let name = match field {
+                    "to" => "To",
+                    "cc" => "Cc",
+                    _ => "Bcc",
+                };
+                let value = parse(raw.as_bytes()).header(name).unwrap().value.clone();
+                let got: Vec<String> = compose::addr::addresses(&value.replace(['\r', '\n'], "")).into_iter().map(|a| a.email).collect();
+                assert_eq!(got, ["kate@client.example", "lee@client.example"], "{case}");
+            }
+            if field == "subject" {
+                assert_eq!(m.subject(), Some("Plans X-Extra: yes"), "{case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn cmp_01_r_opens_inline_reply_with_body_focus() {
     // Seven first replies, judged on the median: one pause of the machine does

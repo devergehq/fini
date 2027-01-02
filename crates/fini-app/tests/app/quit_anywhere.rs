@@ -384,7 +384,7 @@ fn cmp_56_a_quit_from_settings_saves_what_is_being_written() {
 }
 
 /// Only what the app and the window do themselves can be chosen where no mail
-/// window is (D252), and in Settings what its fields do (D272); what each does
+/// window is (D252), and in Settings what its fields do (D272, D273); what each does
 /// there is in app_items.rs and field_select.rs.
 #[test]
 fn mnu_03_other_items_are_not_offered_without_a_mail_window() {
@@ -394,10 +394,12 @@ fn mnu_03_other_items_are_not_offered_without_a_mail_window() {
         let on: Vec<_> = m.menu().into_iter().map(|(t, a, _)| {
             let a = a.as_any();
             let own = a.is::<HideApp>() || a.is::<QuitApp>() || a.is::<app::AppItem>() || a.is::<app::WindowItem>();
-            let field = front != Front::Nothing && a.is::<app::EditItem>() && ["Select All", "Copy", "Cut"].contains(&t.as_str());
+            let field = front != Front::Nothing && a.is::<app::EditItem>() && ["Select All", "Copy", "Cut", "Paste", "Undo", "Redo"].contains(&t.as_str());
             (t, own || field)
         }).collect();
-        assert_eq!(on.iter().any(|(o, _)| o == "Select All"), front != Front::Nothing, "{front:?}");
+        for t in ["Select All", "Paste"] {
+            assert_eq!(on.iter().any(|(o, _)| o == t), front != Front::Nothing, "{front:?}: {t}");
+        }
         for t in ["Hide Fini", "Hide Others", "Quit Fini"] {
             assert!(on.iter().any(|(o, _)| o == t), "{front:?}: {t}");
         }

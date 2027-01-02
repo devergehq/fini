@@ -91,17 +91,24 @@ pub const APP_ITEMS: [&str; 13] = [
 /// What every kind of window does: [`window_item`] has an arm for each.
 pub const WINDOW_ITEMS: [&str; 4] = ["window.close", "window.minimize", "window.minimize_all", "window.close_all"];
 
-/// Edit › Select All, Copy and Cut. A mail window and Settings listen for it,
-/// each for the field that has the cursor (D272).
+/// Edit › Undo, Redo, Cut, Copy, Paste and Select All. A mail window and
+/// Settings listen for it, each for the field that has the cursor (D272, D273).
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = fini, no_json)]
 pub struct EditItem {
     pub id: String,
 }
 
-/// Edit › Cut is a system item in 11's table, and the windows do it.
+/// The ids of [`EditItem`].
+pub const EDIT_ITEMS: [&str; 6] = ["fini.undo", "fini.redo", "text.cut", "fini.copy_thread", "text.paste", "fini.select_all"];
+
+/// Edit › Cut and Paste are system items in 11's table, and the windows do them.
 fn item_id(i: &BuiltItem) -> Option<&str> {
-    i.command.as_deref().or((i.system && i.title == "Cut").then_some("text.cut"))
+    i.command.as_deref().or(match i.title.as_str() {
+        "Cut" if i.system => Some("text.cut"),
+        "Paste" if i.system => Some("text.paste"),
+        _ => None,
+    })
 }
 
 /// The action of a menu item. Its type says where the item can be chosen: the
@@ -113,7 +120,7 @@ fn action_of(id: &str, arg: Option<String>) -> Box<dyn Action> {
         "app.quit" => Box::new(QuitApp),
         _ if APP_ITEMS.contains(&id) => Box::new(AppItem { id: id.into() }),
         _ if WINDOW_ITEMS.contains(&id) => Box::new(WindowItem { id: id.into() }),
-        _ if crate::state::text::TextEdit::from_command(id).is_some() => Box::new(EditItem { id: id.into() }),
+        _ if EDIT_ITEMS.contains(&id) => Box::new(EditItem { id: id.into() }),
         _ => Box::new(RunCommand { id: id.into(), arg }),
     }
 }
@@ -131,6 +138,9 @@ pub struct FiniGlobal {
     pub last_menus: Option<Vec<menus::BuiltMenu>>,
     /// What `last_menus` was built from, but for the keys.
     pub menus_of: Option<(menus::model::MenuState, menus::Dynamic)>,
+    /// The field of a window that is not a mail window (D273): the Edit menu
+    /// is about it while that window is in front.
+    pub field_of: Option<(gpui::WindowId, FieldState)>,
     pub menu_keys: Vec<(String, String)>,
     /// The last viewer window closed, as relaunch would save it: a Dock
     /// click reopens it as it was (D173).
@@ -154,7 +164,7 @@ pub fn init(cx: &mut App, shared: SharedRef) {
     crate::icons::register_fonts(cx);
     // Held, queued and overdue sends are ticked by the app, not by drawing (D168).
     crate::views::compose::start_ticker(cx, &shared);
-    cx.set_global(FiniGlobal { shared, last_menus: None, menus_of: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
+    cx.set_global(FiniGlobal { shared, last_menus: None, menus_of: None, field_of: None, menu_keys: vec![], last_viewer: None, reopening: false, open_when_ready: vec![] });
     cx.on_action(|a: &HideApp, cx| if a.others { cx.hide_other_apps() } else { cx.hide() });
     // Not from inside the window that had the key.
     cx.on_action(|_: &QuitApp, cx| {
@@ -317,11 +327,15 @@ fn is_paste(s: &Stroke) -> bool {
 /// ⌘V in a text field: an image on the pasteboard becomes an inline part of
 /// the composer (REQ-CMP-22); text is typed into the field.
 fn paste(v: &mut MainView, s: &Stroke, cx: &mut gpui::Context<MainView>) -> bool {
-    if !is_paste(s) {
-        return false;
-    }
+    is_paste(s) && paste_here(v, cx)
+}
+
+/// Paste into the field that has the cursor, or the one of the question on
+/// screen. False: there is none, or nothing to paste.
+pub fn paste_here(v: &mut MainView, cx: &mut gpui::Context<MainView>) -> bool {
     let ctx = v.model.context();
-    if !crate::keymap::Contexts::get().in_text(&ctx) {
+    let field = crate::keymap::Contexts::get().in_text(&ctx) || ctx == "Overlay";
+    if !field || question::asked(&v.model).is_some_and(|q| !q.typing) {
         return false;
     }
     let Some(item) = cx.read_from_clipboard() else { return false };
@@ -604,7 +618,7 @@ pub fn in_main(cx: &mut App, why: &'static str, f: impl FnOnce(WindowHandle<Main
 }
 
 /// The clipboard's text alone.
-fn plain_text(c: &gpui::ClipboardItem) -> Option<String> {
+pub fn plain_text(c: &gpui::ClipboardItem) -> Option<String> {
     c.entries().iter().find_map(|e| match e {
         gpui::ClipboardEntry::String(t) => Some(t.text().clone()),
         _ => None,
@@ -762,9 +776,17 @@ pub fn refresh_menus(cx: &mut App, model: &WindowModel) {
 
 fn put_menus(cx: &mut App, state: menus::model::MenuState, dynamic: menus::Dynamic) {
     let shared = shared(cx);
+    let front = cx.active_window().map(|w| w.window_id());
+    let field = cx.global::<FiniGlobal>().field_of.filter(|(w, _)| Some(*w) == front);
     let built = {
         let s = shared.borrow();
-        menus::build(&state, &dynamic, &s.keymap)
+        match field {
+            Some((_, f)) => {
+                let (state, dynamic) = f.in_menus(state.clone(), dynamic.clone());
+                menus::build(&state, &dynamic, &s.keymap)
+            }
+            None => menus::build(&state, &dynamic, &s.keymap),
+        }
     };
     if cx.global::<FiniGlobal>().last_menus.as_ref() == Some(&built) {
         cx.global_mut::<FiniGlobal>().menus_of = Some((state, dynamic));
@@ -807,12 +829,31 @@ pub fn menus_follow(cx: &mut App) -> bool {
     changed
 }
 
-/// Whether text is selected in the field of a window that is not a mail window:
-/// the menu bar offers Copy and Cut for it.
-pub fn text_selected(cx: &mut App, selected: bool) {
-    let Some((mut state, dynamic)) = cx.try_global::<FiniGlobal>().and_then(|g| g.menus_of.clone()) else { return };
-    if state.text_selection != selected {
-        state.text_selection = selected;
+/// The field of a window that is not a mail window, for the Edit menu.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct FieldState {
+    pub editable: bool,
+    pub selected: bool,
+    pub undo: bool,
+    pub redo: bool,
+}
+
+impl FieldState {
+    /// The menus' state with the Edit menu's items about this field.
+    fn in_menus(self, mut state: menus::model::MenuState, mut dynamic: menus::Dynamic) -> (menus::model::MenuState, menus::Dynamic) {
+        state.editable_focus = self.editable;
+        state.text_selection = self.selected;
+        (state.undo, state.text_undo, state.redo) = (false, self.undo, self.redo);
+        (dynamic.undo_title, dynamic.redo_title) = ("Undo".into(), "Redo".into());
+        (state, dynamic)
+    }
+}
+
+/// The field of `window` changed, or the window came to the front.
+pub fn field_in_front(cx: &mut App, window: gpui::WindowId, f: FieldState) {
+    let Some(g) = cx.has_global::<FiniGlobal>().then(|| cx.global_mut::<FiniGlobal>()) else { return };
+    g.field_of = Some((window, f));
+    if let Some((state, dynamic)) = g.menus_of.clone() {
         put_menus(cx, state, dynamic);
     }
 }

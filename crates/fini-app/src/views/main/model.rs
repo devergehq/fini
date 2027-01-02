@@ -1262,7 +1262,7 @@ impl WindowModel {
             text_undo: text_ctx && self.text_buffer().is_some_and(|b| b.can_undo()),
             redo: crate::inbox::redo_title(self).is_some(),
             text_selection: (text_ctx || matches!(self.overlay, Some(Overlay::Shortcuts(_)))) && self.text_buffer().is_some_and(|b| b.selection().is_some()),
-            editable_focus: text_ctx,
+            editable_focus: text_ctx || matches!(self.overlay, Some(Overlay::Shortcuts(_))),
             quoted_lines_selected: false,
         };
         drop(s);
@@ -1367,13 +1367,18 @@ impl WindowModel {
         let Some(text) = self.text_buffer_mut().and_then(|b| b.edit(e)) else { return true };
         self.requests.push(Request::Copy(text));
         if e == TextEdit::Cut {
-            match &mut self.overlay {
-                Some(Overlay::Palette(_)) => self.rerank(),
-                Some(Overlay::Labels(l)) => l.rank(),
-                _ => {}
-            }
+            self.rank_overlay();
         }
         true
+    }
+
+    /// The palette or the Label list shows what fits its query.
+    fn rank_overlay(&mut self) {
+        match &mut self.overlay {
+            Some(Overlay::Palette(_)) => self.rerank(),
+            Some(Overlay::Labels(l)) => l.rank(),
+            _ => {}
+        }
     }
 
     /// Show or hide the shortcut bar when its setting changed since this window
@@ -1473,7 +1478,11 @@ impl WindowModel {
                     return true;
                 }
                 if let Some(b) = self.text_buffer_mut() {
+                    let was = b.text.clone();
                     b.apply(op);
+                    if b.text != was {
+                        self.rank_overlay();
+                    }
                     return true;
                 }
             }
