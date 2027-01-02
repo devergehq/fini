@@ -13,7 +13,7 @@ use gpui::Focusable as _;
 use crate::views::probe::Probe;
 use crate::app;
 use crate::keymap::{Keymap, Stroke};
-use crate::state::text::{TextBuffer, TextOp};
+use crate::state::text::{TextBuffer, TextEdit, TextOp};
 use crate::settings::model::VIEWS;
 use crate::settings::rules::{self, Field, Preview, RuleDraft};
 use crate::settings::schema::{self, Control, Kind, Pane};
@@ -566,6 +566,8 @@ pub struct SettingsView {
     pub editing: Option<(EditTarget, TextBuffer)>,
     /// What the field said when the editing began.
     began: String,
+    /// The menu bar knows that text is selected here.
+    menu_selected: bool,
     pub open_popup: Option<String>,
     pub selected_account: Option<String>,
     /// Keyboard pane: the command waiting for its new keys.
@@ -623,8 +625,10 @@ impl SettingsView {
         let shared = app::shared(cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        cx.observe_window_activation(window, |_, window, cx| {
+        cx.observe_window_activation(window, |v, window, cx| {
             if window.is_window_active() {
+                v.menu_selected = false;
+                cx.notify();
                 app::default_mail_again(cx);
             }
         })
@@ -640,6 +644,7 @@ impl SettingsView {
             query: TextBuffer::default(),
             editing: None,
             began: String::new(),
+            menu_selected: false,
             open_popup: None,
             selected_account,
             recording: None,
@@ -1125,37 +1130,50 @@ impl SettingsView {
         self.ringed(t, id, chip(t, id, label, false).on_click(cx.listener(move |this, _, _, cx| this.press(id, cx))))
     }
 
+    /// The signature editor's page, while it has the keys.
+    fn page(&self, window: &Window, cx: &App) -> Option<Rc<dyn sig_editor::EditorHost>> {
+        self.sig_editor.as_ref().filter(|e| e.native.as_ref().is_some_and(|n| n.focus_handle(cx).is_focused(window))).and_then(|e| e.host.clone())
+    }
+
+    /// Select All, Copy and Cut: the signature page's while it has the keys, else
+    /// the field being edited, else the search field (D272).
+    fn field_edit(&mut self, e: TextEdit, window: &Window, cx: &mut Context<Self>) {
+        if let Some(h) = self.page(window, cx) {
+            return h.edit_action(match e {
+                TextEdit::SelectAll => "selectAll:",
+                TextEdit::Copy => "copy:",
+                TextEdit::Cut => "cut:",
+            });
+        }
+        let asks = self.question().is_some() || self.recording.is_some();
+        let text = match &mut self.editing {
+            Some((_, b)) => b.edit(e),
+            None if asks => None,
+            None => self.query.edit(e),
+        };
+        if let Some(text) = text {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            if e == TextEdit::Cut && self.editing.is_none() {
+                self.kb = None;
+            }
+        }
+        cx.notify();
+    }
+
     /// Typing: into the field being edited, else the search field.
     pub fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         // In the signature editor, ⌘V pastes into the page (WebKit leaves
         // it to the app's Edit commands), as do ⌘C, ⌘X and ⌘A (D175).
-        if let Some(h) = self.sig_editor.as_ref().filter(|e| e.native.as_ref().is_some_and(|n| n.focus_handle(cx).is_focused(window))).and_then(|e| e.host.clone()) {
+        if let Some(h) = self.page(window, cx) {
             let m = &k.modifiers;
-            if m.platform && !m.alt && !m.control && !m.shift {
-                let done = match k.key.as_str() {
-                    "v" => {
-                        h.paste();
-                        true
-                    }
-                    "c" => {
-                        h.edit_action("copy:");
-                        true
-                    }
-                    "x" => {
-                        h.edit_action("cut:");
-                        true
-                    }
-                    "a" => {
-                        h.edit_action("selectAll:");
-                        true
-                    }
-                    _ => false,
-                };
-                if done {
-                    cx.stop_propagation();
-                    return;
-                }
+            if m.platform && !m.alt && !m.control && !m.shift && k.key == "v" {
+                h.paste();
+                return cx.stop_propagation();
+            }
+            if let Some(e) = TextEdit::from_stroke(&Stroke::from_gpui(k)) {
+                self.field_edit(e, window, cx);
+                return cx.stop_propagation();
             }
         }
         if self.recording.is_some() {
@@ -1169,6 +1187,10 @@ impl SettingsView {
                 self.record_keys(&s, cx);
             }
             return;
+        }
+        if let Some(e) = TextEdit::from_stroke(&Stroke::from_gpui(k)) {
+            cx.stop_propagation();
+            return self.field_edit(e, window, cx);
         }
         if let Some(q) = self.question() {
             if self.question_key(&q, k, ev.is_held, cx) {
@@ -2791,6 +2813,10 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.shared.borrow().theme();
         window.set_window_title(self.pane.title());
+        let selected = self.editing.as_ref().map_or(&self.query, |(_, b)| b).selection().is_some();
+        if window.is_window_active() && selected != std::mem::replace(&mut self.menu_selected, selected) {
+            cx.defer(move |cx| app::text_selected(cx, selected));
+        }
         let banner = Self::store(cx).borrow().banner.clone();
         div()
             .id("settings-root")
@@ -2800,6 +2826,11 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
             .on_action(|a: &app::WindowItem, window, cx| app::window_item(&a.id, window, cx))
+            .on_action(cx.listener(|this, a: &app::EditItem, window, cx| {
+                if let Some(e) = TextEdit::from_command(&a.id) {
+                    this.field_edit(e, window, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

@@ -91,6 +91,19 @@ pub const APP_ITEMS: [&str; 13] = [
 /// What every kind of window does: [`window_item`] has an arm for each.
 pub const WINDOW_ITEMS: [&str; 4] = ["window.close", "window.minimize", "window.minimize_all", "window.close_all"];
 
+/// Edit › Select All, Copy and Cut. A mail window and Settings listen for it,
+/// each for the field that has the cursor (D272).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fini, no_json)]
+pub struct EditItem {
+    pub id: String,
+}
+
+/// Edit › Cut is a system item in 11's table, and the windows do it.
+fn item_id(i: &BuiltItem) -> Option<&str> {
+    i.command.as_deref().or((i.system && i.title == "Cut").then_some("text.cut"))
+}
+
 /// The action of a menu item. Its type says where the item can be chosen: the
 /// menu bar greys one that nothing in front of the person listens for.
 fn action_of(id: &str, arg: Option<String>) -> Box<dyn Action> {
@@ -100,6 +113,7 @@ fn action_of(id: &str, arg: Option<String>) -> Box<dyn Action> {
         "app.quit" => Box::new(QuitApp),
         _ if APP_ITEMS.contains(&id) => Box::new(AppItem { id: id.into() }),
         _ if WINDOW_ITEMS.contains(&id) => Box::new(WindowItem { id: id.into() }),
+        _ if crate::state::text::TextEdit::from_command(id).is_some() => Box::new(EditItem { id: id.into() }),
         _ => Box::new(RunCommand { id: id.into(), arg }),
     }
 }
@@ -687,10 +701,7 @@ pub fn about_detail() -> String {
 }
 
 fn gpui_item(i: &BuiltItem) -> MenuItem {
-    if i.system && i.command.is_none() {
-        return MenuItem::separator();
-    }
-    let id = i.command.clone().unwrap_or_default();
+    let Some(id) = item_id(i).map(str::to_string) else { return MenuItem::separator() };
     let arg = i.arg.clone();
     let title = i.display_title();
     let item = if i.enabled {
@@ -706,7 +717,7 @@ fn gpui_nodes(nodes: &[Node]) -> Vec<MenuItem> {
         .iter()
         .filter_map(|n| match n {
             Node::Separator => Some(MenuItem::separator()),
-            Node::Item(i) if i.system && i.command.is_none() => None,
+            Node::Item(i) if item_id(i).is_none() => None,
             Node::Item(i) => Some(gpui_item(i)),
             Node::Submenu { title, items } if title == "Services" => Some(MenuItem::os_submenu(title.clone(), SystemMenuType::Services)),
             Node::Submenu { title, items } => Some(MenuItem::submenu(Menu::new(title.clone()).items(gpui_nodes(items)))),
@@ -720,8 +731,8 @@ fn sync_menu_keys(cx: &mut App, keymap: &Keymap, built: &[menus::BuiltMenu]) {
     let mut keys: Vec<(String, String, Option<String>)> = Vec::new();
     for m in built {
         for i in m.flat() {
-            if let (Some(k), Some(c)) = (&i.key_equivalent, &i.command) {
-                keys.push((k.first().gpui_source(), c.clone(), i.arg.clone()));
+            if let (Some(k), Some(c)) = (&i.key_equivalent, item_id(i)) {
+                keys.push((k.first().gpui_source(), c.to_string(), i.arg.clone()));
             }
         }
     }
@@ -794,6 +805,16 @@ pub fn menus_follow(cx: &mut App) -> bool {
         put_menus(cx, state, dynamic);
     }
     changed
+}
+
+/// Whether text is selected in the field of a window that is not a mail window:
+/// the menu bar offers Copy and Cut for it.
+pub fn text_selected(cx: &mut App, selected: bool) {
+    let Some((mut state, dynamic)) = cx.try_global::<FiniGlobal>().and_then(|g| g.menus_of.clone()) else { return };
+    if state.text_selection != selected {
+        state.text_selection = selected;
+        put_menus(cx, state, dynamic);
+    }
 }
 
 /// The shortcuts changed: the menu bar has the new ones at once, whichever
