@@ -127,7 +127,22 @@ fn seeded(html: &str) -> String {
     signature::sanitize(html)
 }
 
+/// What the banner has said and compose has still to say, oldest first.
+pub fn said(shared: &SharedRef, eng: &EngineRef) -> Vec<String> {
+    shared.borrow().mailbox.notices.iter().chain(&eng.borrow().notices).cloned().collect()
+}
+
 impl Env {
+    pub fn said(&self) -> Vec<String> {
+        said(&self.shared, &self.eng)
+    }
+
+    /// The person has read it all.
+    pub fn read(&self) {
+        self.shared.borrow_mut().mailbox.notices.clear();
+        self.eng.borrow_mut().notices.clear();
+    }
+
     fn pump(&self) {
         self.rt.block_on(compose::pump(&self.eng));
     }
@@ -1889,13 +1904,12 @@ fn cmp_31_a_person_is_told_that_it_may_have_gone() {
             }
             "discard" => {
                 env.eng.borrow_mut().outbox_action(&key, "discard");
-                assert_eq!(env.eng.borrow().notices, ["Discarded here, but the message may already have been sent. Check Sent."]);
+                assert_eq!(env.said(), ["You discarded “Plan”, but it may already have been sent. Check Sent."]);
             }
             "update" => assert_eq!(env.eng.borrow().blocking_send().unwrap(), "“Plan” may already have been sent and is waiting in the Outbox"),
             "remove" => {
                 env.eng.borrow_mut().remove_account(&AccountId::new("me"));
-                let e = env.eng.borrow();
-                assert!(e.notices[0].contains("could not confirm that a message was sent"), "{:?}", e.notices);
+                assert_eq!(env.said(), ["“Plan” may have been sent before its account was removed. Check Sent in Gmail."]);
             }
             _ => {
                 env.eng.borrow_mut().backends.remove(&AccountId::new("me"));
@@ -2507,6 +2521,31 @@ pub fn send_titled(env: &Env, w: &mut WindowModel, subject: &str, body: &str) {
     let id = *env.eng.borrow().composers.keys().last().unwrap();
     env.eng.borrow_mut().get_mut(id).unwrap().subject = subject.into();
     cw.run("fini.send");
+}
+
+/// Two messages that may have gone leave with their account: each has its line,
+/// and a click on one takes that one away (D268).
+#[test]
+fn cmp_31_a_click_takes_one_line_away() {
+    let env = env();
+    let mut w = env.window();
+    for subject in ["One", "Two"] {
+        send_titled(&env, &mut w, subject, "x");
+    }
+    let now = env.eng.borrow().now();
+    env.eng.borrow_mut().sends.iter_mut().for_each(|s| s.unsure_since_ms = Some(now));
+    env.eng.borrow_mut().remove_account(&AccountId::new("me"));
+    assert!(env.eng.borrow().busy(), "the app's ticker brings them");
+    tick(&env);
+    let line = |x: &str| format!("“{x}” may have been sent before its account was removed. Check Sent in Gmail.");
+    let shown = |w: &WindowModel| w.banners().into_iter().map(|b| b.text).filter(|t| t.contains("before its account")).collect::<Vec<_>>();
+    assert_eq!(shown(&w), [line("Two")], "the newest");
+    w.click_banner("another line");
+    assert_eq!(shown(&w), [line("Two")]);
+    w.click_banner(&line("Two"));
+    assert_eq!(shown(&w), [line("One")], "then the one before it");
+    w.click_banner(&line("One"));
+    assert!(shown(&w).is_empty() && env.said().is_empty());
 }
 
 #[test]
@@ -4142,8 +4181,8 @@ impl ComposeFiles<'_> {
 /// sent where the error proves it, else to look in Sent.
 #[test]
 fn sec_29_a_message_on_its_way_ends_with_its_account() {
-    const NOT: &str = "A message was not sent before its account was removed. It was deleted with the account.";
-    const UNSURE: &str = "Fini could not confirm that a message was sent before its account was removed. Check Sent in Gmail.";
+    const NOT: &str = "“On its way” wasn't sent before its account was removed. Fini deleted it with the account.";
+    const UNSURE: &str = "“On its way” may have been sent before its account was removed. Check Sent in Gmail.";
     use fini_core::SendError as E;
     // The error, whether the message was tried before, what is said.
     let cases: [(Option<E>, bool, Option<&str>); 9] = [
@@ -4189,7 +4228,8 @@ fn sec_29_a_message_on_its_way_ends_with_its_account() {
         tick(&env);
         let e = env.eng.borrow();
         assert!(e.sends.is_empty() && env.store.0.borrow().is_empty(), "{what}");
-        assert_eq!(e.notices.iter().map(|n| n.as_str()).collect::<Vec<_>>(), said.into_iter().collect::<Vec<_>>(), "{what}");
+        assert!(e.notices.is_empty(), "{what}: the banner has it");
+        assert_eq!(env.shared.borrow().mailbox.notices, said.into_iter().collect::<Vec<_>>(), "{what}");
         assert!(!e.busy(), "{what}");
     }
 }

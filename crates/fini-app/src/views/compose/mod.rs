@@ -805,6 +805,11 @@ fn composer(t: &Theme, w: &WindowModel, e: &engine::ComposeEngine, c: &Composer,
                 ),
         );
     }
+    if !window && e.not_saved_yet(c.id) {
+        // In a mail window no toolbar says it (REQ-CMP-09, D268).
+        const LINE: &str = crate::compose::rest::TRIES_AGAIN;
+        col = col.child(div().id("compose-not-saved").role(Role::Status).aria_label(LINE).pt(px(6.)).child(txt(t, LINE, 12.0, 400.0, h(t, "text.secondary")).probe("compose-not-saved")));
+    }
     if rows {
         let focus_from = focus == Some(ComposeFocus::From);
         let mut from_wrap = div().relative().child(

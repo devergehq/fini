@@ -118,7 +118,7 @@ pub fn drive(cx: &mut gpui::App, shared: &SharedRef, results: Rc<quit::Results>)
                     cx.update(|cx| {
                         // A fetched draft opens now, not at the next tick, and
                         // so does the toast of a message that is saved.
-                        if let Some(shared) = weak.upgrade().filter(|_| { let e = eng.borrow(); e.has_opened() || e.has_filled() || e.toast_begins() }) {
+                        if let Some(shared) = weak.upgrade().filter(|_| { let e = eng.borrow(); e.has_opened() || e.has_filled() || e.toast_begins() || !e.notices.is_empty() }) {
                             crate::views::compose::tick_app(cx, &shared);
                         }
                         cx.refresh_windows()
@@ -255,6 +255,9 @@ pub fn tick_engine(shared: &SharedRef, eng: &EngineRef) -> bool {
         e.toasts_shown();
         (resume, released)
     };
+    // What the person has to know of a message or a draft (D268).
+    let lines = std::mem::take(&mut eng.borrow_mut().notices);
+    lines.into_iter().for_each(|l| crate::views::main::model::notice(shared, l));
     {
         let mut s = shared.borrow_mut();
         for (key, account, at) in &resume {

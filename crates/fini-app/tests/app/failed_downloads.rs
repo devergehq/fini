@@ -374,7 +374,7 @@ fn att_39_a_failed_download_is_said_though_mail_changes_with_it(cx: &mut TestApp
         assert!(r.integ.hub.generation() > before);
         assert_eq!(r.banner().as_deref(), Some("Could not download notes.txt"));
     }
-    r.view.update(r.vcx, |v, _| v.model.click_banner());
+    r.view.update(r.vcx, |v, _| v.model.click_banner("Could not download notes.txt"));
     r.integ.hub.bump();
     r.ui();
     assert_eq!(r.banner(), None);

@@ -46,7 +46,9 @@ pub const NOT_PREPARED: &str = "Fini couldn't prepare this message, so it was no
 const SIGN_IN: &str = "Sign in again to send";
 /// On the composer *Edit* opens for such a message, and after its *Discard*.
 pub const MAYBE_SENT: &str = "This message may already have been sent. Check Sent before you send it again.";
-const MAYBE_SENT_DISCARDED: &str = "Discarded here, but the message may already have been sent. Check Sent.";
+fn maybe_sent_discarded(x: &str) -> String {
+    format!("You discarded “{x}”, but it may already have been sent. Check Sent.")
+}
 /// The Outbox's words for a message whose draft Gmail no longer has.
 const DRAFT_GONE: &str = "Not sent: its draft is no longer in Gmail. It may have been sent from another device";
 /// A draft that could not be fetched is not opened at all.
@@ -512,6 +514,7 @@ impl ComposeEngine {
             || self.outbox_waits()
             || self.newer.keys().any(|id| self.composers.contains_key(id))
             || self.quit.is_some()
+            || !self.notices.is_empty()
             || !self.recovered
             || !(self.opening.is_empty() && self.opened.is_empty() && self.focus_requests.is_empty())
     }
@@ -825,11 +828,11 @@ impl ComposeEngine {
                 let name = fini_core::account::brief_name(&acc.name);
                 c.warnings.push(format!("Sending from {name} starts a new thread in {name}'s mailbox. Recipients will still see it in the same conversation."));
             }
-            let old = c.draft_id.clone();
+            let (old, subject) = (c.draft_id.clone(), Some(c.subject.clone()));
             let seen = self.seen(&self.composers[&id]);
             self.apart(id);
             if let Some(d) = old {
-                self.drop_later(old_account, d, seen, Why::Moved, None);
+                self.drop_later(old_account, d, seen, Why::Moved, None, subject);
             }
         }
         let c = self.composers.get_mut(&id).unwrap();
@@ -960,7 +963,7 @@ impl ComposeEngine {
         self.hosts.retain(|_, v| *v != id);
         if let Some(d) = &c.draft_id {
             let seen = self.seen(&c);
-            self.drop_later(c.account.clone(), d.clone(), seen, Why::Discarded, None);
+            self.drop_later(c.account.clone(), d.clone(), seen, Why::Discarded, None, Some(c.subject.clone()));
         } else if was_kept {
             // At once: it does not come back at the next start.
             self.keep_kept_now();
@@ -1633,7 +1636,7 @@ impl ComposeEngine {
                 tracing::info!(account = %s.account, key = %s.key, "send: discarded");
                 self.held.remove(key);
                 if s.unsure_since_ms.is_some() {
-                    self.notices.push(MAYBE_SENT_DISCARDED.into());
+                    self.notices.push(maybe_sent_discarded(&super::elsewhere::named(&s.snapshot.subject)));
                 }
                 self.persist_without();
                 None
@@ -1815,7 +1818,7 @@ impl ComposeEngine {
                     if let Ok(d) = result {
                         // A send in its hold is checked against its draft, and
                         // an undone one goes on in it.
-                        let discarded = self.discarded.values().any(|c| c.id == composer);
+                        let discarded = self.discarded.values().find(|c| c.id == composer).map(|c| c.subject.clone());
                         let still_needed = self.sends.iter().any(|s| s.draft.as_deref() == Some(d.provider_draft_id.as_str()));
                         if let Some(c) = held {
                             // Undo Send goes on from this save.
@@ -1825,7 +1828,7 @@ impl ComposeEngine {
                         if !still_needed && of_message {
                             self.drop_once_filed(composer, account, d);
                         } else if !still_needed {
-                            self.drop_draft(account, d, if discarded { Why::Discarded } else { Why::Sent });
+                            self.drop_draft(account, d, if discarded.is_some() { Why::Discarded } else { Why::Sent }, discarded);
                         }
                     } else if let Some(c) = held {
                         c.unanswered.extend(sent);
@@ -1838,12 +1841,14 @@ impl ComposeEngine {
                         self.rests.remove(&composer);
                         if c.account != account {
                             // Moved meanwhile: drop the copy in the old account.
-                            self.drop_draft(account, d, Why::Moved);
+                            let subject = Some(c.subject.clone());
+                            self.drop_draft(account, d, Why::Moved, subject);
                             return;
                         }
                         if c.draft_id.as_ref().is_some_and(|x| *x != d.provider_draft_id) {
                             // The other version was chosen meanwhile.
-                            self.drop_draft(account, d, Why::Other);
+                            let subject = Some(c.subject.clone());
+                            self.drop_draft(account, d, Why::Other, subject);
                             return;
                         }
                         c.draft_id = Some(d.provider_draft_id.clone());
@@ -1891,9 +1896,7 @@ impl ComposeEngine {
                         }
                         // A formatted draft is saved as it was opened: `rev` is not its own.
                         let at = if c.formatted.is_some() { c.rev } else { rev };
-                        if self.rest(composer, at, e != stopped()) {
-                            self.notices.push(format!("Draft not saved: {e}"));
-                        }
+                        self.rest(composer, at, e != stopped());
                         // On this Mac too until Gmail has it (D226).
                         self.keep_waiting(composer);
                     }
@@ -1928,7 +1931,7 @@ impl ComposeEngine {
                             self.forget_known(&d);
                             let mut seen = s.seen;
                             seen.tried.push(super::kept::fingerprint(&s.rfc822));
-                            self.drop_later(AccountId::new(s.account), d, seen, Why::Sent, None);
+                            self.drop_later(AccountId::new(s.account), d, seen, Why::Sent, None, Some(s.snapshot.subject));
                         }
                     }
                     Err(SendError::DraftGone) => {
@@ -1993,7 +1996,6 @@ impl ComposeEngine {
                     tracing::warn!(account = %account.as_str(), error = %signature_error_kind(&e), "signature: aliases not loaded");
                     let text = format!("Signatures not loaded for {}: {}. Choose Refresh Signatures to try again.", self.label_of(&account), signature_error_kind(&e));
                     self.signature_failures.insert(account.clone(), text);
-                    self.notices.push(format!("Signatures not refreshed: {e}"));
                 }
             },
             Done::DraftFetched { token, result } => {

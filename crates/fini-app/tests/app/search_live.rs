@@ -1809,9 +1809,28 @@ fn src_11_send_and_done_sends_when_the_conversation_can_not_be_had(cx: &mut Test
     c.fail("one", 500);
     let eng = send_and_done(&mut c);
     c.settle();
-    assert!(!c.said().iter().any(|s| s == NOT_LOADED || s.contains("Done")), "{:?}", c.said());
+    let of_done: Vec<String> = c.said().into_iter().filter(|s| s == NOT_LOADED || s.contains("Done")).collect();
+    assert_eq!(of_done, ["Fini couldn't mark the conversation you replied to as Done."], "once: {:?}", c.said());
     assert_eq!(eng.borrow().sends.len(), 1, "the message goes its way");
     assert_eq!(c.at_gmail("INBOX"), [true; 3]);
+}
+
+/// Taken back before it is known that the conversation can't be had: there is
+/// no Done, so nothing is said of one.
+#[gpui::test]
+fn src_11_undo_send_says_nothing_of_a_done(cx: &mut TestAppContext) {
+    let mut c = commands(cx);
+    c.on(1);
+    let t = ThreadId::new("one");
+    wait(&c.view, c.vcx, "the result", |_| fini_app::reader::shared().borrow().remote.threads.contains_key(&t));
+    c.fail("one", 500);
+    let eng = send_and_done(&mut c);
+    c.view.update_in(c.vcx, |v, win, cx| v.run("fini.undo_send", None, win, cx));
+    assert!(eng.borrow().sends.is_empty());
+    c.settle();
+    (0..5).for_each(|_| c.window());
+    c.settle();
+    assert!(!c.said().iter().any(|s| s.contains("Done")), "{:?}", c.said());
 }
 
 // ---- Move to Inbox out of Trash and Spam (D248) --------------------------

@@ -3,9 +3,32 @@
 
 use super::*;
 use fini_app::compose::composer::ComposerId;
-use fini_app::compose::elsewhere::{BOTH, CHANGED_AGAIN, DISCARDED, MOVED, NOT_DELETED, RECREATED, REPLACED, SENT};
+use fini_app::compose::elsewhere::{both as both_changed, named, stays, Why, RECREATED, REPLACED};
 use fini_app::compose::engine::{Done, AUTOSAVE_MS};
 use fini_provider::ProviderError;
+
+/// How the banner names a draft without a subject.
+const NO_NAME: &str = "(no subject)";
+
+/// The words Patrick approved (D268).
+#[test]
+fn cmp_10_the_banner_says_which_draft_it_is() {
+    assert_eq!(both_changed("Plans"), "“Plans” was changed here and on another device. Both versions are in Drafts.");
+    assert_eq!(stays("Plans", Why::Sent), "“Plans” was sent. Its draft was changed on another device, so that version is still in Drafts.");
+    assert_eq!(stays("Plans", Why::Discarded), "You discarded “Plans”. It was changed on another device, so that version is still in Drafts.");
+    assert_eq!(stays("Plans", Why::Moved), "“Plans” was also changed on another device. That version is still in Drafts of the account you changed it from.");
+    assert_eq!(stays("Plans", Why::Other), "The other version of “Plans” was changed again on another device. It is still in Drafts.");
+    assert_eq!((named("  Plans\r\n for\tMay "), named(" \n"), named("")), ("Plans for May".to_string(), NO_NAME.to_string(), NO_NAME.to_string()));
+    // What changes the reading order is left out, and so are control characters; the cut counts what is left.
+    assert_eq!((named("Plans \u{202e}for\u{202c} May"), named("\u{2066}Plans\u{2069}")), ("Plans for May".to_string(), "Plans".to_string()));
+    assert_eq!((named("Pl\u{7}ans\u{0}"), named("\u{202e}\u{1b} \u{2068}\u{7f}\n")), ("Plans".to_string(), NO_NAME.to_string()));
+    assert_eq!(named(&"\u{202e}a".repeat(80)), "a".repeat(80));
+    // A letter, one with its accent apart, a family, a flag, a thumb with a skin tone.
+    for c in ["é", "e\u{301}", "👨\u{200d}👩\u{200d}👧", "🇦🇺", "👍🏽"] {
+        let eighty = c.repeat(80);
+        assert_eq!((named(&eighty), named(&format!("{eighty}{c}"))), (eighty.clone(), format!("{eighty}…")), "{c}");
+    }
+}
 
 /// What the phone wrote: another text, a Cc and a file.
 fn phone(text: &str) -> Vec<u8> {
@@ -168,16 +191,16 @@ fn cmp_10_the_other_version_goes_only_once_the_chosen_one_is_saved() {
 }
 
 #[test]
-fn cmp_10_a_delete_that_fails_is_said_once_and_tried_again() {
+fn cmp_10_a_delete_that_fails_is_tried_again_without_a_word() {
     let env = env();
     let (mut w, _, _) = both(&env);
-    env.eng.borrow_mut().notices.clear();
+    env.read();
     env.me.gmail.script(Some("DELETE"), "/drafts/", 403, "{}", None, 2);
     w.run("fini.compose.keep_this");
     for _ in 0..2 {
         env.settle(&mut w);
         assert_eq!(env.texts().len(), 2);
-        assert_eq!(env.eng.borrow().notices, [NOT_DELETED]);
+        assert!(env.said().is_empty(), "{:?}", env.said());
         assert!(env.eng.borrow().busy(), "it is not forgotten");
         env.advance(30_000);
     }
@@ -190,13 +213,13 @@ fn cmp_10_a_delete_that_fails_is_said_once_and_tried_again() {
 fn cmp_10_a_version_nobody_saw_is_not_deleted() {
     let env = env();
     let (mut w, _, draft) = both(&env);
-    env.eng.borrow_mut().notices.clear();
+    env.read();
     env.on_phone(&draft, phone("Theirs, later"));
     w.run("fini.compose.keep_this");
     env.settle(&mut w);
     env.settle(&mut w);
     assert_eq!(env.texts(), ["Mine too", "Theirs, later"]);
-    assert_eq!(env.eng.borrow().notices, [CHANGED_AGAIN]);
+    assert_eq!(env.said(), [stays(NO_NAME, Why::Other)]);
 }
 
 #[test]
@@ -447,7 +470,7 @@ fn cmp_10_a_conflict_found_after_closing_is_said_and_asked_when_opened() {
     w.run("window.close");
     env.pump();
     assert_eq!(env.texts(), ["Mine too", "Theirs"]);
-    assert_eq!(env.eng.borrow().notices, [BOTH]);
+    assert_eq!(env.said(), [both_changed(NO_NAME)]);
     let mine = env.ids().into_iter().find(|(d, _)| *d != draft).unwrap().0;
     let mut w = env.window();
     env.open_draft(&mut w, &mine);
@@ -518,24 +541,26 @@ fn cmp_10_send_leaves_a_draft_that_changed_on_the_phone() {
         w.run("fini.send");
         env.on_phone(&draft, phone("Theirs"));
         let before = env.ids();
-        let eng = if relaunched {
+        let (shared, eng) = if relaunched {
             let (shared, eng) = relaunch(&env, 1_000);
             eng.borrow_mut().advance(10_001);
             for _ in 0..2 {
                 compose::tick_engine(&shared, &eng);
                 env.rt.block_on(compose::pump(&eng));
             }
-            eng
+            (shared, eng)
         } else {
             env.advance(10_001);
             tick(&env);
-            env.eng.clone()
+            (env.shared.clone(), env.eng.clone())
         };
         let sent = env.sent(&env.me);
         assert_eq!(sent.len(), 1, "relaunched: {relaunched}");
         assert!(text_part(&sent[0]).starts_with("Mine"));
         assert_eq!(env.ids(), before, "relaunched: {relaunched}");
-        assert_eq!(eng.borrow().notices, [SENT]);
+        // The banner has it with the next tick.
+        compose::tick_engine(&shared, &eng);
+        assert_eq!(shared.borrow().mailbox.notices, [stays(NO_NAME, Why::Sent)]);
         assert!(!eng.borrow().busy() && eng.borrow().sends.is_empty());
     }
 }
@@ -565,7 +590,7 @@ fn cmp_10_send_deletes_its_own_draft() {
         tick(&env);
         assert_eq!(env.sent(&env.me).len(), 1, "{case}");
         assert!(env.ids().is_empty(), "{case}");
-        assert!(env.eng.borrow().notices.iter().all(|n| n != SENT), "{case}");
+        assert!(env.said().is_empty(), "{case}: {:?}", env.said());
     }
 }
 
@@ -592,7 +617,7 @@ fn cmp_10_a_draft_is_never_deleted_unseen() {
         env.pump();
         assert_eq!(env.ids().len(), 1, "send: {send}");
         assert_eq!(env.me.gmail.count_prefix("DELETE", "/drafts/"), 0, "send: {send}");
-        assert_eq!(env.eng.borrow().notices, [NOT_DELETED]);
+        assert!(env.said().is_empty(), "{:?}", env.said());
         env.me.gmail.with(|s| s.clear_scripts());
         env.advance(30_000);
         tick(&env);
@@ -610,7 +635,7 @@ fn cmp_10_discard_leaves_a_draft_that_changed_on_the_phone() {
     w.run("fini.compose.discard");
     env.pump();
     assert_eq!(env.ids(), before);
-    assert_eq!(env.eng.borrow().notices, [DISCARDED]);
+    assert_eq!(env.said(), [stays(NO_NAME, Why::Discarded)]);
     // Undo brings Fini's text back, in a draft of its own.
     let mut w = env.window();
     w.run("fini.undo");
@@ -651,7 +676,7 @@ fn cmp_10_a_move_leaves_a_draft_that_changed_on_the_phone() {
     let there = env.drafts(&env.dev);
     assert_eq!(there.len(), 1);
     assert!(text_part(&there[0].1).starts_with("Mine"));
-    assert_eq!(env.eng.borrow().notices, [MOVED]);
+    assert_eq!(env.said(), [stays(NO_NAME, Why::Moved)]);
 }
 
 /// Discarded while a save is on the way, which reaches Gmail: that is Fini's
@@ -669,7 +694,7 @@ fn cmp_10_discard_knows_the_save_on_the_way() {
     w.run("fini.compose.discard");
     env.pump();
     assert!(env.ids().is_empty());
-    assert!(env.eng.borrow().notices.iter().all(|n| n != DISCARDED));
+    assert!(env.said().is_empty(), "{:?}", env.said());
 }
 
 /// The phone's version has no Cc; the Cc field the person opened stays.

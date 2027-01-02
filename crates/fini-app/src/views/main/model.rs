@@ -2525,26 +2525,27 @@ impl WindowModel {
         self.filter.clear();
     }
 
-    pub fn click_banner(&mut self) {
+    /// A click on the banner that says `text`. One that is there to be read
+    /// goes, and no other: the one before it is shown next (D268).
+    pub fn click_banner(&mut self, text: &str) {
         self.focus = Pane::Banner;
         {
             let eng = crate::compose::engine(&self.shared);
             let mut e = eng.borrow_mut();
-            e.signature_failures.clear();
-            e.save_failure_read = true;
+            e.signature_failures.retain(|_, line| line != text);
+            if e.save_notice().is_some_and(|l| l == text) {
+                e.save_failure_read = true;
+            }
         }
-        // Clicking dismisses the refused-change notices; they have been read.
-        if !self.shared.borrow().mailbox.notices.is_empty() {
+        if self.shared.borrow().mailbox.notices.iter().any(|l| l == text) {
             // With or without an account left: a removal is said here too.
+            // The same words twice are one message.
             if let Some(hub) = crate::integration::hub() {
-                hub.triage.lock().unwrap().banners.clear();
+                hub.triage.lock().unwrap().banners.retain(|l| l != text);
             }
             let mut s = self.shared.borrow_mut();
-            // Only the last one was on screen.
-            if let Some(line) = s.mailbox.notices.last().cloned() {
-                crate::accounts::leaving::read(&mut s.settings, &line);
-            }
-            s.mailbox.notices.clear();
+            crate::accounts::leaving::read(&mut s.settings, text);
+            s.mailbox.notices.retain(|l| l != text);
         }
     }
 

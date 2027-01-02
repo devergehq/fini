@@ -606,7 +606,7 @@ fn cmp_31_an_outbox_that_cannot_be_saved_is_said() {
     let (env, dir) = (env(), tempfile::tempdir().unwrap());
     let s = start(&env, dir.path(), NOW);
     // A click with nothing to say does not hide what comes later.
-    s.window().click_banner();
+    s.window().click_banner("Could not save the Outbox.");
     let saved = |on: bool| mode(dir.path(), if on { 0o700 } else { 0o500 });
     let mut seen = vec![];
     for on in [false, true, false] {
@@ -614,7 +614,9 @@ fn cmp_31_an_outbox_that_cannot_be_saved_is_said() {
         s.send("words");
         seen.push(s.banners());
     }
-    s.window().click_banner();
+    s.window().click_banner("another line");
+    assert_eq!(s.banners(), *seen.last().unwrap(), "a click on another line leaves it");
+    s.window().click_banner("Could not save the Outbox.");
     seen.push(s.banners());
     s.send("words");
     seen.push(s.banners());

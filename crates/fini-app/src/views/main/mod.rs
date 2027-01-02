@@ -482,11 +482,12 @@ impl Render for MainView {
             let is_update = update_banner.as_ref() == Some(&b.text);
             // A draft that can't be opened: the way to it (REQ-CMP-47).
             let link = self.model.shared.borrow().not_opened.clone().filter(|_| b.text == crate::compose::elsewhere::not_shown());
+            let (line, line2) = (b.text.clone(), b.text.clone());
             let open = link.map(|url| {
                 crate::views::reader::button(&t, ("banner-open-in-gmail", i), "banner-open-in-gmail".into(), "Open in Gmail".into()).flex_none().on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     cx.open_url(&url);
-                    this.model.click_banner();
+                    this.model.click_banner(&line2);
                     this.after_change(window, cx);
                 }))
             });
@@ -515,7 +516,7 @@ impl Render for MainView {
                             }
                             return;
                         }
-                        this.model.click_banner();
+                        this.model.click_banner(&line);
                         this.after_change(window, cx);
                     })),
             );

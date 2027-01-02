@@ -67,9 +67,8 @@ impl ComposeEngine {
         }
     }
 
-    /// A save of `rev` failed; `again`: it is tried again by itself. Whether
-    /// this is the first failure since a save that worked.
-    pub(super) fn rest(&mut self, id: ComposerId, rev: u64, again: bool) -> bool {
+    /// A save of `rev` failed; `again`: it is tried again by itself.
+    pub(super) fn rest(&mut self, id: ComposerId, rev: u64, again: bool) {
         let now = self.now();
         let old = self.rests.get(&id);
         let before = old.map_or(0, |r| r.before + 1);
@@ -80,7 +79,7 @@ impl ComposeEngine {
             // It came back while this try was under way.
             r.hurry(now);
         }
-        self.rests.insert(id, r).is_none()
+        self.rests.insert(id, r);
     }
 
     /// The text can't be built as a message: it waits for an edit or Save,
@@ -97,7 +96,13 @@ impl ComposeEngine {
 
     /// Its save failed, and Fini tries again by itself.
     pub fn tries_again(&self, id: ComposerId) -> bool {
-        self.rests.get(&id).is_some_and(|r| r.until.is_some()) && self.composers.get(&id).is_some_and(|c| c.dirty() && !c.saving && !c.asks())
+        self.not_saved_yet(id) && self.composers.get(&id).is_some_and(|c| !c.saving)
+    }
+
+    /// The same, and also while such a try is under way: a line in the text's
+    /// own card does not come and go with each.
+    pub fn not_saved_yet(&self, id: ComposerId) -> bool {
+        self.rests.get(&id).is_some_and(|r| r.until.is_some()) && self.composers.get(&id).is_some_and(|c| c.dirty() && !c.asks())
     }
 
     /// A try begins and uses up its rest: what follows from its answer, such

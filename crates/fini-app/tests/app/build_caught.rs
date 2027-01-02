@@ -201,3 +201,38 @@ fn cmp_09_the_window_says_that_a_save_is_tried_again() {
     assert_ne!(r.status().as_deref(), Some(TRIES_AGAIN));
     r.ended();
 }
+
+/// A reply inside its conversation says it too, in its card, and for as long as
+/// Gmail does not have the text: a try under way does not take the line away.
+#[test]
+fn cmp_09_a_reply_in_its_conversation_says_that_a_save_is_tried_again() {
+    const LINE: &str = "compose-not-saved";
+    let (w, _) = through();
+    let mut r = w.start_with(true, true);
+    r.settle(&w);
+    let main = write(&w, &mut r, What::Reply);
+    r.never_saved();
+    assert!(!r.drawn(main, LINE), "nothing has failed yet");
+    w.gmail.go_offline();
+    r.wait(&w, 6);
+    assert!(r.drawn(main, LINE));
+    let id = r.with(TEXT).id;
+    r.eng.borrow_mut().get_mut(id).unwrap().saving = true;
+    assert!(r.drawn(main, LINE), "while it is tried");
+    r.eng.borrow_mut().get_mut(id).unwrap().saving = false;
+    w.online();
+    r.wait(&w, 140);
+    assert!(!r.with(TEXT).dirty() && !r.drawn(main, LINE), "Gmail has it");
+    assert_eq!(w.has(TEXT), 1);
+    r.ended();
+    // A compose window has it in its title bar, and only there.
+    let (w, _) = through();
+    let mut r = w.start_with(true, true);
+    r.settle(&w);
+    let win = write(&w, &mut r, What::New);
+    r.never_saved();
+    w.gmail.go_offline();
+    r.wait(&w, 6);
+    assert!(r.status().as_deref() == Some(TRIES_AGAIN) && !r.drawn(win, LINE));
+    r.ended();
+}

@@ -11,15 +11,36 @@ use fini_core::ids::AccountId;
 use fini_provider::model::Draft as ProviderDraft;
 use fini_provider::ProviderError;
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const REPLACED: &str = "This draft was changed on another device. This is the new version.";
 pub const RECREATED: &str = "This draft was sent or deleted on another device. Your text is saved as a new draft.";
-pub const BOTH: &str = "A draft was changed here and on another device. Both versions are in Drafts.";
-pub const NOT_DELETED: &str = "A draft could not be deleted in Gmail. Fini tries again.";
-pub const CHANGED_AGAIN: &str = "The other version of a draft was changed again on another device. It stays in Drafts.";
-pub const SENT: &str = "Sent. The draft was also changed on another device, so it is still in Drafts.";
-pub const DISCARDED: &str = "Discarded here. The draft was changed on another device, so it is still in Drafts.";
-pub const MOVED: &str = "The draft in the other account was changed on another device, so it is still in Drafts there.";
+/// A draft without a window was changed here and there ([`named`], D268).
+pub fn both(x: &str) -> String {
+    format!("“{x}” was changed here and on another device. Both versions are in Drafts.")
+}
+/// What is said of a draft that changed there and so was not deleted (D268).
+pub fn stays(x: &str, why: Why) -> String {
+    match why {
+        Why::Sent => format!("“{x}” was sent. Its draft was changed on another device, so that version is still in Drafts."),
+        Why::Discarded => format!("You discarded “{x}”. It was changed on another device, so that version is still in Drafts."),
+        Why::Moved => format!("“{x}” was also changed on another device. That version is still in Drafts of the account you changed it from."),
+        Why::Other => format!("The other version of “{x}” was changed again on another device. It is still in Drafts."),
+    }
+}
+/// A subject as the banner names it: one line of at most [`NAME`] characters,
+/// each whole as the person sees it, with its accents or as one emoji. It has no
+/// control characters and none that change the reading order.
+pub fn named(subject: &str) -> String {
+    let left_out = |c: char| (c.is_control() && !c.is_whitespace()) || fini_platform::mailto::reorders(c);
+    let s = subject.replace(left_out, "").split_whitespace().collect::<Vec<_>>().join(" ");
+    match s.grapheme_indices(true).nth(NAME) {
+        _ if s.is_empty() => "(no subject)".into(),
+        Some((i, _)) => format!("{}…", s[..i].trim_end()),
+        None => s,
+    }
+}
+const NAME: usize = 80;
 /// The version from another device can't be read (D224, D234).
 pub const UNREAD: &str = "This draft was changed on another device, and Fini couldn't show that version. It is still in Gmail.";
 /// The same in the banner that asks for a choice, which has no "Use other" then.
@@ -62,12 +83,13 @@ pub struct Loser {
     why: Why,
     /// The Message-ID of the text that was chosen: Gmail has it first.
     after: Option<String>,
+    /// Its subject here, to name it by (D268). `None`: not known.
+    #[serde(default)]
+    subject: Option<String>,
     #[serde(skip)]
     due_ms: i64,
     #[serde(skip)]
     asked: bool,
-    #[serde(skip)]
-    told: bool,
 }
 
 impl Loser {
@@ -136,7 +158,8 @@ impl ComposeEngine {
         self.apart(id);
         tracing::info!("draft: changed here and elsewhere; both are kept");
         if closed {
-            self.notices.push(BOTH.into());
+            let line = both(&named(&self.composers[&id].subject));
+            self.notices.push(line);
         }
         self.save_now(id);
         self.wake();
@@ -281,16 +304,16 @@ impl ComposeEngine {
         let Some(other) = c.conflict.clone() else { return true };
         if keep_mine {
             c.conflict = None;
-            let after = Some(c.message_id.clone());
+            let (after, subject) = (Some(c.message_id.clone()), Some(c.subject.clone()));
             self.rests.remove(&id);
             self.save_now(id);
             if other.unread {
                 tracing::info!("draft: the version that can't be read stays in Drafts");
             } else {
-                self.drop_later(other.account, other.draft, Seen { message: Some(other.message), tried: vec![] }, Why::Other, after);
+                self.drop_later(other.account, other.draft, Seen { message: Some(other.message), tried: vec![] }, Why::Other, after, subject);
             }
         } else {
-            let mine = c.draft_id.clone().map(|d| (c.account.clone(), d));
+            let (mine, subject) = (c.draft_id.clone().map(|d| (c.account.clone(), d)), Some(c.subject.clone()));
             let seen = self.seen(&self.composers[&id]);
             let draft = ProviderDraft { provider_draft_id: other.draft, provider_message_id: other.message, thread_id: other.thread };
             let read = reopen::read(&other.raw);
@@ -302,7 +325,7 @@ impl ComposeEngine {
             }
             // One still on its way is deleted when it arrives.
             if let Some((account, d)) = mine {
-                self.drop_later(account, d, seen, Why::Other, None);
+                self.drop_later(account, d, seen, Why::Other, None, subject);
             }
         }
         self.wake();
@@ -315,19 +338,19 @@ impl ComposeEngine {
     }
 
     /// A draft that a save made or changed when it was no longer wanted.
-    pub(super) fn drop_draft(&mut self, account: AccountId, d: ProviderDraft, why: Why) {
-        self.drop_later(account, d.provider_draft_id, Seen { message: Some(d.provider_message_id), tried: vec![] }, why, None);
+    pub(super) fn drop_draft(&mut self, account: AccountId, d: ProviderDraft, why: Why, subject: Option<String>) {
+        self.drop_later(account, d.provider_draft_id, Seen { message: Some(d.provider_message_id), tried: vec![] }, why, None, subject);
     }
 
     /// Delete a draft if it is still what Fini knows, as soon as Gmail can be
     /// asked. Every delete of a draft goes this way.
-    pub(super) fn drop_later(&mut self, account: AccountId, draft: String, seen: Seen, why: Why, after: Option<String>) {
+    pub(super) fn drop_later(&mut self, account: AccountId, draft: String, seen: Seen, why: Why, after: Option<String>, subject: Option<String>) {
         if self.left.contains(&account) {
             return;
         }
         let due_ms = self.now();
         self.losers.retain(|l| !l.is(&account, &draft));
-        self.losers.push(Loser { account, draft, seen, why, after, due_ms, asked: false, told: false });
+        self.losers.push(Loser { account, draft, seen, why, after, subject, due_ms, asked: false });
         self.drop_losers();
         // At once: else a draft that was sent or discarded could stay.
         self.keep_kept_now();
@@ -362,7 +385,7 @@ impl ComposeEngine {
         let now = self.now();
         match result {
             Ok(deleted) => {
-                let why = self.losers.iter().find(|l| l.is(account, draft)).map(|l| l.why);
+                let was = self.losers.iter().find(|l| l.is(account, draft)).map(|l| (l.why, l.subject.clone()));
                 self.losers.retain(|l| !l.is(account, draft));
                 if deleted {
                     self.forget_known(draft);
@@ -371,14 +394,9 @@ impl ComposeEngine {
                     if let Some(id) = here {
                         self.save_as_new(id);
                     }
-                } else if let Some(why) = why {
-                    let line = match why {
-                        Why::Sent => SENT,
-                        Why::Discarded => DISCARDED,
-                        Why::Moved => MOVED,
-                        Why::Other => CHANGED_AGAIN,
-                    };
-                    self.notices.push(line.into());
+                } else if let Some((why, subject)) = was {
+                    tracing::info!(named = subject.is_some(), "draft: changed elsewhere; not deleted");
+                    self.notices.extend(subject.map(|x| stays(&named(&x), why)));
                 }
                 self.keep_kept();
             }
@@ -386,9 +404,6 @@ impl ComposeEngine {
                 for l in self.losers.iter_mut().filter(|l| l.is(account, draft)) {
                     l.asked = false;
                     l.due_ms = now + AGAIN_MS;
-                    if !std::mem::replace(&mut l.told, true) {
-                        self.notices.push(NOT_DELETED.into());
-                    }
                 }
             }
         }
