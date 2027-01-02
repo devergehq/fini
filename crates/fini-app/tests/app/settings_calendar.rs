@@ -184,7 +184,7 @@ fn set_27_no_field_is_edited_behind_the_sheet(cx: &mut TestAppContext) {
     assert_eq!(r.view.update(&mut r.vcx, |v, _, _| v.query.text.clone()).unwrap(), "", "nor does a letter go to the search");
     r.key("escape");
     assert!(!r.drawn("calendar-consent") && r.calls().is_empty(), "Escape is Not now");
-    assert_eq!(r.shared.borrow().settings.account("client").unwrap().name, name);
+    assert_eq!(r.shared.borrow().settings.account("client").unwrap().name, format!("{name}x"), "the other pane saved it (D269)");
 }
 
 #[gpui::test]

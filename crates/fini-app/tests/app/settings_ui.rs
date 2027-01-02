@@ -206,6 +206,190 @@ fn set_07_accounts_pane_send_as_orchid_and_imap_alias(cx: &mut TestAppContext) {
     assert!(has(&mut vcx, "ctl-from") && has(&mut vcx, "greyed-set-row-default-from-address"));
 }
 
+/// How a text field of Settings is left without Enter or Escape (D269).
+mod leaving_a_field {
+    use super::*;
+
+    const DESCRIPTION: &str = "field-AccountName--a--";
+
+    fn typed(vcx: &mut VisualTestContext, field: &str, text: &str) {
+        click(vcx, field);
+        vcx.simulate_keystrokes("cmd-backspace");
+        vcx.simulate_input(text);
+    }
+
+    fn name(h: &Harness) -> String {
+        h.shared.borrow().settings.account("a").unwrap().name.clone()
+    }
+
+    #[gpui::test]
+    fn set_02_a_click_elsewhere_saves_it_and_does_its_own_work(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-click", accounts);
+        let (sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        typed(&mut vcx, DESCRIPTION, "Studio");
+        assert_ne!(name(&h), "Studio", "not while it is typed");
+        click(&mut vcx, "swatch-Mauve");
+        assert_eq!(name(&h), "Studio");
+        assert_eq!(file(&h)["accounts"][0]["name"], json!("Studio"));
+        let mauve = fini_app::theme::tokens::ACCOUNT_COLORS.iter().position(|c| c.name == "Mauve").unwrap() as u8 + 1;
+        assert_eq!(h.shared.borrow().settings.account("a").unwrap().color, mauve, "the click counts too");
+        // From one field into the next, and then to another account.
+        let addr = h.shared.borrow().settings.account("a").unwrap().from_addresses()[1].clone();
+        typed(&mut vcx, DESCRIPTION, "Workshop");
+        typed(&mut vcx, "from-name-1", "Pat D'Example");
+        assert_eq!(name(&h), "Workshop");
+        click(&mut vcx, "account-row-i");
+        assert_eq!(file(&h)["accounts"][0]["from_names"], json!([{"address": addr, "name": "Pat D'Example"}]));
+        let eng = fini_app::compose::engine(&h.shared);
+        assert!(eng.borrow().from_names.contains(&(addr, Some("Pat D'Example".into()))), "compose has it at once");
+        assert_eq!(sh.read_with(&vcx, |v, _| (v.selected_account.clone(), v.editing.is_some())).unwrap(), (Some("i".into()), false));
+    }
+
+    #[gpui::test]
+    fn set_02_an_error_on_screen_does_not_take_the_click(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-error", accounts);
+        let (sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        click(&mut vcx, "account-row-i");
+        typed(&mut vcx, "field-NewAlias--i--", "no address");
+        vcx.simulate_keystrokes("enter");
+        let error = sh.read_with(&vcx, |v, _| v.error.clone()).unwrap();
+        assert!(error.is_some(), "an error is shown");
+        typed(&mut vcx, "field-AccountName--i--", "Studio");
+        let at = vcx.debug_bounds("account-row-a").unwrap().center();
+        vcx.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(h.shared.borrow().settings.account("i").unwrap().name, "Studio");
+        assert_eq!(vcx.debug_bounds("account-row-a").unwrap().center(), at, "nothing moved under the mouse");
+        vcx.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(sh.read_with(&vcx, |v, _| v.selected_account.clone()).unwrap().as_deref(), Some("a"));
+    }
+
+    #[gpui::test]
+    fn set_02_another_pane_saves_it(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-pane", accounts);
+        let (sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        typed(&mut vcx, DESCRIPTION, "Studio");
+        pane(&mut vcx, Pane::General);
+        assert_eq!(file(&h)["accounts"][0]["name"], json!("Studio"));
+        // Without a click in the window: a menu item that opens a pane.
+        pane(&mut vcx, Pane::Accounts);
+        typed(&mut vcx, DESCRIPTION, "Workshop");
+        vcx.update(|_, cx| cx.defer(sv::open_accounts)); // as the menu does
+        vcx.run_until_parked();
+        assert_eq!(file(&h)["accounts"][0]["name"], json!("Workshop"));
+        assert!(sh.read_with(&vcx, |v, _| v.editing.is_none()).unwrap());
+    }
+
+    #[gpui::test]
+    fn set_02_closing_settings_saves_it(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-close", accounts);
+        for (i, how) in ["window.close", "window.close_all", "the red button"].into_iter().enumerate() {
+            let (w, mut vcx) = open(cx);
+            pane(&mut vcx, Pane::Accounts);
+            typed(&mut vcx, DESCRIPTION, &format!("Studio {i}"));
+            w.update(&mut vcx, |_, window, cx| if i < 2 { app::window_item(how, window, cx) } else { window.remove_window() }).unwrap();
+            vcx.run_until_parked();
+            assert!(w.read_with(&vcx, |_, _| ()).is_err(), "{how}: closed");
+            assert_eq!(file(&h)["accounts"][0]["name"], json!(format!("Studio {i}")), "{how}");
+        }
+    }
+
+    #[gpui::test]
+    fn set_02_quitting_saves_it(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-quit", accounts);
+        let (_sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        typed(&mut vcx, DESCRIPTION, "Studio");
+        assert_ne!(file(&h)["accounts"][0]["name"], json!("Studio"));
+        vcx.update(|_, cx| cx.defer(|cx| cx.shutdown()));
+        assert_eq!(file(&h)["accounts"][0]["name"], json!("Studio"));
+    }
+
+    #[gpui::test]
+    fn set_02_escape_drops_it(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-escape", accounts);
+        let (w, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        let before = name(&h);
+        typed(&mut vcx, DESCRIPTION, "Studio");
+        vcx.simulate_keystrokes("escape");
+        click(&mut vcx, "account-row-i");
+        w.update(&mut vcx, |_, window, _| window.remove_window()).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(name(&h), before);
+    }
+
+    #[gpui::test]
+    fn set_02_a_new_alias_or_keyword_needs_enter(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-new", accounts);
+        let (w, mut vcx) = open(cx);
+        let all = |h: &Harness| {
+            let s = &h.shared.borrow().settings;
+            (s.account("i").unwrap().from_addresses(), s.inbox.possibly_critical_keywords.clone())
+        };
+        let before = all(&h);
+        pane(&mut vcx, Pane::Accounts);
+        click(&mut vcx, "account-row-i");
+        typed(&mut vcx, "field-NewAlias--i--", "billing@imap.example");
+        click(&mut vcx, "account-row-a");
+        pane(&mut vcx, Pane::InboxTriage);
+        click(&mut vcx, "keywords-summary");
+        typed(&mut vcx, "field-NewKeyword", "tender");
+        click(&mut vcx, "settings-search");
+        assert_eq!(all(&h), before, "a click adds neither");
+        typed(&mut vcx, "field-NewKeyword", "tender");
+        w.update(&mut vcx, |_, window, _| window.remove_window()).unwrap();
+        vcx.run_until_parked();
+        assert_eq!(all(&h), before, "nor does closing");
+        let (_w, mut vcx) = open(cx);
+        click(&mut vcx, "keywords-summary");
+        typed(&mut vcx, "field-NewKeyword", "tender");
+        vcx.simulate_keystrokes("enter");
+        assert!(all(&h).1.contains(&"tender".to_string()), "Enter does");
+    }
+
+    /// The name that Gmail has stays Gmail's: a later one takes its place.
+    #[gpui::test]
+    fn set_02_a_field_that_was_only_opened_saves_nothing(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-same", accounts);
+        let (_sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        let addr = h.shared.borrow().settings.account("a").unwrap().from_addresses()[1].clone();
+        for field in ["from-name-1", DESCRIPTION] {
+            click(&mut vcx, field);
+            {
+                let s = &mut h.shared.borrow_mut().settings;
+                let a = s.account_mut("a").unwrap();
+                a.name = "Newer".into();
+                a.send_as.iter_mut().find(|x| x.address == addr).unwrap().name = "Newer Name".into();
+            }
+            click(&mut vcx, "account-row-a");
+            let s = &h.shared.borrow().settings;
+            let a = s.account("a").unwrap();
+            assert_eq!((a.name.as_str(), a.from_names.len()), ("Newer", 0), "{field}");
+            assert_eq!(a.from_name(&addr).as_deref(), Some("Newer Name"), "{field}");
+        }
+    }
+
+    #[gpui::test]
+    fn set_02_a_second_click_in_the_field_keeps_the_text(cx: &mut TestAppContext) {
+        let h = setup(cx, "leave-twice", accounts);
+        let (sh, mut vcx) = open(cx);
+        pane(&mut vcx, Pane::Accounts);
+        let before = name(&h);
+        typed(&mut vcx, DESCRIPTION, "Studio");
+        click(&mut vcx, DESCRIPTION);
+        assert_eq!(sh.read_with(&vcx, |v, _| v.editing.as_ref().map(|(_, b)| b.text.clone())).unwrap().as_deref(), Some("Studio"));
+        assert_eq!(name(&h), before, "still being typed");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(name(&h), before);
+    }
+}
+
 #[gpui::test]
 fn set_07_from_name_typed_per_address(cx: &mut TestAppContext) {
     let h = setup(cx, "set07name", accounts);
