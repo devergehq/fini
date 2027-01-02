@@ -122,6 +122,8 @@ struct FakeGmail {
     /// While not empty, a batch of several operations is refused as a whole, and each
     /// operation sent alone gets the next of these.
     answers: Mutex<VecDeque<Answer>>,
+    /// The names of the labels Fini made.
+    made: Mutex<Vec<String>>,
     /// Done once, while Gmail is at work on the next operations.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -349,6 +351,9 @@ impl Provider for FakeGmail {
             if names.iter().any(|n| s.refuse.contains(n)) {
                 return Err(ProviderError::Http { status: 403, message: "insufficientPermissions".into() });
             }
+            if names.iter().any(|n| n.starts_with("Label_")) {
+                return Err(ProviderError::Http { status: 400, message: "Invalid label".into() });
+            }
         }
         if ops.iter().flat_map(|op| &op.message_ids).any(|id| !s.messages.contains_key(id)) {
             return Err(ProviderError::NotFound);
@@ -380,6 +385,7 @@ impl Provider for FakeGmail {
         }
         let id = format!("Label_{}", s.labels.len() + 1);
         s.labels.insert(id.clone(), name.into());
+        self.made.lock().unwrap().push(name.into());
         Ok(id)
     }
     async fn list_drafts(&self) -> ProviderResult<Vec<Draft>> {
@@ -8382,4 +8388,661 @@ fn plt_15_deleted_mail_that_stays_in_the_store_is_not_shown() {
         use fini_sync::SyncStore as _;
         assert!(!w.accts[0].store.held(&AccountId::new("me"), "c").unwrap(), "deleted when it can be");
     }
+}
+
+// ───────────────────────── Label (REQ-TRI-51, D229) ─────────────────────────
+
+use fini_app::inbox::labels::{LabelList, On};
+use fini_app::views::main::model::Overlay;
+
+impl FakeGmail {
+    /// A label the person made in Gmail.
+    fn own_label(&self, id: &str, name: &str) {
+        self.s.lock().unwrap().labels.insert(id.into(), name.into());
+    }
+    /// The person deletes a label on another device: it is off every message too.
+    fn delete_label(&self, id: &str) {
+        let mut s = self.s.lock().unwrap();
+        s.labels.remove(id).expect("a label");
+        let with: Vec<String> = s.messages.iter().filter(|(_, m)| m.labels.contains(id)).map(|(k, _)| k.clone()).collect();
+        for m in with {
+            s.messages.get_mut(&m).unwrap().labels.remove(id);
+            s.hid += 1;
+            let h = s.hid;
+            s.history.push((h, Change::LabelsRemoved { provider_message_id: m, mailbox_ids: vec![id.into()] }));
+        }
+    }
+    /// The labels Fini made that are not its own.
+    fn made_others(&self) -> Vec<String> {
+        self.made.lock().unwrap().iter().filter(|n| !fini_core::label::is_fini_name(n)).cloned().collect()
+    }
+}
+
+/// Accounts with three messages each (`a1`, `a2`, `a3` in DEV) and labels of the person's own.
+fn labelled_world(accounts: &[(&str, &str)], tweak: impl Fn(&mut AccountInfo)) -> World {
+    let mut world = World::with(accounts, tweak);
+    for (account, _) in accounts {
+        let g = world.gmail(account);
+        for (id, name) in [("Label_71", "receipts"), ("Label_72", "Clients/Acme"), ("Label_73", "Travel")] {
+            g.own_label(id, name);
+        }
+        // Gmail's own come in the same list, with their name as their id.
+        for id in ["INBOX", "UNREAD", "CATEGORY_SOCIAL", "YELLOW_STAR"] {
+            g.own_label(id, id);
+        }
+        let at = &account[..1];
+        for n in 1..=3 {
+            world.deliver(account, &format!("{at}{n}"), MailClass::Important);
+        }
+    }
+    world.tick_until_synced();
+    world.tick();
+    world
+}
+
+fn dev_with_labels() -> World {
+    labelled_world(&[("dev", "DEV")], |_| {})
+}
+
+fn label_list(w: &WindowModel) -> &LabelList {
+    let Some(Overlay::Labels(l)) = &w.overlay else { panic!("the Label list is not open") };
+    l
+}
+
+/// `L` on these conversations.
+fn press_l<'a>(w: &'a mut WindowModel, threads: &[&str]) -> &'a LabelList {
+    w.go(View::Important);
+    w.selection = threads.iter().map(|t| fini_core::ids::ThreadId::new(*t)).collect();
+    w.key(fini_app::keymap::Stroke::key("l"), std::time::Instant::now());
+    label_list(w)
+}
+
+/// `L`, the label's name, Return.
+fn label(w: &mut WindowModel, threads: &[&str], name: &str) {
+    press_l(w, threads);
+    w.palette_type(name);
+    assert_eq!(label_list(w).names().first(), Some(&name));
+    w.key(fini_app::keymap::Stroke::key("enter"), std::time::Instant::now());
+    assert!(w.overlay.is_none(), "choosing closes the list");
+}
+
+fn said(w: &WindowModel) -> Vec<String> {
+    w.banners().into_iter().map(|b| b.text).filter(|b| b.contains("Couldn't")).collect()
+}
+
+fn toast_of(w: &WindowModel) -> String {
+    w.toast.as_ref().map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// The list holds the account's own labels, by the alphabet: not Fini's and not Gmail's.
+/// Typing narrows it, and it says so when nothing is left.
+#[test]
+fn tri_51_the_list_offers_the_accounts_own_labels_only() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    // Fini's own label is at Gmail and in the account's list.
+    viewer(&world.hub()).run("fini.classify.marketing");
+    world.tick();
+    world.tick();
+    assert!(world.gmail("dev").s.lock().unwrap().labels.values().any(|n| n == "Fini/Marketing"));
+    let mut w = viewer(&world.hub());
+    assert_eq!(press_l(&mut w, &["th-d1"]).names(), ["Clients/Acme", "receipts", "Travel"]);
+    let bar: Vec<String> = w.footer_hint_pairs().into_iter().map(|(_, l)| l).collect();
+    assert_eq!(bar, ["Choose the label", "Next label", "Previous label", "Close the list"]);
+    w.palette_type("acm");
+    assert_eq!(label_list(&w).names(), ["Clients/Acme"]);
+    assert_eq!(label_list(&w).empty_line(), None);
+    w.palette_type("zz");
+    assert_eq!((label_list(&w).names().len(), label_list(&w).empty_line()), (0, Some("No label matches")));
+    // Return on nothing leaves the list open; Escape closes it.
+    w.key(fini_app::keymap::Stroke::key("enter"), std::time::Instant::now());
+    label_list(&w);
+    w.key(fini_app::keymap::Stroke::key("escape"), std::time::Instant::now());
+    assert!(w.overlay.is_none() && w.toast.is_none());
+    // Without a conversation there is nothing to label.
+    w.selection.clear();
+    w.go(View::Starred);
+    w.run("fini.label");
+    assert!(w.overlay.is_none());
+    integration::runtime::uninstall();
+}
+
+/// An account without labels of its own says so, also when Gmail lists its own and Fini's.
+#[test]
+fn tri_51_an_account_without_labels_says_so() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    for (id, name) in [("INBOX", "INBOX"), ("CATEGORY_SOCIAL", "CATEGORY_SOCIAL"), ("Label_1", "Fini"), ("Label_2", "Fini/Muted")] {
+        world.gmail("dev").own_label(id, name);
+    }
+    world.deliver("dev", "d1", MailClass::Important);
+    world.tick();
+    let mut w = viewer(&world.hub());
+    assert_eq!(press_l(&mut w, &["th-d1"]).empty_line(), Some("No labels in this account"));
+    integration::runtime::uninstall();
+}
+
+/// The label shows at once, stays in the inbox, reaches Gmail, and is made nowhere. The
+/// list then has a check mark, and choosing it again takes it off.
+#[test]
+fn tri_51_a_label_goes_on_and_off_and_the_mail_stays_where_it_is() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    label(&mut w, &["th-d1"], "receipts");
+    assert_eq!(toast_of(&w), "Labelled receipts · U to undo");
+    assert_eq!(fini_app::inbox::undo_title(&w), "Undo Label");
+    assert!(w.selection.is_empty());
+    assert!(row_ids(&w).contains(&"th-d1".to_string()), "still in the inbox");
+    assert_eq!(press_l(&mut w, &["th-d1"]).on("receipts"), Some(On::All), "before Gmail has it");
+    w.run("palette.close");
+    world.tick();
+    let there = world.gmail("dev").label_names("d1");
+    assert!(there.contains("receipts") && there.contains("INBOX"), "{there:?}");
+    label(&mut w, &["th-d1"], "receipts");
+    assert_eq!(toast_of(&w), "Label removed: receipts · U to undo");
+    assert_eq!(press_l(&mut w, &["th-d1"]).on("receipts"), Some(On::None));
+    w.run("palette.close");
+    world.tick();
+    assert!(!world.gmail("dev").label_names("d1").contains("receipts"));
+    assert_eq!(world.gmail("dev").made_others(), Vec::<String>::new());
+    assert_eq!(said(&w), Vec::<String>::new());
+    integration::runtime::uninstall();
+}
+
+/// Of three conversations one has the label: the first press puts it on the others, the
+/// next takes it off all. One Undo gives each back what it had.
+#[test]
+fn tri_51_a_selection_is_labelled_together_and_undo_restores_each() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    let all = ["th-d1", "th-d2", "th-d3"];
+    label(&mut w, &all[..1], "Travel");
+    world.tick();
+    let on = |world: &World| ["d1", "d2", "d3"].map(|id| world.gmail("dev").label_names(id).contains("Travel"));
+    assert_eq!(on(&world), [true, false, false]);
+    assert_eq!(press_l(&mut w, &all).on("Travel"), Some(On::Some));
+    w.run("palette.close");
+    label(&mut w, &all, "Travel");
+    assert_eq!(toast_of(&w), "Labelled Travel · 3 threads · U to undo");
+    world.tick();
+    assert_eq!(on(&world), [true; 3]);
+    label(&mut w, &all, "Travel");
+    assert_eq!(toast_of(&w), "Label removed: Travel · 3 threads · U to undo");
+    world.tick();
+    assert_eq!(on(&world), [false; 3]);
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!(on(&world), [true; 3]);
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!(on(&world), [true, false, false], "the one that had it keeps it");
+    w.run("fini.redo");
+    world.tick();
+    assert_eq!(on(&world), [true; 3]);
+    integration::runtime::uninstall();
+}
+
+/// D249: a deleted message of the conversation gets no label, gives the conversation no
+/// check mark, and loses the label with the others. Undo gives each back what it had.
+#[test]
+fn tri_51_a_deleted_message_gets_no_label_and_loses_it_with_the_others() {
+    let _shared = timing_shared();
+    let mut world = labelled_world(&[("dev", "DEV")], |_| {});
+    for id in ["e1", "e2"] {
+        world.deliver("dev", id, MailClass::Important);
+        world.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().thread = "talk".into();
+    }
+    world.gmail("dev").s.lock().unwrap().messages.get_mut("e2").unwrap().labels = ["TRASH", "Label_73"].map(String::from).into();
+    world.tick();
+    let on = |world: &World, name: &str| ["e1", "e2"].map(|id| world.gmail("dev").label_names(id).contains(name));
+    let mut w = viewer(&world.hub());
+    assert_eq!(press_l(&mut w, &["talk"]).on("Travel"), Some(On::None), "only the deleted one has it");
+    w.run("palette.close");
+    label(&mut w, &["talk"], "receipts");
+    label(&mut w, &["talk"], "Travel");
+    world.tick();
+    assert_eq!((on(&world, "receipts"), on(&world, "Travel")), ([true, false], [true, true]));
+    assert_eq!(press_l(&mut w, &["talk"]).on("Travel"), Some(On::All));
+    w.run("palette.close");
+    label(&mut w, &["talk"], "Travel");
+    world.tick();
+    assert_eq!(on(&world, "Travel"), [false; 2], "off all of it");
+    assert!(world.gmail("dev").label_names("e2").contains("TRASH"));
+    w.run("fini.undo");
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!(on(&world, "Travel"), [false, true], "as it was");
+    integration::runtime::uninstall();
+}
+
+/// Over two accounts the list holds the labels both have, by exact name, and each
+/// account's Gmail gets its own.
+#[test]
+fn tri_51_over_two_accounts_only_the_labels_both_have() {
+    let _shared = timing_shared();
+    let mut world = labelled_world(&[("dev", "DEV"), ("work", "WRK")], |_| {});
+    for (account, name) in [("dev", "Finance"), ("work", "finance")] {
+        world.gmail(account).own_label("Label_80", name);
+    }
+    // At WRK "Travel" has another id.
+    world.gmail("work").delete_label("Label_73");
+    world.gmail("work").own_label("Label_99", "Travel");
+    let mut w = viewer(&world.hub());
+    press_l(&mut w, &["th-d1", "th-w1"]);
+    // The list asks Gmail for the labels when it opens, and follows the answer.
+    world.tick();
+    w.refresh_derived();
+    assert_eq!(label_list(&w).names(), ["Clients/Acme", "receipts", "Travel"], "Finance and finance are two labels");
+    w.run("palette.close");
+    label(&mut w, &["th-d1", "th-w1"], "Travel");
+    world.tick();
+    assert!(world.gmail("dev").label_names("d1").contains("Travel"));
+    assert!(world.gmail("work").s.lock().unwrap().messages["w1"].labels.contains("Label_99"));
+    for l in ["Label_71", "Label_72", "Label_99"] {
+        world.gmail("work").delete_label(l);
+    }
+    press_l(&mut w, &["th-d1", "th-w1"]);
+    world.tick();
+    w.refresh_derived();
+    assert_eq!(label_list(&w).empty_line(), Some("These accounts have no label in common"));
+    integration::runtime::uninstall();
+}
+
+/// The open list takes a label made on another device, and the cursor stays on its row.
+#[test]
+fn tri_51_the_open_list_takes_a_new_label_and_keeps_its_row() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    press_l(&mut w, &["th-d1"]);
+    w.key(fini_app::keymap::Stroke::key("down"), std::time::Instant::now());
+    world.gmail("dev").own_label("Label_81", "Bills");
+    world.tick();
+    w.refresh_derived();
+    assert_eq!(label_list(&w).names(), ["Bills", "Clients/Acme", "receipts", "Travel"]);
+    w.key(fini_app::keymap::Stroke::key("enter"), std::time::Instant::now());
+    assert_eq!(toast_of(&w), "Labelled receipts · U to undo");
+    // Offline the list is what Fini read last.
+    world.gmail("dev").offline.store(true, Ordering::SeqCst);
+    press_l(&mut w, &["th-d2"]);
+    world.tick();
+    w.refresh_derived();
+    assert_eq!(label_list(&w).names().len(), 4);
+    integration::runtime::uninstall();
+}
+
+/// Offline the label waits, over a quit too, and goes to Gmail once when it can.
+#[test]
+fn tri_51_offline_it_waits_over_a_quit_and_is_sent_once() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    world.gmail("dev").offline.store(true, Ordering::SeqCst);
+    let mut w = viewer(&world.hub());
+    label(&mut w, &["th-d1"], "Clients/Acme");
+    world.tick();
+    assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 1);
+    world.relaunch();
+    world.tick();
+    let mut w = viewer(&world.hub());
+    assert_eq!(press_l(&mut w, &["th-d1"]).on("Clients/Acme"), Some(On::All), "after the quit");
+    world.gmail("dev").offline.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        world.tick();
+    }
+    assert!(world.gmail("dev").label_names("d1").contains("Clients/Acme"));
+    assert_eq!(ops_adding(world.gmail("dev"), "d1", "Label_72"), 1);
+    assert_eq!(said(&viewer(&world.hub())), Vec::<String>::new());
+    integration::runtime::uninstall();
+}
+
+/// A label Gmail refuses comes off again, and the banner names the change.
+#[test]
+fn tri_51_a_refused_label_is_taken_back_and_named() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    world.gmail("dev").s.lock().unwrap().refuse.insert("Travel".into());
+    let mut w = viewer(&world.hub());
+    label(&mut w, &["th-d1"], "Travel");
+    world.tick();
+    let mut w = viewer(&world.hub());
+    assert_eq!(said(&w), ["Couldn't apply Label to 1 thread: the server refused it (403)"]);
+    assert_eq!(press_l(&mut w, &["th-d1"]).on("Travel"), Some(On::None));
+    integration::runtime::uninstall();
+}
+
+/// The label is deleted on the phone while the change waits: it is refused, not made
+/// again. To take a label off that is gone is no failure.
+#[test]
+fn tri_51_a_label_deleted_meanwhile_is_refused_and_never_made() {
+    let _shared = timing_shared();
+    // Whether Fini has read since that the label is gone.
+    for read in [false, true] {
+        let mut world = dev_with_labels();
+        let mut w = viewer(&world.hub());
+        label(&mut w, &["th-d2"], "Travel");
+        world.tick();
+        world.gmail("dev").offline.store(true, Ordering::SeqCst);
+        label(&mut w, &["th-d1"], "Travel");
+        label(&mut w, &["th-d2"], "Travel"); // off again
+        world.tick();
+        world.gmail("dev").delete_label("Label_73");
+        if read {
+            use fini_sync::SyncStore as _;
+            let dev = &world.accts[0];
+            let mut names = dev.store.label_names(&dev.id).unwrap();
+            names.remove("Label_73");
+            dev.store.set_label_names(&dev.id, names);
+        }
+        world.gmail("dev").offline.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            world.tick();
+        }
+        let mut w = viewer(&world.hub());
+        assert_eq!(said(&w), ["Couldn't apply Label to 1 thread: the server refused it (404)"], "read {read}");
+        assert_eq!(world.integ.outbox_len(&AccountId::new("dev")), 0);
+        assert_eq!(world.gmail("dev").made_others(), Vec::<String>::new(), "read {read}");
+        assert_eq!(press_l(&mut w, &["th-d1"]).names(), ["Clients/Acme", "receipts"], "read {read}");
+        let dev = AccountId::new("dev");
+        for id in ["d1", "d2"] {
+            assert!(!world.integ.cached_labels(&dev, id).iter().any(|l| ["Travel", "Label_73"].contains(&l.name().as_str())), "{id}, read {read}");
+        }
+        integration::runtime::uninstall();
+    }
+}
+
+/// An account that keeps Fini's labels on this Mac still gets the person's own.
+#[test]
+fn tri_51_a_local_only_account_gets_the_persons_label() {
+    let _shared = timing_shared();
+    let mut world = labelled_world(&[("dev", "DEV")], |i| i.account.state_storage = fini_core::StateStorage::LocalOnly);
+    let mut w = viewer(&world.hub());
+    label(&mut w, &["th-d1"], "receipts");
+    world.tick();
+    assert!(world.gmail("dev").label_names("d1").contains("receipts"));
+    assert_eq!(*world.gmail("dev").made.lock().unwrap(), Vec::<String>::new());
+    world.relaunch();
+    world.tick();
+    let mut w = viewer(&world.hub());
+    assert_eq!(press_l(&mut w, &["th-d1"]).on("receipts"), Some(On::All));
+    integration::runtime::uninstall();
+}
+
+/// A label on mail in the Trash or in Spam leaves it there, and Undo too.
+#[test]
+fn tri_51_a_label_brings_nothing_back_to_the_inbox() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let hub = world.hub();
+    let k = |id: &str| fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    for (id, away) in [("d1", TriageAction::Trash), ("d2", TriageAction::Spam), ("d3", TriageAction::Mute)] {
+        let mut t = hub.triage.lock().unwrap();
+        t.act(away, &[k(id)], 0);
+        t.act(TriageAction::AddLabel("Travel".into()), &[k(id)], 0);
+        t.act(TriageAction::RemoveLabel("Travel".into()), &[k(id)], 0);
+        t.undo(0);
+    }
+    world.tick();
+    for id in ["d1", "d2", "d3"] {
+        let there = world.gmail("dev").label_names(id);
+        assert!(there.contains("Travel") && !there.contains("INBOX"), "{id}: {there:?}");
+    }
+    integration::runtime::uninstall();
+}
+
+/// `V` on these conversations, the label's name, Return.
+fn move_to(w: &mut WindowModel, threads: &[&str], name: &str) {
+    w.go(View::Important);
+    w.selection = threads.iter().map(|t| fini_core::ids::ThreadId::new(*t)).collect();
+    w.key(fini_app::keymap::Stroke::key("v"), std::time::Instant::now());
+    assert_eq!(label_list(w).title(), "Move to…");
+    w.palette_type(name);
+    w.key(fini_app::keymap::Stroke::key("enter"), std::time::Instant::now());
+    assert!(w.overlay.is_none(), "choosing closes the list");
+}
+
+/// What Gmail has of a message: the label, and the inbox.
+fn at_gmail(world: &World, id: &str, label: &str) -> (bool, bool) {
+    let there = world.gmail("dev").label_names(id);
+    (there.contains(label), there.contains("INBOX"))
+}
+
+/// D249: of a conversation with a deleted message, all leaves the inbox, and only what is
+/// not deleted gets the label. Undo gives each message back what it had.
+#[test]
+fn tri_52_a_deleted_message_leaves_the_inbox_too_and_gets_no_label() {
+    let _shared = timing_shared();
+    let mut world = labelled_world(&[("dev", "DEV")], |_| {});
+    for id in ["e1", "e2"] {
+        world.deliver("dev", id, MailClass::Important);
+        world.gmail("dev").s.lock().unwrap().messages.get_mut(id).unwrap().thread = "talk".into();
+    }
+    world.gmail("dev").s.lock().unwrap().messages.get_mut("e2").unwrap().labels.insert("TRASH".into());
+    world.tick();
+    let on = |world: &World, name: &str| ["e1", "e2"].map(|id| world.gmail("dev").label_names(id).contains(name));
+    let mut w = viewer(&world.hub());
+    w.go(View::Important);
+    w.selection = [fini_core::ids::ThreadId::new("talk")].into();
+    w.run("fini.move");
+    w.palette_type("Travel");
+    w.run("palette.run");
+    world.tick();
+    assert_eq!((on(&world, "Travel"), on(&world, "INBOX"), on(&world, "TRASH")), ([true, false], [false; 2], [false, true]));
+    w.run("fini.undo");
+    world.tick();
+    assert_eq!((on(&world, "Travel"), on(&world, "INBOX"), on(&world, "TRASH")), ([false; 2], [true; 2], [false, true]));
+    integration::runtime::uninstall();
+}
+
+/// Two conversations move with one change each at Gmail, which adds the label and takes
+/// the inbox away together. One Undo gives back both, Redo moves them again.
+#[test]
+fn tri_52_a_move_labels_and_takes_out_of_the_inbox_with_one_undo() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    // One has the label already: it keeps it after Undo.
+    label(&mut w, &["th-d2"], "Travel");
+    world.tick();
+    move_to(&mut w, &["th-d1", "th-d2"], "Travel");
+    assert_eq!(toast_of(&w), "Moved to Travel · 2 threads · U to undo");
+    assert_eq!(fini_app::inbox::undo_title(&w), "Undo Move");
+    assert!(w.selection.is_empty());
+    assert_eq!(row_ids(&w), ["th-d3"]);
+    world.tick();
+    assert_eq!([at_gmail(&world, "d1", "Travel"), at_gmail(&world, "d2", "Travel")], [(true, false); 2]);
+    let sent: Vec<_> = world.gmail("dev").accepted.lock().unwrap().iter().filter(|o| o.message_ids.iter().any(|m| m == "d1") && (o.add.iter().any(|l| l == "Label_73") || o.remove.iter().any(|l| l == "INBOX"))).map(|o| (o.add.clone(), o.remove.clone())).collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].0.iter().any(|l| l == "Label_73") && sent[0].1.iter().any(|l| l == "INBOX"), "{sent:?}");
+    w.run("fini.undo");
+    assert_eq!(row_ids(&w).len(), 3);
+    world.tick();
+    assert_eq!([at_gmail(&world, "d1", "Travel"), at_gmail(&world, "d2", "Travel")], [(false, true), (true, true)]);
+    w.run("fini.redo");
+    world.tick();
+    assert_eq!([at_gmail(&world, "d1", "Travel"), at_gmail(&world, "d2", "Travel")], [(true, false); 2]);
+    assert_eq!(world.gmail("dev").made_others(), Vec::<String>::new());
+    integration::runtime::uninstall();
+}
+
+/// The list has no marks, and choosing a label that a conversation has never takes it off.
+#[test]
+fn tri_52_the_list_shows_no_marks_and_never_takes_a_label_off() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    label(&mut w, &["th-d1"], "receipts");
+    world.tick();
+    w.go(View::Important);
+    w.selection = [fini_core::ids::ThreadId::new("th-d1")].into_iter().collect();
+    w.run("fini.move");
+    assert_eq!(label_list(&w).names(), ["Clients/Acme", "receipts", "Travel"]);
+    assert_eq!(label_list(&w).on("receipts"), Some(On::None));
+    w.run("palette.close");
+    move_to(&mut w, &["th-d1"], "receipts");
+    world.tick();
+    assert_eq!(at_gmail(&world, "d1", "receipts"), (true, false));
+    // It has the label and is out of the inbox: nothing changes, nothing is said.
+    let k = fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new("th-d1") };
+    let hub = world.hub();
+    let mut t = hub.triage.lock().unwrap();
+    let before = t.peek_undo_id();
+    t.act(TriageAction::Move("receipts".into()), &[k], 0);
+    assert_eq!(t.peek_undo_id(), before);
+    drop(t);
+    integration::runtime::uninstall();
+}
+
+/// Settings lets Done keep mail in the inbox. A move takes it out all the same.
+#[test]
+fn tri_52_a_move_leaves_the_inbox_also_when_done_does_not() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    w.shared.borrow_mut().settings.inbox.done_action = "label".into();
+    assert_eq!(w.shared.borrow().settings.done_action(), TriageAction::DoneLabel);
+    move_to(&mut w, &["th-d1"], "Travel");
+    world.tick();
+    assert_eq!(at_gmail(&world, "d1", "Travel"), (true, false));
+    assert!(!world.gmail("dev").label_names("d1").contains("Fini/Done"));
+    integration::runtime::uninstall();
+}
+
+/// A refused move, and one to a label deleted while it waited offline over a quit: the
+/// conversation is back in the inbox without the label, and the banner says Move.
+#[test]
+fn tri_52_a_refused_move_gives_back_the_inbox_and_the_label() {
+    let _shared = timing_shared();
+    for gone in [false, true] {
+        let mut world = dev_with_labels();
+        world.gmail("dev").offline.store(true, Ordering::SeqCst);
+        let mut w = viewer(&world.hub());
+        move_to(&mut w, &["th-d1"], "Travel");
+        world.tick();
+        world.relaunch();
+        world.tick();
+        assert!(!row_ids(&viewer(&world.hub())).contains(&"th-d1".to_string()), "it waits over the quit");
+        if gone {
+            world.gmail("dev").delete_label("Label_73");
+        } else {
+            world.gmail("dev").s.lock().unwrap().refuse.insert("Travel".into());
+        }
+        world.gmail("dev").offline.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            world.tick();
+        }
+        let w = viewer(&world.hub());
+        let status = if gone { 404 } else { 403 };
+        assert_eq!(said(&w), [format!("Couldn't apply Move to 1 thread: the server refused it ({status})")]);
+        assert!(row_ids(&w).contains(&"th-d1".to_string()), "back in the inbox, gone {gone}");
+        assert_eq!(at_gmail(&world, "d1", "Travel"), (false, true), "gone {gone}");
+        assert!(!world.integ.cached_labels(&AccountId::new("dev"), "d1").iter().any(|l| ["Travel", "Label_73"].contains(&l.name().as_str())));
+        assert_eq!(world.gmail("dev").made_others(), Vec::<String>::new());
+        integration::runtime::uninstall();
+    }
+}
+
+/// A move in a thread window closes it like Done, and gives the focus back; a label does not.
+#[test]
+fn tri_52_a_move_closes_the_thread_window() {
+    let _shared = timing_shared();
+    let world = dev_with_labels();
+    let shared = viewer(&world.hub()).shared.clone();
+    for (cmd, closes) in [("fini.label", false), ("fini.move", true)] {
+        let mut w = WindowModel::thread_window(shared.clone(), "th-d1".into());
+        w.run(cmd);
+        w.palette_type("Travel");
+        w.run("palette.run");
+        assert!(!toast_of(&w).is_empty(), "{cmd}");
+        assert_eq!(w.requests == [Request::Close, Request::FocusOrigin], closes, "{cmd}: {:?}", w.requests);
+    }
+    integration::runtime::uninstall();
+}
+
+/// Mail in the Trash, in Spam or muted gets the label and stays there, and Undo too.
+#[test]
+fn tri_52_a_move_brings_nothing_back_to_the_inbox() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let hub = world.hub();
+    let k = |id: &str| fini_triage::ThreadKey { account: AccountId::new("dev"), thread: fini_core::ids::ThreadId::new(format!("th-{id}")) };
+    let away = [("d1", TriageAction::Trash, "TRASH"), ("d2", TriageAction::Spam, "SPAM"), ("d3", TriageAction::Mute, "Fini/Muted")];
+    for (id, action, _) in &away {
+        let mut t = hub.triage.lock().unwrap();
+        t.act(action.clone(), &[k(id)], 0);
+        t.act(TriageAction::Move("Travel".into()), &[k(id)], 0);
+    }
+    world.tick();
+    for (id, _, place) in &away {
+        assert_eq!(at_gmail(&world, id, "Travel"), (true, false), "{id}");
+        assert!(world.gmail("dev").label_names(id).contains(*place), "{id}");
+    }
+    // The last move, of the muted one, undone.
+    hub.triage.lock().unwrap().undo(0);
+    world.tick();
+    assert_eq!(at_gmail(&world, "d3", "Travel"), (false, false));
+    assert!(world.gmail("dev").label_names("d3").contains("Fini/Muted"));
+    integration::runtime::uninstall();
+}
+
+/// A click on a row chooses that row, and a list longer than the panel follows the cursor.
+#[gpui::test]
+fn tri_51_rows_take_a_click_and_the_list_follows_the_cursor(cx: &mut TestAppContext) {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    for i in 0..20 {
+        world.gmail("dev").own_label(&format!("Label_{}", 200 + i), &format!("Z{i:02}"));
+    }
+    let hub = world.hub();
+    hub.request(integration::engine::Cmd::RefreshLabels(AccountId::new("dev")));
+    world.tick();
+    let (view, vcx) = window(cx, &hub);
+    view.update(vcx, |v, cx| {
+        press_l(&mut v.model, &["th-d1"]);
+        for _ in 0..14 {
+            v.model.run("palette.next");
+        }
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("label-row-2").is_none() && vcx.debug_bounds("label-row-3").is_some(), "fourteen down, twelve rows");
+    let p = vcx.debug_bounds("label-row-14").expect("the cursor's row").center();
+    vcx.simulate_click(p, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    // Three labels come before Z00.
+    view.read_with(vcx, |v, _| {
+        assert!(v.model.overlay.is_none());
+        assert_eq!(toast_of(&v.model), "Labelled Z11 · U to undo");
+    });
+    integration::runtime::uninstall();
+}
+
+/// While the labels can't be read the list keeps what it had. Before they are read for the
+/// first time it doesn't say that there are none, and it has them once they are read.
+#[test]
+fn tri_51_labels_that_are_not_read_are_not_taken_for_none() {
+    let _shared = timing_shared();
+    let mut world = dev_with_labels();
+    let mut w = viewer(&world.hub());
+    let all: Vec<String> = press_l(&mut w, &["th-d1"]).names().iter().map(|n| n.to_string()).collect();
+    assert_eq!(all.len(), 3);
+    world.gmail("dev").offline.store(true, Ordering::SeqCst);
+    world.fails(these_fail(&["labels"]));
+    (0..3).for_each(|_| world.tick());
+    w.refresh_derived();
+    assert_eq!(label_list(&w).names(), all, "kept");
+
+    world.hub().labels.lock().unwrap().clear();
+    w.refresh_derived();
+    assert_eq!((label_list(&w).names().len(), label_list(&w).empty_line()), (0, None), "not known");
+    world.quits();
+    (0..3).for_each(|_| world.tick());
+    assert!(world.hub().labels.lock().unwrap().is_empty(), "not known after a relaunch either");
+    world.fails(None);
+    world.gmail("dev").offline.store(false, Ordering::SeqCst);
+    (0..3).for_each(|_| world.tick());
+    let mut w = viewer(&world.hub());
+    assert_eq!(press_l(&mut w, &["th-d1"]).names(), all);
+    integration::runtime::uninstall();
 }

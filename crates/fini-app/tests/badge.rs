@@ -66,3 +66,19 @@ fn tri_40_screener_possibly_critical_counts_in_badge_until_screened() {
     t.act(TriageAction::Done, &[key(PERSONAL, "agr")], NOW);
     assert_eq!(badge(&mut t, BadgeSource::CriticalOnly), 2);
 }
+
+#[test]
+fn tri_52_a_move_clears_the_possibly_critical_mark_as_done_does() {
+    for action in [TriageAction::Done, TriageAction::Move("Receipts".into())] {
+        let mut t = triage();
+        let mut g = Gmail::default();
+        deliver(&mut t, &mut g, msg(PERSONAL, "agr", "agr1", "new.person@unknown.example", "Docs", NOW).attach("Services Agreement.pdf"), NOW);
+        // The stored mark: a row shows none once its mail is out of the inbox.
+        let marked = |t: &Triage| !t.inbox.meta(&MessageKey { account: PERSONAL.into(), message: "agr1".into() }).unwrap().possibly_critical.is_empty();
+        assert!(marked(&t), "{action:?}");
+        t.act(action.clone(), &[key(PERSONAL, "agr")], NOW);
+        assert!(!marked(&t), "{action:?}");
+        t.undo(NOW);
+        assert!(marked(&t), "undone, {action:?}");
+    }
+}
