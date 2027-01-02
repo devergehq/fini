@@ -207,7 +207,7 @@ fn cmp_56_a_write_that_fails_changes_nothing_else() {
             r.land(&w, due);
         }
         assert_eq!((writes, &tries[..]), (1, &[0, 30_000, 90_000][..]), "{what:?}");
-        assert_eq!(r.told("Draft not saved"), 1);
+        r.says_it_in_its_window();
         assert_eq!(w.names(), ["drafts.json"], "no other file is left");
         // The next text is written again.
         w.blocked(false);

@@ -72,7 +72,7 @@ fn addresses(s: &str) -> Vec<String> {
 }
 
 /// Characters that make text read in another order than it is written.
-fn reorders(c: char) -> bool {
+pub fn reorders(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 

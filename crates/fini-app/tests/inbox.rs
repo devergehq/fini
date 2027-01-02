@@ -2332,7 +2332,7 @@ fn rdr_29_mark_read_gmail_refuses_reverts_with_a_visible_notice(cx: &mut TestApp
     assert!(w.shared.borrow().mailbox.is_unread(&fini_core::ids::ThreadId::new("th-a")));
     let banners: Vec<String> = w.banners().into_iter().map(|b| b.text).collect();
     assert!(banners.iter().any(|b| b.contains("Mark as Read") && b.contains("refused") && b.contains("403")), "{banners:?}");
-    w.click_banner();
+    banners.iter().for_each(|b| w.click_banner(b));
     assert!(w.banners().iter().all(|b| !b.text.contains("refused")), "dismissed");
     vcx.update(|w, _| w.remove_window());
     vcx.run_until_parked();

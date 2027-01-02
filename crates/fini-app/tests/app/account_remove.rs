@@ -194,7 +194,7 @@ fn mnu_12_revoke_and_remove_revokes_wipes_and_the_account_stays_gone(cx: &mut Te
     assert!(!r.integ.accounts.contains_key(&r.account));
     assert!(r.view.read_with(r.vcx, |v, _| v.model.filter.is_empty()), "the window no longer shows only that account");
     // Clicking the line dismisses it for good, with no account left.
-    r.view.update(r.vcx, |v, _| v.model.click_banner());
+    r.view.update(r.vcx, |v, _| v.model.click_banner(&said));
     r.integ.hub.bump();
     r.tick();
     assert!(r.view.read_with(r.vcx, |v, _| v.model.banners().is_empty()));
@@ -828,7 +828,7 @@ fn a_reply_outlives_the_conversation_it_answers(cx: &mut TestAppContext) {
     assert_eq!(saved, 1, "one draft, however often it is saved");
     assert!(r.mock.with(|s| s.messages.values().any(|m| String::from_utf8_lossy(&m.raw).contains("Half-written reply, more, more"))));
     let eng = fini_app::compose::engine(&r.shared);
-    assert!(eng.borrow().notices.is_empty(), "{:?}", eng.borrow().notices);
+    assert!(crate::compose::said(&r.shared, &eng).is_empty(), "{:?}", crate::compose::said(&r.shared, &eng));
 }
 
 /// Each save of a draft replaces its message in Gmail: the one before leaves
@@ -871,7 +871,7 @@ fn cmp_10_a_draft_without_its_conversation_is_still_the_same_draft(cx: &mut Test
         let id = c[0].draft_id.clone().expect("saved");
         assert_eq!(*draft.get_or_insert(id.clone()), id, "round {n}");
         assert!(c[0].warnings.is_empty() && c[0].conflict.is_none() && !c[0].dirty(), "round {n}: {:?}", c[0].warnings);
-        assert!(e.notices.is_empty(), "{:?}", e.notices);
+        assert!(e.notices.is_empty() && r.shared.borrow().mailbox.notices.is_empty(), "{:?}", e.notices);
         assert_eq!(e.known_drafts.iter().filter(|k| k.account == r.account).count(), 1);
     }
     let all = runtime::runtime().block_on(r.drafts().list_drafts()).unwrap();

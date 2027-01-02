@@ -18,6 +18,9 @@ use std::sync::Arc;
 
 type Conversation = (AccountId, ThreadId);
 
+/// Send and Done, and the conversation could not be fetched (D268).
+pub const NOT_DONE: &str = "Fini couldn't mark the conversation you replied to as Done.";
+
 enum What {
     Command { cmd: String, arg: Option<String>, view: View, selection: BTreeSet<ThreadId> },
     /// The Done of Send and Done, for the send with this key.
@@ -188,7 +191,7 @@ pub fn run_what_is_here(w: &mut WindowModel) -> bool {
         }
     }
     let hub = live_hub();
-    let (mut changed, mut failed) = (false, false);
+    let (mut changed, mut failed, mut not_done) = (false, false, false);
     let mut before: BTreeSet<Conversation> = BTreeSet::new();
     let mut wait = vec![];
     for mut e in std::mem::take(&mut all.entries) {
@@ -216,6 +219,7 @@ pub fn run_what_is_here(w: &mut WindowModel) -> bool {
                 What::DoneOf(key) => {
                     crate::compose::engine(&w.shared).borrow_mut().done_later.remove(key);
                     tracing::warn!("search: the conversation of a Send and Done did not come; it is not marked Done");
+                    not_done = true;
                 }
             }
             continue;
@@ -249,6 +253,9 @@ pub fn run_what_is_here(w: &mut WindowModel) -> bool {
     w.shared.borrow_mut().when_here = all;
     if failed {
         notice(&w.shared, NOT_LOADED.into());
+    }
+    if not_done {
+        notice(&w.shared, NOT_DONE.into());
     }
     line(w) | changed
 }

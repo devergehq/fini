@@ -6,7 +6,7 @@
 use super::*;
 use async_trait::async_trait;
 use fini_app::compose::composer::Formatted;
-use fini_app::compose::elsewhere::not_shown;
+use fini_app::compose::elsewhere::{not_shown, stays, Why};
 use fini_app::compose::engine::{job_futures, DraftRef, OpenDraft, AUTOSAVE_MS};
 use fini_app::compose::store::{SendState, UNSURE_WAIT_MS};
 use fini_core::ids::AccountId;
@@ -221,8 +221,16 @@ impl Run {
         self.shared.borrow().mailbox.notices.clone()
     }
 
+    /// A save failed: its own window says that Fini tries again, and the
+    /// banner nothing (D268).
+    fn says_it_in_its_window(&self) {
+        let e = self.eng.borrow();
+        assert!(e.composers.keys().any(|id| e.tries_again(*id)));
+        assert!(self.said().is_empty() && e.notices.is_empty(), "{:?}", self.said());
+    }
+
     fn told(&self, line: &str) -> usize {
-        self.eng.borrow().notices.iter().filter(|n| n.starts_with(line)).count()
+        self.said().iter().chain(&self.eng.borrow().notices).filter(|n| n.starts_with(line)).count()
     }
 
     /// Fini ended without its quit hook.
@@ -518,6 +526,39 @@ fn cmp_10_once_the_version_can_be_read_it_comes_as_usual() {
     r.ended();
 }
 
+/// Discarded offline, then a quit, and the phone changes the draft meanwhile:
+/// the next start still says which one stays. With and without the subject in
+/// the file.
+#[test]
+fn cmp_10_a_draft_that_stays_is_named_after_a_quit() {
+    for known in [true, false] {
+        let w = world();
+        let mut r = w.start(true);
+        let win = write(&w, &mut r, What::InGmail);
+        r.command(win, "fini.compose.save", None);
+        r.settle(&w);
+        w.gmail.go_offline();
+        r.command(win, "fini.compose.discard", None);
+        r.settle(&w);
+        r.quit();
+        if !known {
+            let text = std::fs::read_to_string(w.file()).unwrap();
+            let older = text.replacen("\"subject\":\"Plans\"", "\"unknown\":0", 1);
+            assert_ne!(text, older);
+            std::fs::write(w.file(), older).unwrap();
+        }
+        w.online();
+        w.on_phone(plain("From the phone"));
+        let before = w.drafts();
+        let mut r = w.start(false);
+        r.wait(&w, 100);
+        assert_eq!(w.drafts(), before, "{known}");
+        assert_eq!(r.said(), known.then(|| stays("Plans", Why::Discarded)).into_iter().collect::<Vec<_>>());
+        assert!(!r.eng.borrow().busy(), "{known}");
+        r.ended();
+    }
+}
+
 #[test]
 fn cmp_10_a_delete_leaves_a_version_that_cannot_be_read() {
     let w = world();
@@ -528,7 +569,7 @@ fn cmp_10_a_delete_leaves_a_version_that_cannot_be_read() {
     r.command(win, "fini.compose.discard", None);
     r.wait(&w, 100);
     assert_eq!(w.drafts(), before);
-    assert_eq!(r.told(fini_app::compose::elsewhere::DISCARDED), 1);
+    assert_eq!(r.told(&stays("Plans", Why::Discarded)), 1);
     assert!(!r.eng.borrow().busy(), "it is not asked again");
     r.ended();
 }
@@ -671,7 +712,7 @@ fn cmp_09_a_save_whose_work_fails_is_tried_again_after_an_edit() {
             r.wait(&w, 200);
             assert_eq!(t.count("write") - from, 1, "{what:?} {after}: one try");
             assert_eq!(w.drafts().len(), (had + usize::from(after)).min(1));
-            assert_eq!(r.told("Draft not saved"), 1);
+            assert!(r.said().is_empty(), "{:?}", r.said());
             assert!(r.with(TEXT).dirty() && !r.with(TEXT).saving);
 
             // An edit is one more try, and says nothing new.
@@ -680,7 +721,7 @@ fn cmp_09_a_save_whose_work_fails_is_tried_again_after_an_edit() {
             r.wait(&w, 200);
             assert_eq!(t.count("write") - from, 2, "{what:?} {after}");
             assert_eq!(w.drafts().len(), (had + usize::from(after)).min(1));
-            assert_eq!(r.told("Draft not saved"), 1);
+            assert!(r.said().is_empty(), "{:?}", r.said());
             // So is Save.
             r.command(win, "fini.compose.save", None);
             r.wait(&w, 20);
@@ -696,14 +737,14 @@ fn cmp_09_a_save_whose_work_fails_is_tried_again_after_an_edit() {
             assert!(!r.with(TEXT).dirty());
             assert_eq!((w.drafts().len(), w.has(&format!("{TEXT}!"))), (1, 1), "{what:?} {after}: one draft");
 
-            // After a save that worked, the next that fails is said again.
+            // After a save that worked, the next that fails keeps the text too.
             let win = r.windows(WindowKind::Compose)[0].1;
-            for n in 1..=2 {
+            for _ in 0..2 {
                 t.fail(&[("write", after)]);
                 r.type_text(win, "?");
                 r.reach();
                 r.wait(&w, 20);
-                assert_eq!(r.told("Draft not saved"), n);
+                assert!(r.with(TEXT).dirty() && r.said().is_empty(), "{:?}", r.said());
                 t.fail(&[]);
                 r.type_text(win, "?");
                 r.reach();
@@ -733,7 +774,7 @@ fn cmp_10_a_call_whose_work_fails_is_not_repeated_at_every_tick() {
     let names = t.count("send_as");
     r.wait(&w, 200);
     assert!((2..=4).contains(&t.count("delete")), "{}", t.count("delete"));
-    assert_eq!(r.told(fini_app::compose::elsewhere::NOT_DELETED), 1);
+    assert!(r.said().is_empty(), "{:?}", r.said());
     assert_eq!(t.count("list_drafts") - lists, 1, "until the next sync");
     let accounts = r.eng.borrow().backends.len();
     assert_eq!(t.count("send_as") - names, accounts, "until the next start");
@@ -806,7 +847,7 @@ fn cmp_10_two_texts_that_cannot_be_read_are_not_the_same() {
     r.wait(&w, 6);
     assert_eq!(w.send.sent().len(), 1);
     assert_eq!(w.drafts(), theirs, "the phone's version stays");
-    assert_eq!(r.told(fini_app::compose::elsewhere::SENT), 1);
+    assert_eq!(r.told(&stays("Plans", Why::Sent)), 1);
     r.ended();
 }
 

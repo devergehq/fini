@@ -847,7 +847,7 @@ async fn sec_29_a_message_nobody_can_answer_for_is_said_until_it_is_read() {
     s.finish(&start, &s.e.connector).await;
     let mut w = WindowModel::new(start.shared.clone(), WindowKind::Viewer);
     assert!(w.banners().iter().any(|b| b.text == LINE), "on screen");
-    w.click_banner();
+    w.click_banner(LINE);
     leaving::settle(&start.hub, &start.shared);
     start.shared.borrow().settings.save(&s.dir()).unwrap();
     s.all_gone("read");

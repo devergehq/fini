@@ -661,7 +661,7 @@ fn win_17_auth_expired_row_and_banner() {
     assert!(m.sidebar().iter().any(|(l, _)| l == "DEV"));
     let b = m.banners().into_iter().find(|b| b.account == Some(AccountId::new("acme"))).unwrap();
     assert!(b.critical);
-    m.click_banner();
+    m.click_banner(&b.text);
     keys(&mut m, "enter");
     assert!(m.requests.contains(&Request::OAuth(AccountId::new("acme"))));
 }

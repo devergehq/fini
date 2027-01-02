@@ -3,6 +3,7 @@
 //! A draft Gmail has stays in Gmail.
 
 use super::composer::ComposerId;
+use super::elsewhere::named;
 use super::engine::{ComposeEngine, Done, Job, UNREACHED};
 use super::outbox_write::SAVE_WAIT;
 use super::store::{SendState, StoredSend};
@@ -68,9 +69,8 @@ impl ComposeEngine {
         self.left.insert(account.clone());
 
         let gone: Vec<String> = self.sends.iter().filter(|s| self.stoppable(s, account)).map(|s| s.key.clone()).collect();
-        if self.sends.iter().any(|s| s.unsure_since_ms.is_some() && gone.contains(&s.key)) {
-            self.notices.push(NOT_CONFIRMED.into());
-        }
+        let unsure = self.sends.iter().filter(|s| s.unsure_since_ms.is_some() && gone.contains(&s.key));
+        self.notices.extend(unsure.map(|s| not_confirmed(&named(&s.snapshot.subject))));
         self.sends.retain(|s| !gone.contains(&s.key));
         for k in &gone {
             self.aside.remove(k);
@@ -159,8 +159,11 @@ impl ComposeEngine {
                 let retried = self.sends.iter().any(|s| s.key == key && s.attempts > 1);
                 let sure = never_sent(&e, retried);
                 tracing::warn!(key = %key, sure, "send: failed after its account was removed; deleted");
+                if let Some(s) = self.sends.iter().find(|s| s.key == key) {
+                    let x = named(&s.snapshot.subject);
+                    self.notices.push(if sure { not_sent(&x) } else { not_confirmed(&x) });
+                }
                 self.sends.retain(|s| s.key != key);
-                self.notices.push(if sure { NOT_SENT } else { NOT_CONFIRMED }.into());
                 self.persist();
                 self.quit_if_sent();
                 None
@@ -193,5 +196,9 @@ fn never_sent(e: &SendError, retried: bool) -> bool {
 }
 
 const NOT_OPENED: &str = "The draft was not opened: its account was removed.";
-const NOT_SENT: &str = "A message was not sent before its account was removed. It was deleted with the account.";
-const NOT_CONFIRMED: &str = "Fini could not confirm that a message was sent before its account was removed. Check Sent in Gmail.";
+fn not_sent(x: &str) -> String {
+    format!("“{x}” wasn't sent before its account was removed. Fini deleted it with the account.")
+}
+fn not_confirmed(x: &str) -> String {
+    format!("“{x}” may have been sent before its account was removed. Check Sent in Gmail.")
+}

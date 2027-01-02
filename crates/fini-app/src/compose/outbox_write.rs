@@ -39,7 +39,7 @@ pub(super) struct Writer {
     /// A draft that is a message now is to leave the file of kept drafts.
     pub(super) unkept: bool,
     /// Drafts in Gmail that go once their message is in a file.
-    drops: Vec<(Was, AccountId, ProviderDraft)>,
+    drops: Vec<(Was, AccountId, ProviderDraft, String)>,
 }
 
 /// How long a message's toast waits for the file (D236).
@@ -320,8 +320,8 @@ impl ComposeEngine {
         self.follow_outbox();
         let (stay, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.outbox.drops).into_iter().partition(|(was, ..)| self.unsaved_message(was));
         self.outbox.drops = stay;
-        for (_, account, d) in gone {
-            self.drop_draft(account, d, Why::Sent);
+        for (_, account, d, subject) in gone {
+            self.drop_draft(account, d, Why::Sent, Some(subject));
         }
         self.jobs.extend(go.into_iter().map(|(_, j)| j));
         self.nothing_to_ask();
@@ -432,16 +432,17 @@ impl ComposeEngine {
     /// A draft that Gmail made for a message: it goes, but not before a file
     /// has the message.
     pub(super) fn drop_once_filed(&mut self, composer: ComposerId, account: AccountId, d: ProviderDraft) {
-        let was = self.sends.iter().find(|s| self.held.get(&s.key).is_some_and(|c| c.id == composer)).and_then(|s| s.was.clone());
+        let of = self.sends.iter().find(|s| self.held.get(&s.key).is_some_and(|c| c.id == composer));
+        let (was, subject) = (of.and_then(|s| s.was.clone()), of.map(|s| s.snapshot.subject.clone()));
         match was.filter(|w| self.nowhere(w)) {
-            Some(was) => self.outbox.drops.push((was, account, d)),
-            None => self.drop_draft(account, d, Why::Sent),
+            Some(was) => self.outbox.drops.push((was, account, d, subject.unwrap_or_default())),
+            None => self.drop_draft(account, d, Why::Sent, subject),
         }
     }
 
     /// Nothing of a removed account waits for a write.
     pub(super) fn outbox_left(&mut self, account: &AccountId) {
         self.outbox.to_go.retain(|(_, j)| !matches!(j, Job::Send { account: a, .. } if a == account));
-        self.outbox.drops.retain(|(_, a, _)| a != account);
+        self.outbox.drops.retain(|(_, a, ..)| a != account);
     }
 }

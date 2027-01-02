@@ -94,7 +94,7 @@ fn cmp_09_every_kind_of_failure_waits_and_makes_one_draft() {
             let (w, t, mut r, _) = failed(what, how);
             let at = go(&w, &t, &mut r, 200, 500);
             assert_eq!(at, [30_000, 90_000], "{how:?} {what:?}");
-            assert_eq!(r.told("Draft not saved"), 1, "it is said once");
+            r.says_it_in_its_window();
             well(&w, &t, how);
             assert_eq!(go(&w, &t, &mut r, 260, 500), [110_000]);
             saved(&w, &r);
@@ -104,7 +104,7 @@ fn cmp_09_every_kind_of_failure_waits_and_makes_one_draft() {
             r.type_text(win, "!");
             r.reach();
             assert_eq!(go(&w, &t, &mut r, 100, 500), [2_000, 32_000], "{how:?} {what:?}");
-            assert_eq!(r.told("Draft not saved"), 2);
+            r.says_it_in_its_window();
             r.ended();
         }
     }
@@ -393,11 +393,10 @@ fn cmp_13_a_failure_in_the_old_account_does_not_hold_the_new_one() {
         w.rt.block_on(results.run(f)).unwrap();
     }
     r.eng.borrow_mut().set_from(id, &to);
-    let told = r.told("Draft not saved");
     while let Some(done) = results.take() {
         r.eng.borrow_mut().apply(done);
     }
-    assert_eq!(r.told("Draft not saved"), told);
+    assert!(r.said().is_empty(), "{:?}", r.said());
     // The first wait in the new account is a first one.
     assert_eq!(go(&w, &t, &mut r, 100, 500), [2_000, 32_000]);
     w.online();
@@ -449,7 +448,6 @@ fn cmp_10_the_other_version_begins_without_a_wait() {
     r.type_text(win, "!");
     r.reach();
     go(&w, &t, &mut r, 100, 5_000);
-    let told = r.told("Draft not saved");
     r.command(win, "fini.compose.use_other", None);
     well(&w, &t, Fails::Busy);
     go(&w, &t, &mut r, 100, 500);
@@ -457,7 +455,7 @@ fn cmp_10_the_other_version_begins_without_a_wait() {
     r.type_text(win, "?");
     r.reach();
     assert_eq!(go(&w, &t, &mut r, 100, 500), [2_000, 32_000]);
-    assert_eq!(r.told("Draft not saved"), told + 1);
+    r.says_it_in_its_window();
     r.ended();
 }
 
