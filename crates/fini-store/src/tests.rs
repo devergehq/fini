@@ -164,6 +164,8 @@ fn refused(r: Result<Store, StoreError>) -> String {
 }
 
 const NO_KEY: &str = "the key of fini.db is missing";
+/// The secret store contradicts itself: that is never a missing key (D270).
+const DISAGREES: &str = "store key: secret store error: it has the key of fini.db and does not give it";
 
 /// REQ-SEC-05: beside a store no key is made. Each start looks for the store's
 /// own again, and opens it once it is there.
@@ -192,7 +194,7 @@ fn sec_05_a_key_is_never_replaced() {
     drop(s);
     let key = root_key(&e);
     let secrets = SaysNone::times(1, &e.secrets);
-    assert_eq!(refused(Store::open(e.paths.clone(), &secrets)), NO_KEY);
+    assert_eq!(refused(Store::open(e.paths.clone(), &secrets)), DISAGREES);
     assert_eq!(root_key(&e), key);
     drop(Store::open(e.paths.clone(), &secrets).unwrap());
 
@@ -203,9 +205,91 @@ fn sec_05_a_key_is_never_replaced() {
     drop(Store::open(e.paths.clone(), &*e.secrets).unwrap());
     std::fs::remove_dir_all(&e.paths.data_dir).unwrap();
     // It is not: no store is made with a key that nobody keeps.
-    assert_eq!(refused(Store::open(e.paths.clone(), &SaysNone::times(2, &e.secrets))), NO_KEY);
+    assert_eq!(refused(Store::open(e.paths.clone(), &SaysNone::times(2, &e.secrets))), DISAGREES);
     assert_eq!(root_key(&e), key);
     assert!(!e.paths.db().exists());
+}
+
+/// What a `SecretStore` was asked, in order, and what it fails at.
+struct Asked {
+    real: Arc<MemorySecretStore>,
+    asked: std::sync::Mutex<Vec<&'static str>>,
+    fails: Option<&'static str>,
+}
+
+impl Asked {
+    fn of(real: &Arc<MemorySecretStore>, fails: Option<&'static str>) -> Asked {
+        Asked { real: real.clone(), asked: Default::default(), fails }
+    }
+    fn ask(&self, what: &'static str) -> Result<(), SecretStoreError> {
+        self.asked.lock().unwrap().push(what);
+        if self.fails == Some(what) { Err(SecretStoreError::Platform("keychain locked".into())) } else { Ok(()) }
+    }
+    fn take(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+impl SecretStore for Asked {
+    fn get(&self, key: &SecretKey) -> Result<Option<SecretValue>, SecretStoreError> {
+        self.ask("get")?;
+        self.real.get(key)
+    }
+    fn put(&self, key: &SecretKey, value: &SecretValue) -> Result<(), SecretStoreError> {
+        self.ask("put")?;
+        self.real.put(key, value)
+    }
+    fn add(&self, key: &SecretKey, value: &SecretValue) -> Result<bool, SecretStoreError> {
+        self.ask("add")?;
+        self.real.add(key, value)
+    }
+    fn delete(&self, key: &SecretKey) -> Result<bool, SecretStoreError> {
+        self.ask("delete")?;
+        self.real.delete(key)
+    }
+    fn keys(&self) -> Result<Vec<SecretKey>, SecretStoreError> {
+        self.ask("keys")?;
+        self.real.keys()
+    }
+}
+
+/// REQ-SEC-05: a new store gets its key with one look and one key made, and a
+/// start that finds the key asks nothing more (D270).
+#[test]
+fn sec_05_a_start_asks_no_more_than_it_needs() {
+    let e = env();
+    let secrets = Asked::of(&e.secrets, None);
+    drop(Store::open(e.paths.clone(), &secrets).unwrap());
+    assert_eq!(secrets.take(), ["get", "add"], "a new store");
+    let key = root_key(&e);
+    drop(Store::open(e.paths.clone(), &secrets).unwrap());
+    assert_eq!(secrets.take(), ["get"], "the key is there");
+    assert_eq!(root_key(&e), key);
+}
+
+/// REQ-SEC-05: the key is missing only when the secret store says so twice, in
+/// two ways. One that is locked, at either question, has not said so (D270).
+#[test]
+fn sec_05_a_key_is_missing_only_when_that_is_said_twice() {
+    for (gone, fails, says, asked) in [
+        (true, None, NO_KEY, &["get", "keys"][..]),
+        (true, Some("get"), "store key: secret store error: keychain locked", &["get"]),
+        (true, Some("keys"), "store key: secret store error: keychain locked", &["get", "keys"]),
+        (false, Some("get"), "store key: secret store error: keychain locked", &["get"]),
+    ] {
+        let (e, s) = seeded();
+        drop(s);
+        // Another item of Fini's is no sign of this one.
+        e.secrets.put(&SecretKey::new(SecretKind::McpClientToken).named("other"), &SecretValue::from("x")).unwrap();
+        if gone {
+            e.secrets.delete(&SecretKey::cache_root()).unwrap();
+        }
+        let (key, n, file) = (root_key(&e), e.secrets.len(), std::fs::read(e.paths.db()).unwrap());
+        let secrets = Asked::of(&e.secrets, fails);
+        assert_eq!(refused(Store::open(e.paths.clone(), &secrets)), says, "{gone} {fails:?}");
+        assert_eq!(secrets.take(), asked, "{gone} {fails:?}");
+        assert_eq!((root_key(&e), e.secrets.len(), std::fs::read(e.paths.db()).unwrap()), (key, n, file), "{gone} {fails:?}: nothing changed");
+    }
 }
 
 /// REQ-SEC-05: an empty `fini.db` holds nothing that an older key sealed.

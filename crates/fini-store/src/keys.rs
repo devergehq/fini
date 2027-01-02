@@ -10,7 +10,7 @@
 
 use crate::StoreError;
 use hkdf::Hkdf;
-use fini_core::secret::{SecretKey, SecretStore, SecretValue};
+use fini_core::secret::{SecretKey, SecretStore, SecretStoreError, SecretValue};
 use sha2::Sha256;
 use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -23,6 +23,21 @@ fn holds_something(db: &Path) -> Result<bool, StoreError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `secrets` said that it has no `key`, and there is a store. Only a second
+/// answer, to another question, makes that true: the person may start again
+/// without the store because of it. Any doubt is the secret store's (D270).
+fn not_found(secrets: &dyn SecretStore, key: &SecretKey) -> StoreError {
+    match secrets.keys() {
+        Ok(all) if all.contains(key) => disagrees(),
+        Ok(_) => StoreError::KeyMissing,
+        Err(e) => e.into(),
+    }
+}
+
+fn disagrees() -> StoreError {
+    SecretStoreError::Platform("it has the key of fini.db and does not give it".into()).into()
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -46,14 +61,14 @@ impl StoreKeys {
         let key = SecretKey::cache_root();
         let root = match secrets.get(&key)? {
             Some(v) => v,
-            None if holds_something(db)? => return Err(StoreError::KeyMissing),
+            None if holds_something(db)? => return Err(not_found(secrets, &key)),
             None => {
                 let mut bytes = [0u8; 32];
                 getrandom::fill(&mut bytes).map_err(|e| StoreError::Random(e.to_string()))?;
                 let v = SecretValue::new(bytes.to_vec());
                 bytes.zeroize();
                 // There is one after all: that one, or none.
-                if secrets.add(&key, &v)? { v } else { secrets.get(&key)?.ok_or(StoreError::KeyMissing)? }
+                if secrets.add(&key, &v)? { v } else { secrets.get(&key)?.ok_or_else(disagrees)? }
             }
         };
         if root.len() != 32 {
