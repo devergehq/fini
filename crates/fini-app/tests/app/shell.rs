@@ -350,7 +350,7 @@ fn win_sidebar_account_rows_show_the_account_name() {
     use fini_app::state::fixture::Builder;
     let mut mb = Builder::default()
         .account("me", "ME", "pat@gmail.com")
-        .account("dev", "DEV", "patrick.dorival@deverge.com.au")
+        .account("dev", "DEV", "sam.sample@deverge.example")
         .account("me2", "ME2", "pat.two@gmail.com")
         .build();
     // The names Settings shows them by: what onboarding stored before D158 (the

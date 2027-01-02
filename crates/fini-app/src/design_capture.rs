@@ -134,7 +134,7 @@ pub fn mail(scene: &str) -> OfflineMail {
         ("client", "t-sam", "Sam Okafor", "sam@client.example", "Re: Sprint 12 scope — one change on payments", "Thanks for the breakdown. Can we move the refund flow into the next sprint?", 29, true),
         ("personal", "t-mia", "Mia Chen", "mia@personal-friends.example", "Dinner Saturday?", "We could do the new place on Brunswick St, 7pm works for us.", 46, false),
         ("deverge", "t-xero", "Xero", "messaging@xero.example", "BAS for Oct–Dec is ready to lodge", "Your activity statement has been prepared and is ready for review.", 81, false),
-        ("client", "t-github", "GitHub", "notifications@github.example", "[tc-portal] Review requested on #9512", "Patrick, you have been requested to review: Refactor billing adjustments.", 60 * 24, false),
+        ("client", "t-github", "GitHub", "notifications@github.example", "[shop-site] Review requested on #2048", "Patrick, you have been requested to review: Simplify delivery time slots.", 60 * 24, false),
         ("deverge", "t-aws", "AWS Billing", "billing@aws.example", "Your invoice for November is available", "Total due: USD 412.88. View the invoice in the Billing and Cost Management console.", 60 * 24 + 30, false),
     ];
     for (acct, th, name, email, subject, body, mins, unread) in rows {
@@ -180,11 +180,11 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             v.push(l);
         }
         "reader-header" => {
-            // The From Row in a narrow pane (Patrick's GitHub run-failed mail):
+            // The From Row in a narrow pane (a run-failed notification):
             // long From and To, and a Reply-To on another domain.
-            let mut l = letter("client", "t-run-failed", ("Release Robot", "notifications@builds.vendor.example"), "[Acme-Corp/customer-portal] Run failed: Nightly full test suite", 0, Important, m);
+            let mut l = letter("client", "t-run-failed", ("Release Robot", "notifications@builds.vendor.example"), "[Acme-Corp/community-board] Run failed: Weekly link checker run", 0, Important, m);
             l.raw = Some(
-                "From: Release Robot <notifications@builds.vendor.example>\r\nTo: \"Acme-Corp/customer-portal\" <customer-portal@noreply.builds.vendor.example>\r\nReply-To: Acme-Corp/customer-portal <customer-portal@noreply.other-domain.example>\r\nSubject: [Acme-Corp/customer-portal] Run failed: Nightly full test suite\r\nDate: Fri, 11 Dec 2026 09:41:00 +1100\r\nMessage-ID: <run-failed@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe nightly full test suite failed on dev.\r\n"
+                "From: Release Robot <notifications@builds.vendor.example>\r\nTo: \"Acme-Corp/community-board\" <community-board@noreply.builds.vendor.example>\r\nReply-To: Acme-Corp/community-board <community-board@noreply.other-domain.example>\r\nSubject: [Acme-Corp/community-board] Run failed: Weekly link checker run\r\nDate: Fri, 11 Dec 2026 09:41:00 +1100\r\nMessage-ID: <run-failed@fixture.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe weekly link checker run failed on dev.\r\n"
                     .as_bytes()
                     .to_vec(),
             );
@@ -215,20 +215,20 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
             // comment a narrow pane squashed to a few characters a line (D176).
             let gh = include_str!("../../fini-render/tests/fixtures/github-comment-table.html");
             let from = ("octo-reviewer[bot]", "notifications@github.example");
-            let mut l = letter("client", "t-gh-table", from, "Re: [example/price-book] Record a client's acceptance (PR #69)", 0, Important, m);
-            l.raw = Some(html_raw(from, "Re: [example/price-book] Record a client's acceptance (PR #69)", gh, "gh-table"));
+            let mut l = letter("client", "t-gh-table", from, "Re: [example/book-store] Update a page's header photo (PR #42)", 0, Important, m);
+            l.raw = Some(html_raw(from, "Re: [example/book-store] Update a page's header photo (PR #42)", gh, "gh-table"));
             v.push(l);
         }
         "dogfood-reader" => {
-            // The real-app run for D166 and D167: unstyled GitHub mail as in
-            // Patrick's 26.png, and a newsletter whose images come from a
-            // loopback server (`FINI_FIXTURE_IMAGES`, default
-            // http://127.0.0.1:8765), never the internet.
+            // The real-app run for D166 and D167: unstyled GitHub mail, and a
+            // newsletter whose images come from a loopback server
+            // (`FINI_FIXTURE_IMAGES`, default http://127.0.0.1:8765), never
+            // the internet.
             let gh = include_str!("../../fini-render/tests/fixtures/github-notification.html");
             m.memory.push(("client".into(), "notifications@github.example".into(), Important));
             for (n, mins) in [(1, 30), (2, 20), (3, 10)] {
-                let mut l = Letter::new("client", "t-gh-notif", &format!("t-gh-notif-{n}"), ("Vishal Pal", "notifications@github.example"), "Re: [example/portal] TMC-180 new (PR #9586)", t(mins));
-                l.raw = Some(html_raw(("Vishal Pal", "notifications@github.example"), "Re: [example/portal] TMC-180 new (PR #9586)", gh, &format!("gh-{n}")));
+                let mut l = Letter::new("client", "t-gh-notif", &format!("t-gh-notif-{n}"), ("Robin Lowe", "notifications@github.example"), "Re: [example/garden] ABC-123 new (PR #1234)", t(mins));
+                l.raw = Some(html_raw(("Robin Lowe", "notifications@github.example"), "Re: [example/garden] ABC-123 new (PR #1234)", gh, &format!("gh-{n}")));
                 l.unread = n == 3;
                 v.push(l);
             }
@@ -264,10 +264,10 @@ fn scene_mail(scene: &str, v: &mut Vec<Letter>, m: &mut OfflineMail) {
         }
         "notifications" => {
             let rows: &[(&str, &str, &str, &str, &str, &str, i64)] = &[
-                ("client", "t-gh-review", "GitHub", "review@github.example", "Review requested: tc-portal #9512", "You were requested by a teammate · 3 files", 11),
-                ("deverge", "t-vercel", "Vercel", "notifications@vercel.example", "Deploy failed: pn-website production", "Build error in app/layout.tsx", 39),
+                ("client", "t-gh-review", "GitHub", "review@github.example", "Review requested: shop-site #2048", "You were requested by a teammate · 3 files", 11),
+                ("deverge", "t-vercel", "Vercel", "notifications@vercel.example", "Deploy failed: my-website production", "Build error in app/layout.tsx", 39),
                 ("deverge", "t-aws-inv", "AWS Billing", "invoices@aws.example", "November invoice available — USD 412.88", "", 90),
-                ("client", "t-gh-ci", "GitHub", "ci@github.example", "[tc-portal] CI passed on dev", "", 103),
+                ("client", "t-gh-ci", "GitHub", "ci@github.example", "[shop-site] CI passed on dev", "", 103),
                 ("personal", "t-linear-d", "Linear", "assigned@linear.example", "3 issues assigned to you this week", "", 121),
                 ("deverge", "t-sentry", "Sentry", "alerts@sentry.example", "New issue: TypeError in checkout.ts", "12 events · 4 users", 166),
             ];

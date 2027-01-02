@@ -1159,7 +1159,7 @@ fn rdr_37_shots_reader_selection_tints_only_the_text() {
             let selected = render_with(&name, "reader-table", dark, "main", w, 1000., || {
                 let state = fini_app::reader::states().last().cloned().unwrap();
                 state.borrow_mut().select_message();
-                assert!(state.borrow().selection.as_ref().is_some_and(|s| s.contains("Thanks. Noted")));
+                assert!(state.borrow().selection.as_ref().is_some_and(|s| s.contains("Lovely. Tried")));
             });
             let out = root().join("target/design-diff/shots");
             std::fs::create_dir_all(&out).unwrap();
