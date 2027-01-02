@@ -2469,6 +2469,44 @@ fn stale_echo(g: &FakeGmail, id: &str, label: &str) {
     s.history.push((h, Change::LabelsRemoved { provider_message_id: id.into(), mailbox_ids: vec![label.into()] }));
 }
 
+/// A change that went out between two polls holds against the first answer of the next
+/// one, however long that is after the send, and no longer (REQ-TRI-24, D246).
+#[test]
+fn tri_24_a_change_sent_before_the_poll_outlasts_a_stale_answer() {
+    let _shared = timing_shared();
+    let mut world = World::new(&[("dev", "DEV")]);
+    world.deliver("dev", "a", MailClass::Important);
+    world.tick();
+    world.tick();
+    let hub = world.hub();
+    let mut w = viewer(&hub);
+    put_cursor_on(&mut w, "th-a");
+    assert!(w.run("fini.trash"));
+    // Second by second, to just before the poll.
+    let second = |world: &mut World| {
+        world.clock.advance(1_000);
+        let now = world.clock_ms();
+        world.rt.block_on(world.integ.tick(now));
+    };
+    for _ in 0..3 {
+        second(&mut world);
+    }
+    assert_eq!(ops_adding(world.gmail("dev"), "a", "TRASH"), 1, "sent before the poll");
+    for _ in 0..20 {
+        second(&mut world);
+    }
+    stale_echo(world.gmail("dev"), "a", "TRASH");
+    let gone = |hub: &Arc<Hub>| !row_ids(&viewer(hub)).contains(&"th-a".to_string());
+    world.tick();
+    assert!(gone(&hub), "a stale answer does not bring it back");
+    // It stays that way at Gmail: somebody took it out of the Trash.
+    for _ in 0..=fini_app::integration::engine::STALE_ECHO_SYNCS {
+        second(&mut world);
+    }
+    assert!(!gone(&hub), "Gmail's own state wins in the end");
+    integration::runtime::uninstall();
+}
+
 /// Delete (`fini.trash`) moves the thread to Gmail's Trash (REQ-TRI-24): it
 /// leaves the list at once, one change is queued, Gmail gets it at the next
 /// sync, and a sync that still reports the old Inbox label does not bring it
@@ -7880,6 +7918,76 @@ fn prv_12_slow_accounts_do_not_add_up_in_every_round() {
     w.tick();
     assert!(slow.iter().all(|a| w.is_back(a)));
     assert!(w.waits_for("a"), "in order again: waited for as before");
+}
+
+impl World {
+    /// The app's loop a second later: nothing is due but what was pressed.
+    fn second(&mut self) {
+        self.clock.advance(1_000);
+        let now = self.clock_ms();
+        self.rt.block_on(self.integ.tick(now));
+    }
+
+    /// Star or unstar, and the two seconds in which that is sent. Nothing is asked.
+    fn pressed_and_sent(&mut self, account: &str) {
+        let n = |w: &World| (w.gmail(account).accepted.lock().unwrap().len(), w.gmail(account).asked.load(Ordering::SeqCst));
+        let (sent, asked) = n(self);
+        self.star(account);
+        self.second();
+        self.second();
+        self.rt.block_on(async { tokio::time::sleep(SHORT * 2).await });
+        self.second();
+        assert_eq!(n(self), (sent + 1, asked), "{account}");
+        assert!(self.is_back(account));
+    }
+}
+
+/// A change that is sent right after the press asks for no mail: a quick one says nothing
+/// about a slow server (D246). One that takes long makes the account a slow one.
+#[test]
+fn tri_24_a_quick_send_does_not_make_a_slow_account_quick() {
+    let mut w = dev_and_me();
+    let is_waited_for = |w: &mut World| {
+        w.silent("dev", true);
+        let took = w.timed_tick();
+        w.silent("dev", false);
+        w.meanwhile();
+        w.second();
+        took >= SHORT
+    };
+    assert!(is_waited_for(&mut w), "set-up: the first time");
+    // Its silence was no longer than that one wait: long all the same.
+    w.pressed_and_sent("dev");
+    assert!(!is_waited_for(&mut w), "a quick send in between");
+    assert!(w.waits_for("me"), "set-up: a quick one");
+    w.gmail("me").latency_ms.store(2 * SHORT.as_millis() as usize, Ordering::SeqCst);
+    w.pressed_and_sent("me");
+    w.gmail("me").latency_ms.store(0, Ordering::SeqCst);
+    assert!(!w.waits_for("me"), "its send took long");
+}
+
+/// What is pressed while an account is away goes out about a second after it is back.
+#[test]
+fn tri_24_a_press_for_an_account_that_is_away_is_sent_when_it_is_back() {
+    let mut w = dev_and_me();
+    w.silent("dev", true);
+    w.tick();
+    assert!(!w.is_back("dev"));
+    w.star("dev");
+    for _ in 0..5 {
+        w.second();
+    }
+    let has = |w: &World| w.gmail("dev").label_names("dev-0").contains("STARRED");
+    w.silent("dev", false);
+    w.meanwhile();
+    w.second();
+    w.meanwhile();
+    assert!(!has(&w), "handed over when it is back");
+    let asked = w.gmail("dev").asked.load(Ordering::SeqCst);
+    w.second();
+    w.meanwhile();
+    assert!(has(&w), "a second later");
+    assert_eq!(w.gmail("dev").asked.load(Ordering::SeqCst), asked, "no question for mail");
 }
 
 /// The sign-in page of one account may stay open as long as the person likes. The time

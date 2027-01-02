@@ -585,7 +585,11 @@ impl Linked {
     /// (D242). An error: the outbox does not have it.
     fn queue_batch(&mut self, b: &Batch) -> Result<(), String> {
         let number = serde_json::to_vec(&b.number).expect("serialisable");
-        self.queue_with(&b.ids, &b.add, &b.remove, |sync, op| sync.apply_local_with(op, super::waiting::TAKEN_KEY, &number))
+        self.queue_with(&b.ids, &b.add, &b.remove, |sync, op| sync.apply_local_with(op, super::waiting::TAKEN_KEY, &number))?;
+        if b.pressed {
+            self.sync.send_soon();
+        }
+        Ok(())
     }
 
     fn queue_with(&mut self, ids: &[MessageId], add: &BTreeSet<Label>, remove: &BTreeSet<Label>, queue: impl FnOnce(&mut AccountSync, LabelOp) -> Result<u64, String>) -> Result<(), String> {

@@ -53,6 +53,10 @@ pub trait LabelSink {
 /// class out again, so [`OpQueue::to_keep`] leaves it out.
 pub const CLASSIFY: &str = "Classify";
 
+/// What Fini queues by itself: sorting, and snoozed mail that is due. Every other
+/// change is the person's.
+const OWN: [&str; 2] = [CLASSIFY, "Unsnooze"];
+
 /// A waiting batch as it is kept on this Mac (D242): its number, message ids
 /// and label names, nothing of the mail itself.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -76,6 +80,8 @@ pub struct Batch {
     pub remove: BTreeSet<Label>,
     pub attempts: u32,
     pub not_before_ms: i64,
+    /// The person made this change just now: it does not wait for the next round (D246).
+    pub pressed: bool,
 }
 
 /// A queued action: its batches and how to revert it locally.
@@ -193,6 +199,7 @@ impl OpQueue {
                     remove: remove.clone(),
                     attempts: 0,
                     not_before_ms: i64::MIN,
+                    pressed: !OWN.contains(&label),
                 });
             }
         }
@@ -355,7 +362,7 @@ impl OpQueue {
             let op = self.next_op;
             self.next_op += 1;
             let (add, remove) = (labels(&k.add), labels(&k.remove));
-            self.batches.push_front(Batch { op, number: k.number, account: account.clone(), ids: k.ids, add, remove, attempts: 0, not_before_ms: i64::MIN });
+            self.batches.push_front(Batch { op, number: k.number, account: account.clone(), ids: k.ids, add, remove, attempts: 0, not_before_ms: i64::MIN, pressed: false });
             // The mail is not loaded yet: it comes with the change already made.
             self.ops.insert(
                 op,

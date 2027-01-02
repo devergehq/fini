@@ -52,6 +52,11 @@ pub const NEVER_MS: u64 = u64::MAX / 4;
 /// waits, tries again after an error and goes on with what is still to come (D247). One
 /// with nothing to do asks the provider for nothing.
 pub const ROUND_MS: u64 = 30_000;
+/// A press sends the outbox this long after the last one (D246). The app hands a press
+/// over and ticks once a second: a little under a second is the tick after.
+pub const SEND_AFTER_MS: u64 = 900;
+/// However often the person presses, the outbox goes out this long after the first.
+pub const SEND_AT_LATEST_MS: u64 = 4_000;
 /// Send-as refresh interval (REQ-PRV-23).
 pub const SEND_AS_REFRESH_MS: u64 = 24 * 3600 * 1000;
 /// `messages.list` page size while a first sync lists the inbox and recent mail: small,
@@ -224,6 +229,9 @@ pub struct AccountSync {
     names_checked: bool,
     /// When `history.list` is next due while a first sync backfills.
     next_poll_ms: u64,
+    /// When the first and the last change came that [`AccountSync::send_soon`] was told
+    /// of and that is not sent yet.
+    pressed: Option<(u64, u64)>,
     /// The provider took a change, and nothing was read from it since.
     unread_since_send: bool,
     /// This round asked the provider for mail.
@@ -320,6 +328,7 @@ impl AccountSync {
             address: String::new(),
             names_checked: false,
             next_poll_ms: 0,
+            pressed: None,
             local_auth: None,
             poll_ms: DEFAULT_POLL_MS,
             unread_since_send: false,
@@ -607,6 +616,39 @@ impl AccountSync {
         self.next_poll_ms = 0;
     }
 
+    /// The person made a change that is in the outbox now. It goes out with the others
+    /// made shortly after it, without waiting for the next round (D246).
+    pub fn send_soon(&mut self) {
+        let now = self.clock.now_ms();
+        self.pressed = Some((self.pressed.map_or(now, |(first, _)| first), now));
+    }
+
+    /// Only an account in good order sends early: one that is offline, signed out or was
+    /// refused keeps the time it waits.
+    fn sends_now(&self, now: u64) -> bool {
+        let due = self.pressed.is_some_and(|(first, last)| now >= last + SEND_AFTER_MS || now >= first + SEND_AT_LATEST_MS);
+        due && self.status.state == SyncState::Ok
+    }
+
+    /// Sends the outbox between two rounds, and asks for no mail.
+    async fn send(&mut self) {
+        let round = self.next_due_ms;
+        self.progressed = false;
+        match with_priority(Priority::Interactive, self.flush_outbox()).await {
+            // The round finds an outbox that can't be read, and says so (D254).
+            Ok(()) | Err(ProviderError::Unreadable(_)) => {}
+            Err(e) => {
+                self.on_error(e, self.clock.now_ms());
+                if self.status.state == SyncState::Offline {
+                    // The round that was to come does not come later for this.
+                    self.next_due_ms = self.next_due_ms.min(round);
+                }
+            }
+        }
+        self.refresh_pending();
+        self.say_next();
+    }
+
     fn refresh_pending(&mut self) {
         if let Ok(waiting) = self.waiting() {
             self.status.pending = waiting.len();
@@ -755,6 +797,9 @@ impl AccountSync {
         self.delete_gone();
         let now = self.clock.now_ms();
         if now < self.next_due_ms || !self.status.state.allows_network() {
+            if self.sends_now(now) {
+                self.send().await;
+            }
             with_priority(Priority::Backfill, self.look_up_unlisted()).await;
             return false;
         }
@@ -960,6 +1005,7 @@ impl AccountSync {
     /// settled at once, also when the ones after it have to wait; the others stay. Label
     /// operations are idempotent, so asking again after a quit in between is safe.
     async fn flush_outbox(&mut self) -> Result<(), ProviderError> {
+        self.pressed = None;
         let entries = self.waiting()?;
         let (mut accepted, mut refused) = (HashSet::new(), BTreeMap::new());
         let asked = self.ask(&entries, &mut accepted, &mut refused).await;
