@@ -159,6 +159,11 @@ impl PlatformServices for FakePlatform {
         self.log("withdraw_notification").posted.retain(|p| p.id != id);
         Ok(())
     }
+    fn delivered_notifications(&self, then: Box<dyn FnOnce(Vec<crate::DeliveredNotification>) + Send>) -> Result<()> {
+        let posted = self.log("delivered_notifications").posted.iter().map(|n| crate::DeliveredNotification { id: n.id.clone(), note: n.note.clone() }).collect();
+        then(posted);
+        Ok(())
+    }
     fn set_notification_click_handler(&self, handler: NotificationClickHandler) -> Result<()> {
         drop(self.log("set_notification_click_handler"));
         *self.click.lock().unwrap() = Some(handler);

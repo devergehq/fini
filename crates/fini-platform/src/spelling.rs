@@ -149,7 +149,7 @@ mod tests {
             title: "Billing <billing@example.com>".into(),
             subtitle: Some("sam.sample@personal.example".into()),
             body: "Invoice overdue".into(),
-            sound: Some(crate::Sound::Default), actions: vec![] };
+            sound: Some(crate::Sound::Default), actions: vec![], note: None };
         fake.post_notification(&n).unwrap();
         assert_eq!(fake.state.lock().unwrap().posted, vec![n]);
         assert!(fake.click_notification("acct-p/t-42"));

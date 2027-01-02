@@ -5338,13 +5338,12 @@ fn set_15_no_preview_hides_the_mail_and_the_click_still_opens_it(cx: &mut TestAp
     w.integ = integ.with_notifier(Box::new(PlatformNotifier(fake.clone())));
     route_notification_clicks(fake.as_ref(), &w.hub());
     let mut idle = Idle::new(cx, &w.hub());
-    let mut seen = 0;
-    let mut posted = |w: &mut World, id: &str, class| {
+    let posted = |w: &mut World, id: &str, class| {
         w.deliver("dev", id, class);
         w.tick();
         let p = &mut fake.state.lock().unwrap().posted;
         // Only the newest is left there, for the click.
-        let new = p.split_off(std::mem::replace(&mut seen, 1).min(p.len()));
+        let new: Vec<_> = p.iter().filter(|n| n.id.ends_with(&format!("th-{id}"))).cloned().collect();
         assert_eq!(new.len(), 1, "{new:?}");
         *p = new.clone();
         new[0].clone()
@@ -5360,7 +5359,7 @@ fn set_15_no_preview_hides_the_mail_and_the_click_still_opens_it(cx: &mut TestAp
         // The id is not shown; it says which thread the click opens.
         let want = thread_of_notification(&n.id).unwrap();
         assert_eq!(want.thread.as_str(), format!("th-{id}"));
-        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound, actions: vec![] });
+        assert_eq!(n, fini_platform::UserNotification { id: n.id.clone(), title: "New mail".into(), subtitle: Some("DEV".into()), body: String::new(), sound, actions: vec![], note: Some(format!("{id}\u{1f}ui")) });
         idle.view.update(idle.vcx, |v, _| v.model.go(View::Starred));
         assert!(fake.click_notification(&n.id));
         idle.pass();
@@ -5766,8 +5765,9 @@ fn notifications_are_withdrawn_once_each_and_without_holding_the_mail() {
     assert_eq!(*seen.1.lock().unwrap(), vec![("talk".to_string(), true), ("th-z".to_string(), true)]);
 }
 
-/// A notification goes when the message it shows goes to Trash or Spam, here or
-/// elsewhere, and stays for any other; Undo posts nothing (D249).
+/// A notification goes when the message it shows goes to Trash or Spam or is
+/// dealt with, here or elsewhere, and stays for any other; Undo posts nothing
+/// (D249, D267).
 #[test]
 fn tri_42_a_notification_goes_with_the_message_it_shows() {
     let _shared = timing_shared();
@@ -5782,9 +5782,9 @@ fn tri_42_a_notification_goes_with_the_message_it_shows() {
     assert_eq!(shown(&world), ids(&["a", "b", "c", "d"]));
     world.elsewhere("a", &["TRASH"], &["INBOX"]);
     world.elsewhere("b", &["SPAM"], &["INBOX"]);
-    world.elsewhere("c", &[], &["INBOX", "UNREAD"]);
+    world.elsewhere("c", &["STARRED"], &[]);
     world.tick();
-    assert_eq!(shown(&world), ids(&["c", "d"]), "not one that is Done or read");
+    assert_eq!(shown(&world), ids(&["c", "d"]), "not one that waits");
     let hub = world.hub();
     let mut w = viewer(&hub);
     put_cursor_on(&mut w, "th-d");
@@ -5803,28 +5803,229 @@ fn tri_42_a_notification_goes_with_the_message_it_shows() {
 fn tri_42_mail_put_in_trash_during_its_turn_is_not_announced() {
     use fini_app::integration::engine::Notifier;
     use fini_triage::{NotificationRequest, ThreadKey};
-    #[derive(Clone, Default)]
-    struct Trashing(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<String>>>);
+    #[derive(Clone)]
+    struct Trashing(Arc<Mutex<Option<Arc<Hub>>>>, Arc<Mutex<Vec<String>>>, TriageAction);
     impl Notifier for Trashing {
         fn post(&mut self, n: &NotificationRequest) {
             self.1.lock().unwrap().push(n.message.to_string());
             let other = if n.message.as_str() == "a" { "b" } else { "a" };
             let k = ThreadKey { account: n.thread.account.clone(), thread: fini_core::ids::ThreadId::new(format!("th-{other}")) };
             let hub = self.0.lock().unwrap().clone().unwrap();
-            hub.triage.try_lock().expect("free while a notification is posted").act(TriageAction::Trash, &[k], 0);
+            hub.triage.try_lock().expect("free while a notification is posted").act(self.2.clone(), &[k], 0);
         }
         fn withdraw(&mut self, _: &ThreadKey) {}
     }
     let _shared = timing_shared();
-    let mut world = World::connected();
-    let seen = Trashing::default();
-    world.integ = std::mem::replace(&mut world.integ, Integration::new(Triage::with_defaults())).with_notifier(Box::new(seen.clone()));
-    *seen.0.lock().unwrap() = Some(world.hub());
-    world.deliver("dev", "a", MailClass::Important);
-    world.deliver("dev", "b", MailClass::Important);
-    world.tick();
-    assert!(world.listed("a") && world.listed("b"));
-    assert_eq!(seen.1.lock().unwrap().len(), 1, "{:?}", seen.1);
+    for action in [TriageAction::Trash, TriageAction::MarkRead, TriageAction::Done, TriageAction::DoneLabel] {
+        let mut world = World::connected();
+        let seen = Trashing(Default::default(), Default::default(), action.clone());
+        world.integ = std::mem::replace(&mut world.integ, Integration::new(Triage::with_defaults())).with_notifier(Box::new(seen.clone()));
+        *seen.0.lock().unwrap() = Some(world.hub());
+        world.deliver("dev", "a", MailClass::Important);
+        world.deliver("dev", "b", MailClass::Important);
+        world.tick();
+        assert!(world.listed("a") && world.listed("b"));
+        assert_eq!(seen.1.lock().unwrap().len(), 1, "{action:?}: {:?}", seen.1);
+    }
+}
+
+/// The messages whose notification is on the screen: a conversation has one.
+fn announced(w: &World) -> BTreeSet<String> {
+    let last: BTreeMap<_, _> = w.notes.0.lock().unwrap().iter().map(|n| (n.thread.thread.to_string(), n.message.to_string())).collect();
+    last.into_values().collect()
+}
+
+/// Read, marked Done or out of the inbox, here or on another device: its
+/// notification goes, and no other. A star or a label of the person's own
+/// changes nothing (D267).
+#[test]
+fn tri_42_a_notification_goes_once_its_mail_is_dealt_with() {
+    let _shared = timing_shared();
+    let mut w = World::new(&[("me", "ME")]);
+    w.tick();
+    let all = ["read", "done", "label", "both", "moved", "own", "r", "d", "l", "s", "m", "v", "star", "tag", "old", "new"];
+    for id in all.iter().filter(|id| **id != "new") {
+        w.deliver("me", id, MailClass::Important);
+    }
+    w.tick();
+    w.deliver("me", "new", MailClass::Important);
+    w.gmail("me").s.lock().unwrap().messages.get_mut("new").unwrap().thread = "th-old".into();
+    w.tick();
+    let mut left: BTreeSet<String> = all.iter().filter(|id| **id != "old").map(|s| s.to_string()).collect();
+    assert_eq!(announced(&w), left, "a conversation has one, for its newest mail");
+    w.elsewhere("read", &[], &["UNREAD"]);
+    w.elsewhere("done", &[], &["INBOX"]);
+    w.elsewhere("label", &["Fini/Done"], &[]);
+    w.elsewhere("both", &[], &["INBOX", "UNREAD"]);
+    w.elsewhere("moved", &["Clients/Acme"], &["INBOX"]);
+    w.elsewhere("own", &["Clients/Acme"], &[]);
+    w.elsewhere("star", &["STARRED"], &[]);
+    w.elsewhere("old", &[], &["UNREAD", "INBOX"]);
+    w.tick();
+    ["read", "done", "label", "both", "moved"].iter().for_each(|id| drop(left.remove(*id)));
+    assert_eq!(announced(&w), left, "on another device");
+    for (id, action) in [("r", TriageAction::MarkRead), ("d", TriageAction::Done), ("l", TriageAction::DoneLabel), ("s", TriageAction::Snooze { until_ms: i64::MAX }), ("m", TriageAction::Mute), ("v", TriageAction::Move("Clients/Acme".into())), ("star", TriageAction::ToggleStar), ("tag", TriageAction::AddLabel("Clients/Acme".into()))] {
+        w.does(id, action);
+        // Between two polls: nothing was asked of Gmail since.
+        let now = w.clock_ms();
+        w.rt.block_on(w.integ.tick(now));
+        if !["star", "tag"].contains(&id) {
+            left.remove(id);
+        }
+        assert_eq!(announced(&w), left, "{id}, here");
+    }
+    w.does("r", TriageAction::MarkUnread);
+    w.does("d", TriageAction::MoveToInbox);
+    w.tick();
+    assert_eq!(announced(&w), left, "nothing is posted again");
+    // A removed account leaves none.
+    w.integ.remove_account(&AccountId::new("me"));
+    assert!(announced(&w).is_empty());
+}
+
+/// Mail that was read before it came here is not announced. With a rule that
+/// notifies it is, and that notification stays until something changes (D267).
+#[test]
+fn tri_42_mail_that_is_read_already_notifies_only_for_a_rule() {
+    use fini_rules::{Condition, RuleAction, UserRule};
+    let _shared = timing_shared();
+    let mut w = World::new(&[("me", "ME")]);
+    w.tick();
+    let rule = UserRule { class: None, actions: vec![RuleAction::Notify], ..UserRule::class_rule("tell", vec![Condition::From { pattern: "important-ruled@senders.example".into() }], MailClass::Important) };
+    w.hub().triage.lock().unwrap().pipeline.set_rules(&[rule]).unwrap();
+    for id in ["plain", "ruled"] {
+        w.deliver("me", id, MailClass::Important);
+        w.gmail("me").s.lock().unwrap().messages.get_mut(id).unwrap().labels.remove("UNREAD");
+    }
+    for _ in 0..3 {
+        w.tick();
+        assert_eq!(announced(&w), BTreeSet::from(["ruled".to_string()]));
+    }
+    w.elsewhere("ruled", &[], &["INBOX"]);
+    w.tick();
+    assert!(announced(&w).is_empty());
+}
+
+/// Notifications that the system keeps over a quit, as Notification Centre does.
+struct Kept(Arc<fini_platform::fake::FakePlatform>);
+
+impl Kept {
+    fn start(&self, w: &mut World, s: &fini_app::settings::Settings) {
+        let integ = std::mem::replace(&mut w.integ, Integration::new(Triage::with_defaults()));
+        w.integ = integ.with_notifier(Box::new(integration::PlatformNotifier(self.0.clone())));
+        let p: Arc<dyn fini_platform::PlatformServices> = self.0.clone();
+        integration::engine::take_up_notifications(&p, &w.hub(), s);
+    }
+    fn threads(&self) -> BTreeSet<String> {
+        self.0.state.lock().unwrap().posted.iter().map(|n| n.id.replace('\u{1f}', "/")).collect()
+    }
+    /// As a version without notes posted them.
+    fn without_notes(&self, threads: &[&str]) {
+        let p = &mut self.0.state.lock().unwrap().posted;
+        p.iter_mut().filter(|n| threads.iter().any(|t| n.id.ends_with(t))).for_each(|n| n.note = None);
+    }
+    fn post(&self, id: &[&str]) {
+        let n = fini_platform::UserNotification { id: id.join("\u{1f}"), title: "T".into(), subtitle: None, body: String::new(), sound: None, actions: vec![], note: None };
+        fini_platform::PlatformServices::post_notification(self.0.as_ref(), &n).unwrap();
+    }
+}
+
+fn names(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|i| i.to_string()).collect()
+}
+
+/// Fini was closed while mail was read elsewhere. At the next start the
+/// notifications it left are taken up, and go like its own (D267).
+#[test]
+fn tri_42_notifications_of_an_earlier_run_go_too() {
+    let _shared = timing_shared();
+    let (kept, s) = (Kept(Default::default()), settings_owned(Ownership::Mine));
+    let mut w = World::new(&[("me", "ME")]);
+    kept.start(&mut w, &s);
+    w.tick();
+    for id in ["a", "b", "c", "d", "e"] {
+        w.deliver("me", id, MailClass::Important);
+    }
+    w.tick();
+    w.tick();
+    assert_eq!(kept.threads(), names(&["me/th-a", "me/th-b", "me/th-c", "me/th-d", "me/th-e"]));
+    // What is added to each: the message's id and how it stood, nothing else.
+    let notes: BTreeSet<_> = kept.0.state.lock().unwrap().posted.iter().map(|n| n.note.clone().unwrap()).collect();
+    assert_eq!(notes, names(&["a\u{1f}ui", "b\u{1f}ui", "c\u{1f}ui", "d\u{1f}ui", "e\u{1f}ui"]));
+    kept.without_notes(&["th-d", "th-e"]);
+    // An invite's own, of the same mail, a reminder, and an account that is gone.
+    kept.post(&["fini-invite", "me", "th-a", "uid", ""]);
+    kept.post(&["fini-reminder", "me", "m", "1"]);
+    kept.post(&["gone", "th-x"]);
+    w.relaunch();
+    w.elsewhere("a", &[], &["UNREAD"]);
+    w.elsewhere("b", &[], &["INBOX"]);
+    w.elsewhere("d", &[], &["INBOX"]);
+    kept.start(&mut w, &s);
+    let calendar = ["fini-invite/me/th-a/uid/", "fini-reminder/me/m/1"];
+    let with = |ids: &[&str]| names(&[ids, &calendar].concat());
+    assert_eq!(kept.threads(), with(&["me/th-a", "me/th-b", "me/th-c", "me/th-d", "me/th-e"]), "no mail is loaded yet");
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!(kept.threads(), with(&["me/th-c", "me/th-e"]));
+    w.does("c", TriageAction::MarkRead);
+    w.does("e", TriageAction::Done);
+    w.tick();
+    assert_eq!(kept.threads(), with(&[]), "an invite is not answered by reading it");
+}
+
+/// A Settings file that could not be opened says nothing about any account (D267).
+#[test]
+fn tri_42_no_account_counts_as_gone_without_settings() {
+    let _shared = timing_shared();
+    let kept = Kept(Default::default());
+    kept.post(&["gone", "th-x"]);
+    let mut w = World::new(&[("me", "ME")]);
+    kept.start(&mut w, &fini_app::settings::Settings { unopened: true, ..Default::default() });
+    w.tick();
+    assert_eq!(kept.threads(), names(&["gone/th-x"]));
+}
+
+/// Mail that can't be read from the store, or has not loaded, takes no
+/// notification away (D267).
+#[test]
+fn tri_42_mail_that_is_not_here_takes_no_notification_away() {
+    let _shared = timing_shared();
+    let (kept, s) = (Kept(Default::default()), settings_owned(Ownership::Mine));
+    let mut w = World::new(&[("me", "ME")]);
+    kept.start(&mut w, &s);
+    w.tick();
+    // Both of the conversation come at once: the newest is shown.
+    for id in ["a", "t1", "t2"] {
+        w.deliver("me", id, MailClass::Important);
+        if id != "a" {
+            w.gmail("me").s.lock().unwrap().messages.get_mut(id).unwrap().thread = "talk".into();
+        }
+    }
+    w.tick();
+    assert!(kept.0.state.lock().unwrap().posted.iter().any(|n| n.note.as_deref() == Some("t2\u{1f}ui")));
+    w.elsewhere("t1", &[], &["UNREAD", "INBOX"]);
+    w.tick();
+    let both = names(&["me/talk", "me/th-a"]);
+    assert_eq!(kept.threads(), both);
+    kept.without_notes(&["talk", "th-a"]);
+    // One message of the conversation that waits, then the whole list.
+    for fails in [&["msg/t2", "write/t2"][..], &["messages"]] {
+        w.fails(these_fail(fails));
+        w.relaunch();
+        kept.start(&mut w, &s);
+        for _ in 0..3 {
+            w.tick();
+            assert_eq!(kept.threads(), both, "{fails:?}");
+            assert!(!w.listed("t2"), "{fails:?}: it is not here");
+        }
+        w.fails(None);
+    }
+    w.elsewhere("a", &[], &["UNREAD"]);
+    w.elsewhere("t2", &[], &["UNREAD"]);
+    (0..3).for_each(|_| w.tick());
+    assert!(kept.threads().is_empty(), "{:?}", kept.threads());
 }
 
 // ───────────────────────── where an account's labels are kept, changed in Settings (REQ-TRI-47, D207) ─────────────────────────

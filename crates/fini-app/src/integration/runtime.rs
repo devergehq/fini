@@ -276,6 +276,7 @@ pub fn boot(cx: &mut gpui::App, shared: SharedRef, integration: Integration, wri
     ));
     hub.update_badge();
     super::engine::route_notification_clicks(fini_platform::host().as_ref(), &hub);
+    super::engine::take_up_notifications(&fini_platform::host(), &hub, &shared.borrow().settings);
     hub.triage.lock().unwrap().settings.tz_offset_min = shared.borrow().tz_offset_min;
     apply_settings(&hub, &shared.borrow().settings);
     install(hub.clone());
@@ -596,8 +597,7 @@ impl CalendarLoop {
             match self.center.arrived(a, &settings, now, &zone) {
                 Post::Banner(n) => self.post(&n),
                 Post::AsMail(m) => {
-                    super::engine::Notifier::post(&mut super::engine::PlatformNotifier(self.platform.clone()), &m);
-                    hub.notified.lock().unwrap().insert(m.thread, m.message);
+                    hub.post_mail(&mut super::engine::PlatformNotifier(self.platform.clone()), &m);
                 }
                 Post::Badge(k) => badge.push(k),
                 Post::Nothing => {}

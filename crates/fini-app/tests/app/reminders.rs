@@ -157,7 +157,7 @@ fn arrived(n: usize) -> Arrived {
         thread: ThreadId::new("t-invite"),
         raw: INVITES[n].raw(),
         quiet: false,
-        mail: Some(fini_triage::NotificationRequest { thread: key, message: "m-invite".into(), account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
+        mail: Some(fini_triage::NotificationRequest { thread: key, message: "m-invite".into(), standing: Default::default(), account: "Client".into(), sender: "Ava".into(), subject: "Invitation".into(), sound: None }),
     }
 }
 
@@ -938,7 +938,7 @@ fn set_28_a_calendar_that_goes_off_leaves_nothing_behind(cx: &mut TestAppContext
         r.shared.borrow_mut().settings = settings();
         r.shared.borrow_mut().settings.calendar.notify.changed_invite = "badge".into();
         store().put_state(&AccountId::new("client"), "invite:quarterly|", b"{}").unwrap();
-        let mail = UserNotification { id: "client\u{1f}t-mail".into(), title: "Mail".into(), subtitle: None, body: String::new(), sound: None, actions: vec![] };
+        let mail = UserNotification { id: "client\u{1f}t-mail".into(), title: "Mail".into(), subtitle: None, body: String::new(), sound: None, actions: vec![], note: None };
         fini_platform::PlatformServices::post_notification(r.platform.as_ref(), &mail).unwrap();
         r.cal.ahead.lock().unwrap().push(meeting("m", "10:30"));
         r.tick(cx, clock("10:10"));
@@ -980,7 +980,7 @@ fn set_28_rows_of_a_calendar_that_was_off_already_go_at_the_launch(cx: &mut Test
         store().put_state(&a, "calendar:reminded", reminded.as_bytes()).unwrap();
         store().put_state(&a, "calendar:badged", b"[\"t-1\"]").unwrap();
     }
-    let left = UserNotification { id: format!("fini-reminder\u{1f}client\u{1f}m\u{1f}{}", m.start_ms), title: "Left over".into(), subtitle: None, body: String::new(), sound: None, actions: vec![] };
+    let left = UserNotification { id: format!("fini-reminder\u{1f}client\u{1f}m\u{1f}{}", m.start_ms), title: "Left over".into(), subtitle: None, body: String::new(), sound: None, actions: vec![], note: None };
     fini_platform::PlatformServices::post_notification(r.platform.as_ref(), &left).unwrap();
     r.tick(cx, clock("10:20"));
     assert!(kept("client", "calendar:").is_empty(), "{:?}", kept("client", "calendar:"));
