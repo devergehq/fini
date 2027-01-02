@@ -1372,6 +1372,35 @@ impl WindowModel {
         true
     }
 
+    /// While a text field has the cursor: whether its typing can be undone and
+    /// redone (D274). Nothing can while a question waits or the preview shows.
+    pub fn field_undo(&self) -> Option<(bool, bool)> {
+        if crate::views::question::asked(self).is_some() {
+            return Some((false, false));
+        }
+        let shortcuts = matches!(self.overlay, Some(Overlay::Shortcuts(_)));
+        if !shortcuts && !Contexts::get().in_text(&self.context()) {
+            return None;
+        }
+        if self.overlay.is_none() && self.editing_locked() {
+            return Some((false, false));
+        }
+        let (undo, redo) = self.text_buffer().map_or((false, false), |b| (b.can_undo(), b.can_redo()));
+        let draft = self.compose.as_ref().filter(|_| self.overlay.is_none() && self.focus == Pane::Compose);
+        let block = draft.is_some_and(|c| c.draft.quote_was_removed()) || draft.is_some() && crate::compose::signature_opened(self);
+        Some((undo || block, redo))
+    }
+
+    /// What an item of the Edit menu does here: Undo and Redo are about the
+    /// field that has the cursor.
+    pub fn edit_item<'a>(&self, id: &'a str) -> &'a str {
+        match id {
+            "fini.undo" if self.field_undo().is_some() => "text.undo",
+            "fini.redo" if self.field_undo().is_some() => "text.redo",
+            _ => id,
+        }
+    }
+
     /// The palette or the Label list shows what fits its query.
     fn rank_overlay(&mut self) {
         match &mut self.overlay {
@@ -1469,6 +1498,11 @@ impl WindowModel {
             if !self.chord.is_pending() && self.field_edit(e) {
                 return true;
             }
+        }
+        // The shortcut list's text has its own undo, as every field (D274).
+        if ctx == "Overlay" && stroke.key == "z" && stroke.cmd && !stroke.ctrl && !stroke.alt && !self.chord.is_pending() {
+            self.text_undo(!stroke.shift);
+            return true;
         }
         // The macOS text-editing keys belong to the focused field, before
         // any binding (09's Cocoa text keys, D164).
@@ -1741,6 +1775,9 @@ impl WindowModel {
             if !here {
                 return false;
             }
+        }
+        if matches!(cmd, "text.undo" | "text.redo") && self.field_undo() == Some((false, false)) {
+            return true;
         }
         self.settle_cursor();
         // Compose's tick runs by itself: it is nobody's next command.

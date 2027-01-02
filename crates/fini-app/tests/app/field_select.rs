@@ -2,7 +2,7 @@
 //! gives it, and by the menu (decisions.md D272, D273).
 
 use super::*;
-use fini_app::views::main::model::Overlay;
+use fini_app::views::main::model::{Dialog, Overlay};
 
 impl Mail {
     fn model<R>(&mut self, h: AnyWindowHandle, f: impl FnOnce(&mut WindowModel) -> R) -> R {
@@ -426,4 +426,177 @@ fn mnu_03_the_edit_menu_is_about_the_window_in_front() {
     m.r.command(main, "fini.compose.tick", None);
     let now = edit(&mut m);
     assert!(now.iter().any(|t| t == "Undo Done") && !now.iter().any(|t| t == "Undo"), "{now:?}");
+}
+
+impl Mail {
+    /// The Undo and Redo that the menu bar offers.
+    fn history(&mut self) -> Vec<String> {
+        self.menu().into_iter().map(|(t, _, _)| t).filter(|t| t.starts_with("Undo") || t.starts_with("Redo")).collect()
+    }
+
+    /// The cursor in the list, and its first mail is Done.
+    fn one_done(&mut self, h: AnyWindowHandle) -> usize {
+        self.model(h, |m| m.click_row(0, false));
+        self.r.command(h, "fini.compose.tick", None);
+        let n = self.model(h, |m| m.rows().len());
+        self.stroke("e");
+        assert_eq!(self.model(h, |m| m.rows().len()), n - 1);
+        n
+    }
+
+    fn last_action(&mut self, h: AnyWindowHandle) -> String {
+        self.model(h, |m| fini_app::inbox::undo_title(m))
+    }
+}
+
+/// With the cursor in a field, Undo and Redo are about its typing (D274).
+#[test]
+fn key_25_undo_and_redo_in_each_field_of_a_mail_window() {
+    for (field, keys, part) in FIELDS {
+        for menu in [false, true] {
+            let case = format!("{field}, menu {menu}");
+            let mut m = Mail::idle();
+            let (main, _) = m.listed();
+            m.one_done(main);
+            m.into_field(main, keys, part);
+            let was = m.field(main).0;
+            if part.is_none() {
+                assert_eq!(m.history(), Vec::<String>::new(), "{case}: nothing typed yet");
+            }
+            m.types("ab");
+            assert_eq!(m.history(), ["Undo"], "{case}");
+            assert!(m.edit(menu, "Undo"), "{case}");
+            assert_eq!(m.field(main).0, format!("{was}a"), "{case}: undone");
+            assert_eq!(m.history(), ["Undo", "Redo"], "{case}");
+            assert!(m.edit(menu, "Redo"), "{case}");
+            assert_eq!(m.field(main).0, format!("{was}ab"), "{case}: redone");
+            assert_eq!(m.last_action(main), "Undo Done", "{case}: the mail stays Done");
+        }
+    }
+}
+
+#[test]
+fn key_25_undo_and_redo_in_a_compose_window() {
+    for menu in [false, true] {
+        let mut m = Mail::idle();
+        m.put(Front::Compose);
+        let h = m.active().unwrap();
+        for field in ["to", "subject", "body"] {
+            m.r.command(h, "fini.compose.field", Some(field));
+            let was = m.field(h).0;
+            m.types("ab");
+            assert!(m.edit(menu, "Undo"), "{field}, menu {menu}");
+            assert_eq!(m.field(h).0, format!("{was}a"), "{field}, menu {menu}");
+            assert!(m.edit(menu, "Redo"), "{field}, menu {menu}");
+            assert_eq!(m.field(h).0, format!("{was}ab"), "{field}, menu {menu}");
+        }
+    }
+}
+
+/// With no cursor in a field they are about mail, and the titles say what. The
+/// Done of a mail marked as possibly critical takes the mark away too: that is
+/// undone, and not offered again.
+#[test]
+fn mnu_06_undo_and_redo_of_mail_outside_a_field() {
+    for (menu, marked) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("menu {menu}, marked {marked}");
+        let mut m = Mail::idle();
+        let (main, n) = m.listed();
+        let at = m.model(main, |m| {
+            let marks: Vec<_> = m.shared.borrow().mailbox.possibly_critical.iter().cloned().collect();
+            m.rows().iter().position(|r| marks.contains(&r.thread) == marked)
+        });
+        let at = at.unwrap_or_else(|| panic!("{case}: no such mail"));
+        m.model(main, |m| m.click_row(at, false));
+        m.r.command(main, "fini.compose.tick", None);
+        m.stroke("e");
+        assert_eq!(m.model(main, |m| m.rows().len()), n - 1, "{case}");
+        assert_eq!(m.history(), ["Undo Done"], "{case}");
+        assert!(if menu { m.choose(|t, _| t == "Undo Done") } else { m.stroke("cmd-z") }, "{case}");
+        assert_eq!(m.model(main, |m| m.rows().len()), n, "{case}: back");
+        if marked {
+            assert_eq!(m.history(), Vec::<String>::new(), "{case}");
+            continue;
+        }
+        assert_eq!(m.history(), ["Redo Done"], "{case}");
+        assert!(if menu { m.choose(|t, _| t == "Redo Done") } else { m.stroke("cmd-shift-z") }, "{case}");
+        assert_eq!(m.model(main, |m| m.rows().len()), n - 1, "{case}: Done again");
+    }
+}
+
+/// While the preview shows, or a question waits, they change nothing: in a
+/// reply's text, and in the list.
+#[test]
+fn key_25_undo_changes_nothing_under_the_preview_or_a_question() {
+    for (over, covered) in [("preview", "reply"), ("question", "reply"), ("question", "list")] {
+        let case = format!("{over} over the {covered}");
+        let mut m = Mail::idle();
+        let (main, _) = m.listed();
+        let n = m.one_done(main);
+        if covered == "reply" {
+            m.into_field(main, &["r"], Some("body"));
+            m.types("abc");
+            // Something to undo and something to redo.
+            m.stroke("cmd-z");
+            assert_eq!(m.history(), ["Undo", "Redo"], "{case}");
+        }
+        let text = |m: &mut Mail| m.model(main, |m| m.compose.as_ref().map(|c| c.draft.body.text.clone()));
+        let was = text(&mut m);
+        if over == "preview" {
+            m.r.command(main, "fini.compose.preview", None);
+        } else {
+            m.model(main, |m| m.dialog = Some(Dialog::MarkAllDone { critical: vec![], others: vec![], include_critical: false }));
+            m.r.command(main, "fini.compose.tick", None);
+            assert!(m.model(main, |m| question::asked(m).is_some()), "{case}: it waits");
+        }
+        assert_eq!(m.history(), Vec::<String>::new(), "{case}");
+        for key in ["cmd-z", "cmd-shift-z"] {
+            m.stroke(key);
+            assert_eq!(text(&mut m), was, "{case}: {key}");
+        }
+        for id in ["fini.undo", "fini.redo"] {
+            m.r.cx.update(|cx| cx.dispatch_action(&app::EditItem { id: id.into() }));
+            m.r.cx.run_until_parked();
+            assert_eq!(text(&mut m), was, "{case}: {id}");
+        }
+        assert_eq!(m.last_action(main), "Undo Done", "{case}");
+        assert_eq!(m.model(main, |m| m.rows().len()), n - 1, "{case}: the mail stays Done");
+    }
+}
+
+/// During a send's hold: right after Send the cursor is in no field, and Undo
+/// takes the message back. In a field it is about the typing, and the message
+/// goes out once.
+#[test]
+fn cmp_29_undo_during_the_hold() {
+    for what in [What::New, What::Reply] {
+        for menu in [false, true] {
+            for in_field in [false, true] {
+                let case = format!("{what:?}, menu {menu}, in a field {in_field}");
+                let mut m = Mail::idle();
+                let from = write(&m.w, &mut m.r, what);
+                let main = m.main;
+                m.r.command(from, "fini.send", None);
+                m.activate(main);
+                m.r.command(main, "fini.compose.tick", None);
+                assert!(m.model(main, |m| m.text_buffer().is_none()), "{case}: the cursor is in no field");
+                assert_eq!(m.r.eng.borrow().held_keys().len(), 1, "{case}: held");
+                if in_field {
+                    m.stroke("/");
+                    m.types("ab");
+                    assert!(m.edit(menu, "Undo"), "{case}");
+                    assert_eq!(m.field(main).0, "a", "{case}");
+                } else {
+                    assert!(if menu { m.choose(|t, _| t.starts_with("Undo")) } else { m.stroke("cmd-z") }, "{case}");
+                }
+                assert_eq!(m.r.eng.borrow().held_keys().len(), usize::from(in_field), "{case}");
+                m.r.eng.borrow_mut().advance(11_000);
+                for _ in 0..4 {
+                    m.ticks();
+                }
+                assert_eq!(m.w.send.sent().len(), usize::from(in_field), "{case}");
+                m.r.quit();
+            }
+        }
+    }
 }

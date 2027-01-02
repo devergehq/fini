@@ -463,7 +463,10 @@ impl Render for MainView {
             .text_color(h(&t, "text.primary"))
             .on_action(cx.listener(|this, a: &RunCommand, window, cx| this.run(&a.id, a.arg.as_deref(), window, cx)))
             .on_action(cx.listener(|this, a: &AppItem, window, cx| this.run(&a.id, None, window, cx)))
-            .on_action(cx.listener(|this, a: &EditItem, window, cx| this.run(&a.id, None, window, cx)))
+            .on_action(cx.listener(|this, a: &EditItem, window, cx| {
+                let id = this.model.edit_item(&a.id);
+                this.run(id, None, window, cx)
+            }))
             .on_action(cx.listener(|this, a: &WindowItem, window, cx| this.run(&a.id, None, window, cx)))
             .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, window, cx| this.modifiers_changed(e.modifiers, window, cx)))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.reply_keys = None))
