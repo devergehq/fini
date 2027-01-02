@@ -59,7 +59,9 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
     let file = KeymapFile::new(crate::keymap::user::default_path(), Platform::current(), settings.preset());
     // Empty until sync mirrors the configured accounts in (integration::mirror).
     let mut shared = Shared::new(Mailbox::empty(), file.keymap.clone());
-    let first_launch = settings.accounts.is_empty();
+    // Accounts that are in a file which can't be opened are not missing (D257).
+    let first_launch = settings.accounts.is_empty() && !settings.unopened;
+    shared.unread_settings = crate::settings::unread::Unread::after_read(&l.dir, &settings);
     shared.keymap_issues = file.issues.clone();
     shared.settings = settings;
     match l.clock {
@@ -85,6 +87,7 @@ pub fn start(cx: &mut App, l: Launch) -> Started {
     let left = crate::accounts::leaving::texts(&shared, &l.dir);
     match l.mail {
         MailSource::Google => {
+            crate::settings::unread::show_in(Arc::new(crate::attachments::desktop::MacDesktop));
             // A Google client JSON, when present, makes Add Account › Google go
             // straight to sign-in (REQ-PRV-03, D128).
             match fini_sync::use_google_client_file(&crate::accounts::google_client_file_candidates()) {

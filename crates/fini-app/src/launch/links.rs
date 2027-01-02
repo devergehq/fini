@@ -202,9 +202,14 @@ fn step(cx: &mut App) -> Next {
         if !left.is_zero() {
             look_after(cx, left);
         }
-        let none = shared.borrow().settings.accounts.is_empty();
+        let (none, unopened) = (shared.borrow().settings.accounts.is_empty(), shared.borrow().settings.unopened);
         if none && !std::mem::replace(&mut cx.global_mut::<Links>().asked, true) {
-            crate::views::settings::open_add_account(cx);
+            if unopened {
+                // Its accounts are not known: the banner says why (D257).
+                app::show_main(cx, "a mail link, and the settings can't be opened");
+            } else {
+                crate::views::settings::open_add_account(cx);
+            }
             cx.activate(true);
         }
         return Next::Account;

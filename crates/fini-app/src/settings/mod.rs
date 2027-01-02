@@ -23,6 +23,7 @@ mod rescue;
 pub mod rules;
 pub mod schema;
 pub mod store;
+pub mod unread;
 
 use crate::keymap::Preset;
 use crate::theme::{dark_html::DarkHtmlSetting, AccentChoice, Density, ThemeMode};
@@ -109,6 +110,16 @@ impl Default for Settings {
     }
 }
 
+/// What is in the place of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// No file, or an empty one.
+    Nothing,
+    Whole,
+    /// It has its second name.
+    Damaged,
+}
+
 impl Settings {
     pub fn preset(&self) -> Preset {
         if self.keyboard_preset == "superhuman" { Preset::Superhuman } else { Preset::Fini }
@@ -135,14 +146,15 @@ impl Settings {
     /// Before the file in `dir` is written over: one that can't be read as a whole gets a
     /// second name first. An error, and nothing is written: it can't be opened, and may
     /// well be whole, or it can't be set aside.
-    fn keep_damaged(path: &Path) -> std::io::Result<()> {
+    fn keep_damaged(path: &Path) -> std::io::Result<Found> {
         match std::fs::read(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Found::Nothing),
             Err(e) => Err(e),
-            Ok(b) if b.is_empty() || Self::parse_bytes(&b).is_some() => Ok(()),
+            Ok(b) if b.is_empty() => Ok(Found::Nothing),
+            Ok(b) if Self::parse_bytes(&b).is_some() => Ok(Found::Whole),
             Ok(_) => {
                 tracing::warn!("settings: the file could not be read as a whole; it is set aside");
-                crate::compose::kept::link_aside(path)
+                crate::compose::kept::link_aside(path).map(|()| Found::Damaged)
             }
         }
     }

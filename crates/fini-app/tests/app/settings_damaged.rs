@@ -189,3 +189,244 @@ fn set_04_a_change_that_could_not_be_saved_is_saved_later() {
     assert!(!s.footer && st.sync(&mut s, NOW).wrote);
     assert!(!Settings::load(dir.path()).footer);
 }
+
+// ---- What Fini says of it (D257) -----------------------------------------
+
+use fini_app::app;
+use fini_app::attachments::desktop::{Call, RecordingDesktop};
+use fini_app::keymap::{Keymap, Platform, Preset};
+use fini_app::settings::unread::{self, Unread, CLOSED, PART};
+use fini_app::state::layout::WindowKind;
+use fini_app::state::mailbox::Mailbox;
+use fini_app::views::main::model::{Shared, SharedRef, WindowModel};
+use fini_app::views::main::MainView;
+use fini_app::views::settings as sv;
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// The saved settings with the theme's line damaged.
+fn damaged(dir: &Path) -> Vec<u8> {
+    full().save(dir).unwrap();
+    let text = std::fs::read_to_string(Settings::path_in(dir)).unwrap();
+    let bad = text.replace("\"theme\": \"dark\"", "\"theme\": \"dark");
+    assert_ne!(bad, text);
+    std::fs::write(Settings::path_in(dir), &bad).unwrap();
+    bad.into_bytes()
+}
+
+/// Fini has started on `dir`, and its main window is open.
+struct Started<'a> {
+    shared: SharedRef,
+    view: gpui::Entity<MainView>,
+    finder: Arc<RecordingDesktop>,
+    vcx: &'a mut VisualTestContext,
+}
+
+fn start<'a>(cx: &'a mut TestAppContext, dir: &Path) -> Started<'a> {
+    let settings = Settings::load(dir);
+    let mut shared = Shared::new(Mailbox::empty(), Keymap::defaults(Platform::Mac, Preset::Fini));
+    shared.unread_settings = Unread::after_read(dir, &settings);
+    shared.settings = settings;
+    let shared: SharedRef = Rc::new(RefCell::new(shared));
+    let finder = Arc::new(RecordingDesktop::default());
+    unread::show_in(finder.clone());
+    let (s1, s2, d) = (shared.clone(), shared.clone(), dir.to_path_buf());
+    cx.update(|cx| {
+        app::init(cx, s1);
+        sv::init_in(cx, d.clone(), d.join("keymap.json"));
+    });
+    let (view, vcx) = cx.add_window_view(move |window, cx| MainView::new(WindowModel::new(s2, WindowKind::Viewer), None, window, cx));
+    vcx.run_until_parked();
+    Started { shared, view, finder, vcx }
+}
+
+impl Started<'_> {
+    fn poll(&mut self) {
+        self.vcx.update(|_, cx| sv::poll(cx));
+        self.vcx.run_until_parked();
+    }
+
+    fn said(&mut self) -> Vec<String> {
+        self.view.read_with(self.vcx, |v, _| v.model.banners().into_iter().map(|b| b.text).collect())
+    }
+
+    /// Click what is drawn there; the button's place is its own, the line's is its left end.
+    fn click(&mut self, what: &'static str) {
+        let b = self.vcx.debug_bounds(what).unwrap_or_else(|| panic!("{what} is drawn"));
+        let at = if what.starts_with("banner-show") { b.center() } else { gpui::point(b.origin.x + gpui::px(20.), b.center().y) };
+        self.vcx.simulate_click(at, Modifiers::none());
+        self.vcx.run_until_parked();
+    }
+
+    fn shown(&self) -> Vec<Call> {
+        self.finder.calls.lock().unwrap().clone()
+    }
+}
+
+fn aside(dir: &Path, n: u32) -> PathBuf {
+    dir.join(format!("settings.unreadable-{n}.json"))
+}
+
+/// A part could not be read: the file has its second name by then, once. The line shows
+/// it in Finder, and goes when it is clicked.
+#[gpui::test]
+fn set_04_a_damaged_file_is_set_aside_and_the_banner_says_so(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bytes = damaged(dir);
+    let mut s = start(cx, dir);
+    assert_eq!(s.said(), [PART]);
+    assert_eq!(std::fs::read(aside(dir, 1)).unwrap(), bytes);
+    assert_eq!(Unread::after_read(dir, &Settings::load(dir)), s.shared.borrow().unread_settings, "the next start gives it no third name");
+    assert!(!aside(dir, 2).exists());
+    s.click("banner-show-in-finder");
+    assert_eq!(s.shown(), [Call::Reveal(aside(dir, 1))]);
+    assert_eq!(s.said(), [PART], "still there");
+    // A change is saved: the damaged file is what it was.
+    let shared = s.shared.clone();
+    s.vcx.update(|_, cx| sv::change(cx, &shared, |s| {
+        s.footer = false;
+        Ok(())
+    })).unwrap();
+    s.poll();
+    assert_eq!(std::fs::read(aside(dir, 1)).unwrap(), bytes);
+    assert!(!aside(dir, 2).exists() && Settings::load(dir) == s.shared.borrow().settings);
+    assert_eq!(s.said(), [PART], "Fini's own save is not the person's answer");
+    s.shared.borrow_mut().mailbox.notices.push("Something else.".into());
+    s.view.update(s.vcx, |_, cx| cx.notify());
+    s.vcx.run_until_parked();
+    s.click("banner-1");
+    assert_eq!(s.said(), [PART], "a click on another line");
+    s.click("banner-0");
+    assert!(s.said().is_empty());
+}
+
+/// It can't be opened: the line stays as long as that is so, and shows the file itself.
+#[gpui::test]
+fn set_04_a_file_that_cannot_be_opened_is_said_until_it_can(cx: &mut TestAppContext) {
+    for then_damaged in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        if then_damaged {
+            damaged(dir);
+        } else {
+            full().save(dir).unwrap();
+        }
+        let path = Settings::path_in(dir);
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let mut s = start(cx, dir);
+        assert_eq!(s.said(), [CLOSED]);
+        s.click("banner-show-in-finder");
+        assert_eq!(s.shown(), [Call::Reveal(path.clone())]);
+        s.click("banner-0");
+        s.poll();
+        assert_eq!(s.said(), [CLOSED], "a click changes nothing about it");
+        assert_eq!(names(dir), ["settings.json"]);
+        mode(0o600);
+        s.poll();
+        let said: Vec<&str> = if then_damaged { vec![PART] } else { vec![] };
+        assert_eq!(s.said(), said);
+        assert_eq!(aside(dir, 1).exists(), then_damaged);
+    }
+}
+
+/// Another program repairs the file: nothing is left to say. Written in place, it has
+/// both names, and the second one goes; written anew, the damaged one stays.
+#[gpui::test]
+fn set_04_a_repaired_file_is_no_longer_said(cx: &mut TestAppContext) {
+    for in_place in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let bytes = damaged(dir);
+        let mut s = start(cx, dir);
+        assert_eq!(s.said(), [PART]);
+        if in_place {
+            std::fs::write(Settings::path_in(dir), full().to_json()).unwrap();
+        } else {
+            std::fs::write(dir.join("new"), full().to_json()).unwrap();
+            std::fs::rename(dir.join("new"), Settings::path_in(dir)).unwrap();
+        }
+        s.poll();
+        assert!(s.said().is_empty(), "in place {in_place}");
+        assert_eq!(std::fs::read(aside(dir, 1)).ok(), (!in_place).then_some(bytes));
+        assert_eq!(s.shared.borrow().settings, full());
+        assert_eq!(Settings::load(dir), full());
+    }
+}
+
+/// What the next start says, and the files it leaves.
+fn next_start(dir: &Path) -> Option<(&'static str, PathBuf)> {
+    let settings = Settings::load(dir);
+    let mut shared = Shared::new(Mailbox::empty(), Keymap::defaults(Platform::Mac, Preset::Fini));
+    shared.unread_settings = Unread::after_read(dir, &settings);
+    shared.settings = settings;
+    unread::notice(&shared)
+}
+
+/// The same while Fini is closed: the next start has nothing to say.
+#[test]
+fn set_04_a_file_repaired_while_fini_was_closed_is_not_said() {
+    for in_place in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let bytes = damaged(dir);
+        assert_eq!(next_start(dir), Some((PART, aside(dir, 1))), "set-up");
+        if in_place {
+            std::fs::write(Settings::path_in(dir), full().to_json()).unwrap();
+        } else {
+            std::fs::write(dir.join("new"), full().to_json()).unwrap();
+            std::fs::rename(dir.join("new"), Settings::path_in(dir)).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(next_start(dir), None, "in place {in_place}");
+            assert_eq!(std::fs::read(aside(dir, 1)).ok().as_ref(), (!in_place).then_some(&bytes));
+            assert_eq!(Settings::load(dir), full());
+        }
+    }
+}
+
+/// Another link to the file is the person's own: it is neither shown nor removed.
+#[test]
+fn set_04_a_link_that_is_not_finis_is_left_alone() {
+    for name in ["a-link.json", "settings.unreadable-old.json"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let link = dir.join(name);
+        full().save(dir).unwrap();
+        std::fs::hard_link(Settings::path_in(dir), &link).unwrap();
+        assert_eq!(next_start(dir), None, "{name}: whole");
+        assert!(link.exists());
+        // `damaged` saves first, which writes a new file.
+        std::fs::remove_file(&link).unwrap();
+        let bytes = damaged(dir);
+        std::fs::hard_link(Settings::path_in(dir), &link).unwrap();
+        assert_eq!(next_start(dir), Some((PART, aside(dir, 1))), "{name}: damaged");
+        // Repaired in place: only Fini's own second name goes.
+        std::fs::write(Settings::path_in(dir), full().to_json()).unwrap();
+        assert_eq!(next_start(dir), None);
+        assert!(!aside(dir, 1).exists() && std::fs::read(&link).unwrap() != bytes, "{name}");
+    }
+}
+
+/// Nothing is said of a file that is whole, empty or not there, nor that a file was set
+/// aside when it could not be.
+#[test]
+fn set_04_nothing_is_said_without_a_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let aside_now = |dir: &Path| next_start(dir).is_some();
+    assert!(!aside_now(dir), "no file");
+    std::fs::write(Settings::path_in(dir), b"").unwrap();
+    assert!(!aside_now(dir), "empty");
+    full().save(dir).unwrap();
+    assert!(!aside_now(dir), "whole");
+    damaged(dir);
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!aside_now(dir), "no second name");
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(aside_now(dir), "set-up: with one");
+}

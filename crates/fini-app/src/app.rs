@@ -508,6 +508,8 @@ pub fn app_item(cx: &mut App, id: &str) {
     match id {
         "fini.compose" => match crate::compose::new_message(&shared) {
             Some(d) => open_compose(cx, d, front),
+            // Its accounts are not known: the banner says why (D257).
+            None if shared.borrow().settings.unopened => show_main(cx, "New Message, and the settings can't be opened"),
             None => crate::views::settings::open_add_account(cx),
         },
         "fini.window.new_viewer" => new_viewer(cx, front),
