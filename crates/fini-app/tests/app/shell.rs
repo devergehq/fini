@@ -84,7 +84,7 @@ fn tri_03_sidebar_account_filter_limits_views_and_survives_relaunch() {
     assert_eq!(m.filter_tokens()[0].name, "DEV");
 
     // Quit: the session is written; relaunch: read back into a new model.
-    let dir = std::env::temp_dir().join(format!("fini-tri03-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-tri03-{}", std::process::id()));
     let frame = Frame { x: 0.0, y: 0.0, w: 1300.0, h: 800.0 };
     Session { windows: vec![m.saved(frame)] }.save(&dir).unwrap();
     drop(m);

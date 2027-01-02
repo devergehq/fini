@@ -111,7 +111,7 @@ fn run(cx: &mut TestAppContext, frame: &str) {
     cx.update(|cx| app::init(cx, s2));
     let mut vcx = match m["window"].as_str().unwrap_or("main") {
         "settings" => {
-            let dir = std::env::temp_dir().join(format!("fini-parity-{frame}-{}", std::process::id()));
+            let dir = crate::scratch::dir().join(format!("fini-parity-{frame}-{}", std::process::id()));
             std::fs::remove_dir_all(&dir).ok();
             std::fs::create_dir_all(&dir).unwrap();
             shared.borrow().settings.save(&dir).unwrap();

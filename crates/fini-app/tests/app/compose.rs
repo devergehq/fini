@@ -435,7 +435,7 @@ fn cmp_03_pop_out_keeps_text_recipients_attachments_cursor() {
     w.compose.as_mut().unwrap().draft.body.set_cursor(6);
     w.run("fini.compose.field");
     env.type_field(&mut w, ", extra@example.com");
-    let dir = std::env::temp_dir().join(format!("fini-cmp03-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-cmp03-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("notes.pdf");
     std::fs::write(&f, b"%PDF-1.4 notes").unwrap();

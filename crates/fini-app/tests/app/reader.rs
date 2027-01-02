@@ -59,7 +59,7 @@ fn html(from: &str, subject: &str, extra_headers: &str, body: &str) -> Vec<u8> {
 }
 
 fn dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("fini-reader-test-{name}-{}", std::process::id()))
+    crate::scratch::dir().join(format!("fini-reader-test-{name}-{}", std::process::id()))
 }
 
 /// Threads `t1..tn`, each with one message whose raw source is `raws[i]`.
@@ -790,7 +790,7 @@ fn raw_source_frame_tabs_full_width_and_copy(cx: &mut TestAppContext) {
 fn rdr_25_raw_view_saves_the_exact_bytes_as_eml_and_cmd_c_copies(cx: &mut TestAppContext) {
     let raw = html("Vendor <billing@vendor.com>", "Quarterly: report / Q3", "Content-Transfer-Encoding: quoted-printable\r\n", "<p>caf=C3=A9</p>");
     let mut o = open(cx, std::slice::from_ref(&raw), "rdr25save");
-    let dir = std::env::temp_dir().join(format!("fini-eml-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-eml-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     o.shared.borrow_mut().settings.general.downloads_dir = dir.display().to_string();

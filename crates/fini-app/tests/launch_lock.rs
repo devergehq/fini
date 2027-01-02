@@ -6,12 +6,13 @@
 use fini_app::compose::engine::ComposeEngine;
 use fini_app::compose::store::{JsonFileStore, SendState, SendStore, Snapshot, StoredSend};
 use fini_app::integration::engine::notification_id;
-use fini_app::integration::runtime;
+use fini_app::integration::{runtime, Hub};
 use fini_app::launch::handover::{self, Line, Waiting};
 use fini_app::launch::{self, links, Launch, MailSource};
 use fini_app::state::layout::WindowKind;
 use fini_app::views::main::model::SharedRef;
 use fini_app::views::main::MainView;
+use fini_core::AccountId;
 use fini_platform::fake::FakePlatform;
 use fini_platform::lock::WriterLock;
 use fini_platform::PlatformServices;
@@ -19,7 +20,7 @@ use gpui::{AnyWindowHandle, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 /// One support directory, with the first Fini's hold on it.
@@ -28,6 +29,7 @@ struct Mac {
     first: Option<WriterLock>,
     platform: FakePlatform,
     started: Rc<RefCell<Option<SharedRef>>>,
+    syncs: Rc<RefCell<Option<(Arc<Hub>, Vec<AccountId>)>>>,
     _env: MutexGuard<'static, ()>,
 }
 
@@ -41,7 +43,27 @@ fn mac() -> Mac {
     fini_app::design_capture::settings("inbox", false).save(dir.path()).unwrap();
     let first = WriterLock::try_acquire(dir.path()).unwrap();
     assert!(first.is_some());
-    Mac { dir, first, platform: FakePlatform::default(), started: Rc::default(), _env: env }
+    Mac { dir, first, platform: FakePlatform::default(), started: Rc::default(), syncs: Rc::default(), _env: env }
+}
+
+/// What a Fini that just started syncs, for [`Mac`] to end.
+fn syncing(shared: &SharedRef) -> Option<(Arc<Hub>, Vec<AccountId>)> {
+    let accounts = shared.borrow().settings.accounts.iter().map(|a| a.account_id()).collect();
+    runtime::hub().map(|hub| (hub, accounts))
+}
+
+impl Drop for Mac {
+    /// A Fini that started syncs until the process ends, and would make its folder anew.
+    /// Without accounts it writes nothing more, and the folder can go.
+    fn drop(&mut self) {
+        let Some((hub, accounts)) = self.syncs.take() else { return };
+        for a in &accounts {
+            hub.disconnect(a.clone());
+        }
+        for a in &accounts {
+            runtime::runtime().block_on(hub.let_go(a, Duration::from_secs(20)));
+        }
+    }
 }
 
 impl Mac {
@@ -51,7 +73,7 @@ impl Mac {
 
     /// The second Fini starts, as main.rs does it, with mail from no network.
     fn start(&self, cx: &mut TestAppContext) {
-        let (dir, started) = (self.dir.path().to_path_buf(), self.started.clone());
+        let (dir, started, syncs) = (self.dir.path().to_path_buf(), self.started.clone(), self.syncs.clone());
         cx.update(|cx| {
             handover::when_free_on(cx, &self.platform, dir.clone(), move |cx, lock| {
                 let mail = MailSource::Offline(fini_app::design_capture::mail("inbox"));
@@ -60,6 +82,7 @@ impl Mac {
                 // thread, which GPUI's test scheduler does not take.
                 fini_app::views::compose::set_driver(Rc::new(|_| {}));
                 fini_app::app::open_windows(cx, &s.shared, &dir);
+                *syncs.borrow_mut() = syncing(&s.shared);
                 *started.borrow_mut() = Some(s.shared);
             })
         });
@@ -172,6 +195,7 @@ fn a_start_says_it(cx: &mut TestAppContext, closed: bool) {
         let s = launch::start(cx, Launch { lock, dir: dir.clone(), mail, clock: Some(fini_app::design_capture::CLOCK) });
         fini_app::views::compose::set_driver(Rc::new(|_| {}));
         fini_app::app::open_windows(cx, &s.shared, &dir);
+        *m.syncs.borrow_mut() = syncing(&s.shared);
         s.first_launch
     });
     cx.run_until_parked();

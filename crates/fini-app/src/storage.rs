@@ -120,6 +120,16 @@ pub fn uninstall() {
     INSTALLED.with(|s| *s.borrow_mut() = None);
 }
 
+/// As [`uninstall`], and the reader lets go of the store too: this thread ends.
+pub(crate) fn let_go() {
+    let _ = INSTALLED.try_with(|s| s.borrow_mut().take());
+    if let Some(reader) = crate::reader::state::shared_if_any() {
+        if let Ok(mut r) = reader.try_borrow_mut() {
+            r.source = Box::new(crate::reader::source::MemorySource::default());
+        }
+    }
+}
+
 /// `~/Downloads`.
 pub fn downloads_dir() -> PathBuf {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(std::env::temp_dir)

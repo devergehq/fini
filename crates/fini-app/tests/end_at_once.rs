@@ -14,9 +14,11 @@ use std::time::Duration;
 
 const HOW: &str = "FINI_TEST_END";
 
-/// This program again, as the process that ends in the way `how`.
+/// This program again, as the process that ends in the way `how`. Its files are in a
+/// folder of this one, which is there to remove them.
 fn process(how: &str) -> Output {
-    Command::new(std::env::current_exe().unwrap()).args(["--exact", "the_process_that_ends", "--nocapture"]).env(HOW, how).output().unwrap()
+    let dir = tempfile::tempdir().unwrap();
+    Command::new(std::env::current_exe().unwrap()).args(["--exact", "the_process_that_ends", "--nocapture"]).env(HOW, how).env("TMPDIR", dir.path()).output().unwrap()
 }
 
 fn code(o: &Output) -> Option<i32> {

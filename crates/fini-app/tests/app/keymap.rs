@@ -196,7 +196,7 @@ fn key_15_user_file_overrides_and_unbinds() {
 
 #[test]
 fn key_16_malformed_file_keeps_old_keymap_and_banners_line() {
-    let dir = std::env::temp_dir().join(format!("fini-key16-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-key16-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("keymap.json");
     std::fs::write(&path, r#"[{"context":"List","bindings":{"d":"fini.done"}}]"#).unwrap();

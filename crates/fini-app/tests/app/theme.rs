@@ -58,7 +58,7 @@ fn app_02_app_03_system_appearance_and_override() {
     assert_eq!(s.theme.resolve(Appearance::Dark), Appearance::Dark);
     assert_eq!(s.theme.resolve(Appearance::Light), Appearance::Light);
     s.theme = ThemeMode::Dark;
-    let dir = std::env::temp_dir().join(format!("fini-app03-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-app03-{}", std::process::id()));
     s.save(&dir).unwrap();
     let back = Settings::load(&dir);
     assert_eq!(back.theme.resolve(Appearance::Light), Appearance::Dark, "dark wins over system light after relaunch");

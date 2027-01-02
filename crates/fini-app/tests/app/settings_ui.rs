@@ -30,7 +30,7 @@ struct Harness {
 }
 
 fn setup(cx: &mut TestAppContext, name: &str, prep: impl FnOnce(&mut fini_app::settings::Settings)) -> Harness {
-    let dir = std::env::temp_dir().join(format!("fini-settings-ui-{name}-{}", std::process::id()));
+    let dir = crate::scratch::dir().join(format!("fini-settings-ui-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let shared: SharedRef = Rc::new(RefCell::new(Shared::new(fixture::demo(), Keymap::defaults(Platform::Mac, Preset::Fini))));

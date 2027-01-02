@@ -647,7 +647,7 @@ mod keyboard_only {
         // after Done puts its read-marking on the one undo stack (REQ-RDR-29),
         // so ⌘Z would undo that first. Reported as an RDR-29/TRI-25 question.
         fini_app::reader::configure(|s| s.mark_read = fini_render::readstate::MarkRead::Manually);
-        let dir = std::env::temp_dir().join(format!("fini-usr06-{}", std::process::id()));
+        let dir = crate::scratch::dir().join(format!("fini-usr06-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let mb = Builder::default()

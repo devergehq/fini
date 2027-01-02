@@ -335,7 +335,44 @@ pub fn shared_with_invite(n: usize) -> SharedRef {
 }
 
 thread_local! {
-    static OFFLINE: std::cell::RefCell<Vec<(tokio::runtime::Runtime, crate::integration::Integration, PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OFFLINE: std::cell::RefCell<Vec<Offline>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What [`sync_offline`] made. It goes with its thread, so with the test that
+/// asked for it, also when that failed.
+struct Offline {
+    runs: Option<(tokio::runtime::Runtime, crate::integration::Integration)>,
+    dir: PathBuf,
+}
+
+impl Drop for Offline {
+    fn drop(&mut self) {
+        // The last ones to hold the store: with them gone it is closed, and only
+        // then its folder goes.
+        crate::integration::runtime::uninstall();
+        crate::storage::let_go();
+        self.runs = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const OFFLINE_DIR: &str = "fini-offline-";
+
+/// The process that made the folder `name`, if [`sync_offline`] named it.
+fn made_by(name: &str) -> Option<u32> {
+    let (pid, n) = name.strip_prefix(OFFLINE_DIR)?.split_once('-')?;
+    let (pid, n) = (pid.parse::<u32>().ok()?, n.parse::<usize>().ok()?);
+    (name == format!("{OFFLINE_DIR}{pid}-{n}")).then_some(pid)
+}
+
+/// Remove the folders in `temp` of processes that ended without doing so.
+fn remove_left_behind(temp: &std::path::Path) {
+    for e in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let gone = e.file_name().to_str().and_then(made_by).is_some_and(|pid| !fini_platform::process::running(pid));
+        if gone && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Connect `shared`'s accounts to the offline provider holding `mail`, sync
@@ -343,7 +380,10 @@ thread_local! {
 pub fn sync_offline(shared: &SharedRef, mail: &OfflineMail) -> std::sync::Arc<crate::integration::Hub> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("fini-offline-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    static LEFT: std::sync::Once = std::sync::Once::new();
+    // Beside the tests: there can be many, and no test waits for them.
+    LEFT.call_once(|| drop(std::thread::spawn(|| remove_left_behind(&std::env::temp_dir()))));
+    let dir = std::env::temp_dir().join(format!("{OFFLINE_DIR}{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&dir);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     let mut integ = crate::integration::offline::integration();
@@ -376,7 +416,7 @@ pub fn sync_offline(shared: &SharedRef, mail: &OfflineMail) -> std::sync::Arc<cr
     }
     crate::integration::install(hub.clone());
     crate::integration::runtime::mirror_if_changed(&hub, shared, 0);
-    OFFLINE.with(|o| o.borrow_mut().push((rt, integ, dir)));
+    OFFLINE.with(|o| o.borrow_mut().push(Offline { runs: Some((rt, integ)), dir }));
     hub
 }
 
@@ -1372,5 +1412,95 @@ impl gpui::Render for CalendarBoard {
         out.push(put(932., 96., 460., 742.).bg(t.hsla("bg.window")).flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(pane)).into_any_element());
         let title = tx("Calendar states", 20., 24., 600., t.hsla("text.primary"), false).probe("cal-states-title");
         div().relative().size_full().bg(t.hsla("bg.window")).child(div().absolute().left(px(48.)).top(px(48.)).child(title)).children(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// The sample mailbox's folder goes with its test, whose store is closed by then,
+    /// also when the test fails.
+    #[test]
+    fn a_sample_mailbox_goes_with_its_test() {
+        for fails in [false, true] {
+            let (tell, told) = mpsc::channel();
+            let test = std::thread::spawn(move || {
+                let _first = shared("inbox", false);
+                let first = crate::storage::installed().unwrap().store;
+                let _second = shared("inbox", false);
+                let second = crate::storage::installed().unwrap().store;
+                let made = [first, second].map(|s| (s.paths().db(), std::sync::Arc::downgrade(&s)));
+                assert!(made.iter().all(|(db, _)| db.exists()));
+                tell.send(made).unwrap();
+                if fails {
+                    std::panic::resume_unwind(Box::new("the test fails"));
+                }
+            });
+            assert_eq!(test.join().is_err(), fails);
+            for (db, store) in told.recv().unwrap() {
+                assert_eq!(store.strong_count(), 0, "the store is closed");
+                let dir = db.ancestors().nth(3).unwrap();
+                assert_eq!(made_by(dir.file_name().unwrap().to_str().unwrap()), Some(std::process::id()));
+                assert!(!dir.exists(), "{dir:?}");
+            }
+        }
+    }
+
+    /// The store is closed by the time its folder goes, not at some later moment of
+    /// the thread's end: here the thread goes on.
+    #[test]
+    fn a_sample_mailbox_closes_its_store_before_its_folder_goes() {
+        let app = shared("inbox", false);
+        let (db, store) = {
+            let s = crate::storage::installed().unwrap().store;
+            (s.paths().db(), std::sync::Arc::downgrade(&s))
+        };
+        assert!(db.exists() && store.strong_count() > 0);
+        drop(app);
+        drop(OFFLINE.take());
+        assert_eq!(store.strong_count(), 0, "nothing holds the store");
+        assert!(!db.exists());
+    }
+
+    /// Only folders of processes that are gone are removed, and only those named as
+    /// [`sync_offline`] names them.
+    #[test]
+    fn what_a_process_left_behind_goes_at_the_next_start() {
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        ended.wait().unwrap();
+        let (gone, runs) = (ended.id(), std::process::id());
+        let temp = tempfile::tempdir().unwrap();
+        let at = |name: &str| temp.path().join(name);
+        let left = [format!("fini-offline-{gone}-0"), format!("fini-offline-{gone}-12")];
+        let stay = [
+            format!("fini-offline-{runs}-0"),
+            format!("fini-offline-{gone}"),
+            format!("fini-offline-{gone}-"),
+            format!("fini-offline-{gone}-x"),
+            format!("fini-offline-{gone}-1-2"),
+            format!("fini-offline-{gone}-01"),
+            format!("fini-offline-+{gone}-1"),
+            format!("fini-offline-{gone}-1.bak"),
+            format!("my-fini-offline-{gone}-1"),
+            format!("fini-settings-{gone}-1"),
+        ];
+        for d in left.iter().chain(&stay) {
+            std::fs::create_dir_all(at(d).join("offline/data")).unwrap();
+        }
+        // A file and a link of such a name: neither is a folder Fini made.
+        let (file, link) = (format!("fini-offline-{gone}-7"), format!("fini-offline-{gone}-8"));
+        std::fs::write(at(&file), b"x").unwrap();
+        std::os::unix::fs::symlink(at(&stay[0]), at(&link)).unwrap();
+
+        remove_left_behind(temp.path());
+        for d in &left {
+            assert!(!at(d).exists(), "{d} is left");
+        }
+        for d in &stay {
+            assert!(at(d).join("offline/data").is_dir(), "{d} is gone");
+        }
+        assert!(at(&file).is_file() && at(&link).is_symlink());
     }
 }
