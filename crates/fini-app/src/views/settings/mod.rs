@@ -549,6 +549,8 @@ pub struct SettingsView {
     /// The search field (focused when Settings opens).
     pub query: TextBuffer,
     pub editing: Option<(EditTarget, TextBuffer)>,
+    /// What the field said when the editing began.
+    began: String,
     pub open_popup: Option<String>,
     pub selected_account: Option<String>,
     /// Keyboard pane: the command waiting for its new keys.
@@ -612,6 +614,8 @@ impl SettingsView {
             }
         })
         .detach();
+        // Settings closes, or Fini quits.
+        cx.on_release(|v, cx| v.leave_edit(cx)).detach();
         let pane = current_pane(&shared.borrow().settings);
         let selected_account = shared.borrow().settings.accounts.first().map(|a| a.id.clone());
         SettingsView {
@@ -620,6 +624,7 @@ impl SettingsView {
             pane,
             query: TextBuffer::default(),
             editing: None,
+            began: String::new(),
             open_popup: None,
             selected_account,
             recording: None,
@@ -722,9 +727,9 @@ impl SettingsView {
     }
 
     pub fn select_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_edit(cx);
         self.pane = pane;
         self.open_popup = None;
-        self.editing = None;
         self.recording = None;
         window.set_window_title(pane.title());
         window.resize(size(px(WIDTH), px(window_height(pane))));
@@ -778,27 +783,76 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Type into a field that says `value`. In the field being edited, the text stays.
+    fn begin_edit(&mut self, target: EditTarget, value: &str, cx: &mut Context<Self>) {
+        if self.editing.as_ref().is_none_or(|(e, _)| *e != target) {
+            self.editing = Some((target, TextBuffer::new(value)));
+            self.began = value.into();
+        }
+        cx.notify();
+    }
+
+    /// Enter: what was typed counts.
     fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some((target, buf)) = self.editing.take() else { return };
-        let buf = buf.text;
-        match target {
-            EditTarget::Key(k) => self.set(k, Value::from(buf), cx),
-            EditTarget::AccountName(id) => self.edit(cx, move |s| {
-                s.account_mut(&id).ok_or("no account")?.name = buf;
-                Ok(())
-            }),
-            EditTarget::FromName(id, address) => {
-                self.edit(cx, move |s| s.set_from_name(&id, &address, &buf));
-                crate::compose::sync_signatures(&self.shared, &crate::compose::engine(&self.shared));
+        if let Some(r) = self.put(target, buf.text, cx) {
+            self.error = r.err();
+            cx.refresh_windows();
+        }
+        cx.notify();
+    }
+
+    /// The field is left without Enter or Escape: a changed text counts (D269).
+    /// A new alias or keyword is added with Enter only.
+    fn leave_edit(&mut self, cx: &mut App) {
+        let Some((target, buf)) = self.editing.take() else { return };
+        let counts = match &target {
+            EditTarget::NewAlias(_) | EditTarget::NewKeyword => false,
+            EditTarget::AccountName(id) | EditTarget::FromName(id, _) => self.shared.borrow().settings.account(id).is_some(),
+            _ => true,
+        };
+        if counts && buf.text != self.began {
+            // An error already shown stays: the rows don't move under the click.
+            if let Some(Err(e)) = self.put(target, buf.text, cx) {
+                self.error = Some(e);
             }
-            EditTarget::NewAlias(id) => self.edit(cx, move |s| s.add_alias(&id, buf.trim(), "")),
-            EditTarget::NewKeyword => self.edit(cx, move |s| {
-                let w = buf.trim().to_lowercase();
-                if !w.is_empty() && !s.inbox.possibly_critical_keywords.contains(&w) {
-                    s.inbox.possibly_critical_keywords.push(w);
+        }
+        cx.refresh_windows();
+    }
+
+    /// Put a field's text where it belongs: in the settings, with what saving
+    /// them said, or in the sheet or the list that has the field.
+    fn put(&mut self, target: EditTarget, buf: String, cx: &mut App) -> Option<Result<(), String>> {
+        match target {
+            EditTarget::Key(k) => {
+                if schema::control(k).is_some_and(control_disabled) {
+                    return None;
                 }
-                Ok(())
-            }),
+                let store = Self::store(cx);
+                let r = store.borrow_mut().set(&mut self.shared.borrow_mut().settings, k, Value::from(buf), now_ms());
+                return Some(r);
+            }
+            EditTarget::AccountName(id) => {
+                return Some(change(cx, &self.shared, move |s| {
+                    s.account_mut(&id).ok_or("no account")?.name = buf;
+                    Ok(())
+                }))
+            }
+            EditTarget::FromName(id, address) => {
+                let r = change(cx, &self.shared, move |s| s.set_from_name(&id, &address, &buf));
+                crate::compose::sync_signatures(&self.shared, &crate::compose::engine(&self.shared));
+                return Some(r);
+            }
+            EditTarget::NewAlias(id) => return Some(change(cx, &self.shared, move |s| s.add_alias(&id, buf.trim(), ""))),
+            EditTarget::NewKeyword => {
+                return Some(change(cx, &self.shared, move |s| {
+                    let w = buf.trim().to_lowercase();
+                    if !w.is_empty() && !s.inbox.possibly_critical_keywords.contains(&w) {
+                        s.inbox.possibly_critical_keywords.push(w);
+                    }
+                    Ok(())
+                }))
+            }
             EditTarget::RuleHeader => {
                 if let Some(r) = &mut self.rule {
                     r.header = buf;
@@ -821,7 +875,7 @@ impl SettingsView {
                 }
             }
         }
-        cx.notify();
+        None
     }
 
     /// Open the signature editor on one From address (D175), with the text that
@@ -868,7 +922,7 @@ impl SettingsView {
         if let Some(u) = typed {
             ed.again(u);
         }
-        self.editing = None;
+        self.leave_edit(cx);
         self.sig_editor = Some(ed);
         cx.notify();
     }
@@ -997,7 +1051,7 @@ impl SettingsView {
         match self.ring.key(q, &Stroke::from_gpui(k)) {
             Press::Button(id) => self.press(id, cx),
             Press::Moved => {
-                self.commit_edit(cx);
+                self.leave_edit(cx);
                 cx.notify();
             }
             Press::Type | Press::Nothing => {}
@@ -1416,7 +1470,7 @@ impl SettingsView {
                     .child(crate::icons::icon("search", 11.0, t.hsla("text.tertiary")))
                     .child(q)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.editing = None;
+                        this.leave_edit(cx);
                         cx.notify();
                     }));
         div()
@@ -1589,6 +1643,7 @@ impl SettingsView {
         let id = format!("field-{target:?}").replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         let sel = id.clone();
         let init = value.to_string();
+        let left = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.leave_edit(cx));
         let shown = match &editing {
             Some(b) => {
                 let f = t.font("font.ui");
@@ -1612,9 +1667,9 @@ impl SettingsView {
             .cursor_text()
             .child(shown)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.editing = Some((target.clone(), TextBuffer::new(&init)));
-                cx.notify();
+                this.begin_edit(target.clone(), &init, cx);
             }))
+            .when(editing.is_some(), |d| d.on_mouse_down_out(left))
             .into_any_element()
     }
 
@@ -2242,6 +2297,7 @@ impl SettingsView {
         let id = format!("field-{target:?}").replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         let sel = id.clone();
         let init = value.to_string();
+        let left = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.leave_edit(cx));
         let b = match &editing {
             Some(buf) => {
                 let colour = t.hsla("text.primary");
@@ -2260,9 +2316,9 @@ impl SettingsView {
             .when(editing.is_some(), |d| d.border_color(t.accent_hsla(AccentRole::FocusRing)))
             .cursor_text()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.editing = Some((target.clone(), TextBuffer::new(&init)));
-                cx.notify();
+                this.begin_edit(target.clone(), &init, cx);
             }))
+            .when(editing.is_some(), |d| d.on_mouse_down_out(left))
             .into_any_element()
     }
 
@@ -2379,7 +2435,7 @@ impl SettingsView {
     pub fn open_add_account(&mut self, cx: &mut Context<Self>) {
         self.adding = Some(crate::accounts::AddAccount::new());
         self.removing = None;
-        self.editing = None;
+        self.leave_edit(cx);
         cx.notify();
     }
 
